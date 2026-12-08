@@ -531,7 +531,7 @@ struct ServeConfig {
     // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
-    std::string version = "0.1.73";
+    std::string version = "0.1.74";
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn

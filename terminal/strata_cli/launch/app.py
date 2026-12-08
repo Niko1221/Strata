@@ -261,6 +261,7 @@ class Ctx:
         out = [n.line() for n in S.check_access(s)]
         out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor)]
         out += [n.line() for n in S.check_ling32(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_qwen4(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.usable_gpus)]
         out += [n.line() for n in S.check_context(s)]
         r = pick_row(self.rows, s)
         if r is not None and r.verdict == "disk":
@@ -306,7 +307,7 @@ class Ctx:
         from strata_cli.launch import modelstate
         s = self.settings
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path,
-                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp, custom_id=s.custom_id,
+                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  drafting=modelstate.resolved_drafting(s.drafting, s.family, **auto_signals(self.catalog, s, s.family)))
 
     def default_folder(self) -> Path:

@@ -265,9 +265,9 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
-    if s.family == "ling-3.2-air" and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
+    if s.family in ("ling-3.2-air", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -277,7 +277,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -325,8 +325,25 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
-    if s.family == "ling-3.2-air" or str(cfg.get("arch") or "").lower() == "ling32":     # Ling-3.2-Air: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
-        if s.context:
+    if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
+        if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
+            from strata_control import qwen4_family as _q4
+            q4b = _q4.build_of_model_name(cfg.get("model_name")) or _q4.build_of_file(_q4.model_arg(args))
+            if s.context:
+                from strata_control import qwen4_fit as _q4f
+                put("--max-context" if _q4.is_gguf_build(q4b) else "--max-ctx", str(_q4f.clamp_context(q4b, s.context)))      # one maximum per source: 512K for the .strata builds, 1M for the GGUF builds
+            installed_kv = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--kv"), None)      # what setup wrote (possibly stepped down for the context): kept unless this launch names a format
+            while "--kv" in args:
+                at = args.index("--kv")
+                del args[at:at + 2]
+            kv_word = _q4.kv_word(s.kv or installed_kv, q4b, cfg.get("backend"))[0]
+            if not _q4.kv_flag_wanted(cfg.get("backend")):
+                pass                                             # a Mac: the Metal engine stores int8 only and ignores --kv: none in the argv (any old one was removed above)
+            elif _q4.is_gguf_build(q4b):
+                put("--kv", kv_word)
+            elif _q4.strata_kv_args(kv_word, q4b):               # a .strata build: `--kv X` only once the standalone host takes the flag (qwen4_family.KV_READY)
+                put("--kv", _q4.strata_kv_args(kv_word, q4b)[1])
+        elif s.context:
             put("--ctx", str(int(s.context)))
         if s.vision in ("off", "no"):
             for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
@@ -502,12 +519,26 @@ def installed_cards(base: dict | None, usable: list[dict] | None = None) -> list
     return cards or None
 
 
-def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int:
+def engine_backend() -> str | None:
+    """The engine backend of this computer ("cuda" / "hip" / "metal" / "sycl") as engine_component detects it; None when it cannot be told (that counts as cuda)."""
+    try:
+        from strata_control import engine_component
+        return engine_component.detect_backend()[0]
+    except Exception:                                        # noqa: BLE001 - no tool to ask: the default
+        return None
+
+
+def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backend: str | None = None) -> int:
     """"Fit to your card": the VRAM table (S.fit_parallel), except for a model with an engine path of its own (Qwen3.6-35B-A3B), whose
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
+    if s.family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
+        if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
+            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend=backend or "cuda")      # the card's own backend: AMD (hip) is not measured, so 1 there (ensure_profile drops it for a backend that is not on the standalone host); None = cuda
     if s.family == "inkling-2-mini":
         # Every slot reserves K/V for the whole context; slots whose fp16 K/V does not fit next to the experts spill it to host RAM and a long session
         # reads half of it over PCIe (Olares, 3 slots at 32K on 24 GB: decode 86 -> 44 tok/s after 30K tokens). The table's number, but no more
@@ -615,6 +646,10 @@ def own_log_path(base: dict) -> str | None:
 WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position",
                      "slot_cache_mib", "conversation_cache_gb", "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor")
 WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block
+#: The thinking level of requests that name none (Qwen4's `effort`, the plain `thinking` switch of Qwen4 and Ling, the generic `reasoning_effort`). Kept apart from WEB_SETTINGS_KEYS
+#: because the Settings view does not edit them; they are carried the same way, but only when this launch names no level of its own (--effort / --thinking win), so a bare
+#: `strata launch` or a preset restart keeps the Off an earlier start ran with instead of going back to the installed config's High.
+EFFORT_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no
@@ -728,7 +763,22 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
     return applied
 
 
-def carry_settings(cfg: dict, prev: dict | None) -> None:
+#: Where a launch copy records the thinking level its installed (base) config had when it was derived: a base config whose level has changed since (the Settings of
+#: the desktop app write the level into the installed config, #8146) is the newer choice, and the previous start's level is not carried over it.
+EFFORT_BASE_KEY = "ui_effort_base"
+
+
+def _effort_of(cfg: dict) -> dict:
+    return {k: cfg[k] for k in EFFORT_KEYS if k in cfg}
+
+
+def effort_moved(prev: dict | None, base: dict | None) -> bool:
+    """Has the installed config's thinking level been changed since `prev` (the last launch copy) was derived from it? False when `prev` has no record of it (an older launch copy)."""
+    stamp = (prev or {}).get(EFFORT_BASE_KEY)
+    return isinstance(stamp, dict) and isinstance(base, dict) and _effort_of(base) != stamp
+
+
+def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, base: dict | None = None) -> None:
     """The Settings-view values a person saved in this launch's config since its last start (the web page writes into
     the very file `strata launch` wrote): their standing choices, kept in the rebuilt config like a hand-edit. A value the user
     defaults file put there last time (and nobody changed since) is not carried: the defaults file as it is now decides it (#5858)."""
@@ -745,6 +795,10 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
+    if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
+        for key in EFFORT_KEYS:
+            if key in prev and not untouched_default(key):
+                cfg[key] = prev[key]
     sampling = prev.get("sampling")
     if isinstance(sampling, dict):
         keep = {k: v for k, v in sampling.items() if k in WEB_SAMPLING_KEYS and not untouched_default(f"sampling.{k}")}
@@ -804,7 +858,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
               or exe_low.startswith("strata-hy4") or (s.family == "hy4-flash" and not S.is_hy4_gguf(s) and cfg.get("arch") != "hy4-flash"))
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
-    is_native_strata = is_inkling or is_hy4 or is_ling32
+    is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
+    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
@@ -832,8 +887,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     raw_args += ["--kv", eff_kv]
                 cfg["args"] = raw_args
-    elif is_ling32:
-        pass                                                 # no Flash-Next draft layer, no Qwen drafter: Ling-3.2-Air's own MTP sidecar is the config key ling32_mtp (set below), not --mtp
+    elif is_ling32 or is_qwen4:
+        pass                                                 # no Flash-Next draft layer, no Qwen drafter: Ling-3.2-Air's and Qwen4-35B-A3B's own MTP sidecar is the config key ling32_mtp / qwen4_mtp (set below), not --mtp
     elif s.mtp == "off" or drafting_off:                     # no draft layer for this launch (serve/server.py applies "mtp": false at every start)
         from strata_control import draft_layer              # --drafting off: the written file carries no --mtp either (it was left in before)
         cfg["mtp"] = False
@@ -865,6 +920,17 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 at = cargs0.index("--skip-tau")
                 del cargs0[at:at + (2 if at + 1 < len(cargs0) and not cargs0[at + 1].startswith("--") else 1)]
             cfg["args"] = cargs0
+        if (s.expert_skip == "off" or (s.expert_skip == "medium" and expert_skip_ok)) and isinstance(cfg.get("user_args"), list):    # the app (0.2.26) keeps its choice in user_args too (every start and setup run puts those over the generated args): a choice made here replaces it, or Off would come back
+            uargs = [str(a) for a in cfg["user_args"]]
+            while "--skip-tau" in uargs:
+                at = uargs.index("--skip-tau")
+                del uargs[at:at + (2 if at + 1 < len(uargs) and not uargs[at + 1].startswith("--") else 1)]
+            if s.expert_skip == "medium" and expert_skip_ok:
+                uargs += ["--skip-tau", f"{ling32_fit.SKIP_TAU_MEDIUM:g}"]
+            if uargs:
+                cfg["user_args"] = uargs
+            else:
+                cfg.pop("user_args", None)
         cfg.pop("mtp", None)
         from strata_control import ling32_family
         if s.mtp == "off":                                   # the MTP sidecar (strata_control/ling32_family.py): off drops the config keys serve makes the engine flags from
@@ -888,17 +954,72 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg["args"] = cargs
             elif s.vision in ("gpu", "cpu") and "--vision" in cargs and "--vision-device" not in extra:
                 extra = {**extra, "--vision-device": s.vision}
+    if is_qwen4:                                             # --thinking is serve's (the chat template's switch); the sidecar is the config key qwen4_mtp, turned into the engine's flags at the start (serve)
+        from strata_control import qwen4_family
+        effort = qwen4_family.effort_of(s.effort) or qwen4_family.effort_of(s.thinking)       # --effort wins; --thinking on|off is the alias (high | off); nothing said: the saved one stays
+        if effort:
+            cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
+        cfg.pop("mtp", None)
+        q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
+        mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
+        if mtp_word == "off":
+            cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
+            cfg.pop(qwen4_family.MTP_MODE_KEY, None)
+        elif mtp_word in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            found = qwen4_family.find_mtp(qwen4_family.model_arg(cfg.get("args")))
+            if found is not None:
+                cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
+        if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
+            cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
+        if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
+            cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
+            if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
+                cargs2 = [str(a) for a in cfg["args"]]
+                for lflag in qwen4_family.ALL_LOOP_FLAGS:
+                    while lflag in cargs2:
+                        at = cargs2.index(lflag)
+                        del cargs2[at:at + (2 if at + 1 < len(cargs2) and not cargs2[at + 1].startswith("--") else 1)]
+                cfg["args"] = cargs2
+        elif s.loop == "on" and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):
+            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
+            if found_loop is not None:
+                cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
+        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")):
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True       # the server's own option (thinking off: loop_passes=1), never an engine flag
+        else:
+            cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
+        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend"))):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
+            cargs = [str(a) for a in cfg["args"]]
+            vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
+            while vflag in cargs:
+                at = cargs.index(vflag)
+                del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
+            cfg["args"] = cargs
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has
+    if is_qwen4 and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):      # Loop is OFF (--loop off, or no Loop key): none of its flags stays, in either spelling, in "args" or in the person's copy in "user_args" (the layers above put them back from the installed config and the earlier launch)
+        from strata_control import user_args as _ua_off
+        loop_flags = frozenset(qwen4_family.ALL_LOOP_FLAGS)
+        for key in ("args", _ua_off.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_off.flat([g for g in _ua_off.groups(cfg[key]) if _ua_off.flag_of(g) not in loop_flags])
+        if not cfg.get(_ua_off.USER_KEY):
+            cfg.pop(_ua_off.USER_KEY, None)
     if e_changes:
         cfg["env"] = tune_knobs.apply_to_env(dict(cfg.get("env") or {}), e_changes)
     from strata_control import draft_layer
     draft_layer.apply(cfg)                                   # "mtp": false (from the installed config too) never sits beside --mtp in the saved args (B10)
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
-    carry_settings(cfg, prev)                                # what the Settings view saved since the last start survives this launch
+    carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)), base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
+    stamp = _effort_of(base)
+    if stamp:
+        cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
+    else:
+        cfg.pop(EFFORT_BASE_KEY, None)
     for key, value in server_set.items():                    # an explicit value from this command line beats what an earlier start saved
         if value is None:
             cfg.pop(key, None)
@@ -927,6 +1048,23 @@ def write_private(path: Path, data: dict) -> None:
             private_files.restrict_to_current_user(path, directory=False)
         except Exception:                                    # noqa: BLE001
             pass
+
+
+def refuse_other_models_launch(previous: dict | None, cfg: dict, path: Path) -> None:
+    """A run config is named from the model and the context alone, so two
+    different models can resolve to the same file: a Qwen3.8-Flash-Next build and
+    a Qwen4 build both at UD-IQ4_XS 256K are both `ud-iq4_xs-256k.json`. The
+    earlier file's settings are carried into the new one and it is written back,
+    which replaces the other model's saved launch without a word. Stop instead
+    and name the launch, so neither model loses its settings."""
+    if not isinstance(previous, dict):
+        return
+    was, want = previous.get("model_name"), cfg.get("model_name")
+    if was and want and was != want:
+        raise LaunchError(
+            f"The saved launch at {path} belongs to {was}, not {want}.",
+            f"The two models resolve to the same name from the model and the context. "
+            f"Run again with --name \"{want[:40]}\" (any name will do) to keep the two apart.")
 
 
 def launch_dir(*, create: bool = True) -> Path:
@@ -1288,9 +1426,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family, ling32_family
+        from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
         if S.is_hy4_gguf(self.s):
             return None
+        if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)
+            return qwen4_family.SHAPE
         if getattr(self.s, "family", None) == ling32_family.FAMILY:  # inclusionAI Ling-3.2-Air: its engine is strata-ling32 (shape "ling32")
             return ling32_family.SHAPE
         if getattr(self.s, "family", None) == hy4_family.FAMILY:     # Tencent Hy4-Flash: its engine is the component strata-hy4 (shape "hy4", strata_control/shape_engine.py)
@@ -1319,9 +1459,14 @@ class Runner:
         from strata_control import ling32_family
         return self.s.family == ling32_family.FAMILY
 
+    def is_qwen4(self) -> bool:
+        """The chosen model is Qwen Qwen4-35B-A3B: native .strata v1.2 files (Compact, Balanced, Ultra) on the shape engine strata-q4-lite, a PLE table, an MTP sidecar (Auto / On / Off), pictures."""
+        from strata_control import qwen4_family
+        return self.s.family == qwen4_family.FAMILY
+
     def is_native_strata_family(self) -> bool:
-        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32()
+        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4()
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1332,6 +1477,7 @@ class Runner:
                      or (getattr(mod, "HY4_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "INKLING_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "LING32_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "QWEN4_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
@@ -1356,6 +1502,11 @@ class Runner:
             return
         found = shape_engine.find(shape, root, full=False, title=title)
         self.emit("engine", shape_engine.WORDS["ready"].format(model=name, version=found.version, backend=found.backend), 100)
+        from strata_control import qwen4_family
+        if self.is_qwen4() and getattr(self.s, "model", None) in qwen4_family.BUILDS:       # a .strata build on NVIDIA / AMD needs the second program of the component: an older package has only `strata`
+            # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
+            if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
+                self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
 
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
@@ -1488,7 +1639,7 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
-        if s.kv and not self.is_native_strata_family():      # Qwen/Gyro KV formats
+        if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
             be = None
@@ -1504,7 +1655,7 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
+        if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
@@ -1522,9 +1673,15 @@ class Runner:
         mtp_word = s.mtp if resolved != "off" else "off"
         if mtp_word is None and (layer_fetch or self.layer_back()):
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
-        if self.is_ling32():                                 # Ling-3.2-Air: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
+        if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
-        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32()):
+            if self.is_qwen4() and self.mac_qwen4_layer_needed():
+                mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
+        if self.is_qwen4() and s.ple:
+            args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
+        if self.is_qwen4() and s.loop:
+            args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
+        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer
@@ -1600,11 +1757,35 @@ class Runner:
         desc = self.catalog.strata.describe_config(path)
         return path, desc
 
+    def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
+        """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is
+        gone; on a Mac its mtp-q2_0.gguf or the recorded MTP.strata is gone): the launch said "already installed with these choices" and fetched nothing (Q4-METAL2, round 4; the owner's edge case on every platform).
+        True = run setup again with --mtp on.  Auto and Off never get here (an installed model with Auto fetches nothing); a whole layer and the .strata tiers are untouched."""
+        s = self.s
+        if s.family != "qwen4-35b-a3b" or not (str(s.mtp or "").lower() == "on" or str(s.drafting or "").strip().lower() in ("mtp", "on")):
+            return False
+        try:
+            from strata_control import qwen4_family as q4
+            if path is None:
+                path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
+            if path is None:
+                return False
+            cfg = read_config(path)
+            if not q4.is_gguf_build(q4.build_of_config(cfg)):
+                return False                                 # the .strata tiers: their install already holds the layer, untouched
+            key = cfg.get(q4.MTP_CONFIG_KEY)
+            metal = str(cfg.get("backend") or "").lower() == "metal"      # a Mac: the Metal layout (rt + mtp-q2_0.gguf + the MTP.strata); CUDA / HIP: the mtp-rt runtime (dense.bin)
+            return not key or q4.mtp_files_missing(key, gguf=True, metal=metal) is not None
+        except Exception:                                    # noqa: BLE001 - an unreadable config is setup's to report; nothing changes here
+            return False
+
     def layer_back(self, path: Path | None = None) -> bool:
         """A drafter is named at this launch (Auto, MTP or DFlash2, not Off; no --mtp) while the installed config says "mtp": false: a Drafting Off launch hands
         setup "--mtp off", and setup keeps that at every later run, so Auto read it as "the draft layer is off" and started without a drafter (0.2.13.1, REAL-USE-1).
         Then setup runs again with "--mtp on", and the start is the one a first launch with that choice gets.  A model the feed says has no draft layer stays off."""
         s = self.s
+        if self.mac_qwen4_layer_needed(path):
+            return True
         if s.mtp is not None or s.drafting is None or s.family not in modelstate.HELPER_FAMILIES:
             return False                                     # (a Mac's setup takes the --mtp word too: setup_args)
         from strata_control import drafting
@@ -1709,7 +1890,12 @@ class Runner:
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
-                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id)
+                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
+                                 backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
+
+    def loop_backend(self) -> str | None:
+        """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
+        return engine_backend()                              # (the module had no `engine_component` name here: the NameError was swallowed and every computer counted as cuda)
 
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
@@ -1843,6 +2029,7 @@ class Runner:
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
                 and not getattr(self, "_layer_fetch", False):
             if self.installed_serves_request(path):
+                self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
             self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
@@ -1961,6 +2148,47 @@ class Runner:
         self.say_reused_data(path)
         self.check_pictures(path)
         return path
+
+    def refresh_old_drafter(self, path: Path) -> None:
+        """An installed Qwen4 GGUF model whose draft layer was made from Qwen's earlier weights (before 2026-12-07; strata_control/drafter_source.py): setup makes it again, once, before the start
+        (setup.py --refresh-draft-layer: only that layer is fetched, a GSQ-RCO file gets its changed 464 MiB, no model file is downloaded).  A failure of any kind leaves the working draft layer in place
+        and the model starts: nothing here ever stops a launch, only a stop by the person does.  After a failed try it is left alone for six hours (drafter_source.RETRY_AFTER_S)."""
+        try:
+            from strata_control import drafter_source
+            if not drafter_source.refresh_needed(read_config(path)):
+                return
+        except Exception:                                    # noqa: BLE001 - never block a launch over this
+            return
+        cat = self.catalog
+        self.emit("model", "Updating the draft layer to Qwen's new version (one time; only that layer is fetched)…", 0)
+        env = self._env()
+        env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")
+        env.pop("STRATA_NEED_ENGINE", None)
+        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+            env.pop(k, None)
+        env["PYTHONPATH"] = str(cat.src)
+        try:
+            p = self._spawn([self.python, str(cat.src / "setup.py"), "--refresh-draft-layer", str(path)], env=env, cwd=str(cat.src))
+            for line in self._read_lines(p):
+                if self.cancel.is_set():
+                    self._stop_children()
+                    raise Cancelled()
+                if line and line.strip():
+                    found = re.search(r"\((\d{1,3})%\)\s*$", line)       # the download lines (`MTP draft layer: 0.44 / 1.72 GB (25%)`): the bar moves with them
+                    self.emit("model", line.strip(), min(int(found.group(1)), 99) if found else None)
+            p.wait()
+            try:
+                from strata_control import drafter_source
+                if not drafter_source.refresh_needed(read_config(path), now=0.0):
+                    self.emit("model", "The draft layer is now Qwen's new version.", 100)
+                else:
+                    self.emit("model", "The draft layer could not be updated now; the earlier one is used and Strata tries again later.", 100, level="warn")
+            except Exception:                                # noqa: BLE001 - words only
+                pass
+        except Cancelled:
+            raise
+        except Exception:                                    # noqa: BLE001 - the model starts with the draft layer it has
+            pass
 
     def say_reused_data(self, path: Path) -> None:
         """C08 note: your own model files are used where they are, and when the prepared pack or the draft layer are read from another data folder
@@ -2094,7 +2322,7 @@ class Runner:
         data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
         if s.model_path:
             model_dir = Path(s.model_path)
-        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
+        elif s.family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
             model_dir = data_dir / "models" / s.family
         else:
             model_dir = data_dir / "models" / (fam.get("tag", "") + s.model)
@@ -2110,14 +2338,14 @@ class Runner:
                             model_dir = prev_dir
                 except Exception:                            # noqa: BLE001
                     pass
-        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
+        if model_dir.is_file() and s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
             model_dir = model_dir.parent
         try:
             backend = engine_component.detect_backend()[0]
         except Exception:                                    # noqa: BLE001
             backend = None
         pack_dir = data_dir / "packs" / tag.lower()
-        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air"):
+        if s.family not in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
             files = adopt.model_files(model_dir, s.family or "", fam) if fam.get("feed") else adopt.find_shards(model_dir)   # a feed model can be one GGUF
             if backend == "sycl" and files and not (pack_dir / "experts.bin").exists() and not (
                     (pack_dir / "index.txt").exists() and (pack_dir / "tokenizer" / "vocab.json").exists()):
@@ -2126,7 +2354,7 @@ class Runner:
                                    context=s.context or 32768, kv=s.kv, model_name=(custom_alias(s) if s.custom_id else f"{fam.get('name', s.family)}-{s.model.lower()}"), family_def=fam,
                                    log=cat.root / f"strata-{tag}.log", backend=backend,
                                    vram_gb=float(cat.computer().main_vram_gb or 0), notes=self.notices, pack_name=tag.lower(),
-                                   drafting=s.drafting, ram_gb=float(cat.computer().ram_gb or 0))
+                                   drafting=s.drafting, ram_gb=float(cat.computer().ram_gb or 0), ple=s.ple, loop=s.loop)
         if cfg is None:
             if backend == "sycl":
                 raise LaunchError("Strata cannot start this model on the Intel Arc card yet: " + "; ".join(problems) + ".",
@@ -2163,6 +2391,14 @@ class Runner:
         if self.s.model_path and not self._own_checked:
             self.resolve_own_files()
             self._own_checked = True
+        s = self.s
+        if s.custom_label and s.model_path and s.family and s.model and not s.custom_id:
+            # #8335: --custom-label with the model named (and files the fingerprint table has no word for, or an early return above) never got its id, so the launch
+            # looked for the official run config after setup had written strata-<family>custom-<name>.json
+            try:
+                self.name_custom_build(s.custom_label)
+            except ValueError:                                # a family setup cannot make a custom build of: setup says so in its own words
+                pass
 
     def resolve_own_files(self) -> None:
         """"Use model files I already have": the fingerprint table says which catalog model the files are, and which folder holds them (the
@@ -2328,6 +2564,7 @@ class Runner:
         return {"mode": mode, "klass": drafting.card_class(archs), "model_name": name, "family": self.s.family,
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
+                "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
                 "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
                 "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
@@ -2344,7 +2581,7 @@ class Runner:
             cfg = read_config(config)
             want = self.drafting_inputs(cfg)
             sig = self.drafting_signals(cfg, want)
-            if not drafting.wants_one_request(**want, **sig) or not drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"]):
+            if not drafting.wants_one_request(**want, **sig) or not drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"], pack=want.get("pack")):
                 return False                                 # (no drafter file after all, e.g. no internet: the MTP runs and the slots stay)
         except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
             return False
@@ -2356,7 +2593,8 @@ class Runner:
     def ensure_drafter(self, base_path: Path) -> None:
         """Fetch the DFlash2 drafter when this launch will use it and it is not here yet. Never stops the launch: if it cannot be had, the model
         starts with the MTP and the person is told (recommend, never force)."""
-        if self.is_native_strata_family():                   # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
+        q4_df2 = self.is_qwen4() and str(self.s.drafting or "").strip().lower() == "dflash2"
+        if self.is_native_strata_family() and not q4_df2:    # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
             return
         from strata_control import drafting, drafting_fetch
         want: dict = {}
@@ -2364,13 +2602,23 @@ class Runner:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
             sig = self.drafting_signals(cfg, want)
-            if want["data_dir"] is not None and drafting.needs_conversion(**want) and drafting.engine_has_selector_q4():
+            dl_gb = drafting.QWEN4_DOWNLOAD_GB if q4_df2 else (
+                drafting.tuned_pack(drafting.tuned_variant(want["backend"], want["model_name"])).gb
+                if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
+                else drafting.DOWNLOAD_GB
+            )
+            if not q4_df2 and want["data_dir"] is not None and drafting.needs_conversion(**want) and drafting.engine_has_selector_q4():
                 drafting_fetch.convert_selector(want["data_dir"])        # Load, not a start: the smaller selector (174 MiB), made here from the checked pack, no network
+            elif q4_df2 and want["data_dir"] is not None and drafting.needs_conversion(**want):
+                drafting_fetch.convert_qwen4_selector(want["data_dir"])
             if want["data_dir"] is None or not (drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)):
                 return
-            tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
+            if not self.drafter_fetch_allowed():             # #7918: a start never downloads a drafter nobody named: it starts without and offers it
+                if drafting.normalize(want["mode"]) != "off":
+                    self.offer_drafter("dflash2", gb=dl_gb)
+                return
             if drafting.needs_pack(**want, **sig):
-                self.emit("model", f"Downloading the DFlash2 drafter ({drafting.tuned_pack(drafting.tuned_variant(want['backend'], want['model_name'])).gb if tuned else drafting.DOWNLOAD_GB:g} GB, once)…", 0)
+                self.emit("model", f"Downloading the DFlash2 drafter ({dl_gb:g} GB, once)…", 0)
             else:                                            # S4: the drafter is on this computer (only the tuned file may still come, quietly): no size, no "downloading"
                 self.emit("model", "The DFlash2 drafter is ready.", 100)
 
@@ -2380,7 +2628,11 @@ class Runner:
                           100.0 * done / total if total > 0 else None)
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
                                             archs=want["archs"], **sig)
-            if drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"]):
+            ready_now = (
+                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
+            )
+            if ready_now:
                 self.emit("model", "The DFlash2 drafter is ready.", 100)       # (what the person reads last: present, whatever the lines in between said)
             elif got is None and drafting.needs_pack(**want, **sig):
                 # ensure_for answers None for "no internet" (the MTP runs, silent for the caller): this launch says it, in the DFlash2 drafter's own words and with the file to copy in
@@ -2478,6 +2730,7 @@ class Runner:
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
         out = launch_dir() / f"{self.name}.json"
+        refuse_other_models_launch(previous, cfg, out)       # never replace another model's saved launch (#7911)
         from strata_control import arg_layers
         arg_layers.stamp(cfg)                                # what this launch wrote: a later change to "args" is a hand edit (kept next time)
         write_private(out, cfg)
@@ -2569,9 +2822,13 @@ class Runner:
     def ensure_profile(self, config: Path) -> None:
         from strata_control import profiles
         name = self.profile
-        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel())
+        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
+        if self.is_qwen4():
+            from strata_control import qwen4_family          # a .strata build: the profile carries a number of requests only where the engine takes one (STRATA_BUILD_FLAG_READY["parallel"]) and Loop is off
+            if str(self.s.model) in qwen4_family.BUILDS and (not qwen4_family.parallel_offered(str(self.s.model), self.loop_backend()) or str(self.s.loop or "").lower() == "on"):
+                parallel = None
         if parallel and not self.s.parallel and self.one_request_for_dflash2(config):
             parallel = None                                  # the slots Strata fills in by itself would keep the MTP: DFlash2 answers one request at a time
         if parallel and self.run_config_owns_slots(config):
@@ -2585,11 +2842,25 @@ class Runner:
             if current.get("source_config") != str(config.resolve()):
                 proposed, rev = profiles.propose_source(name, str(config))
                 profiles.save(name, proposed, expected_revision=rev)
-        # the overrides are replaced as a set: a launch's host/port/parallel are exactly these
+        # the overrides a launch wrote are replaced as a set: its host/port/parallel are exactly these. What a person set by hand
+        # (`strata profile set`, the control app) always wins and is never overwritten (#8489); a launch that would have chosen
+        # something else says so in one line.
         cur, rev = profiles.load(name)
         want = {k: v for k, v in (profiles.parse_assignment(x) for x in sets)}
-        if cur.get("overrides") != want:
-            profiles.save(name, {**cur, "overrides": want}, expected_revision=rev)
+        saved = cur.get("overrides") or {}
+        for key in profiles.hand_set_keys(cur):
+            if want.get(key) != saved[key] and key in ("host", "port", "parallel"):
+                chose = f"{key}={want[key]}" if key in want else f"no {key} setting"
+                self.emit("config", f"Keeping your saved {key}={saved[key]} for profile {name}: this launch would have used {chose}. "
+                                    f"To change it, run: strata profile set {name} {key}=<value>", level="warn")
+            want[key] = saved[key]
+        keep = profiles.hand_set_keys(cur)
+        if saved != want or cur.get("hand_set", []) != keep:
+            proposed = {k: v for k, v in cur.items() if k != "hand_set"}
+            proposed["overrides"] = want
+            if keep:
+                proposed["hand_set"] = keep
+            profiles.save(name, proposed, expected_revision=rev)
 
     @staticmethod
     def draft_layer_present(folder: str) -> bool:
@@ -2608,17 +2879,42 @@ class Runner:
             return False
         return "--batch" in args or "--slots" in args
 
-    def catalog_parallel(self) -> int | None:
+    def run_backend(self, config: Path | None = None) -> str | None:
+        """The backend this launch's engine runs on: the run config's own `backend` (setup writes it for everything but cuda), else the one detected on this computer; None counts as cuda."""
+        if config is not None:
+            try:
+                saved = read_config(config).get("backend")
+            except Exception:                                # noqa: BLE001
+                saved = None
+            if isinstance(saved, str) and saved.strip():
+                return saved.strip().lower()
+        return self.loop_backend()
+
+    def catalog_parallel(self, config: Path | None = None) -> int | None:
         try:
             comp = self.catalog.computer()
-            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb) if comp.usable_gpus else None
+            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb, self.run_backend(config)) if comp.usable_gpus else None
         except Exception:                                    # noqa: BLE001
             return None
 
     # ---- 4. tuning
+    def tuning_applies(self) -> bool:
+        """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
+        Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
+        if S.is_hy4_gguf(self.s):
+            return False
+        if self.is_qwen4():
+            from strata_control import qwen4_family
+            return qwen4_family.is_gguf_build(self.s.model)
+        return not self.is_native_strata_family()
+
     def tune(self) -> None:
         s = self.s
-        if s.tune == "skip" or self.is_native_strata_family() or S.is_hy4_gguf(s):   # Hy4-Flash and Inkling-2-Mini have no Qwen tuning knobs
+        if s.tune == "skip":
+            return
+        if not self.tuning_applies():                        # Hy4-Flash, Inkling-2-Mini, Ling and the Qwen4 .strata builds have no tuning knobs (#R1: it used to return here without a word and the launch went on as if tuned)
+            if s.family not in ("hy4-flash", "inkling-2-mini"):
+                self.emit("tune", "Tuning skipped: this model has no tuning settings.", 100)
             return
         from strata_control import presets
         if not self.retune:
@@ -3440,8 +3736,32 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable table is only the generic plan line
             return False
 
+    MTP_LAYER_GB = 5.2                                       # the draft layer of a Flash-Next model (setup's own figure)
+
+    def drafter_fetch_allowed(self) -> bool:
+        """#7918: starting a model never downloads a drafter.  Only a drafter the person NAMED in this launch is fetched (--drafting mtp | dflash2, --mtp on: Docker's DRAFTING=mtp, the Terminal's explicit
+        choice); Auto, a saved choice and a plain start only use what is on the disk, and offer the rest (offer_drafter)."""
+        s = self.s
+        return str(s.drafting or "").lower() in ("mtp", "dflash2") or s.mtp == "on"
+
+    def offer_drafter(self, kind: str, *, gb: float | None = None) -> None:
+        """One line, once per launch, with the exact command: the model starts without the drafter and says how to get it (never blocks the start)."""
+        if getattr(self, "_drafter_offered", False):
+            return
+        self._drafter_offered = True
+        s = self.s
+        flags = (f" --family {s.family}" if s.family else "") + (f" --model {s.model}" if s.model else "")
+        if kind == "dflash2":
+            size = gb if gb is not None else 1.2
+            line = f"Faster replies are available: the DFlash2 drafter (about {size:g} GB) is not downloaded, so the model starts without it. To get it: strata drafting fetch{flags}"
+        else:
+            size = gb if gb is not None else self.MTP_LAYER_GB
+            line = f"Faster replies are available: the draft layer (about {size:g} GB) is not downloaded, so the model starts without it. To get it: strata setup{flags} --mtp on"
+        self.notices.append(line)
+        self.emit("model", line, None, level="warn")
+
     def fetch_missing_drafter(self, base_path: Path) -> Path:
-        """The start's safety net: a model never starts without a drafter unless the person chose Off. When the start's decision (drafting.decide on the installed
+        """The start's safety net (#7918: no longer a download unless the drafter was named, see drafter_fetch_allowed; otherwise one offer line): a model never starts without a drafter unless the person chose Off. When the start's decision (drafting.decide on the installed
         config) is no drafter although Off was not chosen, the drafter it falls back to is the MTP layer and that is not here (DFlash2 blocked by several requests;
         a card near a class line where setup and the start read the context differently): setup runs again and fetches the layer with its own download
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
@@ -3456,6 +3776,9 @@ class Runner:
                     or self.s.family not in modelstate.HELPER_FAMILIES or drafting.decide(**want, **self.drafting_signals(cfg, want)).drafter != "off":
                 return base_path
         except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        if not self.drafter_fetch_allowed():                 # #7918: the model starts now, without it; the offer says how to get it
+            self.offer_drafter("mtp")
             return base_path
         self._layer_fetch = True
         try:
@@ -3560,7 +3883,7 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_ling32():
+        if self.is_ling32() or (self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2"):
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

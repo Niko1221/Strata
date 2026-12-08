@@ -37,6 +37,19 @@ def ns(**kw) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
+@contextlib.contextmanager
+def ling32_switch(released: bool):
+    """The shipped release switch (terminal/data/ling32-sources.json "released") pinned to one value, so a test does not depend on what the repository ships today.  0.2.25 ships it
+    `true`; `false` is the fixture for the behaviour of a build that does not publish the model: no source set by hand, no STRATA_LING32_SHOW, one prepared (and, unreleased, ignored) source."""
+    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+        os.environ.pop(ling32_family.SOURCE_ENV, None)
+        os.environ.pop("STRATA_LING32_SHOW", None)
+        f = Path(d) / "ling32-sources.json"
+        f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/ling"}]}), encoding="utf-8")
+        with mock.patch.object(ling32_family, "SOURCES_FILE", f):
+            yield
+
+
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.LING32_FAMILIES["ling-3.2-air"]
@@ -53,7 +66,8 @@ class Table(unittest.TestCase):
             self.assertNotIn("ling-3.2-air", table)
 
     def test_the_cli_takes_the_family_and_the_flags(self):
-        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--help"], capture_output=True, text=True, timeout=120)
+        # (a bare `--help` on a Mac is the Metal installer's own help, metal/setup_mac.py, which lists three families; a Ling request goes on in setup.py on every platform)
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "ling-3.2-air", "--help"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0)
         for flag in ("ling-3.2-air", "--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--cpu-coexec", "--thinking"):
             self.assertIn(flag, r.stdout)
@@ -72,10 +86,17 @@ class Table(unittest.TestCase):
 
 class Offered(unittest.TestCase):
     def test_nothing_is_offered_without_a_source_or_a_file(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(ling32_family.SOURCE_ENV, None)
+        # the UNRELEASED behaviour (switch false): a build that does not publish the model offers it only for a source set by hand or files on the disk
+        with ling32_switch(False), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
             self.assertFalse(setup.ling32_offered(ns(models_dir=d)))
-            self.assertFalse(M.Strata(HERE.parent).ling32_visible() and not os.environ.get("STRATA_LING32_SHOW"))
+            self.assertFalse(M.Strata(HERE.parent).ling32_visible())
+
+    def test_released_it_is_offered_with_no_source_and_no_file(self):
+        # the RELEASED behaviour (0.2.25): the shipped source counts, so the model is in every list on a PC that has nothing of it
+        with ling32_switch(True), tempfile.TemporaryDirectory() as d, mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+            self.assertTrue(setup.ling32_offered(ns(models_dir=d)))
+            self.assertTrue(M.Strata(HERE.parent).ling32_visible())
+            self.assertEqual([s["base"] for s in ling32_family.sources()], ["https://example.invalid/ling"])
 
     def test_a_source_or_a_whole_file_offers_it(self):
         with tempfile.TemporaryDirectory() as d:
@@ -95,13 +116,26 @@ class Fetch(unittest.TestCase):
         return mock.patch.dict(ling32_family.FILES, {ling32_family.MODEL_FILE: (len(blob), hashlib.sha256(blob).hexdigest())})
 
     def test_no_source_is_a_plain_failure_naming_the_variable(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=False), self.assertRaises(SystemExit):
-            os.environ.pop(ling32_family.SOURCE_ENV, None)
+        # unreleased (switch false) and nothing set by hand: no source at all
+        with ling32_switch(False), tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
             with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
                 try:
                     setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d), False)
                 finally:
                     self.assertIn(ling32_family.SOURCE_ENV, fail.call_args[0][1])
+
+    def test_released_the_shipped_source_is_used_with_nothing_set(self):
+        blob = b"ling" * 64
+        seen = []
+
+        def fake_download(url, dst, name, *a, **k):
+            seen.append(url)
+            Path(dst).write_bytes(blob)
+
+        with ling32_switch(True), self.tiny(blob), tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "download", side_effect=fake_download):
+            got = setup.ling32_fetch(ns(), ling32_family.MODEL_FILE, Path(d), False)
+            self.assertEqual(got, Path(d) / ling32_family.MODEL_FILE)
+        self.assertEqual(seen, ["https://example.invalid/ling/" + ling32_family.MODEL_FILE])
 
     def test_one_file_from_a_configured_source_is_downloaded_and_hash_checked(self):
         blob = (b"ling" * 5000)[:12345]
@@ -151,8 +185,7 @@ class Fetch(unittest.TestCase):
                 srv.shutdown()
 
     def test_a_missing_sidecar_that_cannot_be_fetched_is_a_warning_and_mtp_off(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
-            os.environ.pop(ling32_family.SOURCE_ENV, None)
+        with ling32_switch(False), tempfile.TemporaryDirectory() as d:                 # unreleased and nothing set: no source to fetch it from
             with mock.patch.object(setup, "fail", side_effect=SystemExit(1)), mock.patch.object(setup, "warn") as warn:
                 self.assertIsNone(setup.ling32_fetch_mtp(ns(), Path(d), False, Path(d) / ling32_family.MODEL_FILE))
             self.assertIn("MTP is off", warn.call_args[0][0])
@@ -375,12 +408,14 @@ class EngineArgs(unittest.TestCase):
         self.assertEqual(tail, ["--tier", "nvme", "--vram-budget-gib", "10", "--ram-budget-gib", "16", "--turbo-ssd", "--cpu-coexec", "4"])
 
     def test_a_unified_pool_that_holds_it_maps_the_file(self):
-        args, adv = setup.ling32_engine_args(ns(), None, 121.0, True, 32768)
-        self.assertEqual(adv["tier"], "A")
-        self.assertIn("--map-experts", args)
-        args2, adv2 = setup.ling32_engine_args(ns(), None, 64.0, True, 32768)
-        self.assertEqual(adv2["tier"], "C")
-        self.assertNotIn("--map-experts", args2)
+        # mapping the file is Linux only (the Windows engine stops with "map_experts is Linux only": test_windows_never_maps_the_file), so this is the Linux PC whatever machine runs the test
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            args, adv = setup.ling32_engine_args(ns(), None, 121.0, True, 32768, pin_half=False)
+            self.assertEqual(adv["tier"], "A")
+            self.assertIn("--map-experts", args)
+            args2, adv2 = setup.ling32_engine_args(ns(), None, 64.0, True, 32768, pin_half=False)
+            self.assertEqual(adv2["tier"], "C")
+            self.assertNotIn("--map-experts", args2)
 
     def test_windows_never_maps_the_file(self):
         with mock.patch.object(setup.sys, "platform", "win32"):             # the Windows engine refuses the flag ("map_experts is Linux only")
@@ -446,7 +481,7 @@ class Install(unittest.TestCase):
         for flag in ("--tier", "--turbo-ssd", "--cpu-coexec"):
             self.assertNotIn(flag, cfg["args"])                                   # nothing the person did not ask for
         self.assertEqual(w["path"].name, "strata-ling-3.2-air-sq-96.json")
-        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
 
     def test_an_intel_arc_install_uses_the_sycl_engine_words_and_no_cuda_flags(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
@@ -468,7 +503,7 @@ class Install(unittest.TestCase):
             _, w3, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, mtp_beside=True)
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w3["cfg"])                 # the switch off: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
-        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
 
     def test_the_cpu_picture_encoder_gets_the_one_megapixel_cap_and_the_gpu_encoder_does_not(self):
         def cap(**kw):
@@ -581,7 +616,7 @@ class Install(unittest.TestCase):
         key = ling32_family.MTP_CONFIG_KEY
         for vram, ram, tier in ((96.0, 128, "A"), (24.0, 128, "B"), (24.0, 16, "C")):
             _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
-            self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
+            self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
             self.assertIn(key, w["cfg"], tier)                                              # on by default, also in tier B and C
             _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
             self.assertIn(key, w["cfg"])
@@ -630,7 +665,7 @@ class Install(unittest.TestCase):
         self.assertNotIn("--graph", cfg["args"])
         self.assertIn("--vision", cfg["args"])                                        # the Metal engine reads pictures (images=1): on by default, as everywhere
         self.assertNotIn("--vision-max-pixels", cfg["args"])                          # the Metal engine encodes on the GPU: no pixel cap
-        self.assertTrue(any("Memory plan for this Mac" in x for x in says))
+        self.assertFalse(any("Memory plan" in x for x in says), says)
         _, w2, _, _ = self.run_install(backend="metal", ram=128, vision="no")
         self.assertNotIn("--vision", w2["cfg"]["args"])                              # --vision no leaves the shard out here too
         self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers
@@ -719,7 +754,7 @@ class Install(unittest.TestCase):
         rc, w, says, _ = self.run_install(vram_gb=8.0, ram=16)
         self.assertEqual(rc, 0)
         self.assertTrue(any("warn" in s and "read from the SSD" in s for s in says))
-        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], str(setup.ling32_fit.WINDOWS_TIER_C_CHUNK) if setup.WIN else "2048")   # 8 GB: 2048, Windows tier C the constant
+        self.assertEqual(w["cfg"]["args"][w["cfg"]["args"].index("--chunk") + 1], "2048")   # 8 GB: 2048 (run_install pins setup.WIN to False unless it is given an iGPU cap, so this is the Linux PC on every host; the Windows tier C constant is pinned in EngineArgs)
 
 
 class ConfigAndCatalog(unittest.TestCase):
@@ -740,11 +775,14 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("ling-3.2-air", "SQ-96")
             self.assertEqual(size["download_gb"], 88.7)                # the model, the Vision shard and the MTP sidecar
             self.assertGreater(size["footprint_gb"], 82.0)
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("STRATA_LING32_SHOW", None)
-            os.environ.pop(ling32_family.SOURCE_ENV, None)
+        with ling32_switch(False):                                  # unreleased, nothing shown, set or on the disk: not in the list
             with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
                 self.assertNotIn("ling-3.2-air", M.Strata(HERE.parent).own_families())
+
+    def test_the_catalog_lists_the_family_once_released(self):
+        with ling32_switch(True):                                   # 0.2.25: no STRATA_LING32_SHOW needed
+            with mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
+                self.assertTrue(M.Strata(HERE.parent).own_families()["ling-3.2-air"]["ling32"])
 
     def test_expected_files_are_the_one_model_file(self):
         with tempfile.TemporaryDirectory() as d:

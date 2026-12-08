@@ -7,6 +7,7 @@ Terminal's own two steps (the pack, then the run config of strata_cli/launch/ado
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -274,7 +275,8 @@ class SetupControlMode(unittest.TestCase):
                 mock.patch.object(setup, "prepare_pack_only", fake_pack), \
                 mock.patch.object(intel_app, "arc_cards", lambda root="": [dict(A750)]), \
                 mock.patch("strata_cli.launch.adopt.intel_driver", lambda: driver), \
-                mock.patch.object(intel_app, "supported_here", lambda platform=None: True):
+                mock.patch.object(intel_app, "supported_here", lambda platform=None: True), \
+                mock.patch.object(sys, "platform", "linux"):       # the Linux Arc route these tests describe (Windows runs only the packs QFN-B70 gated: route_here, adopt.py win_sycl)
             return setup.intel_control_setup(a)
 
     def test_the_pack_and_the_run_config_are_written_as_the_terminal_writes_them(self):
@@ -325,7 +327,8 @@ class SetupControlMode(unittest.TestCase):
         """CONTROL mode (the app, the Terminal's installer mode) prepares and adopts; a checkout keeps the from-source Intel setup."""
         for control, expect in ((True, "intel_control_setup"), (False, "sycl_setup")):
             with mock.patch.object(setup, "CONTROL", control), mock.patch.object(setup, "intel_control_setup", return_value=11) as ctl, \
-                    mock.patch.object(setup, "sycl_setup", return_value=22) as old, mock.patch.object(sys, "argv", ["setup.py", "--backend", "sycl", "--yes"]):
+                    mock.patch.object(setup, "sycl_setup", return_value=22) as old, mock.patch.object(sys, "argv", ["setup.py", "--backend", "sycl", "--yes"]), \
+                    mock.patch.dict(os.environ):             # setup.main() sets GGML_NO_BACKTRACE in this process (childenv.quiet_crash_env): the environment is put back, or the config snapshots that run later see it as already set
                 self.assertEqual(setup.main(), 11 if control else 22)
                 self.assertEqual((ctl.called, old.called), (control, not control), expect)
 

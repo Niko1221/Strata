@@ -25,6 +25,7 @@ from strata_control import intel_app  # noqa: E402
 
 A750 = {"vendor": "intel", "name": "Intel Arc A750", "vram_gb": 8.0, "usable": True, "index": 0}
 WIN = types.SimpleNamespace(platform="win32")
+LINUX = types.SimpleNamespace(platform="linux", path=sys.path)     # (adopt.py puts the tools folder on sys.path for a feed model)
 
 
 class CanDownload(unittest.TestCase):
@@ -123,8 +124,8 @@ class ArcInstall(unittest.TestCase):
                    mock.patch.object(setup, "warn", lambda m, *a, **k: self.said.append("WARN " + m)),
                    mock.patch.object(intel_app, "arc_cards", lambda root="", platform=None: [dict(A750)]),
                    mock.patch("strata_cli.launch.adopt.intel_driver", lambda: "xe"), mock.patch.object(intel_app, "supported_here", lambda platform=None: True)]
-        if windows:
-            patches += [mock.patch.object(intel_app, "sys", WIN), mock.patch("strata_cli.launch.adopt.sys", WIN)]
+        host = WIN if windows else LINUX                 # the PC the test describes, not the one it runs on (Windows only runs the gated Intel packs: intel_app.route_here)
+        patches += [mock.patch.object(intel_app, "sys", host), mock.patch("strata_cli.launch.adopt.sys", host)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

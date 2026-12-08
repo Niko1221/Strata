@@ -1,0 +1,1759 @@
+"""The Qwen4-35B-A3B family: its files (exact sizes and SHA-256), its engine component, its defaults and its sources.  Pure data and small helpers; the fit rule is qwen4_fit.py.
+
+Qwen's Qwen4-35B-A3B (model_type qwen4_moe: 40 layers, a full-attention layer every 4th and three GDN layers between, 256 experts top-8, PLE n-gram embeddings, one MTP layer, a 27-layer
+vision tower) as Strata's own `.strata` v1.2 quantization in three builds (Compact, Balanced, Ultra), plus the files that go with it: the PLE n-gram table as a GGUF (Q4 or Q8_0), the
+MTP sidecar, the Vision shard and the Loop file.  The engine is the shape engine of the `q4_lite` geometry: component `strata-q4-lite` (strata_control/shape_engine.py), a compile of
+the Strata engine program, so its command line is the Strata engine's.  Sizes and hashes are the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder, checked with sha256).
+
+THE ENGINE'S COMMAND LINE IS NOT FINAL.  Q4-CORE publishes the real flags in phaseA-tests/qwen4/CORE-API.md; until then `ENGINE_FILE_FLAGS` below is the single place that names how each
+file is handed to the engine (every consumer builds its arguments through `engine_args()`), so the real flags change one table.
+
+Download sources: the shipped list is the Hugging Face repo strata-engine/Qwen4-35B-A3B-Strata (private until the publish step; Q4-INTAKE uploads it) and the switch `released` in
+data/qwen4-sources.json is false: with it false the family is offered only for files on the disk, a source set by hand (config key "qwen4_source", environment STRATA_QWEN4_SOURCE) or
+STRATA_QWEN4_SHOW=1.  Never the owner's R2 bucket: that one is internal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from strata_control import qwen4_fit
+
+FAMILY = "qwen4-35b-a3b"
+TAG = "qwen4-35b-a3b-"                # run config file: strata-qwen4-35b-a3b-compact.json (the usual strata-<tag><model>.json)
+#: the run config's "arch"; the feed family of the shape is `qwen4exp_q4_lite` (shape_engine.family_of), and the arch is the same word so serve and Control tell the model by it
+ARCH = "qwen4exp_q4_lite"
+SHAPE = "q4_lite"                     # the engine component is the shape q4_lite: component:strata-q4-lite (strata_control/shape_engine.py)
+COMPONENT = "strata-q4-lite"
+#: ONE component, two programs in its folder (packaging decision 2026-12-04): `strata` is the qwen4exp engine at the q4_lite geometry (the Unsloth GGUF build) and `strata-q4-lite` is SHIP's
+#: standalone host (the owner's .strata builds Compact / Balanced / Ultra; `strata-q4-lite --version` prints `strata-q4-lite <version>`). The run config's exe names the one its source needs.
+GGUF_PROGRAM = "strata"
+STRATA_PROGRAM = "strata-q4-lite"
+#: The first component version that holds STRATA_PROGRAM: 0.2.26 stamps ONE engine version, 0.1.74, on every engine and on Control (the coordinator's decision, as 0.2.25 stamped 0.1.73), the shape
+#: component strata-q4-lite included.  An older installed component says "needs a newer engine" for the .strata builds even when the file is there (engine_has_program).
+QWEN4_STRATA_ENGINE_MIN = "0.1.74"
+
+
+def program_file(program: str) -> str:
+    """The program's file name on this platform: "strata" -> "strata.exe" on Windows."""
+    return program + (".exe" if os.name == "nt" else "")
+
+
+EXE = program_file(GGUF_PROGRAM)                             # the GGUF build's program (shape_engine.exe_name("q4_lite"))
+STRATA_EXE = program_file(STRATA_PROGRAM)
+
+
+#: THE program table: which program of the component a build runs on, by (source, backend).  The GGUF build and every Mac build run on `strata` (the qwen4exp engine at q4_lite: on a Mac the
+#: .strata tiers are converted to a dense GGUF plus the .strata experts, see METAL_* below); the .strata tiers on NVIDIA and AMD run on the standalone host `strata-q4-lite`.
+PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip"): STRATA_PROGRAM, ("strata", "metal"): GGUF_PROGRAM, ("strata", "sycl"): STRATA_PROGRAM,
+                             ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
+
+
+def program_for(build=None, backend=None) -> str:
+    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`)."""
+    src = "strata" if build in BUILDS else "gguf"
+    return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
+
+
+#: The engine programs the package of the shape component holds on each backend (tools/packaging: the cuda and hip builds make strata-q4-lite next to `strata`; the SYCL packages hold only `strata`, the engine of the UD GGUF
+#: builds; a Mac runs the .strata tiers on `strata` through the converted GGUF).  tools/test_qwen4_offered_builds.py pins this table to the packaging scripts.  A .strata tier is offered on a backend only when the package
+#: holds the program it runs on, so the tiers appear by themselves once a SYCL strata-q4-lite ships (add it here, or the installed engine says so: engine_has_program).
+PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM, STRATA_PROGRAM), "hip": (GGUF_PROGRAM, STRATA_PROGRAM), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
+
+
+def package_has_program(program: str, backend=None, components=None) -> bool:
+    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds."""
+    if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
+        return True
+    return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
+
+
+#: the UD quants a Mac offers only with an engine that has Q4-METAL2's changes (ENGINE_FEATURE_MIN["metal_q5_q8"]); CUDA / HIP run them on the released engines (Q4-UD's matrix)
+METAL_NEW_ENGINE_QUANTS = ("UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
+
+
+METAL_STREAM_FREE_GB = 6.0           # the RAM a Mac keeps for the system and the engine's windows beyond the quant's own files (UD-Q4_K_XL: 22 + 11.5 GB of files, about 40 GB)
+
+
+def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
+    """Is this UD quant hidden on this Mac?  Only with the released Metal engine (< ENGINE_FEATURE_MIN["metal_q5_q8"]): its streaming path is broken, so a quant that does not fit the RAM resident is not
+    offered (Q4-METAL2: UD-Q4_K_XL under about 40 GB stops with 'blk.40. has no routed experts').  False for an unknown RAM, for another backend and with the 0.1.74.1 engine."""
+    if str(backend or "").lower() != "metal" or build not in GGUF_BUILDS or not ram_gb or engine_has("metal_q5_q8", components):
+        return False
+    try:
+        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_ple_bytes(build)) / 1e9
+        return float(ram_gb) < files_gb + METAL_STREAM_FREE_GB
+    except Exception:                                        # noqa: BLE001 - not judged: offered
+        return False
+
+
+def gsq_hidden(build, backend=None, components=None) -> str | None:
+    """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
+    NVIDIA and AMD only (GGUF_QUANTS[...]["backends"]); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
+    is not judged (the install fetches the current one)."""
+    if build not in GSQ_BUILDS:
+        return None
+    be = str(backend or "cuda").lower()
+    if be not in GGUF_QUANTS[build].get("backends", (be,)):
+        return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
+    if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
+        return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
+    try:
+        version = installed_engine_version(components)
+        from strata_control import engine_component as ec
+        if version and ec._version_key(version) < ec._version_key(ENGINE_FEATURE_MIN["gsq_rco"]):
+            return f"{GGUF_QUANTS[build]['title']} needs engine {ENGINE_FEATURE_MIN['gsq_rco']} or newer (this PC has {version}); update the engine to use it"
+    except Exception:                                        # noqa: BLE001 - not judged: offered
+        pass
+    return None
+
+
+def offered_builds(backend=None, components=None, ram_gb=None) -> tuple:
+    """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
+    ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
+    if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
+        ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
+    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + ggufs
+
+
+def default_build_for(backend=None, components=None) -> str:
+    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do (Intel Arc until a SYCL strata-q4-lite ships)."""
+    offered = offered_builds(backend, components)
+    return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
+
+
+def uses_standalone_host(build=None, backend=None) -> bool:
+    """Does this build run on the standalone `strata-q4-lite` (a .strata tier on NVIDIA or AMD)?  False for the GGUF build and for every build on a Mac."""
+    return program_for(build, backend) == STRATA_PROGRAM
+
+
+def uses_metal_converter(build=None, backend=None) -> bool:
+    """Is this build a .strata tier on a Mac (converted at install: METAL_* below, runs on `strata`)?"""
+    return build in BUILDS and str(backend or "").lower() == "metal"
+
+
+def exe_reference(build=None, backend=None) -> str:
+    """The run config's `exe` of a build: "component:strata-q4-lite" for a build that runs on the component's own program `strata` (the GGUF build, and every build on a Mac: byte-identical to what
+    setup wrote before), "component:strata-q4-lite/strata-q4-lite" for a .strata tier on NVIDIA or AMD (the same folder, the standalone host)."""
+    from strata_control import engine_component as ec
+    program = program_for(build, backend)
+    return ec.program_reference(COMPONENT, "" if program == GGUF_PROGRAM else program)
+
+
+def program_of(exe) -> str:
+    """Which program a run config's exe asks for: "strata-q4-lite" (a .strata build), "strata" (the plain reference or a path to it), "" for something else."""
+    from strata_control import engine_component as ec
+    text = str(exe or "")
+    if ec.is_reference(text):
+        name, program = ec.split_reference(text)
+        return (program or GGUF_PROGRAM) if name == COMPONENT else ""
+    base = text.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    base = base[:-4] if base.endswith(".exe") else base
+    return base if base in (GGUF_PROGRAM, STRATA_PROGRAM) else ""
+
+
+def engine_has_program(components=None, program: str = STRATA_PROGRAM) -> bool | None:
+    """Does the installed q4_lite component hold `program` (and, once QWEN4_STRATA_ENGINE_MIN is set, is it that version or newer)?  None when no component is installed here (nothing to
+    judge: the install fetches it), False when the newest installed one lacks it: the Models panel then says "needs a newer engine" for a .strata build.  Reads the manifests only, never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return None
+        newest = have[-1]
+        if not ec.program_path(newest.exe, program).is_file():
+            return False
+        if QWEN4_STRATA_ENGINE_MIN and ec._version_key(newest.version) < ec._version_key(QWEN4_STRATA_ENGINE_MIN):
+            return False
+        return True
+    except Exception:                                        # noqa: BLE001 - a missing or damaged folder: not judged
+        return None
+TITLE = "Qwen Qwen4-35B-A3B"
+BY = "Strata's own quantization of Qwen's model"
+BUILDS = ("Compact", "Balanced", "Ultra")
+DEFAULT_BUILD = "Compact"
+#: the PLE n-gram table: a GGUF the engine reads beside the model.  Q4 is the default, Q8_0 when the RAM allows (qwen4_fit.ple_for)
+PLE_KINDS = ("Q4", "Q8")
+DEFAULT_PLE = "Q4"
+FILE_PREFIX = "Qwen4-35B-A3B-"
+MODEL_FILES = {"Compact": "Qwen4-35B-A3B-Compact.strata", "Balanced": "Qwen4-35B-A3B-Balanced.strata", "Ultra": "Qwen4-35B-A3B-Ultra.strata"}
+PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
+VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
+LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+#: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a little closer to the original model).  OFF by
+#: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
+DEFAULT_LOOP = False
+LOOP_STEPS = 2
+LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
+LOOP_WORDS = "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking."      # the one sentence of the Loop info popover in the app
+#: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
+LOOP_BYPASS_EFFORT_OFF = True
+LOOP_HELP = LOOP_WORDS
+#: THE Loop table: is Loop (2 steps) supported for a SOURCE of the model on a BACKEND of the engine?  ONE table, every use reads it (loop_ready): setup, `strata launch`, the catalog row, serve, the app
+#: (which mirrors it once in app/host/server/qwen4.mjs and once in app/host/src/lib/qwen4.ts; the host test parses this dict and pins the three together).  False = "coming": Loop is shown disabled
+#: ("Loop (2 steps) - coming soon"), `--loop on` warns once and behaves as off (no qwen4_loop key, no --loop-adapter / --loop-passes / --loop-coda / --loop-direct-t1 arguments, no Loop file download).
+#: Sources: "strata" = the Compact / Balanced / Ultra .strata builds on the standalone strata-q4-lite host; "gguf" = UD-Q4_K_XL on the qwen4exp engine.  Loop runs ONLY on the qwen4exp engine, so
+#: ("gguf", "cuda") is True (Q4-LOOP is merged: the CUDA Loop of the qwen4exp engine) and so is ("gguf", "metal") (the Metal Loop, #7776 and the dual-coda file); ("strata", "cuda") is True since
+#: Q4-LOOP's strata-q4-lite --serve Loop (INFO loop=1 loop_passes=2, INT #48: an engine older than that rejects the per-request loop_passes key, so the server sends it only when the INFO says so);
+#: the strata builds on HIP and Metal are not done and stay False.
+# ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
+LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
+              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
+LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
+LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
+LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+_BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
+
+
+def loop_source(build) -> str:
+    """The Loop table's source of a build: "gguf" for UD-Q4_K_XL, "strata" for every other build."""
+    return "gguf" if build in GGUF_BUILDS else "strata"
+
+
+def loop_ready(build, backend=None) -> bool:
+    """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
+    if build not in ALL_BUILDS:
+        return False
+    return bool(LOOP_READY.get((loop_source(build), str(backend or "cuda").lower()), False))
+
+
+def loop_coming_note(build=None, backend=None) -> str:
+    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known."""
+    if build in ALL_BUILDS and str(backend or "").lower() in _BACKEND_WORDS:
+        return f"Loop (2 steps) is coming: its engine support is not in this release yet for {build} on {_BACKEND_WORDS[str(backend).lower()]}, so it stays off."
+    return LOOP_COMING_NOTE
+
+
+def loop_coda(build) -> str:
+    """The `--loop-coda` of a build: "compact" ONLY for the Compact .strata build; "universal" for Balanced, Ultra and the GGUF build (UD-Q4_K_XL), and for anything unknown (the default)."""
+    return "compact" if str(build or "") == "Compact" else "universal"
+
+
+def loop_engine_args(path, build=None, backend=None) -> list[str]:
+    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
+    engine exits 2 on it, the standalone host skips it); it is the Python server's own option, which serve/qwen4_kind.loop_direct_default turns on from the config's Loop key (the server then sends
+    loop_passes=1 for requests with thinking disabled; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
+    if not path:
+        return []
+    if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
+        # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
+        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
+    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
+
+
+# ---- parallel requests on the .strata builds (strata-q4-lite --parallel N; Q4-CORE's continuous batching, branch f-0226-q4-par): READY-TO-FILL, nothing is passed until the engine head is merged ----
+#: The Parallel choice of the .strata builds on the standalone host (NVIDIA and AMD; a Mac's .strata tier and the GGUF build run on the `strata` program and keep one request at a time).  `--parallel N` (aliases
+#: --batch / --slots) is in the host's flag table but written ONLY when STRATA_BUILD_FLAG_READY["parallel"] says the engine takes it (flip it to True when INT merges Q4-CORE's head; the engine says what it runs
+#: in its INFO line, batch_slots=K with K <= N).  The engine facts: MTP is used only while ONE slot is active; Loop on = ONE slot (this table forces 1).
+#: 0.2.27: the engine takes it (Q4-CORE, f-0227-q4-batch merged).  The menu goes to 64 (measured: Compact 64 slots 600 tok/s aggregate on 24 GB and 48 GB); the DEFAULT is capped at 16 (a speed choice: above it
+#: a reply gets under 12 tok/s); a person may ask for more, and the start says "replies get slower" (and "experts move to RAM" when the experts and the slots no longer fit the card).
+PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
+PARALLEL_MAX = 64
+PARALLEL_DEFAULT_CAP = 16
+#: THE default number of requests (Q4-CORE's measured rule, A6000, int8 K/V): N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) with V = the card's free GiB after the trunk (`parallel_free_gib`), W = the GiB of the
+#: tier's experts, 0.625 = the engine's 640 MiB floor, S(C) = 0.105 + max(0.078, 0.0107 * C) GiB a slot for a planned context of C thousand tokens (mixers' state 108 MiB, K/V 11 MiB a 1K tokens, a 2 MiB chunk a pool
+#: mapped from the start).  Balanced 24 GB: 9 at 8K, 4 at 32K; Compact 24 GB: 16; Compact 12 GB: 1-3; Ultra 24 GB: 1 (it spills even at one slot); every 48 GB card: 16.
+PARALLEL_EXPERT_GIB = {"Compact": 8.0, "Balanced": 18.2, "Ultra": 23.3}
+PARALLEL_ENGINE_FLOOR_GIB = 0.625
+PARALLEL_SLOT_BASE_GIB = 0.105
+PARALLEL_SLOT_MIN_KV_GIB = 0.078
+PARALLEL_SLOT_KV_GIB_PER_K = 0.0107
+#: The card's free GiB after the trunk as the engine prints it ("card free before"): measured 9.0 on a 12 GB, 20.5 on a 24 GB, 43.6 on a 48 GB card; in between by straight line, above 48 GB at 0.96 a GB, below 12 GB 3 GB under the card.
+PARALLEL_FREE_BY_CARD = ((12.0, 9.0), (24.0, 20.5), (48.0, 43.6))
+PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spellings (the Python server's arguments scan knows the same three)
+
+
+#: ENGINE FEATURES BY INSTALLED VERSION (0.2.28 ships with the released engines; the flags below are new in the engine head and the released strata-q4-lite "rejects any flag it does not know with exit 2").
+#: A feature is on when the table above says so (a development engine) OR the newest installed q4_lite component is this version or newer; an engine that cannot be read counts as the released one.
+#: When the feed delivers 0.1.75 engines the features switch on by themselves, with no Control update.
+ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76"}
+#: parallel / ram_reserve / context_1m / vision are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them; `vision` = the
+#: picture reader of a .strata tier, `--vision Vision.strata`: the released engines exit 2 on it).  metal_q5_q8 is the Mac
+#: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
+#: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
+#: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
+
+
+#: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
+#: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
+#: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29"}
+
+
+def app_too_old(feature: str, environ=None) -> str | None:
+    """The app version Control runs for when that app is older than APP_FEATURE_MIN[feature] (an unreadable value counts as old), else None: no app (the Terminal, which never
+    sets STRATA_APP_VERSION) or a new enough one."""
+    env = os.environ if environ is None else environ
+    given = str(env.get("STRATA_APP_VERSION") or "").strip()
+    if not given:
+        return None
+    parts = given.split(".")
+    if 2 <= len(parts) <= 4 and all(p.isdigit() for p in parts):
+        from strata_control import engine_component as ec
+        if ec._version_key(given) >= ec._version_key(APP_FEATURE_MIN[feature]):
+            return None
+    return given
+
+
+def installed_engine_version(components=None) -> str | None:
+    """The version of the newest installed q4_lite component (the engine a start uses), None when none is installed or it cannot be read.  Never raises."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        return str(have[-1].version) if have else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def engine_has(feature: str, components=None) -> bool:
+    """Is `feature` (a key of ENGINE_FEATURE_MIN) in the installed engine?  False when the version is not known: the released engines are the safe answer (an unknown flag ends a start with exit 2)."""
+    try:
+        from strata_control import engine_component as ec
+        version = installed_engine_version(components)
+        return bool(version) and ec._version_key(version) >= ec._version_key(ENGINE_FEATURE_MIN[feature])
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+#: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
+HALO_Q4_ENV = "STRATA_HALO_Q4"
+STRIX_HALO_ARCH = "gfx1151"
+CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
+HALO_STRATA_SERVE_FLAGS = {"--ple-io": 1, "--mtp-screen": 0}
+
+
+def halo_env_truthy(value) -> bool:
+    """The engine's rule for STRATA_HALO_Q4 (include/strata/core/halo_env.hpp): unset, empty, 0, false, off and no (any case) are off, anything else is on."""
+    return value is not None and str(value).strip().lower() not in ("", "0", "false", "off", "no")
+
+
+def halo_q4_env_on(env: dict | None = None) -> bool:
+    """Is the opt-in Strix Halo Qwen4 switch (`STRATA_HALO_Q4=1`) enabled in the Control process environment?"""
+    return halo_env_truthy((os.environ if env is None else env).get(HALO_Q4_ENV))
+
+
+def _hip_archs_detected(archs=None) -> list[str]:
+    """HIP GPU architectures visible on this PC (normalized to base `gfxNNNN`). Never raises."""
+    if archs is not None:
+        return [str(a).strip().lower().split(":", 1)[0] for a in archs if str(a).strip()]
+    try:
+        from strata_control import engine_component as ec
+        found = ec.hip_archs_present()
+        if not found and os.name != "nt":
+            found = ec.hip_archs_from_pci()
+        return [str(a).strip().lower().split(":", 1)[0] for a in (found or []) if str(a).strip()]
+    except Exception:                                        # noqa: BLE001 - unreadable hardware: never claim Strix Halo
+        return []
+
+
+def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """True only when the target is a HIP AMD Strix Halo (`gfx1151` integrated) with no non-Strix-Halo GPU mixed in."""
+    if backend is not None:
+        if str(backend).strip().lower() != "hip":
+            return False
+    elif archs is None:
+        try:
+            from strata_control import engine_component as ec
+            if ec.detect_backend(env)[0] != "hip":
+                return False
+        except Exception:                                    # noqa: BLE001
+            return False
+    detected = _hip_archs_detected(archs)
+    return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected) and _strix_halo_cards_ok()
+
+
+#: EXACT BY DEFAULT for the .strata builds (owner, 2026-12-07): the Control sets the engine's EXACT switches in the engine's environment (serve/qwen4_kind.with_exact_default_env) on the two cards where
+#: they were measured against the released engine: a matched Strix Halo (Radeon 8060S) and a discrete RDNA3 gfx1100 (RX 7900 XT / XTX / GRE).  EXACT = the same greedy answers and golden top-1 / KL
+#: inside the band as the switch off (see STRATA_HALO_Q4_EXACT / STRATA_RDNA23_EXACT in docs/SETTINGS.md); the engine itself stays opt-in for a bare command line.
+HALO_EXACT_ENV = {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"}
+RDNA23_EXACT_ENV = {"STRATA_RDNA23": "1", "STRATA_RDNA23_EXACT": "1"}
+RDNA3_EXACT_ARCH = "gfx1100"      # gfx1101 / gfx1102 (RX 7800 / 7700 / 7600) and RDNA2 are not measured: nothing for them
+
+
+def exact_default_env(backend=None, *, env: dict | None = None, archs=None, components=None) -> dict[str, str]:
+    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a gfx1100,
+    {} everywhere else (CUDA, Metal, SYCL, gfx1101 / gfx1102 / gfx1201 / gfx1031, a mixed set of cards, a card the Control cannot read), and {} without an installed engine >= ENGINE_FEATURE_MIN["exact_defaults"].
+    env is the environment the start already has (the process's and the config's): a name of the pair in it, whatever its value (STRATA_HALO_Q4=0 included), is the person's choice and the pair is left alone.
+    Never raises."""
+    try:
+        if str(backend or "").strip().lower() != "hip" or not engine_has("exact_defaults", components):
+            return {}
+        have = os.environ if env is None else env
+        detected = _hip_archs_detected(archs)
+        if not detected:
+            return {}
+        if all(a == STRIX_HALO_ARCH for a in detected):
+            return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
+        if all(a == RDNA3_EXACT_ARCH for a in detected):
+            return {} if any(k in have for k in RDNA23_EXACT_ENV) else dict(RDNA23_EXACT_ENV)
+        return {}
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+#: the engine's card guard (q4lite/q4_halo.hpp): gfx1151, integrated, 40 CUs (Linux) / 20 WGPs (Windows).  The 8050S (32 CUs / 16 WGPs) and the 8040S are gfx1151 too and get nothing.
+STRIX_HALO_CARD_CUS = (20, 40)
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _strix_halo_cards_ok() -> bool:
+    """Is every gfx1151 card of this PC one the engine's guard accepts (Radeon 8060S, 40 CUs)?  Windows: the adapter's name says 8060S (the PCI ID 0x1586 is shared with the 8050S / 8040S).
+    Linux: the kernel driver's topology gives 40 (or 20) CUs.  False when it cannot be read: the Control then adds nothing and the engine decides alone.  Never raises."""
+    try:
+        from strata_control import engine_component as ec
+        if _on_windows():
+            adapters = [a for a in ec.windows_display_adapters() if a.get("vendor") == "1002" and ec.WIN_AMD_UMA_IDS.get(a.get("device")) == STRIX_HALO_ARCH]
+            return bool(adapters) and all("8060s" in str(a.get("name") or "").lower() for a in adapters)
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == STRIX_HALO_ARCH]
+        return bool(cards) and all(c.get("cus") in STRIX_HALO_CARD_CUS for c in cards)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+_HALO_ACTIVE_CACHE: dict = {}
+
+
+def halo_cache_clear() -> None:
+    """Forget the cached hardware answer of halo_q4_active() (tests; the hardware does not change within a process)."""
+    _HALO_ACTIVE_CACHE.clear()
+
+
+def halo_q4_active(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """True only when `STRATA_HALO_Q4=1` is set AND the target is a HIP Strix Halo (`gfx1151`).
+    Off by default: returns False immediately when the env var is unset (no hardware probe)."""
+    if not halo_q4_env_on(env):
+        return False
+    if backend is None and env is None and archs is None:   # the views of STRATA_SERVE_FLAGS ask on every iteration: probe the hardware once
+        key = os.environ.get(HALO_Q4_ENV)
+        if key not in _HALO_ACTIVE_CACHE:
+            _HALO_ACTIVE_CACHE[key] = is_strix_halo()
+        return _HALO_ACTIVE_CACHE[key]
+    return is_strix_halo(backend, env=env, archs=archs)
+
+
+def _strix_halo_vram_gib() -> float | None:
+    """Total GPU/UMA memory (GiB) of a Strix Halo (`gfx1151`) device, read-only via `engine_component`; None when unreadable."""
+    try:
+        from strata_control import engine_component as ec
+        if os.name == "nt":
+            vrams = [float(a.get("vram_gb") or 0.0) for a in ec.windows_display_adapters()
+                     if a.get("vendor") == "1002" and (ec.WIN_AMD_UMA_IDS.get(a.get("device")) == STRIX_HALO_ARCH
+                                                       or ec.gfx_from_name(a.get("name", "")) == STRIX_HALO_ARCH)]
+            best = max(vrams, default=0.0)
+            return best if best > 0 else None
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == STRIX_HALO_ARCH]
+        best = max((float(c.get("vram_gb") or 0.0) for c in cards), default=0.0)
+        return best if best > 0 else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def strata_parallel_ready(backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """Does the standalone strata-q4-lite take `--parallel`?  False until Q4-CORE's continuous batching is merged (STRATA_BUILD_FLAG_READY["parallel"]), an installed engine >= 0.1.75, or `STRATA_HALO_Q4=1` on HIP Strix Halo."""
+    if bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel"):
+        return True
+    return halo_q4_active(backend or "cuda", env=env, archs=archs)
+
+
+def strata_vision_ready() -> bool:
+    """Does the standalone strata-q4-lite read pictures (`--vision Vision.strata`)?  The table's word (a development engine) or the installed engine's version (ENGINE_FEATURE_MIN["vision"]): the released
+    engines exit 2 on `--vision`, so they read none and a start passes none (the person is told once).  The host's tables stay False: the app learns it from the Control."""
+    return bool(STRATA_BUILD_FLAG_READY.get("vision")) or engine_has("vision")
+
+
+def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
+    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)
+
+
+def parallel_free_gib(vram_gib) -> float:
+    """The card's free GiB after the trunk (PARALLEL_FREE_BY_CARD); 0.0 for an unknown card."""
+    gb = float(vram_gib or 0.0)
+    if gb <= 0:
+        return 0.0
+    pts = PARALLEL_FREE_BY_CARD
+    if gb < pts[0][0]:
+        return max(0.0, gb - 3.0)
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if gb <= x1:
+            return y0 + (y1 - y0) * (gb - x0) / (x1 - x0)
+    return pts[-1][1] + (gb - pts[-1][0]) * 0.96
+
+
+UNIFIED_CARD_WORDS = ("gb10", "gb200", "thor", "tegra", "grace")      # NVIDIA cards that share the memory with the CPU: no discrete video memory to keep free
+
+
+def card_is_unified(device=None) -> bool:
+    """Is the NVIDIA device a shared-memory chip (GB10 and the like: nvidia-smi name)?  False when it cannot be read: a discrete card is what the fit rules assume."""
+    try:
+        from strata_control import engine_component
+        names = engine_component._smi_query("name")
+        index = int(device) if device is not None else 0
+        name = str(names[index] if 0 <= index < len(names) else names[0]).lower()
+        return any(w in name for w in UNIFIED_CARD_WORDS)
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def card_vram_gib(device=None, *, models=None) -> float | None:
+    """The total video memory (GiB) of the NVIDIA card a start uses (nvidia-smi memory.total, asked once per 30 s through engine_component); None when it cannot be read.  `models`: the lines per card (tests)."""
+    if models is None:
+        try:
+            from strata_control import engine_component
+            models = engine_component._smi_query("memory.total")
+        except Exception:                                     # noqa: BLE001 - not judged: no default above one request
+            return None
+    try:
+        index = int(device) if device is not None else 0
+        words = str(models[index] if 0 <= index < len(models) else models[0]).split()
+        return float(words[0]) / 1024.0 if words else None
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def parallel_slot_gib(ctx=None) -> float:
+    """S(C): the GiB one more slot takes at a planned context (None: the default context)."""
+    c = float(ctx or qwen4_fit.DEFAULT_CONTEXT) / 1024.0
+    return PARALLEL_SLOT_BASE_GIB + max(PARALLEL_SLOT_MIN_KV_GIB, PARALLEL_SLOT_KV_GIB_PER_K * c)
+
+
+def parallel_default(build=None, vram_gib=None, ctx=None) -> int:
+    """N0, the default number of requests for a .strata tier on a card of `vram_gib` GiB at a planned context (PARALLEL_* above); 1 for an unknown card or build."""
+    w = PARALLEL_EXPERT_GIB.get(build or "")
+    v = parallel_free_gib(vram_gib)
+    if w is None or v <= 0:
+        return 1
+    n = 1 + int((v - w - PARALLEL_ENGINE_FLOOR_GIB) // parallel_slot_gib(ctx))
+    return max(1, min(PARALLEL_DEFAULT_CAP, n))
+
+
+def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None, *, env: dict | None = None, archs=None) -> int:
+    """The number of requests a start asks for when nobody chose one: 1 when Loop is on (Loop runs one request at a time), for a build that is not on the standalone host or while the engine has no slots; else the rule's
+    (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo)."""
+    if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
+        return 1
+    if str(backend or "cuda").lower() != "cuda":
+        return 1   # an AMD card keeps the released one request, also under STRATA_HALO_Q4=1 (REVIEW-STRIX M8: a 128K multi-slot start was never shown; --parallel N is still honoured when a person asks)
+    return parallel_default(build, vram_gib, ctx)
+
+
+def parallel_note(build, n, vram_gib=None, ctx=None) -> str | None:
+    """The one plain line a start says when a person asked for more requests than the default: replies get slower, and the experts move to RAM when they and the slots no longer fit the card; None otherwise."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    if n <= 1 or n <= parallel_default(build, vram_gib, ctx) and n <= PARALLEL_DEFAULT_CAP:
+        return None
+    words = f"{n} requests at once: each reply gets slower"
+    w, v = PARALLEL_EXPERT_GIB.get(build or ""), parallel_free_gib(vram_gib)
+    if w is not None and v > 0 and w + PARALLEL_ENGINE_FLOOR_GIB + (n - 1) * parallel_slot_gib(ctx) > v:
+        words += ", and some experts move to RAM"
+    return words + "."
+
+
+def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | None = None, archs=None) -> list[str]:
+    """`["--parallel", N]` for a .strata build's start when the engine takes it, Loop is off and N > 1 (clamped to PARALLEL_MAX); [] otherwise (one request at a time is the engine's default)."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return []
+    if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs):
+        return []
+    return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
+
+
+def loop_drops_mtp(build, backend=None, loop=None) -> bool:
+    """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine) and on a .strata tier
+    on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).  The start has no `--mtp` and, where it needs
+    one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    return bool(loop) and loop_ready(build, backend) and (is_gguf_build(build) or uses_standalone_host(build, backend))
+
+
+
+#: Q4-INTAKE vendors these (the tiktoken tokenizer and the chat template of the HF repo); the names are provisional until it reports
+TOKENIZER_FILE = "tokenizer.json"
+CHAT_TEMPLATE_FILE = "chat_template.jinja"
+#: the tokenizer files, in the folder tokenizer/ of the Hugging Face repo (copied unchanged from Qwen/Qwen4-35B-A3B rev 849378c8 tokenizer-compat/, Q4-INTAKE 2026-12-04), pinned (bytes, sha256).
+#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
+TOKENIZER_DIR = "tokenizer"
+TOKENIZER_FILES = {
+    "tokenizer.json": (13_305_274, "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
+    "tokenizer_config.json": (8_645, "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"),
+    "chat_template.jinja": (11_897, "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"),
+    "generation_config.json": (201, "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"),
+}
+TOKENIZER_PRE = "qwen35"
+TOKENIZER_FIT_NAMES = tuple(TOKENIZER_FILES)
+DEFAULT_CONTEXT = qwen4_fit.DEFAULT_CONTEXT
+CONTEXTS = qwen4_fit.CONTEXTS
+MAX_CONTEXT = qwen4_fit.MAX_CONTEXT
+#: Thinking on / off follows the template's think tags (Q4-INTAKE reports them): `--thinking on|off` sets the default of the start, a request can still ask the other way.  Off until INTAKE says.
+THINKING = ("off", "on")
+DEFAULT_THINKING = "off"
+#: Qwen4's thinking has EFFORT LEVELS (owner's golden probes, bf16_evals): off / low / high / xhigh.  The setting is an Effort picker, not a plain on/off: the CLI word is `--effort off|low|high|xhigh`
+#: (and the run config key `effort`), the app menu says Off / Low / High / X-High.  The chat template decides how each level is passed (Q4-INTAKE reports it); EFFORT_TEMPLATE_VALUE is the one table
+#: of what a level becomes in the template's variables (None = INTAKE has not said yet, serve then passes the level word itself).  `thinking on` means High, `thinking off` means Off.
+EFFORTS = ("off", "low", "high", "xhigh")
+DEFAULT_EFFORT = "high"                      # the model's own default (the template defaults to high; every one of the owner's BF16 evals ran high; Q4-INTAKE 2026-12-04).  Off and Low stay in the menu.
+EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
+EFFORT_CONFIG_KEY = "effort"
+EFFORT_TEMPLATE_VALUE: dict = {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}   # the template writes `Reasoning effort is set to <word>.`; off also means enable_thinking=false (serve/qwen4_dialect.py)
+EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
+THINKING_WRITTEN_KEY = "ui_thinking_written"
+
+
+def effort_keys(effort: str) -> dict:
+    """The keys setup and `strata launch` write for a level: `effort`, the plain `thinking` switch beside it, and `ui_thinking_written`, the switch as it was written.  serve reads `thinking: off` as the
+    person's own word (stronger than `effort`) only when it differs from `ui_thinking_written`; a switch that is still the one setup wrote is only the level's shadow (an older app saves `effort` alone,
+    so after Off -> High the written `thinking: off` must not win)."""
+    switch = "off" if effort == "off" else "on"
+    return {EFFORT_CONFIG_KEY: effort, "thinking": switch, THINKING_WRITTEN_KEY: switch}
+
+
+def effort_of(word) -> str | None:
+    """A person's word (case, "x-high", "extra high", thinking on / off, true / false) as one of EFFORTS, None for anything else."""
+    w = str(word if word is not None else "").strip().lower().replace("_", "-").replace(" ", "-")
+    w = {"x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh", "none": "off", "false": "off", "true": "on", "medium": None}.get(w, w)
+    if w in EFFORTS:
+        return w
+    return EFFORT_FROM_THINKING.get(w)
+#: MTP (the model's own multi-token-prediction layer, the sidecar file): Auto (the engine decides at start), On (forced), Off.  Like Ling's.
+DEFAULT_MTP = True
+MTP_MODES = ("auto", "on", "off")
+DEFAULT_MTP_MODE = "auto"
+MTP_MODE_KEY = "qwen4_mtp_mode"       # the run config's word next to the path: "auto" (also when absent) or "on"; no path = off
+MTP_CONFIG_KEY = "qwen4_mtp"          # the run config's path of the sidecar (serve turns it into the engine's flags; like Ling's `ling32_mtp`)
+DEFAULT_VISION = True                 # pictures are in the default download set (the Vision shard)
+BACKENDS = ("cuda", "hip", "metal", "sycl")   # NVIDIA, AMD (discrete + Strix Halo), Apple and Intel Arc / Battlemage (SYCL)
+#: How each companion file is handed to the engine: {role: flag}.  PROVISIONAL, one table (CORE-API.md decides): the model is the engine's `--native` file like the other .strata families, the
+#: PLE table is `--ple-gguf` (the flag the Flash-Next engine already has), the sidecar `--mtp`, the picture shard `--vision`.  Loop's flags are Q4-LOOP's real ones (f-0226-q4-loop):
+#: `--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact` and, with Loop on, the server's `--loop-direct-t1`.
+ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision", "loop": "--loop-adapter"}
+ENGINE_LOOP_STEPS_FLAG = "--loop-passes"      # the number of passes (2; 3 also works, costs more: keep 2)
+ENGINE_LOOP_CODA_FLAG = "--loop-coda"         # compact | universal (loop_coda(build))
+ENGINE_LOOP_DIRECT_FLAG = "--loop-direct-t1"  # the Python SERVER's flag, never an engine argument (kept here only so Loop off and a stale config strip it)
+LOOP_DIRECT_CONFIG_KEY = "loop_direct_t1"   # the run config key the server reads (true while Loop is on: requests with Effort Off send loop_passes=1)
+ENGINE_LOOP_FLAGS = (ENGINE_FILE_FLAGS["loop"], ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG)   # every Loop flag: stripped together when Loop is off
+ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GGUF build on the qwen4exp engine (Q4-GGUF ran the real model with it); the .strata builds have STRATA_BUILD_FLAGS below
+#: THE command line of the standalone strata-q4-lite engine, for the SOURCE "strata" (the Compact / Balanced / Ultra .strata builds): Q4-CORE's CORE-API.md section 0 (2026-12-04).  The engine
+#: rejects any flag it does not know with exit 2, so a flag is written ONLY when STRATA_BUILD_FLAG_READY says the engine takes it.  The GGUF build (UD-Q4_K_XL) runs on the qwen4exp engine and
+#: keeps ENGINE_FILE_FLAGS above (--native, --ctx is --max-context there).
+STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG, "parallel": "--parallel"}
+#: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
+#: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": False}
+#: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
+#: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
+STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
+STRATA_SPEC_ARGS = ["--spec", "2"]            # with --mtp <MTP.strata> on a strata build: K = 2, what the lanes measured (Q4-CORE #53/#56: A6000 Compact 1.35x, R9700 1.59x, 3060 1.08-1.12x); the engine raises the VRAM reserve to 1000 MiB by itself
+STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelling (`--loop 2 --loop-file F`): accepted by it, never written by us, but stripped like the rest
+ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
+class _HaloFlagDict(dict):
+    """`STRATA_SERVE_FLAGS` view: byte-identical to the base dict unless `STRATA_HALO_Q4=1` is active on HIP Strix Halo,
+    in which case `HALO_STRATA_SERVE_FLAGS` (`--ple-io`, `--mtp-screen`, both parsed by `q4_main.cpp`) are exposed."""
+
+    def _merged(self) -> dict[str, int]:
+        out = {k: dict.__getitem__(self, k) for k in dict.__iter__(self)}
+        if halo_q4_active():
+            out.update(HALO_STRATA_SERVE_FLAGS)
+        return out
+
+    def __contains__(self, key: object) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        return key in HALO_STRATA_SERVE_FLAGS and halo_q4_active()
+
+    def __getitem__(self, key: str) -> int:
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        if key in HALO_STRATA_SERVE_FLAGS and halo_q4_active():
+            return HALO_STRATA_SERVE_FLAGS[key]
+        raise KeyError(key)
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def items(self):
+        return self._merged().items()
+
+    def keys(self):
+        return self._merged().keys()
+
+    def values(self):
+        return self._merged().values()
+
+    def __iter__(self):
+        return iter(self._merged())
+
+    def __len__(self) -> int:
+        return len(self._merged())
+
+    def __eq__(self, other: object) -> bool:
+        return self._merged() == other
+
+    def copy(self) -> dict[str, int]:
+        return self._merged()
+
+
+class _HaloIgnoredSet(frozenset):
+    """`STRATA_SERVE_IGNORED` view: identical to the base frozenset unless `STRATA_HALO_Q4=1` is active on HIP Strix
+    Halo, in which case flags promoted into `HALO_STRATA_SERVE_FLAGS` (`--ple-io`) are no longer ignored."""
+
+    def _active(self) -> frozenset[str]:
+        base = frozenset(frozenset.__iter__(self))
+        return base - frozenset(HALO_STRATA_SERVE_FLAGS) if halo_q4_active() else base
+
+    def __contains__(self, key: object) -> bool:
+        if not frozenset.__contains__(self, key):
+            return False
+        return not (key in HALO_STRATA_SERVE_FLAGS and halo_q4_active())
+
+    def __iter__(self):
+        return iter(self._active())
+
+    def __len__(self) -> int:
+        return len(self._active())
+
+    def __eq__(self, other: object) -> bool:
+        return self._active() == other
+
+
+#: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
+STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
+STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
+                      **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+#: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
+#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
+STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
+#: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
+STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
+                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+#: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
+STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
+STRATA_TOP_K_CAP = 64
+STRATA_COMING_NOTE = "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now."
+
+
+def coming_note(build=None, backend=None) -> str:
+    """The Terminal's line for what the engine of this build does not take yet: the draft layer and picture reading (both), or only one of them (the draft layer is ready on every backend now, so on
+    CUDA and HIP only picture reading is left)."""
+    mtp, vis = mtp_ready(build, backend), vision_ready(build, backend)
+    if mtp and not vis:
+        return "Coming with the engine: picture reading is not in the engine for this build yet. It stays off for now."
+    if vis and not mtp:
+        return "Coming with the engine: the draft layer (MTP) is not in the engine for this build yet. It stays off for now."
+    return STRATA_COMING_NOTE
+
+
+STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this build starts when the engine for it is updated."
+METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
+
+
+def mtp_ready(build, backend=None) -> bool:
+    """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata tier on a Mac: yes (the Metal drafter, `--mtp <rt> --spec 2`, Q4-METAL); a .strata
+    tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (yes since Q4-CORE's MTP work: `--mtp <MTP.strata> --spec 2`)."""
+    if uses_metal_converter(build, backend):
+        return bool(STRATA_METAL_READY["mtp"])
+    return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
+
+
+def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
+    """Is DFlash2 speculative drafting offered for this Qwen4 build on this PC?
+    Offered on NVIDIA (`cuda`, `sm_75+`) only, gated on the capability reported by the installed engine binary
+    (`strata-q4-lite --features` -> `dflash2=1` for .strata tiers; `strata` Qwen4 DF2P + `--draft-tap` for GGUF builds).
+    When no engine component is installed yet, True on NVIDIA `sm_75+` (the install fetches the current engine)."""
+    if build not in ALL_BUILDS:
+        return False
+    from strata_control import drafting, engine_component as ec, shape_engine
+    be = str(backend or "cuda").strip().lower()
+    if not drafting.qwen4_cuda_arch_ok(be, archs):
+        return False
+    try:
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return True
+        program = program_for(build, be)
+        cand = ec.program_path(have[-1].exe, program)
+        if not cand.is_file():
+            return False
+        return drafting.engine_reads_qwen4_dflash2(cand, strata_tier=(program == STRATA_PROGRAM))
+    except Exception:                                        # noqa: BLE001
+        return True
+
+
+def vision_ready(build, backend=None) -> bool:
+    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
+    a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
+    if uses_metal_converter(build, backend):
+        return bool(STRATA_METAL_READY["vision"])
+    return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
+
+
+def strata_serve_ready() -> bool:
+    """The table's word for the strata-q4-lite engine's `--serve` (serve/qwen4_kind.engine_serves also asks the engine itself).  False today."""
+    return bool(STRATA_BUILD_FLAG_READY["serve"])
+
+
+def model_arg(args) -> str | None:
+    """The model file an engine argument list names: the value of `--model` (a .strata build) or `--native` (the GGUF build's trunk view), else None."""
+    a = [str(x) for x in (args or [])]
+    for flag in (STRATA_BUILD_FLAGS["model"], ENGINE_FILE_FLAGS["model"]):
+        if flag in a[:-1]:
+            return a[a.index(flag) + 1]
+    return None
+LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d)"
+HF_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+
+#: file name -> (bytes, sha256)
+FILES = {
+    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+    "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
+    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),      # 2026-12-07: made from Qwen's new draft layer (revision e45bb952), PTQ only (lane MTP-1207); the earlier one: FILES_EARLIER
+    "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
+    "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
+    "Qwen4-35B-A3B-PLE-Q8_0.gguf": (21_760_423_792, "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"),
+    "Qwen4-35B-A3B-PLE-Q4.gguf": (11_520_226_288, "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"),
+}
+#: files whose bytes were replaced under the SAME local name and size: name -> the SHA-256 values of the earlier files.  An installed copy that is one of these is fetched again once (setup.qwen4_refresh_sidecar,
+#: strata_control/drafter_source.sidecar_state); the new file is checked by FILES' value before it takes the old one's place.
+FILES_EARLIER = {"Qwen4-35B-A3B-MTP.strata": ("a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2",)}       # the co-trained sidecar of 2026-12-04 (Qwen's earlier draft layer)
+#: where a file is on the default source when that is NOT its local name.  The new sidecar is a new file in the repo (the old one stays for the Controls that pin it): same local name, same size.
+REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"}
+BUILD_ABOUT = {
+    "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
+    "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
+    "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
+    "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
+    "Balanced": "the middle build: for a 24 GB graphics card",
+    "Ultra": "the best quality: for a card of 32 GB or more",
+}
+
+# ---- the fourth build: Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04), run by the SAME strata-q4-lite engine through community PR #7774's path ----
+#: ALL VALUES HERE ARE PROVISIONAL until lane Q4-GGUF sends the exact repo, revision, sizes and sha256 (a size or sha of None = not pinned yet: any size is taken, nothing is verified by hash).
+#: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
+#: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
+#: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then (lane ISTA) ISTA-DASLab's three GSQ-RCO GGUFs: GSQ_BUILDS (owner 2026-12-04: "all quants able to be picked"; 0.2.27: "Q5, Q6, Q8 so people have a choice"); the first is the default pick
+#: 0.1.76 (lane ISTA): ISTA-DASLab's GSQ-RCO GGUFs, appended after the six: their own repo, the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the draft layer
+#: is the block blk.40 inside the file.  Offered on NVIDIA and AMD only (the engine types they hold: IQ1_S/IQ1_M gate/up, IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S gate/up and down) and only with an engine that has the
+#: kernels (ENGINE_FEATURE_MIN["gsq_rco"]).  The Control's default build, the order of the six and the default `--spec 3` are unchanged.
+GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the three GSQ-RCO builds, appended after the six
+GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
+GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
+ALL_BUILDS = BUILDS + GGUF_BUILDS
+GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
+GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
+#: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+#: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
+#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
+GGUF_QUANTS = {
+    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
+                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
+    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
+    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
+    # 0.2.27 (Q4-UD): the Q5 / Q6 / Q8 quants.  trunk_view and pack are the sizes the install wrote (5090 box, 2026-12-04); extra_gb = trunk view + pack + about 2 GB for the drafter runtime.  top1 / kl (None = not run yet), vram_min_gib: see the notes.  An MoE: the trunk that does not fit
+    # the card streams from RAM / SSD, so vram_min_gib is only the "everything on the card" floor (a hint, never a block).  `ple` names the PLE table shard of the quant (GGUF_PLE_SHARDS: it is NOT the same file in every quant).
+    "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a")},
+    "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
+    "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
+    # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
+    #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
+    #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
+    #   mtp_patch                 2026-12-07: ISTA-DASLab put Qwen's new draft layer into the files (revision 57c1c9fe; shard1 above is the NEW file).  The draft layer, blk.40, is the last stretch of shard 1, from "offset" to the end of the file, and nothing else changed:
+    #                             a file downloaded before (SHA-256 "old_sha256") is brought to the new one by fetching only that stretch (tools/gsq_mtp_patch.py, setup.qwen4_gguf_upgrade_shard1), the whole file checked by its new SHA-256
+    #   run_env                   run config "env" entries setup writes for this build only (gguf_run_env): STRATA_SPEC_COST=1 on the IQ2_S and IQ3_S rows (positive on both; mixed on IQ3_XXS: R9700 code -0.8%, 1K prompt -1.6%, 16K prompt -0.9%, so that row has none) (the cost-aware MTP window; serve/server.py applies the config's env over the process environment)
+    #   split_args                extra arguments of tools/qwen4_split_gguf.py (the one-line switch for `--iq1s-as-iq1m`: [] = IQ1_S is read natively, which the CUDA and HIP engines of this tree do)
+    #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda and hip; sycl and metal lack IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
+    #   ple_extra                 more PLE tables the engine reads for this build (ISTA's recommended BF16 table, 40.96 GB; Strata downloads the Q8_0 one)
+    # trunk_view / pack / mtp_bytes are MEASURED on the R9700 box (lane ISTA real check, 2026-12-07: trunk views 12,899,605,824 / 15,051,128,128 B, pack 1.8 GB, drafter runtime 497 MB on disk and 545-576 MiB of VRAM); top1 / kl are not measured.
+    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+                      "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
+                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
+                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+                      "mtp_patch": {"offset": 12_899_599_648, "old_sha256": "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"}},
+    "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.25 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
+                        "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25,
+                        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                        "split_args": [], "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
+                        "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                        "mtp_patch": {"offset": 15_051_121_952, "old_sha256": "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"}},
+    # GSQ-RCO-IQ3_S (ISTA's largest build, 3.50 bpw): gate/up IQ3_S 27, IQ3_XXS 7, IQ2_XXS 2, IQ2_S 2, IQ2_XS 1, IQ1_M 1; down IQ3_S 37, IQ3_XXS 2, IQ2_S 1; output Q6_K; no IQ1_S.  Every type is one of the
+    # IQ2_S / IQ3_XXS files' (no new type pair for the kernels).  trunk_view = the header's trunk data 16,116,150,784 B + 11,012,928 B of header (as for the other two: an estimate until the first install measures it);
+    # vram_min_gib / extra_gb scale from the IQ3_XXS measurement (15.2 GiB engine VRAM with all 10,240 experts; IQ3_S holds about 1.1 GiB more expert bytes).
+    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
+                      "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
+                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
+                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                      "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
+}
+#: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
+GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
+#: ENGINE_FEATURE_MIN["gsq_rco"] is the first engine that has the IQ2_XXS / IQ2_XS / IQ2_S down and IQ1_S gate/up kernels of the GSQ-RCO files (the released 0.1.75.2 refuses their IQ2 downs at start: "layer 0's experts are
+#: IQ2_XS/IQ2_S (ggml types 17/22), which this engine has no GPU kernels for").  An engine that is installed and older hides the three builds (gsq_hidden); no engine installed (the install brings the current one) does not.
+#: THE PLE table shards (shard 2 of the Unsloth GGUFs), by the table's type: key -> (local name, bytes, sha256 = the HF LFS oid, the repo path).  IQ4_NL is the old shard 2 of the Q2-Q4 quants (the name it always had, so an
+#: existing UD-Q4_K_XL install is complete); the Q5_1 table is the Q5_K_{S,M,XL} one and the Q8_0 table the Q6_K / Q6_K_XL / Q8_K_XL / Q8_0 one.  Byte-identical across the quants that share a type: one local name,
+#: fetched from the first quant's folder.  The engine's PLE reader takes all three (engine/src/kernels/ngram.cpp kPleFormats); the fit rule counts the bigger table (qwen4_fit.gguf_ple_bytes).
+GGUF_PLE_SHARDS = {
+    "IQ4_NL": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"),
+    "Q5_1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e", "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf"),
+    "Q8_0": ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e", "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"),
+}
+GGUF_DEFAULT_PLE = "IQ4_NL"
+
+
+def gguf_ple_kind(build=None) -> str:
+    """The PLE table type of a quant (a key of GGUF_PLE_SHARDS): IQ4_NL unless the row says otherwise."""
+    return GGUF_QUANTS.get(build if build in GGUF_QUANTS else GGUF_BUILD, {}).get("ple", GGUF_DEFAULT_PLE)
+#: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
+#: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).
+#: `shard1` here is the DEFAULT build's (the old single-build name; gguf_files(build) swaps in another quant's).
+GGUF_FILES = {
+    "shard1": GGUF_QUANTS[GGUF_BUILD]["shard1"],
+    "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL), the same bytes in every quant
+    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+    "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
+}
+#: where a file is in the repo (the local name is the last part: every file lands beside the others).  Shard 2 is fetched from the UD-Q4_K_XL folder for every quant (identical bytes, one local name).
+GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": GGUF_BUILD + "/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
+#: extra disk the install needs beyond the download of the default build (see GGUF_QUANTS[...]["extra_gb"]): the trunk view 24.1 GB, the pack 0.78 GB and the MTP runtime
+GGUF_INSTALL_EXTRA_GB = GGUF_QUANTS[GGUF_BUILD]["extra_gb"]
+GGUF_TRUNK_VIEW = "trunk40.gguf"                             # written by tools/qwen4_split_gguf.py beside the shards
+GGUF_MTP_RT = "mtp-rt"                                       # the drafter runtime the engine reads (built at install by the BF16 route below)
+#: THE drafter of the GGUF build (#7779's BF16 route, owner 2026-12-04): built at install from the public Qwen repo at the PINNED revision (HF_REVISION), only the `mtp.*` tensors by range requests (resumable, never
+#: R2): tools/mtp_fetch.py fetch -> tools/mtp_pack.py --experts q8_0 -> tools/mtp_rt.py -> <folder>/mtp-rt (923 MiB).  K of `--spec K` is 3 on every card (qwen4_fit.MTP_SPEC_DEFAULT).  Unsloth's 1.95 GB MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf is no longer downloaded.
+MTP_REPO = "Qwen/Qwen4-35B-A3B"                              # the public repo (setup.py makes the URL: <host>/<repo>/resolve/<HF_REVISION>/)
+GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
+#: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): tools/qwen4_mtp_rt.py --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
+#: draft vocabulary (setup.refresh_draft_vocab).  Its own folder name: the BF16-route runtime of the Unsloth builds (mtp-rt) is another drafter and stays what it is.
+GGUF_MTP_RT_FILE = "mtp-rt-blk40"
+GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
+GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
+GGUF_MTP_PACKED = "mtp-q8_0.gguf"
+MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
+GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
+GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
+GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
+GGUF_PROFILE_FILE = "expert-profile-40x256.bin"              # a uniform 40-layer x 256-expert STRP profile (write_uniform_profile): tools/make_profile.py is hard-wired to 48 layers
+#: the engine's start flags that Q4-GGUF ran the real model with (strata --serve --pack P --native T --native-dense-gguf T --ple-gguf SHARD2 --expert-profile F --expert-cache auto --prefill 4096
+#: --max-context N --kv fp16 --vram-reserve-mib 512 --spec 2).  A native pack needs --spec >= 2 even for plain decode.  With MTP: --mtp <rt> --spec 4 --spec-min-p 0.5 in place of --spec 2.
+GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512"]
+HALO_GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "auto", "--vram-reserve-mib", "512"]
+
+
+def gguf_run_args(backend=None, *, env: dict | None = None, archs=None) -> list[str]:
+    """The GGUF build's run flags: `GGUF_RUN_ARGS` everywhere; under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), `--prefill auto` replaces `--prefill 4096`."""
+    if halo_q4_active(backend or "cuda", env=env, archs=archs):
+        return list(HALO_GGUF_RUN_ARGS)
+    return list(GGUF_RUN_ARGS)
+GGUF_PLAIN_SPEC = ["--spec", "2"]
+GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
+GGUF_SPEC_DEFAULT_K = 3
+
+
+def gguf_spec_args(k=None) -> list[str]:
+    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
+    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
+GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+# ---- the Mac install of the .strata tiers (Q4-METAL, INT #36): the tier's dense half is converted to a qwen4exp GGUF, the routed experts stay in the .strata (read through the key qwen4exp.strata_experts),
+#: and the engine is `strata` (Metal).  Everything is made once, under the tier's own folder D = <models>/qwen4-35b-a3b/metal/<tier>/:
+#:   D/<Tier>.gguf            qwen4_strata_to_gguf.py --strata <Tier>.strata --hf-dir D/hf --ple-gguf <PLE> --out D/<Tier>.gguf   (the .strata must stay where it is: its path is in the GGUF)
+#:   D/mtp/mtp-q2_0.gguf      qwen4_mtp_strata_to_gguf.py --strata MTP.strata --out D/mtp/mtp-q2_0.gguf   and the folder D/mtp/rt (the engine reads the GGUF next to the rt folder it is given)
+#:   D/pack/                  iq_pack.py --gguf D/<Tier>.gguf --out D/pack --compat-bf16, then qwen4_strata_pack_fix.py D/pack
+#:   D/profile.bin            the neutral 40 x 256 expert profile (the same STRP bytes as write_uniform_profile)
+#:   D/hf/                    the layout the converter reads: tokenizer-compat/{tokenizer.json, tokenizer_config.json, chat_template.jinja} and generation_config.json
+#:   D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf   qwen4_vision_strata_to_gguf.py --strata Qwen4-35B-A3B-Vision.strata --out <that file> (about 1 s, 0.9 GB, tensor-identical to Unsloth's mmproj-BF16.gguf, so the
+#:                            existing picture reader takes it: the config's "vision" section {exe: strata-vision, mmproj, model: D/<Tier>.gguf, gpu: true} and a bare --vision in the engine args)
+METAL_TOOLS = {"to_gguf": "tools/qwen4_strata_to_gguf.py", "mtp_to_gguf": "tools/qwen4_mtp_strata_to_gguf.py", "pack_fix": "tools/qwen4_strata_pack_fix.py", "iq_pack": "tools/iq_pack.py",
+               "vision_to_gguf": "tools/qwen4_vision_strata_to_gguf.py"}
+METAL_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
+METAL_SUBDIR = "metal"                                       # <models>/qwen4-35b-a3b/metal/<tier>/
+METAL_MTP_GGUF = "mtp-q2_0.gguf"
+METAL_PROFILE_FILE = "profile.bin"
+#: the engine's start line on a Mac (Q4-METAL): strata --pack D/pack --native D/<Tier>.gguf --native-dense-gguf D/<Tier>.gguf --ple-gguf <PLE> --expert-profile D/profile.bin --expert-cache 64
+#: --mmap-experts --prefill auto --spec 2 [--mtp D/mtp/rt] --max-context N; the environment below is part of the recipe (measured on an M5 Max).
+METAL_RUN_ARGS = ["--expert-cache", "64", "--mmap-experts", "--prefill", "auto"]
+METAL_SPEC_ARGS = ["--spec", "2"]
+METAL_ENV = {"STRATA_METAL_STREAM": "0", "STRATA_HC_Q8": "0", "STRATA_PREFILL_CPU_SHARE": "0"}
+#: the tokenizer files the converter reads, by name, and where each sits in its HF directory (the repo's tokenizer/ folder is flat, the converter wants tokenizer-compat/ for three of them)
+HF_DIR_LAYOUT = {"tokenizer.json": "tokenizer-compat/tokenizer.json", "tokenizer_config.json": "tokenizer-compat/tokenizer_config.json",
+                 "chat_template.jinja": "tokenizer-compat/chat_template.jinja", "generation_config.json": "generation_config.json"}
+
+
+def metal_paths(models_folder, build: str) -> dict:
+    """Every file of the Mac install of one tier, as paths: {"dir", "gguf", "pack", "profile", "mtp_dir", "mtp_gguf", "mtp_rt", "hf"}."""
+    d = Path(models_folder) / METAL_SUBDIR / build.lower()
+    return {"dir": d, "gguf": d / (build + ".gguf"), "pack": d / "pack", "profile": d / METAL_PROFILE_FILE, "mtp_dir": d / "mtp", "mtp_gguf": d / "mtp" / METAL_MTP_GGUF,
+            "mtp_rt": d / "mtp" / "rt", "hf": d / "hf", "vision_dir": d / "vision", "mmproj": d / "vision" / METAL_VISION_GGUF}
+
+
+def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=None, build=None) -> list[str]:
+    """The engine's arguments of a .strata tier on a Mac: the converted GGUF as trunk and dense half, the pack, the PLE table, the neutral profile, `--spec 2`.  The MTP runtime is NOT here: it is the run
+    config's `qwen4_mtp` key (serve adds `--mtp <rt>` at the start, so Auto / On / Off decide).  NEVER a `--kv`: the Metal window keeps the K/V cache in int8 only and ignores the flag (Q4-METAL).
+    `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
+    out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
+           *METAL_SPEC_ARGS]
+    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal`; MTP stays on with it on Metal
+        out += loop_engine_args(loop, build, "metal")
+    if vision:
+        out += ["--vision"]
+    if ctx:
+        out += ["--max-context", str(qwen4_fit.clamp_context(build, ctx))]        # the .strata tiers: up to qwen4_fit.MAX_CONTEXT_STRATA
+    return out
+
+
+def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
+    """The run config's "vision" section of a Mac tier: the picture reader program `strata-vision` of the engine package, the mmproj converted from Vision.strata, the converted model (opened vocab-only)
+    and the Metal tower on (`gpu`: true is the Mac build's default)."""
+    return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
+
+
+def build_hf_dir(found: dict, hf) -> Path:
+    """The directory the converter reads, made from the flat tokenizer files: `found` is {file name: path}; each is copied to its place in HF_DIR_LAYOUT under `hf` (a copy already there is kept)."""
+    import shutil
+    hf = Path(hf)
+    for name, rel in HF_DIR_LAYOUT.items():
+        dst = hf / rel
+        if not dst.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(found[name], dst)
+    return hf
+
+
+# ---- the K/V cache format (owner 2026-12-04; Q4-KV's measurements on UD-Q4_K_XL, A6000, 36 probes, KL against fp16: int8 0.0070, k8v4 0.0101, q4_0 0.0113; int8 prefill at 32K 3604 tok/s against 2841) ----
+#: ONE table per source: the formats the engine takes for the GGUF build (qwen4exp engine) and for the .strata builds (the standalone strata-q4-lite host allocates fp16 for --max-ctx: no flag).  The
+#: .strata list gains a word when Q4-KV reports a --kv-style flag.  k8v8 is not offered.  The memory per format is qwen4_fit.KV_BYTES_PER_TOKEN.
+#: Q4-KV's final data (branch f-0226-q4-kv, tables in phaseA-tests/qwen4/KV-FORMATS.md): every format works on BOTH engines, the GGUF `strata` and the standalone `strata-q4-lite` (.strata builds).  KL against fp16 on
+#: UD-Q4_K_XL: int8 0.0070, fp8 0.0080, k8v4 0.0101, q4_0 0.0113; decode speed is equal, int8 reads the prompt faster on the GGUF engine.  The engines' own default without --kv is fp16, so Strata passes `--kv`.
+KV_CHOICES = {"gguf": ["int8", "fp16", "k8v4", "fp8", "q4_0"], "strata": ["int8", "fp16", "k8v4", "fp8", "q4_0"]}
+KV_DEFAULT = {"gguf": "int8", "strata": "int8"}                 # int8 on every VRAM class, both paths (owner's choice, 2026-12-04): the engines' own default without --kv is fp16, so Strata passes --kv
+#: a format the engine does not take, per (source, word): offered, written and passed only where True.  ONE table, mirrored by the app host (server/qwen4.mjs QWEN4_KV_READY; the host test parses this).
+#: Q4-KV is merged into int-0226 (f-0226-q4-kv 9ac2b10705): `--kv fp16|int8|fp8|k8v4|q4_0` on both engines.  The standalone strata-q4-lite crashed on the four non-fp16 formats on any real prompt (gdn_conv_l2_multi illegal memory
+#: access); the fix is f-0226-q4-kvfix e79432dd9c (INT #50, verified on all five at short and 32K prompts), so every entry is True.  A False entry turns a format off everywhere (choices, default, argv, serve's flag gate): an
+#: engine package from before the fix is switched off the same way (the four "strata" entries).
+KV_READY = {("gguf", "fp16"): True, ("gguf", "int8"): True, ("gguf", "k8v4"): True, ("gguf", "q4_0"): True, ("gguf", "fp8"): True,
+            ("strata", "fp16"): True, ("strata", "int8"): True, ("strata", "k8v4"): True, ("strata", "q4_0"): True, ("strata", "fp8"): True}
+#: a format that only some backends take: {word: backends}
+KV_BACKENDS = {"fp8": ("cuda",)}
+#: a backend whose engine has only some formats, for BOTH sources: the Metal window stores K/V as int8 and nothing else, and `--kv` is ignored there (Q4-METAL).  The panel shows the single value (the select is
+#: disabled), the Terminal offers only int8, and setup, the launcher and serve write and pass no `--kv` on a Mac (kv_flag_wanted).  The memory term is the int8 bytes.
+KV_BACKEND_CHOICES = {"metal": ["int8"]}
+KV_BACKEND_NOTES = {"metal": "On a Mac the context memory is int8 (the only format the Mac engine has)."}
+
+
+def kv_flag_wanted(backend=None) -> bool:
+    """Is `--kv` written and passed for this backend?  Not on a Mac: the Metal engine ignores it, so it stays out of the argv and the config."""
+    return str(backend or "").strip().lower() not in KV_BACKEND_CHOICES
+KV_WORDS = {"int8": "same quality as fp16, faster prompt reading", "k8v4": "less memory for long context", "q4_0": "less memory for long context", "fp16": "the reference, most memory",
+            "fp8": "like int8, slightly less exact; NVIDIA first"}
+#: the K/V format of a start that names none steps down this way (never to fp8, never to fp16) when the chosen context does not fit: qwen4_fit.KV_STEP_ORDER, the one list
+STRATA_KV_FLAG = "--kv"                                          # the standalone host's flag: it takes it once ANY format but fp16 is ready (fp16 is what it allocates without the flag)
+
+
+def kv_ready(build, word) -> bool:
+    """Does the engine of this build's source take this K/V format today (KV_READY)?  A word nobody lists is not ready."""
+    return bool(KV_READY.get((loop_source(build), str(word or "").strip().lower()), False))
+
+
+def kv_choices(build, backend=None) -> list[str]:
+    """The K/V formats offered for this build on this backend: the source's list, minus a format whose readiness entry is False and a format this backend does not take (no backend means cuda)."""
+    src = loop_source(build)
+    be = str(backend or "cuda").lower()
+    if be in KV_BACKEND_CHOICES:                             # a Mac: the Metal engine has int8 and nothing else, whatever the other engines' readiness says
+        return list(KV_BACKEND_CHOICES[be])
+    return [k for k in KV_CHOICES[src] if KV_READY.get((src, k), False) and be in KV_BACKENDS.get(k, (be,))]
+
+
+def kv_default(build) -> str:
+    """The K/V format of a start that names none: int8 where the engine takes it (the GGUF build; the .strata builds once KV_READY says so), else fp16 (what the engine allocates without a flag)."""
+    word = KV_DEFAULT[loop_source(build)]
+    return word if kv_ready(build, word) else "fp16"
+
+
+def strata_kv_flag_ready() -> bool:
+    """Does the standalone strata-q4-lite take `--kv` at all?  Only once a format other than fp16 is ready for the .strata builds: before that the host has the flag in no build and rejects it (exit 2)."""
+    return any(KV_READY.get(("strata", k), False) for k in KV_CHOICES["strata"] if k != "fp16")
+
+
+def strata_kv_args(kv, build=None, backend=None) -> list[str]:
+    """`["--kv", X]` for a .strata build's start when the host takes the flag and X is ready for it (an unknown or not-ready word becomes the build's default); [] before then, and on a Mac (the Metal engine
+    ignores the flag: kv_flag_wanted)."""
+    if not strata_kv_flag_ready() or not kv_flag_wanted(backend):
+        return []
+    word = str(kv or "").strip().lower()
+    return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
+
+
+#: The video memory (MB) strata-q4-lite keeps free on a Windows card that drives a display (WDDM).  The engine's own default is 640 MB: with another app using about 1.4 GB of video memory the
+#: display driver pages (ELASTIC's RTX 5070 run: prompt reading 3.5 s -> 29-44 s, decode halved once); 1536 was stable in every run and costs about 7% of decode on a clean card.  The engine's
+#: existing flag `--vram-reserve` (MB, q4_main.cpp), not the newer `-mib` spelling.  Linux, Mac, a TCC / headless card and an explicit `--vram-reserve` of the person keep the engine's default.
+WDDM_VRAM_RESERVE_MB = 1536
+VRAM_RESERVE_FLAG = "--vram-reserve"
+
+
+def wddm_card(device=None, *, windows: bool | None = None, models=None) -> bool:
+    """Is the NVIDIA card this start uses a Windows display card (nvidia-smi's driver model WDDM, as against TCC / MCDM headless)?  Only on Windows; False when nvidia-smi cannot say.  `device`: the engine's
+    --device index (None: the first card; with one card the answer is that card's).  `models`: the driver-model lines per card (default: asked once per 30 s through engine_component)."""
+    if not (os.name == "nt" if windows is None else windows):
+        return False
+    if models is None:
+        try:
+            from strata_control import engine_component
+            models = engine_component._smi_query("driver_model.current")
+        except Exception:                                     # noqa: BLE001 - not judged: the engine's default
+            return False
+    kinds = [str(m).strip().upper() for m in models or []]
+    if not kinds:
+        return False
+    try:
+        index = int(device) if device is not None else 0
+    except (TypeError, ValueError):
+        index = 0
+    return (kinds[index] if 0 <= index < len(kinds) else kinds[0]) == "WDDM"
+
+
+def vram_reserve_args(backend=None, device=None, *, windows: bool | None = None, models=None) -> list[str]:
+    """`["--vram-reserve", "1536"]` for a .strata build on a Windows display card (NVIDIA), else [] (the engine's default of 640 MB).  A Mac, Linux, a TCC / headless card and an AMD card are left alone."""
+    if str(backend or "cuda").strip().lower() != "cuda" or not wddm_card(device, windows=windows, models=models):
+        return []
+    return [VRAM_RESERVE_FLAG, str(WDDM_VRAM_RESERVE_MB)]
+
+
+# ---- the GGUF build on a Windows PC: the memory the system keeps (#8413) ----
+#: The engine's own Windows rule for an unset reserve keeps 1280 / 960 / 640 MiB of video memory free on a 16 / 10-12 / 6-8 GB display card (WDDM pages GPU memory to RAM below the floor, #6128 / #5915; a Radeon with
+#: no number at all keeps 2560, #1376), and with `--ram-keep-gib W` (the env STRATA_RAM_KEEP_GIB) it loads the pinned expert arena only if W GiB of RAM stay free after it.  A number on the command line turns the
+#: video-memory rules off.  GGUF_RUN_ARGS wrote 512 for every OS (measured on Linux; on Windows the engine's own ledger ends such a start about 320 MiB free, where it paged in #1376), and a start from the Terminal passed no RAM
+#: to keep at all: on a 16 GB card with 31 GB of RAM (#8413) the engine pinned its arena and the conversation cache until the PC was out of RAM.  So a Windows start of the GGUF build on a discrete card (a) raises that 512 to
+#: the engine's own floor for the card (wddm_reserve_floor_mib: 1280 on a 16 GB card, which #8387 measured stable on a 9070 XT, where 1536 with the CPU prompt share was not; the Radeon's 2560 is untested, so it is not used;
+#: a number the person set is kept), (b) asks the engine to keep RAM free (RAM_KEEP_ENV, the app's "Leave room for my work" rule: a fifth of the RAM, 5 to 8 GiB) and (c) keeps the conversation cache's RAM floor at the same number.
+GGUF_VRAM_RESERVE_MIB = 512                       # the number GGUF_RUN_ARGS writes (the first start of the GGUF build on a Linux A6000)
+RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"              # the engine's name for it (0.1.56 and newer; an older engine ignores an environment variable it does not know)
+RAM_KEEP_MIN_GIB = 5
+RAM_KEEP_MAX_GIB = 8
+RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
+#: the person's own choice of how the RAM is used: any of these in the arguments means no default of ours (the engine reads them first)
+RAM_OWN_FLAGS = ("--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--resident-experts", "--mmap-experts", "--ssd-experts")
+NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"      # =1: the start is as it was before #8413 (for a person who sizes the memory by hand)
+
+
+def ram_keep_gib(ram_gib) -> int:
+    """The RAM (GiB) a Windows start of the GGUF build asks the engine to keep free: a fifth of the PC's RAM rounded up, never under 5 or over 8 (7 at 31 GB).  The same rule as the app's ramKeepGib
+    (app/host/server/native-resources.mjs).  0 when the RAM is not known."""
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if ram <= 0:
+        return 0
+    return int(min(RAM_KEEP_MAX_GIB, max(RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
+
+
+def wddm_reserve_floor_mib(vram_gib) -> int | None:
+    """The video memory (MiB) the engine's own Windows rule keeps free on a discrete card of `vram_gib` GiB (engine/include/strata/core/low_vram_rules.hpp wddm_vram_safety_floor_mib, below which Windows pages GPU
+    memory to RAM): 1280 from 15 GiB, 960 from 9.5 GiB, 640 from 5.5 GiB; None for a smaller card or an unknown size (the 512 stays)."""
+    try:
+        gib = float(vram_gib or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
+def raised_default_vram_reserve(args, vram_gib, mine=None) -> tuple[list, int | None]:
+    """(args, mib): `args` with the `--vram-reserve-mib 512` that GGUF_RUN_ARGS wrote raised to the engine's own Windows floor for this card (wddm_reserve_floor_mib), and that floor, or (args, None) when nothing
+    changed: another number, a number the person set (`mine`, the user_args flags), a card of an unknown or small size.  A raise never lowers a number."""
+    out = [str(a) for a in (args or [])]
+    flag = "--vram-reserve-mib"
+    floor = wddm_reserve_floor_mib(vram_gib)
+    if floor is None or flag not in out[:-1] or flag in [str(a) for a in (mine or [])]:
+        return out, None
+    at = out.index(flag) + 1
+    if out[at].strip() != str(GGUF_VRAM_RESERVE_MIB) or floor <= GGUF_VRAM_RESERVE_MIB:
+        return out, None
+    out[at] = str(floor)
+    return out, floor
+
+
+def kv_word(word, build, backend=None) -> tuple[str, str | None]:
+    """(format, note): the person's word when this build takes it, else the build's default with one plain note (None when there is nothing to say: no word, or a word that is fine)."""
+    default = kv_default(build)
+    w = str(word or "").strip().lower()
+    be = str(backend or "").strip().lower()
+    if be in KV_BACKEND_CHOICES:                             # a Mac: int8 is the only format there is (both sources), said in the one plain line
+        only = KV_BACKEND_CHOICES[be][0]
+        return only, (None if not w or w == only else KV_BACKEND_NOTES[be])
+    if not w:
+        return default, None
+    choices = kv_choices(build, backend)
+    if w in choices:
+        return w, None
+    if w in KV_CHOICES[loop_source(build)]:                  # a format of this source that its engine (or this backend) does not take yet
+        return default, f"--kv {w}: the engine for this build does not take that K/V format yet, so {default} is used"
+    return default, f"--kv {w} is not a K/V format of this build (choose {', '.join(choices)}): {default} is used"
+
+
+def is_gguf_build(build) -> bool:
+    return build in GGUF_BUILDS
+
+
+def _quant(build) -> str:
+    """The quant a caller means: an unknown or empty build is the default GGUF build (the old single name)."""
+    return build if build in GGUF_QUANTS else GGUF_BUILD
+
+
+def gguf_files(build=None) -> dict:
+    """role -> (local name, bytes, sha256) of one quant: the shared files plus that quant's shard 1."""
+    out = dict(GGUF_FILES)
+    q = _quant(build)
+    if q != GGUF_BUILD:
+        out["shard1"] = GGUF_QUANTS[q]["shard1"]
+    out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
+    return out
+
+
+def gguf_remote(build=None) -> dict:
+    """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder of the same PLE type: one fetch)."""
+    q = _quant(build)
+    out = dict(GGUF_REMOTE)
+    out["shard1"] = GGUF_QUANTS[q].get("remote") or q + "/" + gguf_files(q)["shard1"][0]          # a GSQ-RCO file is in the root of ISTA's repo, an Unsloth quant in its own folder
+    out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][3]
+    return out
+
+
+def gguf_source(build=None, role="shard1") -> tuple[str, str]:
+    """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
+    picture reader are Unsloth's files for every build)."""
+    row = GGUF_QUANTS[_quant(build)]
+    if role == "shard1" and row.get("repo"):
+        return row["repo"], row.get("revision") or "main"
+    return GGUF_REPO, GGUF_REVISION
+
+
+def gguf_mtp_in_file(build=None) -> bool:
+    """Is the draft layer of this build the block blk.40 inside shard 1 (the GSQ-RCO files: tools/qwen4_mtp_rt.py --experts native, no download) and not the BF16 route (GGUF_MTP_CHAIN)?"""
+    return bool(GGUF_QUANTS[_quant(build)].get("mtp_in_file"))
+
+
+def gguf_mtp_rt_name(build=None) -> str:
+    """The folder name of this build's draft-layer runtime: `mtp-rt` (the BF16 route, every Unsloth build, what every earlier install wrote) or `mtp-rt-blk40` (a build whose draft layer is in its own file)."""
+    return GGUF_MTP_RT_FILE if gguf_mtp_in_file(build) else GGUF_MTP_RT
+
+
+def gguf_split_args(build=None) -> list[str]:
+    """Extra arguments of tools/qwen4_split_gguf.py for this build ([] for every build today; a GSQ-RCO row's "split_args" is where `--iq1s-as-iq1m` goes if an engine needs IQ1_S written as IQ1_M)."""
+    return [str(a) for a in GGUF_QUANTS[_quant(build)].get("split_args") or []]
+
+
+def gguf_run_env(build=None) -> dict[str, str]:
+    """The run config's "env" entries setup writes for this build ({} for every Unsloth build and every .strata build): the "run_env" of the GSQ-RCO-IQ2_S and GSQ-RCO-IQ3_S rows (STRATA_SPEC_COST=1, the engine's cost-aware MTP window: it only
+    changes which drafts are attempted, every draft is verified; R9700 and RTX 5090 A/Bs of lane ISTA, texts byte-identical).  An unknown build is the default build's: nothing."""
+    return {str(k): str(v) for k, v in (GGUF_QUANTS[_quant(build)].get("run_env") or {}).items()}
+
+
+#: every env name a row's "run_env" writes: setup run again keeps a value the person put there instead of the one it generated (setup.carry_over)
+RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("run_env") or {}))
+
+
+def gguf_ple_files_of(build=None) -> list[tuple]:
+    """Every PLE table file the engine reads for this build, the pinned one first: [(name, bytes, sha256)] (the row's "ple" shard, then its "ple_extra" tables)."""
+    q = _quant(build)
+    out = [GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]]
+    out += [GGUF_PLE_EXTRA[k][:3] for k in GGUF_QUANTS[q].get("ple_extra") or ()]
+    return out
+
+
+def gguf_pack_name(build=None) -> str:
+    return "pack-" + _quant(build)
+
+
+def gguf_trunk_view(build=None) -> str:
+    """The prepared trunk view's file name: `trunk40.gguf` for the default build (what every earlier install wrote), `trunk40-<quant>.gguf` for another, so two quants share one folder."""
+    q = _quant(build)
+    return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
+
+
+def gguf_title(build=None) -> str:
+    return GGUF_QUANTS[_quant(build)]["title"]
+
+
+def gguf_about(build=None) -> str:
+    q = _quant(build)
+    if q in GSQ_BUILDS:
+        return f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
+    return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+def build_of_gguf_file(path) -> str | None:
+    """"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" (or the trunk view of a quant) -> "UD-IQ4_XS"; shard 2 and the picture reader name no quant; None for anything else."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for b in GGUF_BUILDS:
+        if name == GGUF_QUANTS[b]["shard1"][0] or name == gguf_trunk_view(b):
+            return b
+    return None
+
+
+def gguf_files_of(vision: bool = DEFAULT_VISION, mtp: bool = False, build=None) -> list[str]:
+    """The file names of the GGUF build, in download order: shard 1, shard 2 (the PLE table), then the picture reader.  The drafter is NOT a download any more (it is built at install from the Qwen repo,
+    GGUF_MTP_CHAIN): `mtp=True` adds Unsloth's own 1.95 GB sidecar GGUF, an optional role kept defined for a person who wants that file."""
+    order = ["shard1", "shard2"] + (["mmproj"] if vision else []) + (["mtp"] if mtp else [])
+    files = gguf_files(build)
+    return [files[r][0] for r in order]
+
+
+def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Path | str | None = None) -> bytes | None:
+    """Read and validate the bundled calibrated STRP v1 profile (`terminal/data/qwen4_strp_ranks.bin`). Returns None if absent or invalid."""
+    import struct
+    src = Path(path) if path is not None else CALIBRATED_PROFILE_FILE
+    want = n_layer * n_expert
+    expected_len = 24 + want * 8
+    try:
+        raw = src.read_bytes()
+    except OSError:
+        return None
+    if len(raw) != expected_len:
+        return None
+    magic, ver, nl, ne, slots, n_ranked = struct.unpack_from("<4s5I", raw, 0)
+    if magic != b"STRP" or ver != 1 or nl != n_layer or ne != n_expert or slots != want or n_ranked != want:
+        return None
+    return raw
+
+
+def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backend=None, env: dict | None = None, archs=None, calibrated_path: Path | str | None = None) -> None:
+    """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256).
+    Under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if the file is absent)."""
+    import struct
+    if n_layer == 40 and n_expert == 256 and halo_q4_active(backend, env=env, archs=archs):
+        calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path)
+        if calibrated is not None:
+            with open(path, "wb") as f:
+                f.write(calibrated)
+            return
+    ranked = [(l, e) for e in range(n_expert) for l in range(n_layer)]
+    table = [[-1] * n_expert for _ in range(n_layer)]
+    for slot, (l, e) in enumerate(ranked):
+        table[l][e] = slot
+    with open(path, "wb") as f:
+        f.write(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
+        for l, e in ranked:
+            f.write(struct.pack("<HH", l, e))
+        for l in range(n_layer):
+            f.write(struct.pack("<%di" % n_expert, *table[l]))
+
+
+#: Qwen4's KV is small (10 attention layers, 2 KV heads: 0.67 GiB at 32K in fp16, 2.7 GiB at 128K), so streaming it to RAM does not pay below 64K: measured on an A6000 held to a 12 GB budget,
+#: UD-Q4_K_XL at 32K, --kv-resident 16384 gave 160 more expert slots (3,660 to 3,820) but cost 17 % of the prefill speed (2,719 to 2,243 tok/s, fp16 K/V).  The Unsloth rule applies from 64K up.
+KV_RESIDENT_MIN_CTX = 65536
+
+
+def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16") -> list[str]:
+    """Q4-ELASTIC: the elastic KV of the Unsloth quants (#6354, gpu_fit.unsloth_kv_resident_default): on a discrete card with at least 16 GB of RAM the older KV pages of a long context
+    stream to pinned RAM (`--kv-resident N`), so the card's memory stays with the expert cache.  Nothing when the card or the RAM is unknown, on a unified-memory PC, or below 64K."""
+    if not vram_gb or not ram_gb or not ctx or int(ctx) < KV_RESIDENT_MIN_CTX:
+        return []
+    from strata_control import gpu_fit
+    n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified))
+    return ["--kv-resident", str(int(n))] if n else []
+
+
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
+    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
+    and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args).  `--kv` is left out on a Mac (`backend` "metal": the Metal engine stores int8 only and ignores the flag)."""
+    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+    if profile:
+        out += ["--expert-profile", str(profile)]
+    out += gguf_run_args(backend)
+    if kv_flag_wanted(backend):
+        out += ["--kv", kv if kv_ready(GGUF_BUILD, kv) else kv_default(GGUF_BUILD)]          # the K/V format (default int8: same quality as fp16, faster prompt reading); a format not ready (fp8 for now) becomes the default
+    out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
+    if vision:
+        out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
+    out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
+    if ctx:
+        out += ["--max-context", str(int(ctx))]
+        out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"])
+    return out
+
+#: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
+ALL_FILES = tuple(FILES)
+
+
+def build_file(build: str = DEFAULT_BUILD) -> str:
+    try:
+        return MODEL_FILES[build]
+    except KeyError:
+        raise KeyError(build) from None
+
+
+def ple_file(ple: str = DEFAULT_PLE) -> str:
+    try:
+        return PLE_FILES[ple]
+    except KeyError:
+        raise KeyError(ple) from None
+
+
+def ple_on_disk(wanted: str, asked, present) -> tuple[str, str | None]:
+    """(table, note): the PLE table a setup run of a .strata build uses.  The one the person named (`asked`) is theirs.  Otherwise the recommended one (`wanted`), unless it is not on the disk and the other
+    table is: the two are interchangeable (Q8_0 is the better of the two, Q4 starts and serves as well), so a PC that already holds a complete table is never sent to download the other one: a re-plan after
+    an update chose Q8_0, the 21.8 GB download then failed, and a model that had been working did not start (#8196).  `present(file name)` says whether that file is on the disk, whole.  `note` is one
+    plain sentence when the table changed, else None."""
+    if asked or wanted not in PLE_FILES:
+        return (asked or wanted), None
+    if present(PLE_FILES[wanted]):
+        return wanted, None
+    for other in PLE_KINDS:
+        if other != wanted and present(PLE_FILES[other]):
+            return other, f"the {other} PLE table is already on this computer, so it is used and the {wanted} one is not downloaded"
+    return wanted, None
+
+
+def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP, ple: str | None = None, loop: bool = DEFAULT_LOOP) -> list[str]:
+    """The files one choice needs, in download order: the model, the PLE table, then the Vision shard, the MTP sidecar and the Loop file when wanted (Loop only when on).  `build` None is the default build."""
+    build = build or DEFAULT_BUILD
+    ple = ple or DEFAULT_PLE
+    return [build_file(build), ple_file(ple)] + ([VISION_FILE] if vision else []) + ([MTP_FILE] if mtp else []) + ([LOOP_FILE] if loop else [])
+
+
+def size_of(name: str) -> int | None:
+    got = FILES.get(name)
+    return got[0] if got else None
+
+
+def sha256_of(name: str) -> str | None:
+    got = FILES.get(name)
+    return got[1] if got else None
+
+
+def total_bytes(names) -> int:
+    return sum(FILES[n][0] for n in names)
+
+
+def model_key(build: str = DEFAULT_BUILD) -> str:
+    """"Compact" -> the lower-case model id in a config's model_name: qwen4-35b-a3b-compact."""
+    if build not in ALL_BUILDS:
+        raise KeyError(build)
+    return TAG + build.lower()
+
+
+def build_of_model_name(model_name: str | None) -> str | None:
+    """"qwen4-35b-a3b-ultra" -> "Ultra", None for any other model (the bare family id names the default build)."""
+    low = str(model_name or "").lower()
+    if low == FAMILY:
+        return DEFAULT_BUILD
+    for b in ALL_BUILDS:
+        if low == TAG + b.lower():
+            return b
+    return None
+
+
+def build_of_config(cfg, args=None) -> str | None:
+    """The build a run config is for: its model_name when that names one, else the model file its arguments name (a .strata build, or a quant's GGUF shard or trunk view), else None.  A config copied to a
+    new model_name ("qwen4-35b-a3b-ultra-loop", a profile of the bench) still runs the same file, so every decision that depends on the build (Loop, the draft layer, pictures) reads it from here (#8403)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    named = build_of_model_name(cfg.get("model_name"))
+    if named:
+        return named
+    path = model_arg(args if args is not None else cfg.get("args"))
+    named = build_of_file(path) or build_of_gguf_file(path)
+    if named:
+        return named
+    if str(path or "").lower().endswith(".gguf"):             # a GGUF of the person's own (an imported or custom-label build): the engine of the GGUF builds, as the app host reads it (qwen4.mjs qwen4BuildOfConfig)
+        return GGUF_BUILD
+    return None
+
+
+def build_of_file(path) -> str | None:
+    """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for b, f in MODEL_FILES.items():
+        if name == f:
+            return b
+    return None
+
+
+def is_qwen4_model_path(path) -> bool:
+    """True when a path names a Qwen4-35B-A3B file of the family (a build, the sidecar, the Vision shard, a PLE table or the Loop file)."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.startswith(FILE_PREFIX.lower()) and name.endswith((".strata", ".gguf", ".safetensors"))
+
+
+def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
+                loop: str | os.PathLike | None = None, ctx: int | None = None, device: int | None = None, kv: str | None = None, backend: str | None = None) -> list[str]:
+    """The engine's arguments for a .strata build (Compact / Balanced / Ultra): `--model P --ple-gguf P --max-ctx N` (+ `--device N`), CORE-API.md section 0.  An optional flag the engine does not take
+    yet is NOT written (it would exit 2): `loop`, `vision` and `mtp` count only when STRATA_BUILD_FLAG_READY says so.  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in the
+    run config's `qwen4_mtp` and turned into the engine's flags at the start (mtp_engine_args), so Auto / On / Off can decide."""
+    f = STRATA_BUILD_FLAGS
+    ready = STRATA_BUILD_FLAG_READY
+    out = [f["model"], str(model)]
+    if ple:
+        out += [f["ple"], str(ple)]
+    if ctx:
+        out += [f["ctx"], str(qwen4_fit.clamp_context(None, ctx))]        # a .strata build takes up to qwen4_fit.MAX_CONTEXT_STRATA: the largest it takes goes to the engine
+    if device is not None:
+        out += [f["device"], str(int(device))]
+    out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing
+    if loop and ready["loop"]:
+        out += loop_engine_args(loop, build_of_file(model), backend)
+    if vision and strata_vision_ready():
+        out += [f["vision"], str(vision)]
+    if mtp and ready["mtp"]:
+        out += [f["mtp"], str(mtp), *STRATA_SPEC_ARGS]
+    return out
+
+
+def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | None:
+    """The file of the draft layer the run config names that is NOT on the disk (its name), None when the layer is whole.  setup marks a step done once and the start used to trust the config:
+    a deleted or moved derived file ended the start with "cannot open ...".  The GGUF builds: the runtime folder holds dense.bin (qwen4_gguf_mtp_rt); a Mac tier: the folder (`rt`) AND
+    the converted GGUF beside it (METAL_MTP_GGUF); a .strata tier on the standalone host: the sidecar file itself."""
+    p = Path(str(mtp))
+    if metal:
+        if not p.is_dir():
+            return p.name
+        if not (p.parent / METAL_MTP_GGUF).is_file():
+            return METAL_MTP_GGUF
+        try:                                                # the GGUF reads the MTP experts from the .strata it was made from: that file must still be there (a UD build records it)
+            src = p.parent / METAL_MTP_SOURCE_FILE
+            if src.is_file() and not Path(src.read_text(encoding="utf-8").strip()).is_file():
+                return METAL_MTP_SOURCE_FILE
+        except OSError:
+            return METAL_MTP_SOURCE_FILE
+        return None
+    if gguf:
+        return None if (p / "dense.bin").is_file() else str(Path(p.name) / "dense.bin")
+    return None if p.is_file() else p.name
+
+
+def required_files_missing(args) -> list[str]:
+    """The prepared files a start's own arguments name that are not on the disk: the trunk view (--native, --native-dense-gguf), the PLE shard (--ple-gguf), the pack folder (--pack), the expert profile
+    (--expert-profile) and a .strata build's model (--model).  A relative value is not judged (nothing to check it against).  The model cannot start without them: the start says which one."""
+    flags = {"--native": "file", "--native-dense-gguf": "file", "--ple-gguf": "file", "--expert-profile": "file", "--model": "file", "--pack": "dir"}
+    out, seen = [], set()
+    words = [str(a) for a in args or []]
+    for i, a in enumerate(words[:-1]):
+        kind = flags.get(a)
+        value = words[i + 1]
+        if kind is None or value.startswith("--") or not os.path.isabs(value) or value in seen:
+            continue
+        seen.add(value)
+        ok = Path(value).is_dir() if kind == "dir" else Path(value).is_file()
+        if not ok:
+            out.append(value)
+    return out
+
+
+METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted draft layer: the path of the MTP.strata it was made from (the GGUF reads its experts from there, so that file must stay)
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False) -> list[str]:
+    """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
+    On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
+    if not mtp or str(mode or "auto").lower() == "off":
+        return []
+    if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
+        return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else GGUF_SPEC_DEFAULT_K)]
+    if metal:
+        return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
+    if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
+        return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k)
+
+
+# ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----
+
+SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4-sources.json"
+SOURCE_ENV = "STRATA_QWEN4_SOURCE"
+SHOW_ENV = "STRATA_QWEN4_SHOW"
+HF_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
+
+
+def sources(env: dict | None = None, cfg: dict | None = None, shipped: Path | None = None) -> list[dict]:
+    """The download sources in the order they are tried: the config's "qwen4_source", the environment's STRATA_QWEN4_SOURCE (a base URL), then the shipped list, which counts only when
+    `released` is true.  Each is {"kind": "http", "base": url, "files": {name: [urls]}?}.  A file nobody lists falls back to base + "/" + name.  Never raises on a bad file."""
+    env = os.environ if env is None else env
+    out: list[dict] = []
+    out += _normalise((cfg or {}).get("qwen4_source"))
+    if env.get(SOURCE_ENV):
+        out += _normalise(env[SOURCE_ENV])
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("released") is True:        # THE release switch: the shipped sources count only when this one word is true
+            out += _normalise(data.get("sources"))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def released(shipped: Path | None = None) -> bool:
+    """Is Qwen4-35B-A3B released: the one switch in data/qwen4-sources.json (`"released": true`).  Released: the model is in every model list and its shipped sources are used.  Not released:
+    it is listed only when a source is configured by hand, its files are on the disk, or STRATA_QWEN4_SHOW=1 (the tests and the owner)."""
+    try:
+        data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("released") is True
+    except (OSError, ValueError):
+        return False
+
+
+def shown(env: dict | None = None) -> bool:
+    """STRATA_QWEN4_SHOW=1: list the family without a source or a file."""
+    return (os.environ if env is None else env).get(SHOW_ENV) == "1"
+
+
+def _normalise(item) -> list[dict]:
+    if isinstance(item, str):
+        return [{"kind": "http", "base": item.rstrip("/"), "files": {}}] if item.startswith(("http://", "https://")) else []
+    if isinstance(item, dict):
+        base = str(item.get("base") or "").rstrip("/")
+        files = item.get("files") if isinstance(item.get("files"), dict) else {}
+        if base.startswith(("http://", "https://")) or files:
+            return [{"kind": "http", "base": base, "files": files}]
+        return []
+    if isinstance(item, list):
+        return [x for sub in item for x in _normalise(sub)]
+    return []
+
+
+def urls_for(name: str, source: dict) -> list[str]:
+    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split)."""
+    listed = (source.get("files") or {}).get(name)
+    if listed:
+        return [listed] if isinstance(listed, str) else list(listed)
+    base = source.get("base") or ""
+    return [f"{base}/{REMOTE_NAMES.get(name, name)}"] if base else []
+
+
+def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:
+    """Is the family in the menus: released, a source set by hand, STRATA_QWEN4_SHOW=1, or at least one model file already in `folder`."""
+    if released() or sources(env, cfg) or shown(env):
+        return True
+    return bool(folder is not None and any(n in local_files(folder) for n in MODEL_FILES.values()))
+
+
+def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    """A file of the family next to the model (or in one of `extra_dirs`), taken only at its pinned size."""
+    dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
+    pin = size_of(name)
+    for d in dirs:
+        p = d / name
+        try:
+            if p.is_file() and (pin is None or p.stat().st_size == pin):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    return find_file(MTP_FILE, model, extra_dirs)
+
+
+def find_vision(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    return find_file(VISION_FILE, model, extra_dirs)
+
+
+def local_files(folder: str | os.PathLike) -> dict[str, Path]:
+    """The family's files that are already in `folder` (by name; a size that is not the pinned one is left out): the family is offered for these even with no source."""
+    found: dict[str, Path] = {}
+    base = Path(folder)
+    for name, (size, _sha) in FILES.items():
+        p = base / name
+        try:
+            if p.is_file() and p.stat().st_size == size:
+                found[name] = p
+        except OSError:
+            continue
+    return found
+
+
+# ---- the RAM the system keeps (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM-reserve setting over both ----
+#: The engines' flag for it, by SOURCE of the build.  strata-q4-lite (the .strata builds on CUDA and HIP): `--ram-reserve-mib N` (ELASTIC, branch f-0226-q4-ramfirst-q4: the pinned-RAM budget for experts is the
+#: physical RAM minus this; `--ram-budget-mib` would override the budget directly and the app never passes it).  The qwen4exp `strata` (the UD GGUF builds and the Mac .strata tier on Metal) has NO reserve
+#: flag today (None here: filled when INT accepts one for that engine), so nothing is passed there; the person's own reserve (Settings) still reaches it as the host's STRATA_RAM_KEEP_GIB, as before.
+RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
+RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
+RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
+#: The VIDEO memory the system keeps (0.2.28, the other half of the Computer use choice): "Leave room for my work" keeps this many MiB free for the person's other programs (strata-q4-lite `--vram-reserve MB`, the
+#: qwen4exp `strata`'s `--vram-reserve-mib`); "Full performance" passes nothing (the engine's own default).  server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
+VRAM_RESERVE_WORK_MIB = 2048
+RAM_RESERVE_PROFILES = ("work", "performance")
+RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
+#: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
+STRATA_BUILD_FLAG_READY["ram_reserve"] = False
+STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
+VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
+STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
+#: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
+RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
+RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."
+
+
+def qwen4_ram_reserve_mib(profile=None, ram_gib=None, user_gib=None) -> int:
+    """The RAM, in MiB, the system keeps while a Qwen4 model runs: the person's own reserve (`user_gib`, GiB, Settings) when they set one; else 2048 for the "performance" profile ("Full performance");
+    else 20 % of the physical RAM (`ram_gib`, GiB) for "work" ("Leave room for my work", also what an unknown or missing profile means).  0 when the RAM is not known and the 20 % cannot be made."""
+    try:
+        if user_gib is not None and float(user_gib) > 0:
+            return int(round(float(user_gib) * 1024))
+    except (TypeError, ValueError):
+        pass
+    if str(profile or "").lower() == "performance":
+        return RAM_RESERVE_SYSTEM_MIB
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        ram = 0.0
+    return int(round(ram * 1024 * RAM_RESERVE_WORK_FRACTION)) if ram > 0 else 0
+
+
+def ram_reserve_flag_ready() -> bool:
+    return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False)) or engine_has("ram_reserve")
+
+
+def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
+    """`["--ram-reserve-mib", "N"]` for a start of strata-q4-lite when its engine takes the flag and N is known; [] for the qwen4exp `strata` (the UD GGUF builds, a Mac tier: no flag there), and before the
+    flag is ready."""
+    if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
+        return []
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) else RAM_RESERVE_FLAG.get("gguf")
+    return [flag, str(int(mib))] if flag else []
+
+
+def ram_reserve_hint(profile) -> str:
+    """The words under a Computer use button for a Qwen4 model."""
+    return RAM_RESERVE_PERFORMANCE_HINT if str(profile or "").lower() == "performance" else RAM_RESERVE_WORK_HINT

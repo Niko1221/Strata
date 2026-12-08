@@ -5,6 +5,7 @@
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -730,7 +731,11 @@ inline float bf16hi(uint32_t u) { return sycl::bit_cast<float>(u & 0xFFFF0000u);
 // Each dot retains the lane assignment, FP32 FMA order and subgroup reduction.
 void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const uint16_t* w,
                     float* y, int64_t tokens, int64_t ldy) {
-    constexpr int Rows = 4, outputs = 48, inner = 2560;
+    constexpr int Rows = 4;
+    constexpr int outputs = (strata::core::kCompiledGeometry.ssm_v_heads > 0 && strata::core::kCompiledGeometry.ssm_v_heads % kOut == 0)
+        ? strata::core::kCompiledGeometry.ssm_v_heads : 48;
+    constexpr int inner = (strata::core::kCompiledGeometry.n_embd > 0 && strata::core::kCompiledGeometry.n_embd % (2 * kLanes) == 0)
+        ? strata::core::kCompiledGeometry.n_embd : 2560;
     const size_t subgroups = size_t(tokens / Rows) * (outputs / kOut);
     q.parallel_for(sycl::nd_range<1>(subgroups * kLanes, kSgPerWg * kLanes),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -918,7 +923,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         if (det_mode != 0 && (K & 1) == 0 && (xs & 1) == 0 && N <= (det_mode == 2 ? (int64_t) 1 << 30 : (int64_t) 64) &&
             (reinterpret_cast<uintptr_t>(X) & 3u) == 0 && (reinterpret_cast<uintptr_t>(W) & 3u) == 0) {
             auto& queue = *strata::q_of(stream_);
-            if (N == 48 && K == 2560 && ldy == 96 && beta == 0.0f && T % 4 == 0 && use_bmg_gdn_tiles(queue, T))
+            constexpr int64_t kGdnOut = strata::core::kCompiledGeometry.ssm_v_heads;
+            constexpr int64_t kGdnIn  = strata::core::kCompiledGeometry.n_embd;
+            if (kGdnOut > 0 && kGdnOut % 4 == 0 && kGdnIn % 32 == 0 &&
+                N == kGdnOut && K == kGdnIn && ldy == 2 * kGdnOut && beta == 0.0f && T % 4 == 0 && use_bmg_gdn_tiles(queue, T))
                 strata_bf16_det::bmg_gdn_projection(queue, X, xs, W, Y, T, ldy);
             else
                 strata_bf16_det::gemm(queue, X, xs, W, Y, T, N, K, ldy, beta);

@@ -86,6 +86,8 @@ def write_header_only(path: pathlib.Path, metadata: dict, tensors: list, alignme
                 items = v["items"]
                 if items and isinstance(items[0], str):
                     kvs += w._kv_bytes(key, "array:string", items)
+                elif items and isinstance(items[0], bool):
+                    kvs += w._kv_bytes(key, "array:bool", items)
                 elif items and isinstance(items[0], float):
                     kvs += w._kv_bytes(key, "array:f64", items)
                 else:
@@ -164,6 +166,40 @@ class RealSets(unittest.TestCase):
                 self.assertEqual(r["tokenizer"]["pre_rule"], "qwen35")
                 self.assertEqual(r["chat_template"]["tool_call_format"], "xml")
                 self.assertTrue(r["split"]["complete"], r["split"])
+
+    def test_qwen4_35b_is_case_b_q4_lite_with_zero_blockers(self):
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl"), build_tokenizer=True)
+        v = r["verdict"]
+        self.assertEqual(r["family"], "qwen4exp")
+        self.assertEqual(r["shape"], "q4_lite")
+        self.assertEqual(v["case"], "B", v["blockers"])
+        self.assertEqual(v["blockers"], [])
+        self.assertEqual(v["shape"], "q4_lite")
+        self.assertEqual(v["component"], "strata-q4-lite")
+        self.assertIn("q4_lite", v["reading"])
+        self.assertIn("strata-q4-lite", v["reading"])
+        self.assertEqual(v["backends"], ["cuda", "hip", "sycl", "metal"])
+        self.assertEqual(r["geometry"]["n_layers"], 40)
+        self.assertEqual(r["geometry"]["n_mtp_layers"], 1)
+        self.assertEqual(r["geometry"]["idx_block"], 4)
+        self.assertEqual(r["layout"]["ok"], True, r["layout"])
+        self.assertEqual(r["layout"]["found"], r["layout"]["wanted"])
+        self.assertEqual(r["layout"]["known_unlisted"], 7)
+        for be in ("cuda", "hip", "sycl", "metal"):
+            self.assertTrue(r["quant"]["backends"][be]["all_types_supported"], r["quant"]["backends"][be])
+        tk = r["tokenizer"]
+        self.assertEqual(tk["pre"], "qwen4")
+        self.assertEqual(tk["pre_rule"], "qwen35")
+        self.assertIs(tk["ignore_merges"], True)
+        self.assertEqual(tk["problems"], [])
+        self.assertTrue(tk["builds"]["ok"], tk["builds"])
+        self.assertIs(tk["builds"]["ignore_merges"], True)
+        self.assertIs(tk["builds"]["roundtrip"], True)
+        self.assertTrue(r["mtp"]["in_file"])
+        self.assertEqual(r["mtp"]["in_file_layers"], 1)
+        self.assertEqual(r["draft_catalog_entry"]["shape"], "q4_lite")
+        self.assertEqual(r["draft_catalog_entry"]["component"], "strata-q4-lite")
+        self.assertEqual(r["draft_setup_config"]["exe"], "component:strata-q4-lite")
 
     def test_qwen36_is_case_a_on_qwen35moe_for_cuda_and_hip_only(self):
         for name in QWEN36:
@@ -340,11 +376,115 @@ class SyntheticSets(unittest.TestCase):
         self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen5")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen4'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'qwen5'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+
+    def test_qwen4_pre_tokenizer_uses_qwen35_with_ignore_merges(self):
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre-qwen4", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+                    build_tokenizer=True)
+        v = r["verdict"]
+        self.assertEqual(v["case"], "A", v["blockers"])
+        self.assertEqual(v["blockers"], [])
+        self.assertEqual(r["tokenizer"]["pre"], "qwen4")
+        self.assertEqual(r["tokenizer"]["pre_rule"], "qwen35")
+        self.assertIs(r["tokenizer"]["ignore_merges"], True)
+        self.assertTrue(r["tokenizer"]["builds"]["ok"], r["tokenizer"]["builds"])
+        self.assertIs(r["tokenizer"]["builds"]["ignore_merges"], True)
+        self.assertIs(r["tokenizer"]["builds"]["roundtrip"], True)
+
+    def test_merged_projection_missing_or_reshaped_is_case_c(self):
+        def drop_merged(files):
+            for f in files:
+                f["tensors"] = [t for t in f["tensors"] if t[0] != "blk.6.attn_qkv_gate.weight"]
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "missing-merged", drop_merged))
+        self.assertEqual(r["verdict"]["case"], "C")
+        self.assertEqual(r["layout"]["missing"], ["blk.6.attn_gate.weight", "blk.6.attn_qkv.weight"])
+
+        def reshape_merged(files):
+            for f in files:
+                for t in f["tensors"]:
+                    if t[0] == "blk.6.hc_attn_down_inject.weight":
+                        t[1] = [8192, 999]
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "reshaped-merged", reshape_merged))
+        self.assertEqual(r["verdict"]["case"], "C")
+        self.assertEqual([x["name"] for x in r["layout"]["reshaped"]], ["blk.6.hc_attn_down_inject.weight"])
+
+    def test_qwen4_mtp_compress_ratios_length_and_pattern(self):
+        def bad_len(files):
+            cr = files[0]["metadata"]["qwen4exp.attention.compress_ratios"]
+            cr["items"] = cr["items"] + [4]
+            cr["count"] = len(cr["items"])
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "cr-bad-len", bad_len))
+        self.assertEqual(r["family"], "qwen4exp")
+        self.assertEqual(r["verdict"]["case"], "C")
+        self.assertTrue(any("compress_ratios" in p for p in r["geometry_problems"]), r["geometry_problems"])
+
+    def test_q4_lite_sibling_quant_mix_is_case_b(self):
+        def requant(files):
+            for f in files:
+                for t in f["tensors"]:
+                    if t[0].endswith(("ffn_gate_exps.weight", "ffn_up_exps.weight")):
+                        t[2] = 14  # Q6_K
+                    elif t[0].endswith("ffn_down_exps.weight"):
+                        t[2] = 12  # Q4_K
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "q6k-sibling", requant))
+        v = r["verdict"]
+        self.assertEqual(v["case"], "B", v["blockers"])
+        self.assertEqual(v["blockers"], [])
+        self.assertEqual(v["shape"], "q4_lite")
+        self.assertEqual(v["component"], "strata-q4-lite")
+
+    def test_flash_next_with_in_file_mtp_layer_is_still_case_a(self):
+        def add_mtp_block(files):
+            md = files[0]["metadata"]
+            md["qwen4exp.block_count"] = 49
+            md["qwen4exp.nextn_predict_layers"] = 1
+            cr = md["qwen4exp.attention.compress_ratios"]
+            cr["items"] = cr["items"] + [4]
+            cr["count"] = len(cr["items"])
+            extra = []
+            for name, shape in Q.layer_tensors(Q.COMPILED, 48):
+                if "norm" in name or "gate_inp" in name:
+                    ty = 0
+                elif name.startswith(("hc_", "nextn.hc_")):
+                    ty = 30
+                else:
+                    ty = 8
+                extra.append(["blk.48.%s" % name, shape, ty, 0])
+            files[-1]["tensors"].extend(extra)
+            for f in files:
+                if "split.tensors.count" in f["metadata"]:
+                    f["metadata"]["split.tensors.count"] += len(extra)
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "fn-with-mtp", add_mtp_block))
+        self.assertEqual(r["verdict"]["case"], "A", r["verdict"])
+        self.assertEqual(r["shape_differences"], [])
+
+    def test_q4_lite_with_bad_rms_eps_does_not_match_shape(self):
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "bad-eps",
+                              lambda fs: fs[0]["metadata"].__setitem__("qwen4exp.attention.layer_norm_rms_epsilon", 1e-5)))
+        self.assertIsNone(r["shape"])
+        self.assertIsNone(r["verdict"].get("shape"))
+        self.assertEqual(r["verdict"]["case"], "B")
+
+    def test_non_int_compress_ratios_reports_geometry_problem(self):
+        def bad_type(files):
+            cr = files[0]["metadata"]["qwen4exp.attention.compress_ratios"]
+            cr["items"] = ["bad"] * len(cr["items"])
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "cr-non-int", bad_type))
+        self.assertEqual(r["verdict"]["case"], "C")
+        self.assertTrue(any("compress_ratios" in p for p in r["geometry_problems"]), r["geometry_problems"])
+
+    def test_mixed_merged_and_split_tensors_rejected(self):
+        def add_split(files):
+            files[0]["tensors"].append(["blk.6.attn_qkv.weight", [2048, 8192], 8, 0])
+        r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "mixed-qkv", add_split))
+        self.assertEqual(r["verdict"]["case"], "C")
+        self.assertFalse(r["layout"]["ok"])
+        self.assertTrue(r["layout"]["mixed"])
+        self.assertTrue(any("mixed merged and split tensors" in b for b in r["verdict"]["blockers"]), r["verdict"]["blockers"])
 
     def test_known_layers_under_a_new_architecture_name_are_case_b(self):
         def rename(files):
@@ -364,6 +504,31 @@ class SyntheticSets(unittest.TestCase):
         r = analyse(paths[:3])
         self.assertEqual(r["verdict"]["case"], "C")
         self.assertFalse(r["split"]["complete"])
+
+    def test_a_shard_published_under_its_own_name_is_not_a_blocker(self):
+        """The GSQ-RCO packs publish the n-gram table as a file of its own (ngram/<model>-ngram-BF16.gguf): no architecture, no tokenizer, and its header
+        says it is shard 2 of 2.  The model's shard 1 is then not an incomplete set; a table of ANOTHER model (which names another tensor total) is not taken."""
+        def apart(files):
+            md, n = files[0]["metadata"], len(files[0]["tensors"])
+            md["split.count"], md["split.no"], md["split.tensors.count"] = 2, 0, n + 1
+            files.append({"file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                          "metadata": {"split.count": 2, "split.no": 1, "split.tensors.count": n + 1},
+                          "tensors": [["per_layer_token_embd.weight", [128, 160003584], 30, 0]]})
+
+        def other_model_table(files):
+            apart(files)
+            files[-1]["metadata"]["split.tensors.count"] = 999_999
+        for mutate, complete in ((apart, True), (other_model_table, False)):
+            infos = [Q.read_local(p) for p in files_for("fn_unsloth_ud_q4_k_xl", "table-%s" % ("apart" if complete else "other"), mutate)]
+            reps = [s for s in Q.run(infos)["sets"] if s.get("architecture")]
+            with self.subTest(complete=complete):
+                v = reps[0]["verdict"]
+                self.assertEqual(reps[0]["split"]["complete"], complete, v["blockers"])
+                self.assertEqual(bool(reps[0]["split"].get("published_apart")), complete)
+                self.assertEqual(any("split set incomplete" in b for b in v["blockers"]), not complete, v["blockers"])
+                if complete:
+                    self.assertEqual(reps[0]["split"]["published_apart"]["file"], "Qwen4-35B-A3B-ngram-BF16.gguf")
+                    self.assertEqual([s["verdict"]["case"] for s in Q.run(infos)["sets"] if not s.get("architecture")], ["-"])
 
     def test_qwen35_limits(self):
         def wide(files):

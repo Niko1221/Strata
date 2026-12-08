@@ -8,6 +8,8 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/core/geometry.hpp"
+#include "b60_mtp_q8_cache.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -106,6 +108,9 @@ DenseSlab& dense_slab() { static DenseSlab s; return s; }
 size_t dense_slab_bytes() {
     static const size_t v = [] {
         if (const char* e = std::getenv("STRATA_DENSE_SLAB_MIB")) return (size_t) (std::atol(e) > 0 ? std::atol(e) : 0) << 20;
+        if (strata::core::kCompiledGeometry.n_embd != 2560 &&
+            strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Battlemage)
+            return (size_t) 256 << 20;
         // on by default where it is measured: an Arc A-series card under the i915 driver (A750: 4K-token prompt 112.6 ->
         // 185.6 tok/s, output bit-identical); other drivers and cards keep one allocation per matrix
         return strata::intel_gpu_driver() == "i915" ? ((size_t) 256 << 20) : (size_t) 0;
@@ -212,6 +217,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 }
 
 NativeDense::~NativeDense() {
+    strata::kernels::b60_release_dense_q8_caches();
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) sycl::free(scratch_, dpct::get_in_order_queue());
     for (void *p : weights_)
@@ -462,6 +468,10 @@ bool NativeDense::load(const std::vector<std::string> &shards,
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_q8_1 = scratch.get();
+            if (item.type == 8 && !item.packed) {
+                strata::kernels::b60_register_dense_q8_candidate(
+                    item.data.get(), (int) item.ref->ne1, (int) item.ref->ne0, dpct::get_current_device_id());
+            }
             if (item.packed) {
                 strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
                                                              (int) item.ref->ne1);

@@ -153,6 +153,7 @@ def test_picture_prompts_equal_the_ids_the_engine_was_gated_with(tmp_path):
     serve test used (`vision/prompts/*.single.ids`, built by ling32_vision_prompt.py): the pad id is 157157 and the engine's expansion starts from exactly these."""
     if not (VISION_PROMPTS / "circle.single.ids").is_file():
         pytest.skip("L32-VISION's prompt ids are not on this machine (LING32_VISION_PROMPTS)")
+    pytest.importorskip("tokenizers")                          # the codec below builds the Hugging Face tokenizer, as the two tests above do
     import strata_tokenizer as ST
     text = REAL.read_text(encoding="utf-8")
     cfg = L.convert(text, TEMPLATE.read_text(encoding="utf-8"), tmp_path, eos=156895, pad=156892)

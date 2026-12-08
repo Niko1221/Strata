@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from strata_control import atomic as _atomic_mod
 from pathlib import Path
 from typing import Any
@@ -231,8 +232,12 @@ def report(a: argparse.Namespace) -> int:
     """`strata tune report`: the account of the last tune, as it was saved after that tune (strata_control/tune_report.py)."""
     from strata_control import tune_report
     text = tune_report.read()
+    when = tune_report.saved_at() if text else None
+    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(when)) if when else None
     if a.output == "json":
-        return _print({"report": text}, True, "")
+        return _print({"report": text, "saved_at": stamp}, True, "")
+    if text and stamp:
+        print(f"Last saved report, from {stamp}:")          # an older tune's numbers are never shown as if a run just made them
     print(text if text else tune_report.NONE_YET, end="" if text else "\n")
     return 0
 
@@ -389,6 +394,13 @@ def auto(a: argparse.Namespace) -> int:
         cancel.set()
         result = tuner.result
         result.outcome, result.message = "cancelled", "Stopped. Your settings were not changed."
+    except Exception as e:  # noqa: BLE001 - an error nobody planned for ends the tune plainly; the earlier report is replaced, not shown as this run's (R2)
+        why = f"{type(e).__name__}: {e}"
+        from strata_control import tune_report
+        tune_report.save(tune_report.failed(why))
+        state.update({"state": "failed", "stage": "done", "message": why})
+        _write_status(a.status_file, state)
+        return _fail(f"The tune stopped on an error ({why}). Nothing was saved and your settings were not changed.", 6, machine)
     kept = _keep_failed_log(session)
     if kept and result.outcome == "base_failed":
         result.notes.append(FAILED_LOG_NOTE.format(path=kept))

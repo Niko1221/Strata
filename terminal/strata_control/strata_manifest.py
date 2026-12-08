@@ -23,10 +23,13 @@ MAX_MANIFEST = 64 * 1024 * 1024
 INKLING = "inkling-2-mini"
 HY4 = "hy4-flash"
 LING32 = "ling-3.2-air"
+QWEN4 = "qwen4-35b-a3b"
 _INKLING_WORDS = re.compile(r"inkling")
 _HY4_WORDS = re.compile(r"hy[-_ ]?4|hy4|hunyuan")
 #: Ling-3.2-Air: the manifest says bailing_moe_v3 / bailing_moe_v3_vl / bailing_hybrid (strata_family, model_type), the file name Ling-3.2-Air-...; checked BEFORE the size guess, since its 86.8 GB would read as HY-4 Flash
 _LING32_WORDS = re.compile(r"bailing|ling[-_ ]?3[._ ]?2")
+#: Qwen4-35B-A3B: the manifest says qwen4_moe (model_type), the file name Qwen4-35B-A3B-Compact / Balanced / Ultra; never the bare "qwen4exp" (Flash-Next's own GGUF architecture)
+_QWEN4_WORDS = re.compile(r"qwen4[-_ ]?(?:moe|35b)")
 #: no zstd module and no hint in the name: a file this big is HY-4 Flash (its smallest build is 62 GB), a file this small is Inkling-2-Mini (its biggest is 20 GB)
 HY4_MIN_BYTES = 45 * 10 ** 9
 INKLING_MAX_BYTES = 30 * 10 ** 9
@@ -149,6 +152,8 @@ def family_of_manifest(manifest: dict) -> str | None:
         return INKLING
     if _LING32_WORDS.search(words):
         return LING32
+    if _QWEN4_WORDS.search(words):
+        return QWEN4
     if _HY4_WORDS.search(words):
         return HY4
     return None
@@ -161,6 +166,8 @@ def family_from_hints(name: str, size: int) -> str | None:
         return INKLING
     if _LING32_WORDS.search(low):
         return LING32
+    if _QWEN4_WORDS.search(low):
+        return QWEN4
     if _HY4_WORDS.search(low):
         return HY4
     if size >= HY4_MIN_BYTES:
