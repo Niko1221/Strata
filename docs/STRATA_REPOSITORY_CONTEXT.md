@@ -256,8 +256,10 @@ For a resumable full corpus run, use the sequential suite runner:
     python3 terminal/tools/run_strata_graph_suite.py --output /tmp/strata-eval.jsonl --model strata/qwen4-35b-a3b-compact
 
 It skips completed case/mode pairs for the selected model, rotates arm order
-across cases, waits for zero in-flight requests and confirms the loaded model
-identity before each run. A held attempt is retained in the ledger and retried;
+across cases, waits for zero in-flight requests, confirms the loaded model
+identity and checks for other strata_bench.py processes before each run. This
+prevents starting in the idle gap between requests from another benchmark. A
+held attempt is retained in the ledger and retried;
 a case that remains held stops the suite instead of silently marking the
 benchmark complete.
 
