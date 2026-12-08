@@ -158,7 +158,8 @@ size_t attn_decode_dev_bytes();
 bool attn_decode_dev_assign(void* base, AttnDecodeDev& out);
 void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream);
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
-                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err,
+                     int64_t active_blocks_cap = -1);
 // STRATA_HALO_Q4: single-stream batched decode across B <= 64 independent slots (zero OS threads, zero stream forks/joins;
 // exact same arithmetic as per-slot decode in EXACT and FAST modes)
 bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const AttnState* const* sts, AttnScratch& sc,

@@ -774,6 +774,12 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                     qi0, steps0, nb, static_cast<int>(active), sc.cap, halo_two_pass_sb(), tp,
                     sc.sel_ids + (size_t) t0 * sc.cap, stream);
             }
+            if (!scored && !tp_done && K::qsa_lsa_scan_enabled() && active >= K::qsa_lsa_min_blocks()) {
+                tp_done = K::qsa_block_select_lsa(
+                    st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, sc.cap, q,
+                    sc.sel_ids + (size_t) t0 * sc.cap, stream, active,
+                    sc.sel_scores, (uint64_t) sc.sel_batch * (uint64_t) sc.max_blocks * sizeof(float));
+            }
             if (!tp_done) {
                 if (!scored && !(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
                     K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
@@ -841,7 +847,8 @@ void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cu
 }
 
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
-                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err) {
+                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err,
+                     int64_t active_blocks_cap) {
     if (!shape_ok(s, err)) return false;
     if (s.nh > 16 || s.nkv > 16 || s.ixh > 16) { err = "attn_decode_dev: more than 16 rows per token"; return false; }
     const K::QsaShapes q = qshapes(s);
@@ -860,11 +867,11 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
                 st.ix_pooled, d.steps + K::kStepNKv, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
                 static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env));
         }
-        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);          // capacity grid (active = -1)
+        K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream, active_blocks_cap);
         int dev_bw = 0;
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
-        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
-            K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, active_blocks_cap, sc.sel_ids, stream)))
+            K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, active_blocks_cap);
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, 1, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else {

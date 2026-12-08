@@ -26,6 +26,7 @@
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 #include <cuda_fp16.h>
 
@@ -294,6 +295,8 @@ struct Q4Engine::Impl {
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
     std::vector<cudaGraphExec_t> gexec_bp;   // Blackwell bit-plane lm_head greedy decode graphs (logits == nullptr)
+    // PR 3.2 (STRATA_QSA_LSA_SCAN): 1.125 * 2^e active-block bucketed decode graphs (zero overhead when off)
+    std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets;
     // Blackwell sm_120 runtime state (all null/inactive when STRATA_BW_Q4=0)
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
     gpu::BwVheadScratch vhead_sc;
@@ -312,11 +315,13 @@ struct Q4Engine::Impl {
     const uint8_t** h_pf_slabs_staged = nullptr;
     size_t pf_slabs_n = 0;
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
-    struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::vector<cudaGraphExec_t> gexec_bp; };
+    struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::vector<cudaGraphExec_t> gexec_bp; std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets; };
     int nslots = 1, cur = 0;
     std::vector<SlotSt> slots;
     std::vector<cudaGraphExec_t>& gx() { return cur == 0 ? gexec : slots[cur].gexec; }
     std::vector<cudaGraphExec_t>& gx_bp() { return cur == 0 ? gexec_bp : slots[cur].gexec_bp; }
+    std::vector<cudaGraphExec_t>& gx_bucket(int64_t b) { return cur == 0 ? gexec_buckets[b] : slots[cur].gexec_buckets[b]; }
+    std::vector<cudaGraphExec_t>& gx_bp_bucket(int64_t b) { return cur == 0 ? gexec_bp_buckets[b] : slots[cur].gexec_bp_buckets[b]; }
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
     bool batch = false;
     std::vector<int> bslot, bpos;
@@ -721,11 +726,19 @@ void Q4Engine::destroy() {
     I.gexec.clear();
     for (cudaGraphExec_t g : I.gexec_bp) if (g) cudaGraphExecDestroy(g);
     I.gexec_bp.clear();
+    for (auto& kv : I.gexec_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+    I.gexec_buckets.clear();
+    for (auto& kv : I.gexec_bp_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+    I.gexec_bp_buckets.clear();
     for (size_t k = 1; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
         for (cudaGraphExec_t g : I.slots[k].gexec_bp) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec_bp.clear();
+        for (auto& kv : I.slots[k].gexec_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+        I.slots[k].gexec_buckets.clear();
+        for (auto& kv : I.slots[k].gexec_bp_buckets) for (cudaGraphExec_t g : kv.second) if (g) cudaGraphExecDestroy(g);
+        I.slots[k].gexec_bp_buckets.clear();
         if (I.slots[k].hist && I.slots[k].hist != I.ple_hist) cudaFree(I.slots[k].hist);
     }
     if (I.xr_q8) { cudaFree(I.xr_q8); I.xr_q8 = nullptr; }
@@ -2143,10 +2156,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+        // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather.
+        // STRATA_HALO_Q4: on in both exact and fast forms (attn_decode_dev runs the same kernels as attn_run at N=1); STRATA_HALO_Q4_ATTN_GRAPH=0 keeps attention eager
+        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER") && (!I.halo || halo_q4_env_sub("STRATA_HALO_Q4_ATTN_GRAPH", true));
+        const bool use_lsa_buckets = attn_in_graph && strata::kernels::qsa_lsa_scan_enabled();
+        const int64_t lsa_bucket_blocks = use_lsa_buckets
+            ? strata::kernels::qsa_lsa_bucket_blocks(static_cast<int64_t>(pos_) + 1, static_cast<int64_t>(opt.max_ctx) / 4 + 2)
+            : -1;
+        I.mix->set_decode_active_blocks(lsa_bucket_blocks);
+        if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int seg = 0;
         bool ok = true;
         auto run_seg = [&](const std::function<bool(cudaStream_t)>& body) -> bool {
-            std::vector<cudaGraphExec_t>& gxv = use_vhead_bp ? I.gx_bp() : I.gx();   // separate graph set for bit-plane lm_head greedy decode (never leaves I.lg stale)
+            std::vector<cudaGraphExec_t>& gxv = use_lsa_buckets
+                ? (use_vhead_bp ? I.gx_bp_bucket(lsa_bucket_blocks) : I.gx_bucket(lsa_bucket_blocks))
+                : (use_vhead_bp ? I.gx_bp() : I.gx());   // separate graph set for bit-plane lm_head greedy decode (never leaves I.lg stale)
             if (static_cast<int>(gxv.size()) <= seg) gxv.resize(seg + 1, nullptr);
             if (!gxv[seg]) {
                 if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "graph begin", err)) return false;
@@ -2165,10 +2189,6 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         bool first = true;   // the first segment starts with the embedding
         auto seg_begin_layer = [&](int il) {};
         (void)seg_begin_layer;
-        // attention layers inside the graph (device-side position, constant-grid kernels) when the mixers support it: the only eager point left is the PLE gather.
-        // STRATA_HALO_Q4: on in both exact and fast forms (attn_decode_dev runs the same kernels as attn_run at N=1); STRATA_HALO_Q4_ATTN_GRAPH=0 keeps attention eager
-        const bool attn_in_graph = I.mix->decode_graph_ok() && !std::getenv("STRATA_Q4_ATTN_EAGER") && (!I.halo || halo_q4_env_sub("STRATA_HALO_Q4_ATTN_GRAPH", true));
-        if (attn_in_graph && !I.mix->set_decode_pos(pos_, s, err)) return false;
         int il = 0;
         bool carry_sub1 = false;   // layer il's attention mixer has just run eagerly: its inject and the mlp half come first in the next segment
         while (il < c.n_layers && ok) {

@@ -754,6 +754,7 @@ public:
     }
 
     bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
+    void set_decode_active_blocks(int64_t active_blocks) override { decode_active_blocks_ = active_blocks; }
 
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
@@ -782,7 +783,7 @@ public:
         gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
-        if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, decode_active_blocks_)) return false;
         L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
@@ -1189,6 +1190,7 @@ private:
     int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
     bool elastic_ix_ = false;
+    int64_t decode_active_blocks_ = -1;
     void* gdn_l2_base_ = nullptr;
     size_t gdn_l2_bytes_ = 0;
     cudaStream_t l2_pin_stream_ = nullptr;
