@@ -109,10 +109,29 @@ __global__ void k_dual_norm(const float* __restrict__ x, const float* __restrict
     __shared__ float sm[8];
     const size_t base = static_cast<size_t>(blockIdx.x) * hd;
     float s = 0.0f;
-    for (int k = threadIdx.x; k < hd; k += blockDim.x) { const float d = m[base + k] - x[base + k]; s += d * d; }
-    s = block_sum(s, sm);
-    const float inv = rsqrtf(s / static_cast<float>(hd) + eps);
-    for (int k = threadIdx.x; k < hd; k += blockDim.x) dn[base + k] = (m[base + k] - x[base + k]) * inv * w1[k];
+    if ((hd & 3) == 0) {
+        const int hd4 = hd >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* m4 = reinterpret_cast<const float4*>(m + base);
+        const float4* w4 = reinterpret_cast<const float4*>(w1);
+        float4* d4 = reinterpret_cast<float4*>(dn + base);
+        for (int k = threadIdx.x; k < hd4; k += blockDim.x) {
+            const float4 xv = x4[k], mv = m4[k];
+            const float d0 = mv.x - xv.x, d1 = mv.y - xv.y, d2 = mv.z - xv.z, d3 = mv.w - xv.w;
+            s += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+        }
+        s = block_sum(s, sm);
+        const float inv = rsqrtf(s / static_cast<float>(hd) + eps);
+        for (int k = threadIdx.x; k < hd4; k += blockDim.x) {
+            const float4 xv = x4[k], mv = m4[k], wv = w4[k];
+            d4[k] = make_float4((mv.x - xv.x) * inv * wv.x, (mv.y - xv.y) * inv * wv.y, (mv.z - xv.z) * inv * wv.z, (mv.w - xv.w) * inv * wv.w);
+        }
+    } else {
+        for (int k = threadIdx.x; k < hd; k += blockDim.x) { const float d = m[base + k] - x[base + k]; s += d * d; }
+        s = block_sum(s, sm);
+        const float inv = rsqrtf(s / static_cast<float>(hd) + eps);
+        for (int k = threadIdx.x; k < hd; k += blockDim.x) dn[base + k] = (m[base + k] - x[base + k]) * inv * w1[k];
+    }
 }
 
 // tmp[t, r] = sum_k x[t, k] * A[r, k]     grid (rank, N)
@@ -125,6 +144,62 @@ __global__ void k_proj_a(const float* __restrict__ x, const float* __restrict__ 
     for (int k = threadIdx.x; k < in_dim; k += blockDim.x) s += xr[k] * ar[k];
     s = block_sum(s, sm);
     if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = s;
+}
+
+// Tiled prefill projection: reads A[r, :] ONCE for up to NT tokens (NTx less DRAM weight traffic) with float4 coalesced loads.
+// Optionally fuses silu() on the output when SILU = true.  grid (rank, ceil(N / NT)), block 256.
+template <int NT, bool SILU>
+__global__ void __launch_bounds__(256) k_proj_a_tiled(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank, int N) {
+    __shared__ float sm[8][NT];
+    const int r = blockIdx.x;
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    const float* ar = a + static_cast<size_t>(r) * in_dim;
+    float s[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) s[i] = 0.0f;
+    if ((in_dim & 3) == 0) {
+        const int in4 = in_dim >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(ar);
+        for (int k = threadIdx.x; k < in4; k += blockDim.x) {
+            const float4 av = a4[k];
+            if (nt == NT) {
+#pragma unroll
+                for (int i = 0; i < NT; ++i) {
+                    const float4 xv = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + i) * in_dim)[k];
+                    s[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+                }
+            } else {
+                for (int i = 0; i < nt; ++i) {
+                    const float4 xv = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + i) * in_dim)[k];
+                    s[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+                }
+            }
+        }
+    } else {
+        for (int k = threadIdx.x; k < in_dim; k += blockDim.x) {
+            const float av = ar[k];
+            for (int i = 0; i < nt; ++i) s[i] += x[static_cast<size_t>(t0 + i) * in_dim + k] * av;
+        }
+    }
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        if (i >= nt) break;
+        float v = s[i];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) sm[w][i] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < nt) {
+        const int i = threadIdx.x;
+        float tot = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < 8; ++ww) tot += sm[ww][i];
+        if constexpr (SILU) tot = tot / (1.0f + expf(-tot));
+        tmp[static_cast<size_t>(t0 + i) * rank + r] = tot;
+    }
 }
 
 __global__ void k_silu(float* __restrict__ v, int n) {
@@ -158,6 +233,39 @@ __global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict
     float acc = 0.0f;
     for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
     h[static_cast<size_t>(t) * hd + j] += g[j] * acc;
+}
+
+// Tiled prefill B projection + residual add (with optional gate g): loads B[o, :] and g[o] ONCE for NT tokens
+// while reading tmp[t0..t0+nt-1, :] from shared memory (NTx less DRAM weight traffic).  grid (ceil(out / 256), ceil(N / NT)).
+template <int NT, bool GATED>
+__global__ void __launch_bounds__(256) k_proj_b_add_tiled(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ y, int out_dim, int rank, int N) {
+    __shared__ float s_tmp[NT][kMaxRank];
+    const int t0 = static_cast<int>(blockIdx.y) * NT;
+    const int nt = (N - t0) < NT ? (N - t0) : NT;
+    for (int idx = threadIdx.x; idx < nt * rank; idx += blockDim.x) {
+        const int i = idx / rank, r = idx - i * rank;
+        s_tmp[i][r] = tmp[static_cast<size_t>(t0 + i) * rank + r];
+    }
+    __syncthreads();
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    const float* br = b + static_cast<size_t>(o) * rank;
+    float acc[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float bv = br[r];
+        if (nt == NT) {
+#pragma unroll
+            for (int i = 0; i < NT; ++i) acc[i] += s_tmp[i][r] * bv;
+        } else {
+            for (int i = 0; i < nt; ++i) acc[i] += s_tmp[i][r] * bv;
+        }
+    }
+    const float gv = GATED ? g[o] : 1.0f;
+    for (int i = 0; i < nt; ++i) {
+        y[static_cast<size_t>(t0 + i) * out_dim + o] += GATED ? (gv * acc[i]) : acc[i];
+    }
 }
 
 }  // namespace
@@ -284,9 +392,16 @@ void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_
     const Mix& m = mix_[il - core_start_];
     const int hd = hc_ * D_;
     k_dual_norm<<<N, kTG, 0, s>>>(h, mprev, m.norm1, d_ns_, hd, 1e-6f);
-    k_proj_a<<<dim3(rank_mix_, N), kTG, 0, s>>>(d_ns_, m.a, d_tmp_, hd, rank_mix_);
-    k_silu<<<(N * rank_mix_ + 255) / 256, 256, 0, s>>>(d_tmp_, N * rank_mix_);
-    k_mix_add<<<dim3((hd + 255) / 256, N), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_);
+    if (N > 1) {
+        constexpr int NT = 16;
+        const int nt_blks = (N + NT - 1) / NT;
+        k_proj_a_tiled<NT, true><<<dim3(rank_mix_, nt_blks), kTG, 0, s>>>(d_ns_, m.a, d_tmp_, hd, rank_mix_, N);
+        k_proj_b_add_tiled<NT, true><<<dim3((hd + 255) / 256, nt_blks), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_, N);
+    } else {
+        k_proj_a<<<dim3(rank_mix_, N), kTG, 0, s>>>(d_ns_, m.a, d_tmp_, hd, rank_mix_);
+        k_silu<<<(N * rank_mix_ + 255) / 256, 256, 0, s>>>(d_tmp_, N * rank_mix_);
+        k_mix_add<<<dim3((hd + 255) / 256, N), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_);
+    }
 }
 
 void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s) {
@@ -296,9 +411,17 @@ void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y,
     if (pass >= 1 && is_core(il)) l = &core_[(static_cast<size_t>(pass - 1) * (core_end_ - core_start_) + (il - core_start_)) * 2 + kind];
     else if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) { l = &coda_[static_cast<size_t>(il - core_end_) * 2 + kind]; coda = true; cd = cd_[il - core_end_]; }
     if (!l || !l->a) return;
-    k_proj_a<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, l->in, l->rank);
-    if (coda && cd != 1.0f) k_scale_flag<<<(N * l->rank + 255) / 256, 256, 0, s>>>(d_tmp_, l->rank, N, d_flag_, cd);
-    k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+    if (N > 1) {
+        constexpr int NT = 16;
+        const int nt_blks = (N + NT - 1) / NT;
+        k_proj_a_tiled<NT, false><<<dim3(l->rank, nt_blks), kTG, 0, s>>>(x, l->a, d_tmp_, l->in, l->rank, N);
+        if (coda && cd != 1.0f) k_scale_flag<<<(N * l->rank + 255) / 256, 256, 0, s>>>(d_tmp_, l->rank, N, d_flag_, cd);
+        k_proj_b_add_tiled<NT, false><<<dim3((l->out + 255) / 256, nt_blks), 256, 0, s>>>(d_tmp_, l->b, nullptr, y, l->out, l->rank, N);
+    } else {
+        k_proj_a<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, l->in, l->rank);
+        if (coda && cd != 1.0f) k_scale_flag<<<(N * l->rank + 255) / 256, 256, 0, s>>>(d_tmp_, l->rank, N, d_flag_, cd);
+        k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+    }
 }
 
 }  // namespace strata::q4lite
