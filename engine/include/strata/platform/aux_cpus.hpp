@@ -148,6 +148,21 @@ inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
     return true;
 }
 
+/// True when every requested CPU is allowed, is neither the host's CPU nor a worker's CPU, and does not share a
+/// physical core with the host thread.
+inline bool valid_stager_cpus(const std::vector<int>& cpus, const std::vector<LogicalCpu>& topology, int host_cpu,
+                              const std::vector<int>& worker_cpus) {
+    if (cpus.empty()) return false;
+    if (restrict_list(cpus, topology, host_cpu, worker_cpus) != cpus) return false;
+    const auto host = std::find_if(topology.begin(), topology.end(), [&](const LogicalCpu& c) { return c.cpu == host_cpu; });
+    if (host == topology.end() || host->pkg < 0 || host->core < 0) return false;
+    for (const auto& c : topology) {
+        if (std::find(cpus.begin(), cpus.end(), c.cpu) == cpus.end()) continue;
+        if (c.pkg < 0 || c.core < 0 || (c.pkg == host->pkg && c.core == host->core)) return false;
+    }
+    return true;
+}
+
 #if defined(__linux__)
 
 namespace detail {
@@ -372,6 +387,13 @@ inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
     return out;
 }
 
+/// Validates an explicit stager CPU list against the process's allowed CPUs, host core, and worker CPUs.
+inline bool valid_stager_cpus(const std::vector<int>& cpus) {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return valid_stager_cpus(cpus, read_topology(s.allowed), s.host_cpu, s.workers);
+}
+
 /// Works the plan out once the pool exists: `host_cpu` is the CPU the host thread is pinned to (-1: unknown) and
 /// `worker_cpus` the CPUs of the pool's workers.  With the start-up setting on, the placement starts now.  Returns one
 /// line for the log.
@@ -419,6 +441,7 @@ inline bool enabled() { return false; }
 inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
 inline int release_host_inheritors() { return 0; }
 inline std::vector<int> plan() { return {}; }
+inline bool valid_stager_cpus(const std::vector<int>&) { return false; }
 inline std::string set_topology(int, const std::vector<int>&) { return "strata aux cpus: not available on this system"; }
 
 #endif
