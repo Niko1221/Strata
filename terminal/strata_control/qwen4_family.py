@@ -1646,7 +1646,13 @@ def required_files_missing(args) -> list[str]:
 METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted draft layer: the path of the MTP.strata it was made from (the GGUF reads its experts from there, so that file must stay)
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False) -> list[str]:
+#: Intel Arc (sycl), a GGUF build with the draft layer: the draft layer's projections as 4-bit copies and one norm per hyper-connection stream (GATE-INTEL, 2026-12-08, Arc Pro B70 Windows, 4K prompt, 64 greedy
+#: tokens, parity 64/64 in every arm, the release-pinned mtp-rt / in-file blk40): UD-Q4_K_XL plain 160.8 tok/s, the Control's MTP argv before 97.0, with `--mtp-q4 proj` 160.3, with both 167.1; GSQ-RCO-IQ3_S plain 160.2,
+#: before 110.6, with proj 179.1, with both 184.6 (1.15x).  Only sycl: the argv of CUDA, HIP and Metal is unchanged.  drafting.MTP_ONLY_FLAGS strips both with the drafter.  The .strata tiers do not get them yet.
+SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
     if not mtp or str(mode or "auto").lower() == "off":
@@ -1657,7 +1663,7 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k)
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k) + (list(SYCL_GGUF_MTP_ARGS) if sycl else [])
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----

@@ -79,6 +79,63 @@ class SyclAutoRule(unittest.TestCase):
         self.assertFalse(drafting.qwen4_auto_plain("cuda", name("Ultra"), 48 * 1024.0))
 
 
+class SyclGgufMtpFlags(unittest.TestCase):
+    """GATE-INTEL: a GGUF build with the draft layer on Intel Arc also gets --mtp-q4 proj --mtp-hnorm stream (sycl only; the tiers do not get them yet)."""
+
+    def test_unit(self):
+        base = F.mtp_engine_args("/m/rt", "auto", gguf=True)
+        self.assertNotIn("--mtp-q4", base)
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, sycl=False), base)
+        got = F.mtp_engine_args("/m/rt", "auto", gguf=True, sycl=True)
+        self.assertEqual(got, base + ["--mtp-q4", "proj", "--mtp-hnorm", "stream"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "off", gguf=True, sycl=True), [])
+        self.assertEqual(F.mtp_engine_args(None, "auto", gguf=True, sycl=True), [])
+        for kw in ({"gguf": False}, {"metal": True}, {"mac_gguf": True}):      # the tiers, a Mac: no Intel pair
+            self.assertNotIn("--mtp-q4", F.mtp_engine_args("/m/x", "auto", sycl=True, **kw), kw)
+
+    def test_the_start_argv(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from serve import qwen4_kind, server
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = root / "m"
+            m.mkdir()
+            rt = m / "mtp-rt"
+            rt.mkdir()
+            (rt / "dense.bin").write_bytes(b"x")
+            for n in ("trunk40.gguf", "shard2.gguf", "profile.bin"):
+                (m / n).write_bytes(b"x")
+            pack = root / "pack"
+            pack.mkdir()
+            exe = root / "strata.exe" if os.name == "nt" else root / "strata"
+            exe.write_bytes(b"strata stub\n--mtp-draft-vocab FILE (or --mtp DIR\n--draft-fallback\n")
+            for be, want in (("sycl", True), ("cuda", False), ("hip", False)):
+                args = F.gguf_engine_args(m / "trunk40.gguf", m / "shard2.gguf", pack=pack, profile=m / "profile.bin", ctx=65536, kv="int8", backend=be)
+                cfg = {"exe": str(exe), "arch": F.ARCH, "backend": be, "model_name": "qwen4-35b-a3b-gsq-rco-iq3_s", "args": args, "qwen4_mtp": str(rt), "qwen4_mtp_mode": "auto", "drafting": "mtp"}
+                with mock.patch.object(drafting, "hardware_for", return_value=(be, [])):
+                    argv = server.engine_args(cfg, str(exe), announce=False)
+                self.assertIn("--mtp", argv, be)
+                self.assertEqual("--mtp-q4" in argv, want, be)
+                if want:
+                    self.assertEqual(argv[argv.index("--mtp-q4") + 1], "proj")
+                    self.assertEqual(argv[argv.index("--mtp-hnorm") + 1], "stream")
+                    self.assertEqual(argv.count("--mtp-q4"), 1)
+                else:
+                    self.assertNotIn("--mtp-hnorm", argv, be)
+                off = {**cfg, "drafting": "off", "qwen4_mtp_mode": "off"}
+                with mock.patch.object(drafting, "hardware_for", return_value=(be, [])):
+                    argv_off = server.engine_args(off, str(exe), announce=False)
+                self.assertNotIn("--mtp-q4", argv_off, be)
+                self.assertNotIn("--mtp-hnorm", argv_off, be)
+                own = {**cfg, "args": [*args, "--mtp-q4", "all"]}
+                with mock.patch.object(drafting, "hardware_for", return_value=(be, [])):
+                    argv_own = server.engine_args(own, str(exe), announce=False)
+                self.assertEqual(argv_own.count("--mtp-q4"), 1, be)
+                self.assertEqual(argv_own[argv_own.index("--mtp-q4") + 1], "all", "the person's own value stays")
+
+
 class Q2KXLisIntelOnly(unittest.TestCase):
     def test_hidden_everywhere_but_sycl(self):
         for be in ("cuda", "hip", "metal", None):
