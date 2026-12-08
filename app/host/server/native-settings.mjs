@@ -13,6 +13,10 @@ export const NATIVE_FIELDS=[
  {id:'lazy_load',label:'Load on first request',group:'Serving',type:'boolean'},
  {id:'mtp',label:'Draft layer (MTP)',group:'Serving',type:'boolean',hint:'The draft layer guesses several words ahead, which makes answers faster, and costs about 1 GB of graphics memory and some RAM. Turn it off if the model stops while it starts, or the card is small: the expert cache gets that memory back and answers are slower. Default is on.'},
  {id:'ling_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto: the engine loads the MTP draft layer only where it speeds answers up on this card (it measures the link when it starts). On forces it, Off never loads it. The file is 1 GB.'},
+ {id:'effort',label:'Effort by default',group:'Responses',type:'enum',choices:['off','low','high','xhigh'],hint:'How hard Qwen4-35B-A3B thinks when a request says nothing (the Reasoning menu of a chat does). Off answers straight away; Low, High and X-High think first, longer each step: slower, better on hard questions.'},
+ {id:'q4_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.'},
+ {id:'q4_loop',label:'Loop (2 steps)',group:'Serving',type:'enum',choices:['off','on'],hint:'Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking.'},
+ {id:'ling_skip',label:'Expert skip',group:'Serving',type:'enum',choices:['off','medium','custom'],hint:'Faster answers with a small cost in accuracy. Off (the default) gives the exact answers. Medium lets the engine skip the experts that matter least for each word it writes: about 1 word in 60 differs. Applies the next time the model loads.'},
  {id:'thinking',label:'Thinking by default',group:'Responses',type:'enum',choices:['off','on'],hint:'Ling-3.2-Air thinks only when a request asks for it (the Thinking menu of a chat does). On makes every request that says nothing think first: slower, better on hard questions.'},
  {id:'drafting',label:'Drafting',group:'Serving',type:'enum',choices:['auto','mtp','dflash2','off'],hint:draftingHint(1.2)},
  {id:'batchMtp',label:'MTP per request',group:'Serving',type:'boolean',hint:'Each concurrent request uses the draft layer. Left alone, Strata turns it on for one graphics card with 24 GB or more and several requests at once, and off otherwise; choose on or off here to decide yourself.'},
@@ -61,7 +65,7 @@ const smallNvidia=gpus=>(gpus??[]).some(g=>{
 const radeon9000=gpus=>(gpus??[]).some(g=>(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
 export function speedSwitchApplies(id,{deepseek=false,backend=null,gpus=[],arch=null,vision=false}={}){
  if(deepseek)return false;                                              // a DeepSeek settings file (no longer run): no switch
- if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32')return false;            // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
+ if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32'||arch==='qwen4exp_q4_lite')return false;            // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build
  if(id==='route_tail_skip')return backend==='cuda'||(backend==='hip'&&radeon9000(gpus));   // the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA and gfx1200/gfx1201 only
@@ -80,7 +84,7 @@ export function setSpeedSwitch(env,id,on){
 /** What the settings answer carries: each switch that applies, with its words, its default, the entries it writes outside the default, and whether the feature is on. */
 export function speedSwitchRows(env,context){return SPEED_SWITCHES.filter(s=>speedSwitchApplies(s.id,context)).map(s=>({...s,on:speedSwitchIsOn(env,s.id)}));}
 /** Settings the app itself applies when it starts a model (they are not read from the engine's source, so the engine's text never says it supports them). */
-export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting'];
+export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting','ling_mtp','ling_skip','q4_mtp','q4_loop'];
 /** The families that have a Drafting choice and the model names the DFlash2 drafter was made for (strata_control/drafting.py SUPPORTED_FAMILIES, _SUPPORTED_NAME): Qwen3.8-Flash-Next, Gyro and Unsloth's quantizations of the same weights; not Swift, Coder or NVFP4. */
 export const DRAFTING_FAMILIES=GENERATED_DRAFTING_FAMILIES;
 const DFLASH2_MODEL=new RegExp(DFLASH2_MODEL_PATTERN,'i');

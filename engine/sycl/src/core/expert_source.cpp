@@ -18,6 +18,7 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/core/window_jobs.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2234,7 +2235,9 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
     migrated code and was removed or replaced with 0. You may need to check the
     migrated code.
     */
-    if (DPCT_CHECK_ERROR(p = (void *)sycl::malloc_host(
+    const bool allow_pin_xstage = (strata::core::kCompiledGeometry.n_embd == 2560 || requested);
+    if (allow_pin_xstage &&
+        DPCT_CHECK_ERROR(p = (void *)sycl::malloc_host(
                              total, dpct::get_in_order_queue())) == 0 &&
         p != nullptr) {
         xstage_pinned_ = true;

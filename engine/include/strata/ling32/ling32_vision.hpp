@@ -25,6 +25,11 @@ struct VisionCfg {
     int head_dim() const { return hidden / heads; }
     int patch_vals() const { return 3 * temporal * patch * patch; }        // 1536
     int merged_dim() const { return hidden * merge * merge; }              // 4608
+    // Qwen4-35B-A3B-Vision.strata (qwen4_vision_27L_patch16): the projector is fc1 [4608 -> 4608] -> GELU -> fc2 [4608 -> 2048] (Ling: [4608 -> out] -> GELU -> [out -> out]), the pixels are
+    // (x / 255 - 0.5) / 0.5, M-RoPE positions are the model processor's (t = p, h = p + y, w = p + x; the text after continues at p + max(ny, nx)), no newline after <|vision_end|>
+    bool qwen = false;
+    int mid_dim = 0;                                                      // the projector's hidden width (0: out_dim)
+    int mid() const { return mid_dim > 0 ? mid_dim : out_dim; }
 };
 
 struct VisionBlock {
@@ -39,7 +44,7 @@ struct VisionWeights {
     std::vector<uint16_t> pos, lp0_w, lp2_w;                              // pos [pos_side^2, hidden]; lp0 [out, 4608]; lp2 [out, out]
     std::vector<VisionBlock> blk;
     uint64_t bytes() const;
-    bool load(const std::string& path, std::string& err);                // reads the whole file's tensors into host memory (~830 MiB)
+    bool load(const std::string& path, std::string& err, bool header_only = false);   // reads the whole file's tensors into host memory (~830 MiB); header_only: the config and the tensor table (names, shapes) are checked, no weight is read
 };
 
 struct PreparedImage {
@@ -51,7 +56,8 @@ struct PreparedImage {
 };
 
 // geometry
-bool vision_smart_resize(int h, int w, int factor, int64_t min_px, int64_t max_px, int& oh, int& ow);
+// reader_rule: the arithmetic of strata-vision's own tower (what the GGUF build and the Mac use for the same model: float32, std::round = half away from zero), so a picture gets the same token grid; false: the processor's (Python round, half to even)
+bool vision_smart_resize(int h, int w, int factor, int64_t min_px, int64_t max_px, int& oh, int& ow, bool reader_rule = false);
 // decode a file (JPEG, PNG, BMP, GIF; alpha dropped) / take raw RGB, resize, normalise, patchify
 bool vision_prepare_file(const VisionCfg& c, const std::string& path, PreparedImage& out, std::string& err);
 bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, PreparedImage& out, std::string& err);
@@ -77,6 +83,8 @@ struct MmPositions {
 };
 // grids = (gh, gw) patch grids of the pictures in prompt order. Needs one run of image-pad tokens per picture of exactly gh*gw/4 tokens.
 bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err);
+// Qwen4 (VisionCfg::qwen): the model processor's layout, t = p, h = p + y, w = p + x, the text after continues at p + max(rows, cols); out.delta = next position - n
+bool vision_mrope_positions_qwen(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err);
 // the rope axis of MLA pair j (0..31): 0 = T, 1 = H, 2 = W   (mrope_section [8, 12, 12], video layout: pairs 0..23 alternate H, W; 24..31 are T)
 inline int vision_mrope_axis(int j) { return j < 24 ? (j % 2 == 0 ? 1 : 2) : 0; }
 

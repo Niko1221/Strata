@@ -15,5 +15,7 @@
  "upd14": "Starting {0} again",
  "upd15": "The model did not start again",
  "upd16": "You can load it again from Models.",
- "upd17": "A model that was not started from this app is running, so nothing was changed. Stop it, then update the engine again."
+ "upd17": "A model that was not started from this app is running, so nothing was changed. Stop it, then update the engine again.",
+ "upd18": "Strata downloads the update, stops the loaded model if there is one, installs the update and restarts. Your models, chats and settings are kept, and the model is loaded again afterwards.",
+ "upd19": "Another update is still running. Wait for it to finish."
 }

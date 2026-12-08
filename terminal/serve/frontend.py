@@ -67,6 +67,8 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        from serve import qwen4_dialect as _qwen4_dialect
+        self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -226,6 +228,10 @@ def use_family(family: str | None) -> None:
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
         return
+    if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
+        from serve import qwen4_dialect
+        EFFORT.update(qwen4_dialect.EFFORT)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -242,6 +248,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "inkling2":
         from serve import inkling_dialect
         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
+    if _FAMILY == "qwen4":
+        from serve import qwen4_dialect
+        return qwen4_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -266,6 +275,9 @@ def budget_effort(tokens) -> dict:
 
 def thinking_enabled(kwargs: dict) -> bool:
     """The parser's initial state must match the model's rendered generation prefix."""
+    if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
+        from serve import qwen4_dialect
+        return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 

@@ -118,6 +118,32 @@ inline int ink_logical_cpus() noexcept {
     return std::max(1, (int)std::thread::hardware_concurrency());
 }
 
+// The container's CPU quota in whole CPUs (cgroup v2 cpu.max or v1 cfs quota / period), 0 when there is none or it cannot be read (Windows, a PC, a quota of "max").
+// A spin-waiting worker pool that is larger than the quota is throttled by the kernel in whole scheduling periods: on a rented box with 15.36 CPUs of quota on 32 visible CPUs the CPU lane
+// of the hybrid load read 68 ms per token in one start and 145 ms in the next (the pool of 16 plus the main thread against the quota).
+inline int ink_cgroup_cpu_quota() noexcept {
+#ifdef _WIN32
+    return 0;
+#else
+    long long q_us = -1, p_us = 100000;
+    if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char buf[64] = {};
+        if (std::fgets(buf, sizeof(buf), f) && buf[0] >= '0' && buf[0] <= '9') (void)std::sscanf(buf, "%lld %lld", &q_us, &p_us);
+        std::fclose(f);
+    } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+        if (std::fscanf(fq, "%lld", &q_us) == 1 && q_us > 0) {
+            if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+                if (std::fscanf(fp, "%lld", &p_us) != 1) p_us = 100000;
+                std::fclose(fp);
+            }
+        }
+        std::fclose(fq);
+    }
+    if (q_us <= 0 || p_us <= 0) return 0;
+    return std::max(1, (int)(q_us / p_us));
+#endif
+}
+
 // ============================================================================
 // 1. Fast Host-Side Expert Evaluator (SF4, MX8, S1.5..S8_K) — Bit-Exact to GPU!
 // ============================================================================
@@ -2139,6 +2165,15 @@ struct InkHybridEngine {
         }
 #endif
         n_threads = (num_threads > 0) ? num_threads : (rtx5060ti_opt ? std::min(24, std::max(2, eff_hw)) : std::min(16, std::max(2, hw / 2)));
+        // every card: the pool stays below the container's CPU quota (one CPU is left for the main thread), as the 5060 Ti rule above does; no quota (a PC) changes nothing
+        if (num_threads <= 0 && !rtx5060ti_opt && !std::getenv("STRATA_INK_THREADS")) {
+            const int quota = ink_cgroup_cpu_quota();
+            if (quota > 0 && n_threads > std::max(2, quota - 1)) {
+                const int capped = std::max(2, quota - 1);
+                std::fprintf(stderr, "[InkHybrid] CPU lane pool %d -> %d threads: the container's CPU quota is %d CPUs (a larger spinning pool is throttled in whole scheduling periods)\n", n_threads, capped, quota);
+                n_threads = capped;
+            }
+        }
         if (const char* e = std::getenv("STRATA_INK_THREADS")) n_threads = std::max(1, std::min(128, std::atoi(e)));   // the pool size, for sweeps
         if (const char* e = std::getenv("STRATA_INK_SPLIT")) split_experts = (e[0] != '0');
         if (const char* e = std::getenv("STRATA_L3_PF")) l3_pf_enabled = (e[0] != '0');

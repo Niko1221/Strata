@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from strata_cli.launch import settings as S
+from strata_control import qwen4_family
 from strata_cli.launch.catalog import pick_row
 
 EXAMPLES = """\
@@ -42,6 +43,14 @@ def _choice(label: str, options: tuple[str, ...]):
         raise argparse.ArgumentTypeError(
             f"'{value}' is not {label}." + (f" Did you mean '{near}'?" if near else "") + f" Choose one of: {', '.join(options)}.")
     return convert
+
+
+def _effort(value: str) -> str:
+    from strata_control import qwen4_family
+    got = qwen4_family.effort_of(value)
+    if got is None:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
+    return got
 
 
 def _context(value: str) -> int:
@@ -136,7 +145,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
-                        "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on. Ling-3.2-Air: its MTP sidecar "
+                        "slower answers; use it when the engine stops at start on a small card or a PC with little RAM. Default: on. Ling-3.2-Air and Qwen4-35B-A3B: its MTP sidecar "
                         "(a file in the download set that drafts several tokens per step; the answer is the same; MIT licence) is auto by default: the engine decides at start whether it pays (loaded when the whole model is on the card, never in tier C, in tier B only over a fast link); not on a card of 12 GB or less; on forces it, off starts without it.")
     g.add_argument("--drafting", type=_choice("a drafting setting", (*S.DRAFTING_MODES, "dfly")), metavar="auto|mtp|dflash2|dfly|off",
                    help="which drafter guesses words ahead to make answers faster, one at a time: auto (recommended: DFlash2 for Qwen3.8-Flash-Next where the engine has it, "
@@ -153,8 +162,16 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where it is supported and starts the normal layer split everywhere else; on asks for it and says in one line why it cannot run; "
                         "off never uses it. Your choice is saved with the preset")
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
-                   help="Ling-3.2-Air only: whether it thinks before it answers. off (the default) answers at once; on shows its thinking as reasoning_content first. "
+                   help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
+    g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
+                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
+                        "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
+    g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
+                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
+    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
+                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
+                        "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
                    help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
@@ -165,7 +182,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "routing weight. Off unless you ask")
     g.add_argument("--expert-skip", choices=("off", "medium"), metavar="LEVEL",
                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs): the engine leaves out an expert that carries little of a token's routing weight. "
-                        "Offered for an NVIDIA card of the 24 GB class (3090, 4090) on Linux when the plan streams experts (tier B or C). Off unless you ask")
+                        "Offered on every Ling engine except the Mac's. Off unless you ask")
     g.add_argument("--cpu-coexec", type=_parallel, metavar="N", help="Ling-3.2-Air only: N CPU threads work on the experts that are not on the card (answers stay identical; off unless you ask)")
     g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)                # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
@@ -366,6 +383,12 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.split_engine = a.split_engine
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
+    if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
+        s.effort = a.effort
+    if getattr(a, "loop", None):
+        s.loop = a.loop                                              # (whether it counts is decided per build and backend: check_qwen4 says "coming", derive_config leaves it out)
+    if getattr(a, "ple", None):                              # Qwen4-35B-A3B (strata_control/qwen4_family.py): the PLE table, q4 or q8
+        s.ple = a.ple
     if getattr(a, "tier", None):
         s.tier = a.tier
     if getattr(a, "vram_budget_gib", None) is not None:
@@ -568,8 +591,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air") else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air") and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
@@ -588,6 +611,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
+    notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
+                             vendor=comp.engine_vendor, cards=comp.usable_gpus)
     return s, notices
 
 
@@ -811,6 +836,30 @@ def _screens_missing() -> str | None:
     setup installed them has neither: `strata launch` then goes on in plain lines instead of stopping with a traceback."""
     import importlib.util
     return next((m for m in ("rich", "textual") if importlib.util.find_spec(m) is None), None)
+
+
+def keep_drafter_choices(a) -> bool:
+    """`strata launch --preset NAME --loop off` (or --mtp / --drafting) on a Qwen4 preset: the choice is kept in the preset.  Flags next to --preset change this start only, but the Loop and the draft layer are
+    written into the model's run config (their keys), so a preset that went on saying `loop on` brought an Off back at the next start from it (Docker: `docker exec ... launch --loop off`, then `docker restart`,
+    APP-QA).  Only these three settings, only for a Qwen4 preset, only the ones given.  Returns True when the preset was changed.  Never raises: keeping it is a convenience."""
+    from strata_cli.launch import store
+    given = {k: getattr(a, k) for k in ("loop", "mtp", "drafting") if getattr(a, k, None)}
+    if not given or not getattr(a, "preset", None):
+        return False
+    try:
+        saved = store.load(a.preset, missing_ok=True)
+        if saved is None or saved.family != S.QWEN4_FAMILY:
+            return False
+        changed = False
+        for key, value in given.items():
+            if getattr(saved, key, None) != value:
+                setattr(saved, key, value)
+                changed = True
+        if changed:
+            store.save(saved, saved.name or a.preset)
+        return changed
+    except Exception:                                       # noqa: BLE001
+        return False
 
 
 def final_hint_lines(s, preset_saved: bool) -> list[str]:
@@ -1143,7 +1192,8 @@ def run_launch(a: argparse.Namespace) -> int:
             saved = store.save(s, s.name)
             store.touch_used(saved.name)
         elif a.preset:
-            store.touch_used(a.preset)                      # flags next to --preset change this start only
+            store.touch_used(a.preset)                      # flags next to --preset change this start only ...
+            keep_drafter_choices(a)                         # ... except Qwen4's Loop and draft layer, which are saved in the run config and so stay in the preset too
         if not result.serving:
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,

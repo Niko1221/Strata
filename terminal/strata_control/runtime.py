@@ -629,6 +629,11 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     began = time.monotonic()
     kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
               expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
+    try:
+        from strata_control import updater
+        updater.expire_fallback_pin()                   # Strata's own fallback pin does not outlive a newer engine: that one is tried by this start (and falls back once more if it fails)
+    except Exception:                                   # noqa: BLE001 - never a reason not to start
+        pass
     result = _start_once(name, wait=wait, **kw)
     try:
         from strata_control import updater

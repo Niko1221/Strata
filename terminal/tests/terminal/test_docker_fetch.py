@@ -119,6 +119,24 @@ class FetchEngines(unittest.TestCase):
         manifest = json.loads((Path(parts[5]) / "engine-component.json").read_text(encoding="utf-8"))
         self.assertEqual((manifest.get("shape"), manifest.get("id")), ("ling32", "strata-ling32"))
 
+    def test_fetches_and_verifies_the_q4_lite_shape_engine_when_in_feed(self):          # 0.2.26: Qwen4-35B-A3B is the shape component strata-q4-lite
+        shapes_dir = self.root / "shapes-rel-q4"
+        shapes_dir.mkdir()
+        q4_folder = fx.build_package(self.root / "pub-q4", "0.1.74", key=self.key, backend="cuda", variant="cuda13", shape="q4_lite")
+        from feed_tool import build_feed, pack_engine
+        pack_engine(q4_folder, shapes_dir, url_prefix="")
+        for f in shapes_dir.iterdir():
+            if f.is_file() and not f.name.endswith(".entry.json") and not (self.release / f.name).exists():
+                (self.release / f.name).write_bytes(f.read_bytes())
+        build_feed(self.release, key=self.key, sequence=4, engine_dir=self.release, shapes_dir=shapes_dir)
+        r = self.run_script("--flavors", "cuda13")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        parts = r.stdout.rstrip("\n").split("\t")
+        self.assertEqual(len(parts), 7, r.stdout)                      # flavor, build flavor, engine, hy4, inkling2, ling32 (none of the three), q4_lite
+        self.assertEqual((parts[3], parts[4], parts[5]), ("", "", ""))
+        manifest = json.loads((Path(parts[6]) / "engine-component.json").read_text(encoding="utf-8"))
+        self.assertEqual((manifest.get("shape"), manifest.get("id")), ("q4_lite", "strata-q4-lite"))
+
 
 if __name__ == "__main__":
     unittest.main()

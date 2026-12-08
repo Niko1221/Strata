@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -61,7 +62,8 @@ class SwiftPleShardPaths(unittest.TestCase):
             s = S.LaunchSettings(family="swift", model="IQ3_XXS", context=65536, model_path=None)
             r = runner.Runner(s, catalog=cat)
             with mock.patch("strata_control.engine_component.detect_backend", return_value=("sycl", "detected")), \
-                    mock.patch.object(adopt, "intel_driver", return_value="xe"):
+                    mock.patch.object(adopt, "intel_driver", return_value="xe"), \
+                    mock.patch.object(sys, "platform", "linux"):      # the Linux Arc config (Windows Intel writes its own flags and wants expert-profile-sycl.bin: adopt.py win_sycl)
                 out_path = r.adopt_prepared_files("", chosen=True)
 
             self.assertEqual(out_path, installed_json)

@@ -24,9 +24,11 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
     const response = await fetcher(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
     let body = null;
     try { body = await response.json(); } catch { /* no body */ }
-    if (!response.ok) throw new Error(body?.error ?? `${fallback} (${response.status}).`);
+    if (!response.ok) throw Object.assign(new Error(body?.error ?? `${fallback} (${response.status}).`), { status: response.status });
     return body;
   }
+  /** The shell says an update is already running (409): an earlier press, or a job of an earlier host, started it. It is joined, not failed. */
+  const alreadyRunning = error => error?.status === 409 && /already running/i.test(String(error?.message ?? ''));
   return {
     openHelper: (sessionId, helperId, name) => call(
       `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
@@ -39,7 +41,11 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
      * so models and active chats keep running until the download is 100% ready.
      */
     async download({ onProgress = () => {}, signal = null, pollMs = 500 } = {}) {
-      const initial = await call('/app-update/download', 'POST');
+      /* A download that an earlier try left running in the shell answers 409 "already running" for as long as it runs: before, every press of Update failed with that
+         sentence until the app was restarted. The running download is the one wanted, so its progress is followed instead. */
+      let initial = null;
+      try { initial = await call('/app-update/download', 'POST'); }
+      catch (error) { if (!alreadyRunning(error)) throw error; }
       if (initial?.state === 'staged' || initial?.state === 'done') return initial;
       for (;;) {
         if (signal?.aborted) throw new Error('The app update was stopped.');
@@ -54,7 +60,8 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
      * Apply a previously downloaded (`staged`) app update and restart Strata.
      */
     async apply({ onProgress = () => {}, signal = null, pollMs = 500, restartGraceMs = 20_000, now = () => Date.now() } = {}) {
-      await call('/app-update/apply', 'POST');
+      try { await call('/app-update/apply', 'POST'); }
+      catch (error) { if (!alreadyRunning(error)) throw error; /* an install is already going on in the shell: follow it */ }
       let lostAt = null;
       for (;;) {
         if (signal?.aborted) throw new Error('The app update was stopped.');

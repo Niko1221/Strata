@@ -371,6 +371,44 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.plan && Array.isArray(result.json.plan.issues)) return result.json.plan;
       throw failure(result, 'The files could not be checked.');
     },
+    /**
+     * What the model files in a folder or one file are, by content (`strata scan`): the builds, each file's role and whether it is the published file, what is missing
+     * with its size and where it would go. Read only: no file is moved, renamed or written. `verify` 'size' | 'sha' | 'none'; `onEvent` gets {event:'verify', name, done_bytes, total_bytes}.
+     */
+    async scan(path, { verify = 'size', dest = null, pictures = true, draft = true, loop = false, onEvent = null, signal = null } = {}) {
+      const args = ['scan', path, '--verify', verify, ...(dest ? ['--dest', dest] : []), ...(pictures ? [] : ['--no-pictures']), ...(draft ? [] : ['--no-draft']), ...(loop ? ['--loop'] : []), '--output', 'jsonl'];
+      let result = null;
+      const line = value => { if (value?.event === 'result') result = value; else if (value?.event === 'verify') onEvent?.(value); };
+      const run = await call(args, { timeoutMs: 6 * 3600_000, onLine: line, signal });
+      if (result) return result;
+      if (run.json?.event === 'result') return run.json;
+      throw failure(run, 'The files could not be checked.');
+    },
+    /** The background downloads (`strata downloads list`): { items: [{id, title, state, percent, done_bytes, total_bytes, speed_bps, eta_s, phase, files: [...]}], active, worker }. */
+    async downloadsList() {
+      const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
+      if (result.json?.ok) return result.json;
+      throw failure(result, 'The downloads could not be read.');
+    },
+    /** Queue the files a scan says are missing (`strata downloads add PATH`): the worker is tied to this host (`--owner-pid`), so they stop when the app is closed and resume next time. */
+    async downloadsAdd(path, { dest = null, optional = false, build = 0, ownerPid = process.pid } = {}) {
+      const args = ['downloads', 'add', path, ...(dest ? ['--dest', dest] : []), ...(optional ? ['--optional'] : []), ...(build ? ['--build', String(build)] : []), ...(ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
+      const result = await call(args, { timeoutMs: 120_000, acquire: true });
+      if (result.json?.ok) return result.json.item;
+      throw failure(result, 'The download could not be started.');
+    },
+    async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
+      if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
+      const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
+      const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' });
+      if (result.json?.ok) return result.json.item;
+      throw failure(result, 'The download could not be changed.');
+    },
+    async downloadsClear() {
+      const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 });
+      if (result.json?.ok) return result.json;
+      throw failure(result, 'The list could not be cleared.');
+    },
     /** What picking `to` as the models folder means (sizes, free space, which choices are possible, why not): nothing is changed. */
     async planModelsMove(from, to) {
       const result = await call(['models', 'move', to, ...(from ? ['--from', from] : []), '--plan', '--output', 'json'], { timeoutMs: 120_000 });

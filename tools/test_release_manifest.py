@@ -93,6 +93,41 @@ class ReleaseManifest(unittest.TestCase):
         finally:
             rm.code_versions = real
 
+    def test_a_planned_family_that_still_ships_released_false_fails_the_release_check(self):
+        """0.2.25: Ling was nearly shipped hidden ("released": false). The release plan names the families; each must be released."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, obj):
+                with open(os.path.join(d, name + "-sources.json"), "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+            put("hidden", {"released": False, "sources": []})
+            put("shown", {"released": True, "sources": []})
+            put("noswitch", {"sources": []})
+            put("stringy", {"released": "yes"})
+            self.assertEqual(rm.release_switch_problems(["shown", "noswitch"], d), [])
+            hidden = rm.release_switch_problems(["hidden"], d)
+            self.assertEqual(len(hidden), 1)
+            self.assertIn('hidden-sources.json: family hidden is planned for this release but ships "released": false', hidden[0])
+            self.assertEqual(len(rm.release_switch_problems(["stringy"], d)), 1)                 # only the real true counts
+            self.assertIn("cannot read", rm.release_switch_problems(["missing"], d)[0])           # a mistyped family name fails too
+            self.assertIn("not a model family id", rm.release_switch_problems(["../x"], d)[0])
+            self.assertEqual(len(rm.release_switch_problems(["shown", "hidden", "stringy"], d)), 2)
+
+    def test_the_manifest_plan_and_the_option_feed_the_check(self):
+        m = copy.deepcopy(rm.load())
+        self.assertEqual(rm.check(m, ["ling32"]), [])                                             # the shipped Ling file is released: true
+        self.assertIn("ling32", m["planned_families"])
+        real = rm.release_switch_problems
+        seen = []
+        try:
+            rm.release_switch_problems = lambda fams, data_dir=None: seen.append(list(fams)) or []
+            rm.check(m, ["inkling", "ling32"])
+            self.assertEqual(seen[-1], ["ling32", "inkling"])                                    # manifest first, no duplicates
+        finally:
+            rm.release_switch_problems = real
+        self.assertEqual(rm.split_families("ling32, hy4  inkling"), ["ling32", "hy4", "inkling"])
+
     def test_installer_names_in_the_manifest_asset_list(self):
         m = rm.load()
         for name in rm.expand(m):

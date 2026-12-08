@@ -88,6 +88,13 @@ The probe is noisy, and the old rule kept the CPU lane unless the copy-in lane w
 (decode 65-68 tok/s, 34 on a 4K document, against 73 and 56 with the copy-in lane). Now the probe runs three times, alternating the lanes, takes the median of each, and keeps
 the exact lane unless the CPU lane is clearly (10%) faster; a tie goes to the exact lane. `STRATA_INK_LANE_PROBE_OLD=1` brings the old rule back.
 
+0.2.26 changed three things after a rented RTX 3070 8 GB (SQ-20, container CPU quota of 15.36 CPUs on 32 visible CPUs) showed the 0.2.25 rule on the edge: the CPU lane read 67 to 72 ms
+against 79 ms for the copy-in lane (ratio 0.87 to 0.91 against the 0.9 line), one start in eight crossed it and decoded 11.7 tok/s instead of 16, and the 16 spinning worker threads of the
+CPU lane were more than the container's quota allowed. (1) The CPU lane's worker pool stays below the container's CPU quota (one CPU is left for the main thread; a PC without a quota changes
+nothing; `STRATA_INK_THREADS` still wins): the same card reads 57 to 63 ms and decodes 18.3 tok/s instead of 16. (2) The rule compares the best of three rounds of each lane (a noisy start only
+makes readings slower) and gives three more rounds to a noisy lane. (3) The CPU lane is kept when its time is below 0.95 of the copy-in lane's (0.9 before): the quiet RTX 5070 reads 1.03 to 1.10
+and keeps the copy-in lane, the 3070 reads 0.87 to 0.89 and keeps the CPU lane, each with 6 to 10% of room. The engine log now has a second line with all the rounds.
+
 ## Settings
 
 `STRATA_HIP_KV_FP8_SMALL=1` (0.2.23) still gives a discrete AMD card of 13 GiB or less the FP8 cache; see [SETTINGS.md](SETTINGS.md).

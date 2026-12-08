@@ -32,7 +32,12 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       try {
         report = await control.updateCheck({ wantEngine: true });   // this step runs for a Qwen model: the Strata engine is wanted even on an Inkling-only PC (rc1 fix #8)
       } catch (error) {
-        if (usable) { set({ state: 'skipped', message: 'The engine for this PC is installed.' }); return { ...part }; }
+        if (usable) {   // the check failed (feed down, signature, rejected package): said so, never "installed". The engine on disk stays in use; the model is ready.
+          const plain = plainUpdateError(error, 'engine');
+          note = `Your model is ready. Strata could not check for a newer engine, so the engine you have stays in use. ${plain.next}`;
+          set({ state: 'failed', error: plain.headline, details: plain.details, retry: RETRY, message: note });
+          return { ...part };
+        }
         throw error;
       }
       const engine = report.engine ?? {};

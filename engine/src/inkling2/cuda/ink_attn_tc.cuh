@@ -697,12 +697,28 @@ inline bool kv8_enabled() {
     return v;
 }
 
+// The 0.2.26 default rule for the cards whose set does not carry TC_ATTN (every card that is not an RTX 5090 / PRO): the one-token decode step (no tree, no chain, M == 1) of the global
+// visits of an FP8 K/V runs through this kernel when the K/V capacity is at least kRuleMinCtx positions and the drafter is not loaded. Measured (worker B, SQ-15, RTX 5060 Ti 16 GB, same
+// memory plan in both arms, alternating): FP8 decode +6.8 % at 128K and +9.0 % at 255K with identical tokens (3 of 3 rounds); nothing below 32K; a drafter's 12-row verify -4 to -6 %, so
+// verify rows keep the old kernel. K8V8 / K8V4 stay opt-in (STRATA_INK_TC_ATTN_KV8=1: the tokens differ), COMPACT is not measured (the caller leaves it out).
+// STRATA_INK_TC_ATTN_DEFAULT=0 takes the rule out; the part asked for by name (STRATA_INK_SM120_TC_ATTN=1) or a card whose set carries it is not affected by the rule.
+inline constexpr int kRuleMinCtx = 65536;
+inline bool rule_env_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_INK_TC_ATTN_DEFAULT");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
 // Returns false when the kernel does not apply (the caller keeps the old one). tree = verify step (tk / tv / anc / dep set); else a plain step / batched rows.
+// by_rule: the call comes from the default rule above, not from the card's set: only an FP8 one-token step on a K/V of at least kRuleMinCtx positions.
 inline bool launch(cudaStream_t st, const float* q, const float* rel, const float* sinks, const InkKvVisitDesc& kv, const int32_t* slots, int slot0, const int32_t* q_pos,
                    const float* tk, const float* tv, const uint8_t* anc, const uint8_t* dep, int anc_stride, float* pm, float* pl, float* po, int M, int chain_k = 0, int flags = 0,
-                   int nbuf = nbuf_cfg(), int depth = depth_cfg()) {
+                   int nbuf = nbuf_cfg(), int depth = depth_cfg(), bool by_rule = false) {
     if (kv.is_swa || kv.kv_fmt > 3 || M < 1) return false;
     if (!tc_attn_dev_ok()) return false;   // sm_80+ only (mma.m16n8k16): an older card keeps the old kernels even if the part is asked for by name
+    if (by_rule && (tk != nullptr || chain_k > 0 || M != 1 || kv.kv_fmt != 1 || kv.cap_pos < std::max(kRuleMinCtx, min_ctx_cur()) || force_ref() == 0)) return false;
     if (kv.kv_fmt >= 2 && force_ref() != 1 && !kv8_enabled()) return false;   // K8V8 / K8V4: opt-in
     if (force_ref() < 0 && kv.cap_pos < min_ctx_cur()) return false;
     const bool tree = (tk != nullptr);
