@@ -13,7 +13,7 @@
 #include <unistd.h>
 #endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 // MSVC has no __builtin_mul_overflow/__builtin_add_overflow (the checked arithmetic
 // below; every call site is uint64_t). Same value and same overflow verdict as the
 // GCC/clang builtins for the unsigned type.
