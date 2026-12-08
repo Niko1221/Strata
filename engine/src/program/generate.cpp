@@ -3189,6 +3189,10 @@ static double pcie_pool_k(double r) {
     static const bool on = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_K_RULE"));
     return strata::pcie_pool_k(r, on);
 }
+static bool pcie_fast_link_enabled() {
+    static const bool on = strata::pcie_fast_link_on(spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_FAST_LINK"));
+    return on;
+}
 
 // 0.1.42, CUDA single-GPU serve, no --pcie-frac: the share refined from what the CPU pool measures in the first decode
 // windows.  The balance share of the missed experts is link / (link + CPU rate).  The link is the start-up probe; the CPU
@@ -3226,7 +3230,10 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(pcie_share_max(), std::max(0.10, std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
+        const double f = strata::pcie_share_for_fast(
+            link_gbps, r, pcie_share_max(),
+            strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_K_RULE")),
+            pcie_fast_link_enabled());
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -6028,15 +6035,19 @@ int main(int argc, char** argv) {
             o.pcie_probe_gbps = bw;
 #endif
         } else if (bw > 0.0) {
-            o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
-                                 "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
-            // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  #4007: discrete gfx103x default-on too; other HIP
-            // parts: STRATA_PCIE_FRAC_DEFAULT=auto turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts
-            // it reads are engine-generic.
-            // STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule everywhere.
-            o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
-                               (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
+            const bool fast_link = o.layer_split.empty() && pcie_fast_link_enabled() && bw >= strata::kPcieFastLinkMinGbps;
+            o.pcie_frac = strata::pcie_start_frac_fast(bw, base, fast_link);
+            if (fast_link) {
+                std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac 1.00 "
+                                     "(STRATA_PCIE_FAST_LINK=1, link >= %.0f GB/s; pass --pcie-frac to override)\n",
+                             bw, bursts.c_str(), strata::kPcieFastLinkMinGbps);
+                o.pcie_frac_auto = false;
+            } else {
+                std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+                                     "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
+                o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
+                                   (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
+            }
             o.pcie_probe_gbps = bw;
         } else {
             o.pcie_frac = base;
