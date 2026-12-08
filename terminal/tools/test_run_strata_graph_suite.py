@@ -38,6 +38,36 @@ class SuiteRunnerTests(unittest.TestCase):
             "http://127.0.0.1:1234/v1/models",
         ])
 
+    def test_wait_for_idle_waits_for_other_benchmark_process_even_between_requests(self):
+        replies = [
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"data": [{"id": "strata/test"}]},
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"data": [{"id": "strata/test"}]},
+        ]
+        process_states = [["4088341:strata_bench.py"], []]
+        S.wait_for_idle(
+            "http://127.0.0.1:1234", "strata/test",
+            max_wait=1, poll_interval=0,
+            status_call=lambda url, timeout=5: replies.pop(0),
+            process_probe=lambda: process_states.pop(0),
+            sleep=lambda _: None,
+        )
+        self.assertEqual(replies, [])
+        self.assertEqual(process_states, [])
+
+    def test_external_benchmark_process_detection_uses_proc_cmdline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "4088341"
+            proc.mkdir()
+            (proc / "cmdline").write_bytes(
+                b"python3\\0terminal/tools/strata_bench.py\\0--url\\0http://127.0.0.1:1234\\0"
+            )
+            self.assertEqual(
+                S.external_benchmark_processes(Path(tmp)),
+                ["4088341:strata_bench.py"],
+            )
+
     def test_wait_for_idle_rejects_wrong_model(self):
         replies = [
             {"loaded": True, "activity": {"in_flight": 0}},

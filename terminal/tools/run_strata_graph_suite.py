@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -61,6 +62,27 @@ def build_schedule(
     return schedule
 
 
+def external_benchmark_processes(proc_root: Path = Path("/proc")) -> list[str]:
+    """Find other Strata benchmark runners that can create intermittent API load."""
+    found = []
+    current_pid = os.getpid()
+    for cmdline_path in proc_root.glob("[0-9]*/cmdline"):
+        try:
+            pid = int(cmdline_path.parent.name)
+            if pid == current_pid:
+                continue
+            argv = [
+                part.decode("utf-8", errors="replace")
+                for part in cmdline_path.read_bytes().split(b"\\0")
+                if part
+            ]
+        except (OSError, ValueError):
+            continue
+        if any(Path(arg).name == "strata_bench.py" for arg in argv):
+            found.append(f"{pid}:strata_bench.py")
+    return sorted(found)
+
+
 def wait_for_idle(
     base_url: str,
     model: str,
@@ -68,9 +90,11 @@ def wait_for_idle(
     max_wait: float,
     poll_interval: float,
     status_call=None,
+    process_probe=None,
     sleep=time.sleep,
 ) -> None:
     status_call = status_call or agent.http_json
+    process_probe = process_probe or external_benchmark_processes
     deadline = time.monotonic() + max_wait
     last_state = "unknown"
     while True:
@@ -86,8 +110,12 @@ def wait_for_idle(
                 isinstance(item, dict) and item.get("id") == model for item in data
             ):
                 raise SuiteError("target model identity is not present in the loaded model catalog")
-            return
-        last_state = f"in_flight={in_flight!r}"
+            external = process_probe()
+            if not external:
+                return
+            last_state = "external benchmark active: " + ",".join(external)
+        else:
+            last_state = f"in_flight={in_flight!r}"
         if time.monotonic() >= deadline:
             raise SuiteError(f"timed out waiting for idle endpoint ({last_state})")
         sleep(poll_interval)
