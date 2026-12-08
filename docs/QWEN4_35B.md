@@ -336,8 +336,17 @@ DFLASH taps) was trained on the *next* layer's input instead: after the hyper-co
 GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures it at `layer + 1`
 (`aux_hidden_state_layers`, qwen4_dflash2_taps.diff).  Both `strata` (`core/tap_plan.hpp`) and `strata-q4-lite`
 (`q4_dflash2_bw.cu`) support `--draft-tap output|block-input`: Flash-Next keeps `output`, and Qwen4 DFlash2 uses
-`block-input` (capturing the post-HC-mix block input of layer `target + 1`).  The Metal engine refuses the flag
-(its window writes output taps only).
+`block-input` (capturing the post-HC-mix block input of layer `target + 1`).  The Metal engine takes it too: its window copies the
+attention input of layer `target + 1` (the same `mixed` row) into the tap slot, in decode windows and in both prompt paths
+(`dflash2.inc` `tap_copy`).
+
+**On Metal (M4 Max 64 GB, UD-Q6_K_XL trunk, streamed, 12 GB expert arena):** the drafter's kernels take the pack's geometry
+(16:2 heads run as 4 query groups of 4 heads, 2 per K/V head; `causal 1` in the pack, written by `dflash2_pack.py` from
+`is_causal`, makes the block attention causal inside the 8 rows; `STRATA_DF2_ATTN_MODE` overrides).  `metal/tests/df2_attn_parity.cpp`
+checks both shapes against a double-precision reference.  `--draft dflash2 --draft-model qwen4-dflash2.q8_0.pack --draft-tap block-input
+--draft-fallback none --mtp-draft-vocab <0..248319 int32 file>`: greedy output identical to no drafting on every prompt tried,
+192-token code answer 38.0 tok/s (5.33 tokens a round) against MTP `--spec 3` 27.2 and no drafting 16.7.  A draft-vocabulary subset
+(the packaged 106K list) accepts fewer drafts (4.68 a round, 30.1 tok/s): the RadixArk head covers the whole vocabulary.
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the

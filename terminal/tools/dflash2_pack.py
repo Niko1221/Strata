@@ -163,6 +163,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    if cfg.get("is_causal"):   # block attention causal inside the drafted rows (RadixArk Qwen4-35B-A3B-Dflash2); absent: non-causal (Flash-Next, its pack unchanged)
+        meta["causal"] = 1
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

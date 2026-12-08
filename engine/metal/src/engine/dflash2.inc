@@ -16,6 +16,9 @@
 
 
 // ---- taps (Window members)
+namespace { bool g_tap_block = false; }   // --draft-tap block-input
+void taps_block_set(bool on) { g_tap_block = on; }
+
 bool Window::taps_enable(const std::vector<int>& layers, std::string& err) {
     if (taps_on_) {
         if (layers != tap_layers_) { err = "metal taps: already on for other layers"; return false; }
@@ -23,9 +26,12 @@ bool Window::taps_enable(const std::vector<int>& layers, std::string& err) {
     }
     if (layers.empty()) { err = "metal taps: no layers"; return false; }
     for (int i = 0; i < 64; ++i) tap_slot_[i] = -1;
+    tap_block_ = g_tap_block;
     for (size_t i = 0; i < layers.size(); ++i) {
-        if (layers[i] < 0 || layers[i] >= 47) { err = "metal taps: layer " + std::to_string(layers[i]) + " is out of range"; return false; }
-        tap_slot_[layers[i]] = (int) i;
+        // block-input (core/tap_plan.hpp): pack target t is read at the input of layer t + 1, so t must leave a layer after it
+        const int l = tap_block_ ? layers[i] + 1 : layers[i];
+        if (layers[i] < 0 || layers[i] >= G_NL - 1) { err = "metal taps: layer " + std::to_string(layers[i]) + " is out of range"; return false; }
+        tap_slot_[l] = (int) i;
     }
     {
         const strata_metal::MslLib L = strata_metal::lib_dflash2(engine_msl_dir());
@@ -35,7 +41,7 @@ bool Window::taps_enable(const std::vector<int>& layers, std::string& err) {
     tap_dec_ = cx_->alloc((size_t) MAXT * layers.size() * N * 4);
     wcache_.clear();   // the windows encoded so far have no tap dispatches
     taps_on_ = true;
-    std::fprintf(stderr, "strata metal: DFlash2 taps on (%zu layers)\n", layers.size());
+    std::fprintf(stderr, "strata metal: DFlash2 taps on (%zu layers, %s)\n", layers.size(), tap_block_ ? "block-input" : "output");
     return true;
 }
 
@@ -47,6 +53,18 @@ void Window::tap_dispatch(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buff
     mtl::Dispatch d;
     d.p = P(ldf2_, "df2_tap", {}, "df2_tap");
     d.args = {mtl::Arg::B(R), mtl::Arg::B(bo), mtl::Arg::B(inj), mtl::Arg::B(out), mtl::Arg::V(a)};
+    d.grid[0] = N / 256;
+    d.grid[1] = rows;
+    d.tg[0] = 256;
+    push(ds, d);
+}
+
+void Window::tap_copy(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buffer& mixed, const mtl::Buffer& out, int rows) {
+    const size_t nt = tap_layers_.size();
+    struct TapCopyArgs { uint32_t n, x_stride, out_stride, out_off; } a{(uint32_t) N, (uint32_t) N, (uint32_t) (nt * N), (uint32_t) (tap_slot_[l] * N)};
+    mtl::Dispatch d;
+    d.p = P(ldf2_, "df2_tap_copy", {}, "df2_tap_copy");
+    d.args = {mtl::Arg::B(mixed), mtl::Arg::B(out), mtl::Arg::V(a)};
     d.grid[0] = N / 256;
     d.grid[1] = rows;
     d.tg[0] = 256;
@@ -94,6 +112,10 @@ struct Window::Df2 {
     std::map<std::string, uint64_t> scoff;      // a matrix's scales in wq
     uint64_t total = 0;
     int L = 5, NH = 32, NKV = 8, I = 7680, window = 2048, group = 16, rank = 256, mask_token = 0;
+    bool causal = false;                        // block attention causal inside the 8 rows (cfg causal / STRATA_DF2_ATTN_MODE): the Qwen4 drafter
+    int qd() const { return NH * 128; }         // q / attention-out row width
+    int kvd() const { return NKV * 128; }       // k / v row width (one ring slot)
+    int dynw(int n) const { return 4 * (n / group); }   // the conv's kernel projection: [2 taps][2 convs][n / group]
     float theta = 10000.0f, eps = 1e-6f;
     std::vector<int> taps;
     // the head over the draft vocabulary
@@ -126,6 +148,7 @@ struct Window::Df2 {
 
 namespace {
 std::string g_df2_path;
+std::string g_df2_vocab_path;   // df2_vocab_set
 
 // reads the DF2P header + index; fills the config and the tensor table (offsets are from the end of the index)
 bool df2_read_index(const std::string& path, std::vector<int>& taps, std::map<std::string, gguf::Tensor>& ten, uint64_t& total,
@@ -180,11 +203,19 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     d->window = geti("window", 2048); d->group = geti("conv_group", 16); d->rank = geti("rank", 256); d->mask_token = geti("mask_token", 0);
     if (cfg.count("rope_theta")) d->theta = (float) std::atof(cfg["rope_theta"].c_str());
     if (cfg.count("eps")) d->eps = (float) std::atof(cfg["eps"].c_str());
-    if (geti("hidden", 0) != N || d->NH != 32 || d->NKV != 8 || geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
-        d->I != 7680 || d->group != 16 || d->taps.empty()) {
-        err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
+    d->causal = geti("causal", 0) != 0;
+    if (const char* am = std::getenv("STRATA_DF2_ATTN_MODE")) d->causal = std::string(am) == "causal";   // the CUDA engine's override (#7810)
+    // the shapes the kernels take: hidden = the model's, head_dim 128, heads in groups of 4 per K/V head (Flash-Next 32:8, Qwen4 16:2),
+    // GEMM inputs multiples of 512 (df2_mm), conv group 16, selector rank 256
+    const bool heads_ok = d->NH >= 4 && d->NH % 4 == 0 && d->NKV >= 1 && (d->NH / 4) % d->NKV == 0 && d->NH / 4 <= 8;
+    if (geti("hidden", 0) != N || !heads_ok || geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
+        d->I % 512 != 0 || N % 512 != 0 || d->group != 16 || d->taps.empty()) {
+        err = "dflash2: the pack's shape (hidden " + std::to_string(geti("hidden", 0)) + ", " + std::to_string(d->NH) + ":" + std::to_string(d->NKV) +
+              " heads, inter " + std::to_string(d->I) + ") is not one this engine runs (the model's hidden, head_dim 128, heads 4 per K/V head)";
         return false;
     }
+    std::fprintf(stderr, "strata metal: DFlash2 pack: hidden %d, %d:%d heads, inter %d, %zu taps, %s block attention\n", N, d->NH, d->NKV, d->I,
+                 d->taps.size(), d->causal ? "causal" : "non-causal");
     df2_ = d.release();
     return true;
 }
@@ -387,20 +418,20 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) d.mask_token * rb, d.mask_emb.data(), N);
     }
     // ---- buffers
-    for (int l = 0; l < d.L; ++l) { d.kring[l] = A((size_t) DF2_RING * 8 * 128 * 4); d.vring[l] = A((size_t) DF2_RING * 8 * 128 * 4); }
+    for (int l = 0; l < d.L; ++l) { d.kring[l] = A((size_t) DF2_RING * d.kvd() * 4); d.vring[l] = A((size_t) DF2_RING * d.kvd() * 4); }
     const size_t B = DF2_ROWS;
     d.ctxpos = A(4 * (size_t) DF2_CTX_MAX); d.rtctx = A(4 * (size_t) DF2_CTX_MAX * 128);
     d.dpos = A(4 * 8); d.rtd = A(4 * 8 * 128); d.bpos = A(4 * 8); d.rtb = A(4 * 8 * 128); d.anchor = A(4 * 8);
-    d.fcy = A(4 * B * N); d.hctx = A(4 * B * N); d.kc = A(4 * B * 1024); d.vc = A(4 * B * 1024);
-    d.h = A(4 * B * N); d.xn = A(4 * B * N); d.xc = A(4 * B * N); d.dyn = A(4 * B * 640);
-    d.q = A(4 * B * 4096); d.qn = A(4 * B * 4096); d.k = A(4 * B * 1024); d.v = A(4 * B * 1024); d.kblk = A(4 * B * 1024);
-    d.ao = A(4 * B * 4096); d.o = A(4 * B * N); d.gate = A(4 * B * d.I); d.up = A(4 * B * d.I); d.sw = A(4 * B * d.I);
+    d.fcy = A(4 * B * N); d.hctx = A(4 * B * N); d.kc = A(4 * B * d.kvd()); d.vc = A(4 * B * d.kvd());
+    d.h = A(4 * B * N); d.xn = A(4 * B * N); d.xc = A(4 * B * N); d.dyn = A(4 * B * d.dynw(N));
+    d.q = A(4 * B * d.qd()); d.qn = A(4 * B * d.qd()); d.k = A(4 * B * d.kvd()); d.v = A(4 * B * d.kvd()); d.kblk = A(4 * B * d.kvd());
+    d.ao = A(4 * B * d.qd()); d.o = A(4 * B * N); d.gate = A(4 * B * d.I); d.up = A(4 * B * d.I); d.sw = A(4 * B * d.I);
     d.mlp = A(4 * B * N); d.fn = A(4 * (B + 1) * N); d.hsel = A(4 * 8 * 256);
-    d.xh = A(2 * (size_t) 8 * 12800 + 4096);
+    d.xh = A(2 * (size_t) 8 * std::max<size_t>({d.taps.size() * N, (size_t) d.I, (size_t) d.qd()}) + 4096);   // the widest GEMM input, as half
     d.logits = A(4 * (size_t) 8 * (size_t) d.nd);
     d.topval = A(4 * DF2_DRAFTS * 16); d.toptok = A(4 * DF2_DRAFTS * 16);
     d.tkv = A(4 * (size_t) DF2_DRAFTS * DF2_TOPB * 16); d.tki = A(4 * (size_t) DF2_DRAFTS * DF2_TOPB * 16);
-    d.part = A(4 * (size_t) DF2_MAXCH * 8 * 32 * 130);
+    d.part = A(4 * (size_t) DF2_MAXCH * (d.NH / 4) * 32 * 130);
     d.outbuf = A(4 * 32);
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     d.A_fn = act(N);
@@ -520,23 +551,23 @@ void Window::df2_kv_list(std::vector<mtl::Dispatch>& ds, int n, const mtl::Buffe
     Df2& d = *df2_;
     for (int l = 0; l < d.L; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        df2_mmn(ds, p + "self_attn.k_proj.weight", d.hctx, 0, N, d.kc, 1024, n, l > 0);
+        df2_mmn(ds, p + "self_attn.k_proj.weight", d.hctx, 0, N, d.kc, d.kvd(), n, l > 0);
         nb_ = true;   // the V projection reads the same rows
-        df2_mmn(ds, p + "self_attn.v_proj.weight", d.hctx, 0, N, d.vc, 1024, n, true);
-        struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } na{1024, (uint32_t) DF2_RING, 8, d.eps, 1};
+        df2_mmn(ds, p + "self_attn.v_proj.weight", d.hctx, 0, N, d.vc, d.kvd(), n, true);
+        struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } na{(uint32_t) d.kvd(), (uint32_t) DF2_RING, (uint32_t) d.NKV, d.eps, 1};
         mtl::Dispatch kn;
         kn.p = P(ldf2_, "df2_norm_rope", {}, "df2_norm_rope");
         kn.args = {mtl::Arg::B(d.kc), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.k_norm.weight").offset), mtl::Arg::B(pos, pos_off), mtl::Arg::B(rt, rt_off),
                    mtl::Arg::B(d.kring[l]), mtl::Arg::V(na)};
         kn.grid[0] = n;
-        kn.grid[1] = 8;
+        kn.grid[1] = d.NKV;
         kn.tg[0] = 128;
         push(ds, kn);
-        struct CopyArgs { uint32_t slot_mod, rows, cols; } ca{(uint32_t) DF2_RING, (uint32_t) n, 1024};
+        struct CopyArgs { uint32_t slot_mod, rows, cols; } ca{(uint32_t) DF2_RING, (uint32_t) n, (uint32_t) d.kvd()};
         mtl::Dispatch cp;
         cp.p = P(ldf2_, "df2_copy_rows", {}, "df2_copy_rows");
         cp.args = {mtl::Arg::B(d.vc), mtl::Arg::B(d.vring[l]), mtl::Arg::B(pos, pos_off), mtl::Arg::V(ca)};
-        cp.grid[0] = (n * 1024 + 255) / 256;
+        cp.grid[0] = (n * d.kvd() + 255) / 256;
         cp.tg[0] = 256;
         nb_ = true;   // beside the K write
         push(ds, cp);
@@ -548,7 +579,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
     Df2& d = *df2_;
     const int B = DF2_ROWS;
     auto conv = [&](const mtl::Buffer& x, const mtl::Buffer& dyn, size_t dyn_off, size_t base_off, const mtl::Buffer* resid, const mtl::Buffer& out) {
-        struct ConvArgs { uint32_t rows, H, group, dyn_stride, has_resid; } a{(uint32_t) B, (uint32_t) N, (uint32_t) d.group, 640, resid ? 1u : 0u};
+        struct ConvArgs { uint32_t rows, H, group, dyn_stride, has_resid; } a{(uint32_t) B, (uint32_t) N, (uint32_t) d.group, (uint32_t) d.dynw(N), resid ? 1u : 0u};
         mtl::Dispatch dd;
         const bool hh = d.fuse_h && resid == nullptr;   // the convolution that feeds a GEMM also writes the half operand
         dd.p = P(ldf2_, hh ? "df2_conv_h" : "df2_conv", {}, hh ? "df2_conv_h" : "df2_conv");
@@ -562,45 +593,47 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
         const std::string p = "layers." + std::to_string(l) + ".";
         const size_t base_a = d.ten.at(p + "attention_conv.base_kernel").offset, base_m = d.ten.at(p + "mlp_conv.base_kernel").offset;
         df2_rms(ds, d.h, d.xn, (p + "input_layernorm.weight").c_str(), B);
-        df2_mmn(ds, p + "attention_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, 640, B);
+        df2_mmn(ds, p + "attention_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, d.dynw(N), B);
         conv(d.xn, d.dyn, 0, base_a, nullptr, d.xc);
-        df2_mmn(ds, p + "self_attn.q_proj.weight", d.xc, 0, N, d.q, 4096, B);
+        df2_mmn(ds, p + "self_attn.q_proj.weight", d.xc, 0, N, d.q, d.qd(), B);
         nb_ = true;
-        df2_mmn(ds, p + "self_attn.k_proj.weight", d.xc, 0, N, d.k, 1024, B, true);
+        df2_mmn(ds, p + "self_attn.k_proj.weight", d.xc, 0, N, d.k, d.kvd(), B, true);
         nb_ = true;
-        df2_mmn(ds, p + "self_attn.v_proj.weight", d.xc, 0, N, d.v, 1024, B, true);
+        df2_mmn(ds, p + "self_attn.v_proj.weight", d.xc, 0, N, d.v, d.kvd(), B, true);
         {
-            struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } qa{4096, 0, 32, d.eps, 1}, ka{1024, 0, 8, d.eps, 1};
+            struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } qa{(uint32_t) d.qd(), 0, (uint32_t) d.NH, d.eps, 1},
+                ka{(uint32_t) d.kvd(), 0, (uint32_t) d.NKV, d.eps, 1};
             mtl::Dispatch qd, kd;
             qd.p = kd.p = P(ldf2_, "df2_norm_rope", {}, "df2_norm_rope");
             qd.args = {mtl::Arg::B(d.q), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.q_norm.weight").offset), mtl::Arg::B(d.bpos), mtl::Arg::B(d.rtb),
                        mtl::Arg::B(d.qn), mtl::Arg::V(qa)};
-            qd.grid[0] = B; qd.grid[1] = 32; qd.tg[0] = 128;
+            qd.grid[0] = B; qd.grid[1] = d.NH; qd.tg[0] = 128;
             push(ds, qd);
             kd.args = {mtl::Arg::B(d.k), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.k_norm.weight").offset), mtl::Arg::B(d.bpos), mtl::Arg::B(d.rtb),
                        mtl::Arg::B(d.kblk), mtl::Arg::V(ka)};
-            kd.grid[0] = B; kd.grid[1] = 8; kd.tg[0] = 128;
+            kd.grid[0] = B; kd.grid[1] = d.NKV; kd.tg[0] = 128;
             nb_ = true;
             push(ds, kd);
         }
         {
-            struct AttnArgs { uint32_t ring, window; } aa{(uint32_t) DF2_RING, (uint32_t) d.window};
+            struct AttnArgs { uint32_t ring, window, nh, nkv, causal; } aa{(uint32_t) DF2_RING, (uint32_t) d.window, (uint32_t) d.NH, (uint32_t) d.NKV,
+                                                                          d.causal ? 1u : 0u};
             mtl::Dispatch ap, am;
             ap.p = P(ldf2_, "df2_attn_part", {}, "df2_attn_part");
             ap.args = {mtl::Arg::B(d.qn), mtl::Arg::B(d.kring[l]), mtl::Arg::B(d.vring[l]), mtl::Arg::B(d.kblk), mtl::Arg::B(d.v),
                        mtl::Arg::B(d.anchor, 4), mtl::Arg::B(d.part), mtl::Arg::V(aa)};
-            ap.grid[0] = 8; ap.grid[1] = DF2_MAXCH; ap.tg[0] = 64;
+            ap.grid[0] = (uint32_t) d.NH / 4; ap.grid[1] = DF2_MAXCH; ap.tg[0] = 64;
             push(ds, ap);
             am.p = P(ldf2_, d.fuse_h ? "df2_attn_merge_h" : "df2_attn_merge", {}, d.fuse_h ? "df2_attn_merge_h" : "df2_attn_merge");
             am.args = {mtl::Arg::B(d.part), mtl::Arg::B(d.anchor, 4), mtl::Arg::B(d.ao), mtl::Arg::V(aa)};
             if (d.fuse_h) am.args.push_back(mtl::Arg::B(d.xh));
-            am.grid[0] = 8 * 32; am.tg[0] = 128;
+            am.grid[0] = (uint32_t) d.NH / 4 * 32; am.tg[0] = 128;
             push(ds, am);
         }
-        df2_mmn(ds, p + "self_attn.o_proj.weight", d.ao, 0, 4096, d.o, N, B);
-        conv(d.o, d.dyn, 320 * 4, base_a + 2 * N * 4, &d.h, d.h);
+        df2_mmn(ds, p + "self_attn.o_proj.weight", d.ao, 0, d.qd(), d.o, N, B);
+        conv(d.o, d.dyn, (size_t) d.dynw(N) / 2 * 4, base_a + 2 * N * 4, &d.h, d.h);
         df2_rms(ds, d.h, d.xn, (p + "post_attention_layernorm.weight").c_str(), B);
-        df2_mmn(ds, p + "mlp_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, 640, B);
+        df2_mmn(ds, p + "mlp_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, d.dynw(N), B);
         conv(d.xn, d.dyn, 0, base_m, nullptr, d.xc);
         df2_mmn(ds, p + "mlp.gate_proj.weight", d.xc, 0, N, d.gate, d.I, B);
         nb_ = true;
@@ -616,7 +649,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
             push(ds, sd);
         }
         df2_mmn(ds, p + "mlp.down_proj.weight", d.sw, 0, d.I, d.mlp, N, B);
-        conv(d.mlp, d.dyn, 320 * 4, base_m + 2 * N * 4, &d.h, d.h);
+        conv(d.mlp, d.dyn, (size_t) d.dynw(N) / 2 * 4, base_m + 2 * N * 4, &d.h, d.h);
     }
     df2_rms(ds, d.h, d.fn, "norm.weight", B);
     const int ND = d.ndraft;
@@ -886,7 +919,7 @@ int64_t Window::df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_
         s.hist = cur_hist; s.hi = cur_hi; s.floor = d.floor; s.log = d.rowlog; s.used = ++d.stash_tick;
         static const bool chk = std::getenv("STRATA_DF2_CHECK_REBUILD") != nullptr;
         if (chk) {   // test: a copy of the ring (all layers, K then V) to compare the rebuilt rows against
-            const size_t one = (size_t) DF2_RING * 1024 * 4;
+            const size_t one = (size_t) DF2_RING * d.kvd() * 4;
             s.chk.resize(one * 2 * (size_t) d.L);
             for (int l = 0; l < d.L; ++l) {
                 std::memcpy(s.chk.data() + one * (size_t) (2 * l), d.kring[l].ptr, one);
@@ -957,20 +990,20 @@ int64_t Window::df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_
         b0 += nb;
     }
     if (!match.chk.empty()) {   // test: the rebuilt rows against the original update's bytes
-        const size_t one = (size_t) DF2_RING * 1024 * 4;
+        const size_t one = (size_t) DF2_RING * d.kvd() * 4;
         int64_t bad = 0, tot = 0;
         for (int l = 0; l < d.L; ++l)
             for (int kv = 0; kv < 2; ++kv) {
                 const uint8_t* ref = match.chk.data() + one * (size_t) (2 * l + kv);
                 const uint8_t* got = (kv == 0 ? d.kring[l] : d.vring[l]).as<uint8_t>();
                 for (int64_t q = from; q < r_end; ++q) {
-                    const size_t off = (size_t) (q % DF2_RING) * 1024 * 4;
+                    const size_t off = (size_t) (q % DF2_RING) * d.kvd() * 4;
                     ++tot;
-                    if (std::memcmp(ref + off, got + off, 1024 * 4) != 0) {
+                    if (std::memcmp(ref + off, got + off, (size_t) d.kvd() * 4) != 0) {
                         ++bad;
                         if (bad <= 3) {
                             double md = 0, mv = 0; const float* rf = (const float*) (ref + off); const float* gf = (const float*) (got + off);
-                            for (int i = 0; i < 1024; ++i) { md = std::max(md, (double) std::fabs(rf[i] - gf[i])); mv = std::max(mv, (double) std::fabs(rf[i])); }
+                            for (int i = 0; i < d.kvd(); ++i) { md = std::max(md, (double) std::fabs(rf[i] - gf[i])); mv = std::max(mv, (double) std::fabs(rf[i])); }
                             std::fprintf(stderr, "strata metal: rebuild check: layer %d %s position %lld: max |diff| %.3g, max |orig| %.3g, first values orig %.4f %.4f rebuilt %.4f %.4f%s", l, kv ? "V" : "K", (long long) q, md, mv, rf[0], rf[1], gf[0], gf[1], "\n");
                         }
                     }
@@ -1031,6 +1064,10 @@ bool Window::df2_context_ptr(const float* taps, int64_t n, int64_t pos0, std::st
     return df2_context(df2_stage_, 0, n, pos0, err);
 }
 
+// the draft vocabulary the start resolved (generate.cpp df2_vocab_path): the prompt's taps can bring the drafter up before bind(), and that
+// early bind must take the same head rows (it took the MTP's / the packaged subset, whatever --mtp-draft-vocab said)
+void df2_vocab_set(const std::string& path) { g_df2_vocab_path = path; }
+
 }  // namespace strata::metal_engine
 
 // ---- core::Dflash2Drafter on Metal: the class of include/strata/core/dflash2.hpp, backed by the Window above.  load() reads the pack's index (the
@@ -1052,6 +1089,11 @@ bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string&
     if (!strata::metal_engine::df2_read_index(pack_path, taps, ten, total, data_off, cfg, err)) return false;
     taps_ = taps;
     if (cfg.count("mask_token")) mask_token_ = std::atoi(cfg["mask_token"].c_str());
+    // the pack's own shape, not the Flash-Next defaults of core/dflash2.hpp: generate.cpp checks n_embd() against the target before the
+    // window opens the pack (a Qwen4 pack is 2048 wide, and read as 2560 it was refused at the start)
+    const auto geti = [&](const char* k, int& v) { if (cfg.count(k)) v = std::atoi(cfg[k].c_str()); };
+    geti("hidden", N_); geti("layers", L_); geti("heads", NH_); geti("kv_heads", NKV_); geti("head_dim", HD_);
+    geti("inter", I_); geti("window", window_); geti("conv_group", group_); geti("rank", rank_);
     g_df2_pack_path = pack_path;
     return true;
 }
@@ -1075,7 +1117,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     strata::metal_engine::Window* w = strata::metal_engine::g_window;
     if (w == nullptr) { err = "dflash2: not bound"; return false; }
     if (!bound_) {   // the prompt's taps arrive before bind() (CUDA loads the weights in load()): bring the pack up now, over the MTP's draft vocabulary
-        if (!w->df2_ensure(g_df2_pack_path, err) || !w->df2_bind("", err)) return false;
+        if (!w->df2_ensure(g_df2_pack_path, err) || !w->df2_bind(strata::metal_engine::g_df2_vocab_path, err)) return false;
         vram_ = w->df2_bytes();
         bound_ = true;
     }
