@@ -11,6 +11,7 @@
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -653,9 +654,10 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(eopt.floor_bytes, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
@@ -668,9 +670,10 @@ int main(int argc, char** argv) {
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is

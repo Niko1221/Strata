@@ -273,6 +273,89 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     }
 }
 
+__device__ __forceinline__ float s8_swiglu_val(float g, float u) {
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8_swiglu2(const int8_t* __restrict__ qg, const float* __restrict__ epg, const int8_t* __restrict__ qu, const float* __restrict__ epu, int rows, int K,
+                                                    const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float ag[NT], au[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) ag[t] = au[t] = 0.0f;
+    if (row < rows) {
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const int8_t* qgr = qg + static_cast<size_t>(row) * K;
+        const int8_t* qur = qu + static_cast<size_t>(row) * K;
+        const float* egr = epg + static_cast<size_t>(row) * (K >> 6);
+        const float* eur = epu + static_cast<size_t>(row) * (K >> 6);
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const float effg = egr[sb * 4 + g], effu = eur[sb * 4 + g];
+            const uint2 wg = *reinterpret_cast<const uint2*>(qgr + sb * 256 + idx0);
+            const uint2 wu = *reinterpret_cast<const uint2*>(qur + sb * 256 + idx0);
+            const uint32_t wwg[2] = {wg.x, wg.y}, wwu[2] = {wu.x, wu.y};
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float sg = 0.0f, su = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sg += static_cast<float>(static_cast<int8_t>((wwg[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                    su += static_cast<float>(static_cast<int8_t>((wwu[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                }
+                ag[t] += effg * sg;
+                au[t] += effu * su;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            ag[t] += __shfl_xor_sync(0xFFFFFFFFu, ag[t], off);
+            au[t] += __shfl_xor_sync(0xFFFFFFFFu, au[t], off);
+        }
+    }
+    if (WPR == 1) {
+        if (lane == 0 && row < rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row] = s8_swiglu_val(ag[t], au[t]);
+    } else {
+        __shared__ float pg[4][NT], pu[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) { pg[warp][t] = ag[t]; pu[warp][t] = au[t]; }
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                float rg = pg[warp][t], ru = pu[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) { rg += pg[warp + p][t]; ru += pu[warp + p][t]; }
+                out[static_cast<size_t>(t) * out_stride + row] = s8_swiglu_val(rg, ru);
+            }
+        }
+    }
+}
+
+template <int NT>
+void launch_swiglu2(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8_swiglu2<4, 4, NT><<<rows, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
+    else if (nsb >= 4) k_s8_swiglu2<2, 4, NT><<<(rows + 1) / 2, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
+    else k_s8_swiglu2<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(qg, epg, qu, epu, rows, K, x, out, out_stride, nv);
+}
+
 }  // namespace
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
@@ -298,24 +381,43 @@ void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* o
 }
 
 void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    switch (N) {
-        case 1: launch<1>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 2: launch<2>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 3: launch<3>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 4: launch<4>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 5: launch<5>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 6: launch<6>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 7: launch<7>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 8: launch<8>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 9: launch<9>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 10: launch<10>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 11: launch<11>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 12: launch<12>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 13: launch<13>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 14: launch<14>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
-        default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+    for (int t0 = 0; t0 < N; t0 += 16) {
+        const int nb = N - t0 < 16 ? N - t0 : 16;
+        const float* xb = x + static_cast<size_t>(t0) * K;
+        float* ob = out + static_cast<size_t>(t0) * out_stride;
+        switch (nb) {
+            case 1: launch<1>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 2: launch<2>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 3: launch<3>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 4: launch<4>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 5: launch<5>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 6: launch<6>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 7: launch<7>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 8: launch<8>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 9: launch<9>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 10: launch<10>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 11: launch<11>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 12: launch<12>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 13: launch<13>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 14: launch<14>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            case 15: launch<15>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+            default: launch<16>(q, ep, rows, K, xb, ob, out_stride, nb, s); break;
+        }
+    }
+}
+
+void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu, const float* epu, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    for (int t0 = 0; t0 < N; t0 += 16) {
+        const int nb = N - t0 < 16 ? N - t0 : 16;
+        const float* xb = x + static_cast<size_t>(t0) * K;
+        float* ob = out + static_cast<size_t>(t0) * out_stride;
+        if (nb == 1) launch_swiglu2<1>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 2) launch_swiglu2<2>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 3) launch_swiglu2<3>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb == 4) launch_swiglu2<4>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb <= 8) launch_swiglu2<8>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else if (nb <= 12) launch_swiglu2<12>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
+        else launch_swiglu2<16>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
     }
 }
 

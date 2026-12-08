@@ -536,6 +536,128 @@ __global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, c
 #endif
 }
 
+#if !defined(STRATA_USE_HIP)
+// Packed S8_K dense Tensor Core body (qp int8 [rows][K], ep fp32 [rows][K / 64]): no 262-byte superblock staging needed (10 KiB smem vs 33 KiB).
+template <int NS, int TN>
+__global__ void __launch_bounds__(128) k_tc8_dense_p(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
+                                                     const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return;
+#else
+    constexpr int NQ = TN / 16;
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* Ws = smem;
+    uint8_t* X1 = Ws + kTcM * kI8Ld;
+    uint8_t* X2 = X1 + TN * kI8Ld;
+    float* Sx = reinterpret_cast<float*>(X1 + NS * TN * kI8Ld);
+    float* Cb = reinterpret_cast<float*>(smem);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * kTcM, tok0 = blockIdx.y * TN;
+    const int nt = min(TN, N - tok0);
+    const int nsb = K >> 8, ngr = K >> 6, per = nsb / gridDim.z;
+    const int gi0 = blockIdx.z * per * 4, gi1 = (blockIdx.z + 1) * per * 4;
+    const int wr = tid >> 1, wh = (tid & 1) * 32;
+    const int grow = row0 + wr < rows ? row0 + wr : row0;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int rA = warp * 16 + gq, rB = rA + 8;
+    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
+    const int xc8 = (tid & 7) * 8, xr0 = tid >> 3;
+    int xrow[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) xrow[q] = (xr0 + 16 * q < nt) ? (tok0 + xr0 + 16 * q) : -1;
+    const int sxrow = tid < nt ? (tok0 + tid) : -1;
+    float tot[TN / 8][4];
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) tot[jj][0] = tot[jj][1] = tot[jj][2] = tot[jj][3] = 0.0f;
+    uint2 r1[NQ], r2[NQ];
+    float rs = 1.0f;
+    auto fetch_x = [&](int gi) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const size_t o = static_cast<size_t>(xrow[q]) * K + static_cast<size_t>(gi) * 64 + xc8;
+                r1[q] = *reinterpret_cast<const uint2*>(x1 + o);
+                if (NS >= 2) r2[q] = *reinterpret_cast<const uint2*>(x2 + o);
+            }
+        }
+        if (tid < TN) rs = sxrow >= 0 ? xs[static_cast<size_t>(sxrow) * ngr + gi] : 1.0f;
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const int tk = xr0 + 16 * q;
+                *reinterpret_cast<uint2*>(X1 + tk * kI8Ld + xc8) = r1[q];
+                if (NS >= 2) *reinterpret_cast<uint2*>(X2 + tk * kI8Ld + xc8) = r2[q];
+            }
+        }
+        if (tid < TN) Sx[tid] = rs;
+    };
+    fetch_x(gi0);
+    store_x();
+    __syncthreads();
+    for (int gi = gi0; gi < gi1; ++gi) {
+        if (gi + 1 < gi1) fetch_x(gi + 1);
+        *reinterpret_cast<uint4*>(Ws + wr * kI8Ld + wh) = *reinterpret_cast<const uint4*>(qp + static_cast<size_t>(grow) * K + static_cast<size_t>(gi) * 64 + wh);
+        *reinterpret_cast<uint4*>(Ws + wr * kI8Ld + wh + 16) = *reinterpret_cast<const uint4*>(qp + static_cast<size_t>(grow) * K + static_cast<size_t>(gi) * 64 + wh + 16);
+        __syncthreads();
+        uint32_t a[2][4];
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) dk::ldsm_x4(a[ks], Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kI8Ld + ks * 32 + (lane >> 4) * 16);
+        int cg[TN / 8][4];
+#pragma unroll
+        for (int jj = 0; jj < TN / 8; ++jj) cg[jj][0] = cg[jj][1] = cg[jj][2] = cg[jj][3] = 0;
+#pragma unroll
+        for (int sl = 0; sl < NS; ++sl) {
+            if (sl == 1) {
+#pragma unroll
+                for (int jj = 0; jj < TN / 8; ++jj) { cg[jj][0] *= 254; cg[jj][1] *= 254; cg[jj][2] *= 254; cg[jj][3] *= 254; }
+            }
+            const uint8_t* Xs = sl == 0 ? X1 : X2;
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+#pragma unroll
+                for (int q = 0; q < NQ; ++q) {
+                    if (q * 16 < nt) {
+                        uint32_t b[4];
+                        dk::ldsm_x4(b, Xs + (q * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kI8Ld + ks * 32 + ((lane >> 3) & 1) * 16);
+                        mma16832_s8(cg[2 * q], a[ks], b[0], b[1]);
+                        mma16832_s8(cg[2 * q + 1], a[ks], b[2], b[3]);
+                    }
+                }
+            }
+        }
+        const float effA = okA ? ep[static_cast<size_t>(row0 + rA) * ngr + gi] : 0.0f;
+        const float effB = okB ? ep[static_cast<size_t>(row0 + rB) * ngr + gi] : 0.0f;
+#pragma unroll
+        for (int jj = 0; jj < TN / 8; ++jj)
+            if (jj * 8 < nt) {
+                const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
+                tot[jj][0] += (effA * c0) * __int2float_rn(cg[jj][0]);
+                tot[jj][1] += (effA * c1) * __int2float_rn(cg[jj][1]);
+                tot[jj][2] += (effB * c0) * __int2float_rn(cg[jj][2]);
+                tot[jj][3] += (effB * c1) * __int2float_rn(cg[jj][3]);
+            }
+        __syncthreads();
+        if (gi + 1 < gi1) store_x();
+    }
+    float* out_z = out + blockIdx.z * zstride;
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) {
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rA] = tot[jj][0];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rA] = tot[jj][1];
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rB] = tot[jj][2];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
+    }
+    __syncthreads();
+    for (int i = tid; i < TN * kTcM; i += 128) {
+        const int c = i / kTcM, r = i % kTcM;
+        if (c < nt && row0 + r < rows) out_z[static_cast<size_t>(tok0 + c) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    }
+#endif
+}
+#endif
+
 template <int C, int NS, int TN, int NST = Q4I8_NST>
 __global__ void __launch_bounds__(128) k_tc8_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
                                                    float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {

@@ -86,6 +86,13 @@ inline bool g_halo_s6_q8 = false;
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
         gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
+    if (!m.p && m.qp && m.ep) {
+        if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
+        if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;
+        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+        return;
+    }
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (g_halo_dense_q8 && d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);

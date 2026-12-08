@@ -4,6 +4,7 @@
 #include "q4_rdna23.hpp"
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -25,8 +26,10 @@ struct LoaderImpl {
     const LoadOptions& opt;
     std::string& err;
     bool dry = true;
+    bool stream_pack = false;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
+    uint8_t* d_stage = nullptr;
     uint64_t verify_fail = 0;
 
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
@@ -77,14 +80,44 @@ struct LoaderImpl {
         return ok;
     }
 
-    // S_K matrix [rows, cols]
-    bool mat(const std::string& name, int rows, int cols, DevMat& out) {
+    // S_K matrix [rows, cols]; when stream_pack && pack_ok && code == 8, stream-repacks directly into (qp, ep) inside arena_ without keeping raw 262-B S8_K duplicates (~1.73 GiB saved).
+    bool mat(const std::string& name, int rows, int cols, DevMat& out, bool pack_ok = true) {
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
         if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
         if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
+        if (stream_pack && pack_ok && code == 8) {
+            const size_t qb = static_cast<size_t>(rows) * cols, eb = static_cast<size_t>(rows) * (cols / 64) * 4;
+            const size_t q_at = slot(qb), e_at = slot(eb);
+            out.p = nullptr;
+            out.code = code;
+            out.rows = rows;
+            out.cols = cols;
+            out.qp = dry ? nullptr : reinterpret_cast<const int8_t*>(dev(q_at));
+            out.ep = dry ? nullptr : reinterpret_cast<const float*>(dev(e_at));
+            m.trunk_bytes += qb + eb;
+            if (!dry) {
+                const size_t row_b = static_cast<size_t>(cols / 256) * sk_bytes(8);
+                const int max_r = std::max(1, static_cast<int>(kStage / row_b));
+                const uint64_t base = f.section_offset(1) + t->off;
+                int8_t* qd = reinterpret_cast<int8_t*>(m.arena_ + q_at);
+                float* ed = reinterpret_cast<float*>(m.arena_ + e_at);
+                for (int r0 = 0; r0 < rows; r0 += max_r) {
+                    const int nr = std::min(max_r, rows - r0);
+                    const size_t nb = static_cast<size_t>(nr) * row_b;
+                    if (!f.reader().read_at(base + static_cast<uint64_t>(r0) * row_b, stage, nb, err)) return false;
+                    cudaError_t e = cudaMemcpy(d_stage, stage, nb, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (S8_K stage)"); return false; }
+                    ling32::gpu::repack_s8(d_stage, nr, cols, qd + static_cast<size_t>(r0) * cols, ed + static_cast<size_t>(r0) * (cols / 64), 0);
+                }
+                cudaError_t se = cudaDeviceSynchronize();
+                if (se != cudaSuccess) { err = cuda_err(se, "repack_s8 (inline)"); return false; }
+                m.packed_bytes += qb + eb;
+            }
+            return true;
+        }
         const size_t at = slot(t->bytes);
         if (!upload_raw(*t, 1, at)) return false;
         out.p = dev(at);
@@ -137,7 +170,7 @@ struct LoaderImpl {
                 m.h_embed = m.h_embed_buf_;
             }
             m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
-        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed)) {
+        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, false)) {
             return false;
         }
         if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
@@ -210,6 +243,24 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
+    {
+        const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        const char* np1 = std::getenv("STRATA_Q4_NO_PACKED");
+        const char* np2 = std::getenv("STRATA_Q4_NO_PACK");
+        const char* pf = std::getenv("STRATA_Q4_PF_I8");
+        const char* pft = std::getenv("STRATA_Q4_PF_I8_TRUNK");
+        bool ok = pack_on && !(np1 && np1[0] == '1') && !np2;
+#if defined(STRATA_USE_HIP)
+        // HIP: stream-pack inline when the register-direct int8 WMMA trunk path is active (gfx11 / gfx12 default); keep Strix Halo wire-direct unless STRATA_Q4_PACK_S8=1 explicitly
+        cudaDeviceProp dp{};
+        const bool wmma_card = cudaGetDeviceProperties(&dp, device_) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
+        const bool halo_keep_raw = halo_q4_mode(device_) != 0 && !strata::core::q4_arch_env_set("STRATA_Q4_PACK_S8");
+        ok = ok && wmma_card && !halo_keep_raw && !(pf && pf[0] == '0') && !(pft && pft[0] == '0');
+#else
+        (void) pf; (void) pft;
+#endif
+        L.stream_pack = ok;
+    }
     // pass 1: size
     L.dry = true;
     if (!L.trunk()) return false;
@@ -230,9 +281,15 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     e = cudaMallocHost(&st, kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
     L.stage = static_cast<uint8_t*>(st);
+    if (L.stream_pack) {
+        e = cudaMalloc(reinterpret_cast<void**>(&L.d_stage), kStage);
+        if (e != cudaSuccess) { cudaFreeHost(st); err = cuda_err(e, "cudaMalloc (S8_K repack stage)"); return false; }
+    }
     L.dry = false;
     L.cursor = 0;
-    if (!L.trunk()) { cudaFreeHost(st); return false; }
+    const bool trunk_ok = L.trunk();
+    if (L.d_stage) { cudaFree(L.d_stage); L.d_stage = nullptr; }
+    if (!trunk_ok) { cudaFreeHost(st); return false; }
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
 
     if (opt.load_experts) {
@@ -284,7 +341,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
     std::vector<DevMat*> mats;
-    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
+    auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     add(head);
     add(mixer.down); add(mixer.up);
     const bool bw_pack_gdn = bw::s8f_on(device_) && bw::device_profile(device_).allow_qp_full;

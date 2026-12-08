@@ -1285,8 +1285,13 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
             // Fallback full head projection + df2_topk
             if (!gpu::bw_verify_dense(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
                                       target_->head.qp, target_->head.ep, fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), device_, s)) {
-                L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
-                           fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                if (!target_->head.p && target_->head.qp && target_->head.ep) {
+                    gpu::gemv_s8_split(target_->head.qp, target_->head.ep, target_->head.rows, target_->head.cols,
+                                       fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), s);
+                } else {
+                    L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
+                               fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                }
             }
             K::df2_topk(logits_, static_cast<int>(vocab_), nullptr, ndraft_, topscratch_, topval_, toptok_, s);
         }
