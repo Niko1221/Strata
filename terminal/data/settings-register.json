@@ -36137,6 +36137,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ_SUB64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 4138,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "On by default on compute capability 8.6 only (RTX 3060 Ti, measured): the IQ expert rows of n_embd 2048 / FF 512 (GSQ-RCO Qwen4 GGUFs) as 16-lane gate/up and 8-lane down rows, bitwise the same output. Set to 0 to return to the full-warp rows; =1 turns it on for any other CUDA card (not measured there). engine/src/kernels/cuda/iq_kernels.cu iq_sub64_on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KEEP_IO_PRIORITY",
    "backends": [
     "cuda-hip"

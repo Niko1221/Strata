@@ -1042,6 +1042,9 @@ template<int TY> inline bool split_off() {
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
+// the gate/up and down types of the n_embd 2048 / FF 512 sub-warp rows (iq_sub64_on: ISTA-DASLab's GSQ-RCO Qwen4 GGUFs)
+template<int TY> inline constexpr bool kSub64Gu = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29);
+template<int TY> inline constexpr bool kSub64Down = (TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22);
 
 // LDS-only barrier (#3259, bsorensen110): the staging barriers of the grid / activation tables need the shared-memory stores to be
 // visible, not a global-memory fence; on gfx12 __syncthreads() is s_wait_loadcnt_dscnt 0; s_barrier; global_inv scope:SCOPE_SE.
@@ -1876,16 +1879,18 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
 // 8-lane sub-warp row dot for K = nb * ipb == 20 (TD == 40, NVFP4 with n_ff == 640): 4 rows per warp (32 rows per
 // 256-thread block).  Bitwise row_dot_multi's tree: warp_sum adds lane i + 16 (terms k and k + 16; lanes 20-31 hold
 // +0) then i + 8, then 4, 2, 1 - so lane t here takes k = t (+ k = t + 16 for t < 4, else + 0) and k = t + 8 (+ 0).
-template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20>
+// NITEMS = 16 (n_ff 512: NVFP4, and the IQ down rows of iq_sub64_on) drops the k = t + 16 term; STAGE_GRID reads the
+// codebook from s_grid (stage_iq_grid's layout), as row_dot_80_sub16.
+template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20, bool STAGE_GRID = false>
 __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                                int t, float (&s)[NC]) {
+                                                int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
     using S = Split<TY>;
 #pragma unroll
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
     {
         const int k = t, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::load(row, kbx, iqs);
+        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -1896,7 +1901,7 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
     if constexpr (NITEMS > 16) {
         if (t < 4) {
             const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-            const typename S::W w = S::load(row, kbx, iqs);
+            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (EXACT_N || c < n) s16[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -1907,7 +1912,7 @@ __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) s8[c] = 0.0f;
     {
         const int k = t + 8, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = S::load(row, kbx, iqs);
+        const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s8[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -1960,14 +1965,16 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
 
 // 16-lane sub-warp row dot for K = nb * ipb == 80 (all kSplit gate/up formats with n_embd == 2560):
 // 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+// NITEMS = 64 (n_embd 2048, iq_sub64_on): lane t takes k = t, t + 32 and k = t + 16, t + 48 - the same tree for 64 dots.
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int NITEMS = 80>
 __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
+    static_assert(NITEMS == 80 || NITEMS == 64, "row_dot_80_sub16: 80 or 64 dots a row");
     using F = Fmt<TY>;
     using S = Split<TY>;
 #pragma unroll
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
-    for (int k = t; k < 80; k += 32) {
+    for (int k = t; k < NITEMS; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
         const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
@@ -2327,7 +2334,9 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
 constexpr int GRP_NC = 4;
 
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
+// SUB64: the 16-lane rows also for 64 calls a row (n_embd 2048, the IQ gate/up types; launch_gu sets it where
+// iq_sub64_gu holds, with the 16-row grid of native_expert_grouped's gu_sub16_rows).
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true, bool SUB64 = false>
 __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -2423,6 +2432,49 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 }
             }
             return;
+        }
+        if constexpr (SUB64) {   // the IQ gate/up types only (launch_gu: iq_sub64_gu)
+            static_assert(kSub64Gu<TG>, "native_gu_multi_kernel: SUB64 is for the IQ gate/up types (no NVFP4 tail scale)");
+            if (xb == 64 && nb * Fmt<TG>::ipb == 64) {   // SUB64 (iq_sub64_on, n_embd 2048): row_dot_80_sub16's 64-dot form
+                const int subwarp = threadIdx.x >> 4, t = threadIdx.x & 15;
+                const int row = blockIdx.x * 16 + subwarp;            // 0 .. 2*n_ff
+                if (row >= 2 * L.n_ff) return;
+                const bool is_up = row >= L.n_ff;
+                const int r = is_up ? row - (int) L.n_ff : row;
+                const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+                float* dst = is_up ? up : gate;
+                for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                    if (e0 >= e1) continue;
+                    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                    const uint8_t* wr = blob + w_off;
+                    for (int e = e0; e < e1; e += GRP_NC) {
+                        const int n = min(GRP_NC, e1 - e);
+                        if (n == 1) {
+                            const int off1[1] = { ent_tok[e] * 64 };
+                            float s1[1];
+                            row_dot_80_sub16<TG, 1, true, STAGE_GRID, 64>(wr, xq, off1, 1, t, s1, s_grid);
+                            if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+                        } else if (n == 2) {
+                            const int off2[2] = { ent_tok[e] * 64, ent_tok[e + 1] * 64 };
+                            float s2[2];
+                            row_dot_80_sub16<TG, 2, true, STAGE_GRID, 64>(wr, xq, off2, 2, t, s2, s_grid);
+                            if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t];
+                        } else if (n == 3) {
+                            const int off3[3] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64 };
+                            float s3[3];
+                            row_dot_80_sub16<TG, 3, true, STAGE_GRID, 64>(wr, xq, off3, 3, t, s3, s_grid);
+                            if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t];
+                        } else {
+                            const int off4[4] = { ent_tok[e] * 64, ent_tok[e + 1] * 64, ent_tok[e + 2] * 64, ent_tok[e + 3] * 64 };
+                            float s4[4];
+                            row_dot_80_sub16<TG, 4, true, STAGE_GRID, 64>(wr, xq, off4, 4, t, s4, s_grid);
+                            if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t];
+                        }
+                    }
+                }
+                return;
+            }
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -2654,8 +2706,10 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
 
-// native_down_kernel with the entries taken GRP_NC at a time
-template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
+// native_down_kernel with the entries taken GRP_NC at a time.  NV16_SUB8: the 8-lane rows also for the IQ down types'
+// 16 calls a row (n_ff 512; launch_down sets it where iq_sub64_d holds, with native_expert_grouped's 32-row grid);
+// STAGE_TQ then stages the IQ codebook (stage_iq_grid), as for the trellis types.
+template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false, bool NV16_SUB8 = false>
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
@@ -2666,8 +2720,65 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    STRATA_SHARED_ALIGN16_U32(s_hq_buf, GRP_NC * 20 * 9);   // 16-byte aligned: NV16_SUB8's int4 copy
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    if constexpr (NV16_SUB8) {
+        // the IQ down rows of iq_sub64_on (n_ff 512: hb 16, 16 calls a row): 8 lanes a row, 32 rows a block (the launch's
+        // d_rows), the chunk's q8_1 rows staged with 16-byte copies.  row_dot_20_sub8's 16-item tree is row_dot_multi's:
+        // warp_sum's o = 16 step adds +0 (lanes 16-31 hold no call), then lane t + 8, then 4, 2, 1.
+        static_assert(SUB_DOWN && kSub64Down<TD>, "native_down_multi_kernel: NV16_SUB8 is for the IQ down types");
+        if (hb == 16 && nb * Fmt<TD>::ipb == 16) {
+            const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+            const int t = threadIdx.x & 7;
+            const bool valid_r = (r < L.n_embd);
+            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                if (e0 >= e1) continue;
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const uint8_t* wr = blob + w_off;
+                for (int e = e0; e < e1; e += GRP_NC) {
+                    const int n = min(GRP_NC, e1 - e);
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+                    const int words = n * (16 * 9);   // <= GRP_NC * 20 * 9; a multiple of 4
+                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                    if (((uintptr_t) src & 15u) == 0 && ((uintptr_t) s_hq_buf & 15u) == 0) {
+                        const int4* src4 = reinterpret_cast<const int4*>(src);
+                        int4* dst4 = reinterpret_cast<int4*>(s_hq_buf);
+                        for (int i = threadIdx.x; i < (words >> 2); i += 256) dst4[i] = src4[i];
+                    } else {
+                        for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                    }
+                    iq_sync_lds();
+                    if (valid_r) {
+                        if (n == 1) {
+                            const int off1[1] = { 0 };
+                            float s1[1];
+                            row_dot_20_sub8<TD, 1, true, 16, STAGE_TQ>(wr, s_hq, off1, 1, t, s1, s_grid);
+                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                        } else if (n == 2) {
+                            const int off2[2] = { 0, 16 };
+                            float s2[2];
+                            row_dot_20_sub8<TD, 2, true, 16, STAGE_TQ>(wr, s_hq, off2, 2, t, s2, s_grid);
+                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s2[t];
+                        } else if (n == 3) {
+                            const int off3[3] = { 0, 16, 32 };
+                            float s3[3];
+                            row_dot_20_sub8<TD, 3, true, 16, STAGE_TQ>(wr, s_hq, off3, 3, t, s3, s_grid);
+                            if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s3[t];
+                        } else {
+                            const int off4[4] = { 0, 16, 32, 48 };
+                            float s4[4];
+                            row_dot_20_sub8<TD, 4, true, 16, STAGE_TQ>(wr, s_hq, off4, 4, t, s4, s_grid);
+                            if (t < 4) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s4[t];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
         // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
         // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
@@ -3407,8 +3518,9 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // h = silu(gate) * up is formed in the block and warp k quantizes entry k's 32 values with q8_1_store - the q8_1 block
 // of those columns.  Every value is the separate kernels': the dots are the same calls, gate and up are the same floats
 // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
-// same.  It saves the gate/up round trip through memory and one launch per layer.
-template<int TG, bool STAGE_GRID>
+// same.  It saves the gate/up round trip through memory and one launch per layer.  XB = 64: the 64-call rows of
+// n_embd 2048 (row_dot2_80_sub16's 64-dot form; launch_gu_swiglu takes it where iq_sub64_gu holds).
+template<int TG, bool STAGE_GRID, int XB = 80>
 __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -3418,6 +3530,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
+    static_assert(XB == 80 || (XB == 64 && kSub64Gu<TG>), "native_gu_swiglu_kernel: XB = 64 is for the IQ gate/up types");
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
@@ -3436,26 +3549,26 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
             const int n = min(GRP_NC, e1 - e);
             float gv[GRP_NC], uv[GRP_NC];
             if (n == 1) {
-                const int off1[1] = { ent_tok[e] * 80 };
+                const int off1[1] = { ent_tok[e] * XB };
                 float a1[1], b1[1];
-                row_dot2_80_sub16<TG, 1, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
+                row_dot2_80_sub16<TG, 1, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off1, 1, t, a1, b1, s_grid);
                 gv[0] = a1[0]; uv[0] = b1[0];
             } else if (n == 2) {
-                const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
+                const int off2[2] = { ent_tok[e] * XB, ent_tok[e + 1] * XB };
                 float a2[2], b2[2];
-                row_dot2_80_sub16<TG, 2, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
+                row_dot2_80_sub16<TG, 2, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off2, 2, t, a2, b2, s_grid);
 #pragma unroll
                 for (int c = 0; c < 2; ++c) { gv[c] = a2[c]; uv[c] = b2[c]; }
             } else if (n == 3) {
-                const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
+                const int off3[3] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB };
                 float a3[3], b3[3];
-                row_dot2_80_sub16<TG, 3, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
+                row_dot2_80_sub16<TG, 3, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off3, 3, t, a3, b3, s_grid);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) { gv[c] = a3[c]; uv[c] = b3[c]; }
             } else {
-                const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
+                const int off4[4] = { ent_tok[e] * XB, ent_tok[e + 1] * XB, ent_tok[e + 2] * XB, ent_tok[e + 3] * XB };
                 float a4[4], b4[4];
-                row_dot2_80_sub16<TG, 4, true, STAGE_GRID>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
+                row_dot2_80_sub16<TG, 4, true, STAGE_GRID, XB>(blob + g_off, blob + u_off, xq, off4, 4, t, a4, b4, s_grid);
 #pragma unroll
                 for (int c = 0; c < 4; ++c) { gv[c] = a4[c]; uv[c] = b4[c]; }
             }
@@ -4061,6 +4174,45 @@ bool tq_sub8_on() {
     }();
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
+}
+// The 16-lane gate/up rows (64 calls a row) and the 8-lane down rows (16 calls) for the IQ expert packs of n_embd 2048 /
+// expert FF 512 (ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs; kSub64Gu / kSub64Down): native_gu_multi_kernel's SUB64,
+// native_gu_swiglu_kernel's XB = 64, native_down_multi_kernel's NV16_SUB8, and in mode 7 / 8 native_gu_fused_kernel's
+// NV64_SUB16 and native_down_lds_kernel's NV16_SUB8.  The full-warp rows left the lanes of the 16-call down rows half idle;
+// the sub-warp rows add the same calls in the same tree, so the outputs are bitwise the same (iq_multi_parity).  Measured
+// on compute capability 8.6 (RTX 3060 Ti, GSQ-RCO-IQ3_XXS 256K A/B: new-code 164.4 -> 168.2 tok/s, cached-rewrite 256K
+// 262.7 -> 270.4), so on there by default and off on the cards not measured; STRATA_IQ_SUB64=1 turns it on for any CUDA
+// card, =0 off.  Never on HIP (those launches are not built there).
+bool iq_sub64_on() {
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return false;
+#else
+    if (g_old_kernels || g_no_sub16_gu) return false;
+    static const int env = [] { const char* v = std::getenv("STRATA_IQ_SUB64"); return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1; }();
+    if (env >= 0) return env == 1;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = ok && maj == 8 && mnr == 6 ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
+}
+// the layer's gate/up (64 calls a row at n_embd 2048) and down (16 calls at FF 512) take those rows; launch_gu /
+// launch_gu_swiglu / launch_down and native_expert_grouped's grids test the same functions, so kernel and grid agree
+bool iq_sub64_gu(const NativeExpertLayout& L) {
+    const int t = L.gu_type;
+    return (t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29) && L.n_embd == 2048 &&
+           gu_split(t) && gu_calls(t, L.n_embd) == 64 && iq_sub64_on();
+}
+bool iq_sub64_d(const NativeExpertLayout& L) {
+    const int t = L.d_type;
+    return (t == 16 || t == 17 || t == 18 || t == 21 || t == 22) && L.n_ff == 512 && L.n_embd % 32 == 0 && iq_sub64_on();
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
@@ -4847,6 +4999,18 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    // iq_sub64_on: the 64-call rows (n_embd 2048) as 16-lane rows too; the grid has 16 rows a block (gu_sub16_rows)
+    if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
+        if (!g_old_kernels && iq_sub64_gu(L)) {
+            if (!g_stage_grid || ((TG == 18 || TG == 21) && !stage_tables_on()))
+                native_gu_multi_kernel<TG, false, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else
+                native_gu_multi_kernel<TG, true, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
+#endif
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if constexpr (kStageIqGrid<TG>) {
@@ -4903,14 +5067,25 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
     if constexpr (!kSplit<TG>) {
         return false;
     } else {
-        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_embd != 2560 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
+        if (g_old_kernels || split_off<TG>() || g_no_sub16_gu || L.had_block != 0 || L.n_ff % 32 != 0 || L.n_ff <= 0) return false;
+        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
+        bool stage = false;
+        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // iq_sub64_on: the 64-call rows of n_embd 2048 (the same 32-column blocks, row_dot2_80_sub16's 64-dot form)
+        if constexpr (kSub64Gu<TG> && kStageIqGrid<TG>) {
+            if (iq_sub64_gu(L)) {
+                if (stage) native_gu_swiglu_kernel<TG, true, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                else native_gu_swiglu_kernel<TG, false, 64><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                return true;
+            }
+        }
+#endif
+        if (L.n_embd != 2560) return false;
         // the 16-lane rows assume 80 dots a row (as launch_gu): the 256-value K-quants and the APR trellis types (TQ2_T /
         // TQK6 gate/up: qk 128, ipb 8) have 160 at n_embd 2560 and take launch_gu's full-warp multi kernel.  Gyro-S (TQK6
         // gate/up) went through here on every 12.0 card from 147-verify on: half of each gate/up row, looping answers.
         if ((L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80) return false;
-        const dim3 grid((unsigned) (L.n_ff / 32), (unsigned) gy);
-        bool stage = false;
-        if constexpr (kStageIqGrid<TG>) stage = g_stage_grid && !((TG == 18 || TG == 21) && !stage_tables_on()) && !(kTqType<TG> && !tq_stage_on());
         if constexpr (kStageIqGrid<TG>) {
             if (stage) native_gu_swiglu_kernel<TG, true><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             else native_gu_swiglu_kernel<TG, false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
@@ -4934,6 +5109,18 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         }
         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    else if constexpr (kSub64Down<TD>) {   // iq_sub64_on: the 16-call rows (FF 512) as 8-lane rows; the grid has 32 rows a block
+        if (iq_sub64_d(L)) {
+            if (g_stage_grid && !((TD == 18 || TD == 21) && !stage_tables_on()))
+                native_down_multi_kernel<TD, true, true, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else
+                native_down_multi_kernel<TD, true, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        }
+        else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
+#endif
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
@@ -6678,7 +6865,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
     __shared__ uint32_t sgrid[kGridN];
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1 (16-byte aligned: NV16_SUB8's int4 copy)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -6709,7 +6896,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
-                                     (NV16_SUB8 && TD == 40 && n_items == 16));
+                                     (NV16_SUB8 && (TD == 40 || kStageSplit) && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
@@ -6717,7 +6904,19 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
-            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+            const int words = cn * hb * 9;
+            if constexpr (NV16_SUB8 && kStageSplit) {   // (NVFP4's NV16_SUB8 keeps its word copy)
+                // 16-byte copies where both ends allow them (sh_raw is declared 16-byte aligned; the source is checked)
+                if ((words & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) sh_raw & 15u) == 0) {
+                    const int4* src4 = (const int4*) src;
+                    int4* dst4 = (int4*) sh_raw;
+                    for (int i = tid; i < (words >> 2); i += NT) dst4[i] = src4[i];
+                } else {
+                    for (int i = tid; i < words; i += NT) sh_raw[i] = src[i];
+                }
+            } else {
+                for (int i = tid; i < words; i += NT) sh_raw[i] = src[i];
+            }
         }
         __syncthreads();
         if constexpr (kCanSub8) if (use_sub8) {
@@ -6731,6 +6930,20 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                 auto pass8 = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     float s[NTC];
+                    if constexpr (NV16_SUB8 && kStageSplit) {   // the IQ down rows of iq_sub64_on (n_ff 512: 16 items)
+                        if (n_items == 16) {
+                            int off[NTC];
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) off[j] = j * hb;
+                            row_dot_20_sub8<TD, NTC, true, 16, kStageSplit>(w, sh, off, NTC, slane, s, sgrid);
+                            if (slane == 0) {
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j)
+                                    out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = s[j];
+                            }
+                            return;
+                        }
+                    }
                     if constexpr (kSplit<TD> && (TD == 20)) {
                         if (n_items == 40) {
                             int off[NTC];
@@ -6950,8 +7163,9 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 #endif
 }
 
-// SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
-// (only the rdna23_active() launch sets it). Never both in one instantiation.
+// SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000 (NV64_SUB16 also takes the IQ gate/up types' 64-call
+// rows where iq_sub64_on holds); SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23 (only the rdna23_active() launch
+// sets it). Never both in one instantiation.
 template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
@@ -6975,7 +7189,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
     __shared__ uint32_t sgrid[kGridN];
     __shared__ float res[LDS_NT][64];
-    extern __shared__ int sx_raw[];
+    // 16-byte aligned for NV64_SUB16's int4 copy; its own name, as native_gu_lds_kernel declares sx_raw without the alignment
+    extern __shared__ __align__(16) int sx_raw16[];
+    int* const sx_raw = sx_raw16;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -7011,11 +7227,23 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-            for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+            int* dst = sx_raw + j * xb * 9;
+            if constexpr (NV64_SUB16 && TG != 40) {
+                // 16-byte copies where both ends allow them (the destination row too: xb * 9 words a row)
+                if ((xb & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) dst & 15u) == 0) {
+                    const int4* src4 = (const int4*) src;
+                    int4* dst4 = (int4*) dst;
+                    for (int i = tid; i < (xb * 9) >> 2; i += NT) dst4[i] = src4[i];
+                } else {
+                    for (int i = tid; i < xb * 9; i += NT) dst[i] = src[i];
+                }
+            } else {
+                for (int i = tid; i < xb * 9; i += NT) dst[i] = src[i];
+            }
         }
         __syncthreads();
         const int kitems = nb * F::ipb;
-        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && TG == 40 && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
+        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && (TG == 40 || kSub64Gu<TG>) && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
@@ -7037,6 +7265,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                                                                              (const uint32_t*) sgrid);
                         } else if (kitems == 80) {
                             row_dot2_80_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
+                                                                          (const uint32_t*) sgrid);
+                        } else if constexpr (NV64_SUB16) {   // kSub64Gu<TG>, kitems == 64 (the branch's test)
+                            row_dot2_64_sub16<TG, NTC, true, kStageSplit>(w0, w1, sx, off, NTC, t16, s0, s1,
                                                                           (const uint32_t*) sgrid);
                         } else if constexpr (SUB16_64) {
                             if (kitems == 64) {
@@ -7761,9 +7992,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // ONE pass over blockIdx.x, so a 16-row grid there computed only rows 0 .. n_ff - 1 (the gate) and never the up rows.
     // That was the case of Q8_0 gate/up (320 calls at 2560; UD-Q6_K_XL layer 2, the rt-q8 drafter) with STRATA_KQ_SPLIT=1;
     // the old test (qk != 128, not Q4_K / Q5_K) gives the same 16 / 8 as this one for every other split type (IQ*, Q2_0,
-    // NVFP4: 80 calls; Q4_K / Q5_K / APR trellis: 160).
-    const bool gu_sub16_rows = !g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type) &&
-                               gu_calls(L.gu_type, L.n_embd) == 80;
+    // NVFP4: 80 calls; Q4_K / Q5_K / APR trellis: 160).  iq_sub64_gu: the IQ types' 64-call rows at n_embd 2048, where
+    // launch_gu takes native_gu_multi_kernel's SUB64 rows (16 a block as well).
+    const bool gu_sub16_rows = !g_old_kernels && !g_no_sub16_gu && gu_split(L.gu_type) &&
+                               ((L.n_embd == 2560 && gu_calls(L.gu_type, L.n_embd) == 80) || iq_sub64_gu(L));
     const int gu_rows = gu_sub16_rows ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
@@ -7843,7 +8075,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 42: native_gu_fused_kernel<42, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
-        } else
+        } else {
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // iq_sub64_on: the IQ gate/up types' 64-call rows (n_embd 2048) as 16-lane row pairs (NV64_SUB16)
+        const bool sub64 = iq_sub64_gu(L);
+#define STRATA_GU_FUSED_IQ(T) \
+    if (sub64) launch_pdl(native_gu_fused_kernel<T, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
+    else STRATA_GU_FUSED_PDL(T)
+#else
+#define STRATA_GU_FUSED_IQ(T) STRATA_GU_FUSED_PDL(T)
+#endif
         switch (L.gu_type) {
             case 8:  STRATA_GU_FUSED_PDL(8); break;
             case 10: STRATA_GU_FUSED_PDL(10); break;
@@ -7853,14 +8094,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: STRATA_GU_FUSED_PDL(14); break;
 #endif
-            case 16: STRATA_GU_FUSED_PDL(16); break;
-            case 17: STRATA_GU_FUSED_PDL(17); break;
-            case 18: STRATA_GU_FUSED_PDL(18); break;
-            case 19: STRATA_GU_FUSED_PDL(19); break;
+            case 16: STRATA_GU_FUSED_IQ(16); break;
+            case 17: STRATA_GU_FUSED_IQ(17); break;
+            case 18: STRATA_GU_FUSED_IQ(18); break;
+            case 19: STRATA_GU_FUSED_IQ(19); break;
             case 20: STRATA_GU_FUSED_PDL(20); break;
-            case 21: STRATA_GU_FUSED_PDL(21); break;
+            case 21: STRATA_GU_FUSED_IQ(21); break;
             case 23: STRATA_GU_FUSED_PDL(23); break;
-            case 29: STRATA_GU_FUSED_PDL(29); break;
+            case 29: STRATA_GU_FUSED_IQ(29); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
@@ -7872,7 +8113,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 42: STRATA_GU_FUSED_PDL(42); break;
-            default: STRATA_GU_FUSED_PDL(22); break;
+            default: STRATA_GU_FUSED_IQ(22); break;
+        }
+#undef STRATA_GU_FUSED_IQ
         }
 #undef STRATA_GU_FUSED_PDL_512
 #undef STRATA_GU_FUSED_PDL
@@ -7979,7 +8222,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     if (g_exp_phase == 1) return;
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
-    const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
+    const int d_rows = iq_sub64_d(L) ? 32 :
+                       (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
 #if STRATA_DOWN_WS_BUILT
@@ -8042,6 +8287,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
         } else {
         const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        // iq_sub64_on: the IQ down types' 16-call rows (FF 512) as 8-lane rows (NV16_SUB8; the same 64-row blocks)
+        const bool sub64 = iq_sub64_d(L);
+#define STRATA_DOWN_LDS_IQ(T) \
+    if (sub64) launch_pdl(native_down_lds_kernel<T, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
+    else STRATA_DOWN_LDS_PDL(T)
+#else
+#define STRATA_DOWN_LDS_IQ(T) STRATA_DOWN_LDS_PDL(T)
+#endif
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: STRATA_DOWN_LDS_PDL(10); break;
@@ -8051,12 +8305,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
 #endif
-            case 16: STRATA_DOWN_LDS_PDL(16); break;
-            case 17: STRATA_DOWN_LDS_PDL(17); break;
-            case 18: STRATA_DOWN_LDS_PDL(18); break;
+            case 16: STRATA_DOWN_LDS_IQ(16); break;
+            case 17: STRATA_DOWN_LDS_IQ(17); break;
+            case 18: STRATA_DOWN_LDS_IQ(18); break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;
-            case 21: STRATA_DOWN_LDS_PDL(21); break;
-            case 22: STRATA_DOWN_LDS_PDL(22); break;
+            case 21: STRATA_DOWN_LDS_IQ(21); break;
+            case 22: STRATA_DOWN_LDS_IQ(22); break;
             case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
@@ -8070,6 +8324,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
             default: STRATA_DOWN_LDS_PDL(42); break;
         }
+#undef STRATA_DOWN_LDS_IQ
         }
 #undef STRATA_DOWN_LDS_PDL_512
 #undef STRATA_DOWN_LDS_PDL_H
