@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible Strata tool loop for graph-aware engineering context."""
 from __future__ import annotations
-import argparse, json, re, subprocess, sys
+import argparse, json, re, subprocess, sys, time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -223,11 +223,26 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
         {"role": "user", "content": prompt},
     ]
     tool_rounds = 0
+    model_rounds = []
+    tool_events = []
+    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage_seen = False
     for _ in range(max_rounds + 1):
         body = {"model": model, "messages": messages, "tools": [tool_definition()],
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "temperature": 0, "max_tokens": max_tokens, "stream": False}
+        model_started = time.perf_counter()
         response = api(body)
+        model_elapsed_ms = round((time.perf_counter() - model_started) * 1000, 2)
+        usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        usage_row = {}
+        for key in usage_totals:
+            value = usage.get(key)
+            if type(value) is int and value >= 0:
+                usage_totals[key] += value
+                usage_row[key] = value
+                usage_seen = True
+        model_rounds.append({"latency_ms": model_elapsed_ms, "usage": usage_row or None})
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise GraphAgentError("Strata returned no completion choice")
@@ -237,11 +252,19 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
             raise GraphAgentError("Strata returned no completion message")
         calls = message.get("tool_calls") or []
         if not calls:
-            return {"model": model, "answer": message.get("content") or "",
-                    "tool_rounds": tool_rounds, "finish_reason": choice.get("finish_reason")}
+            return {
+                "model": model, "answer": message.get("content") or "",
+                "tool_rounds": tool_rounds, "finish_reason": choice.get("finish_reason"),
+                "usage": usage_totals if usage_seen else None, "model_rounds": model_rounds,
+                "tool_events": tool_events,
+            }
         if tool_rounds >= max_rounds:
-            return {"model": model, "answer": message.get("content") or "",
-                    "tool_rounds": tool_rounds, "finish_reason": "tool_round_limit"}
+            return {
+                "model": model, "answer": message.get("content") or "",
+                "tool_rounds": tool_rounds, "finish_reason": "tool_round_limit",
+                "usage": usage_totals if usage_seen else None, "model_rounds": model_rounds,
+                "tool_events": tool_events,
+            }
         messages.append(message)
         if len(calls) != 1:
             for call in calls:
@@ -262,10 +285,36 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 validated = validate_tool_args(args)
+                bridge_started = time.perf_counter()
                 result = bridge(validated)
+                bridge_elapsed_ms = round((time.perf_counter() - bridge_started) * 1000, 2)
                 tool_content = compact_context(result)
+                retrieval = result.get("retrieval") or {}
+                traversal = result.get("traversal") or {}
+                nodes = traversal.get("nodes") or []
+                tool_events.append({
+                    "tool": "repository_context",
+                    "literals": validated["literals"],
+                    "profile": validated["profile"],
+                    "page_budget": validated["page_budget"],
+                    "latency_ms": bridge_elapsed_ms,
+                    "pages": retrieval.get("pages"),
+                    "projection_modes": retrieval.get("projection_modes"),
+                    "nodes": traversal.get("returned_nodes"),
+                    "trace_anchors": sum(
+                        1 for item in nodes
+                        if ((item.get("node") or {}).get("node_type") == "NativeTraceAnchor")
+                    ),
+                    "frontier": traversal.get("frontier_count"),
+                    "archive_complete": False,
+                    "verification_claims_supported": False,
+                })
             except (ValueError, TypeError, GraphAgentError):
                 tool_content = json.dumps({"error": "repository context unavailable or arguments invalid"})
+                tool_events.append({
+                    "tool": "repository_context", "state": "unavailable",
+                    "archive_complete": False, "verification_claims_supported": False,
+                })
         messages.append({"role": "tool", "tool_call_id": call_id, "content": tool_content})
         tool_rounds += 1
     raise GraphAgentError("agent loop ended without a final answer")
