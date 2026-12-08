@@ -566,10 +566,11 @@ struct DiffCueState {
         } else {
             tail[tail_len++] = c;
         }
-        if (tail_len >= 2) {
-            const char a = tail[tail_len - 2], b = tail[tail_len - 1];
-            if (a == '\n' && b == '-') { last_minus_byte = bytes_seen; has_minus = true; }
-            if (a == '\n' && b == '+') { last_plus_byte = bytes_seen; has_plus = true; }
+        if (tail_len >= 3) {
+            const char a = tail[tail_len - 3], b = tail[tail_len - 2], d = tail[tail_len - 1];
+            // Require a real diff line prefix (\n- / \n+ not part of Markdown --- horizontal rules or +++ headers).
+            if (a == '\n' && b == '-' && d != '-') { last_minus_byte = bytes_seen - 1; has_minus = true; }
+            if (a == '\n' && b == '+' && d != '+') { last_plus_byte = bytes_seen - 1; has_plus = true; }
         }
         if (tail_len == 4) {
             // Standard unified diff hunk header ("@@ -") or file headers ("--- " + "+++ ").
