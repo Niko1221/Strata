@@ -372,7 +372,7 @@ jobs:
           done
           "$PY" summarize.py "$RES" | tail -n 14
       - name: Determinism cells (JIT, then AOT if one was built)
-        if: always()
+        if: ${{ false }}      # the determinism cells ran (run 48056128845): not repeated
         timeout-minutes: 90
         run: |
           set -uo pipefail

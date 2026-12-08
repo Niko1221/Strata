@@ -67,6 +67,13 @@ class Engine:
             rc = self.p.wait()
             raise RuntimeError(f"engine exited before READY (rc={rc}); see {log}")
 
+    def stderr_tail(self, n: int = 8) -> str:
+        try:
+            lines = Path(self.log_path).read_text(errors="replace").splitlines()[-n:] if self.log_path else []
+        except OSError:
+            lines = []
+        return " | ".join(l.strip()[:160] for l in lines)
+
     def _kill(self, why: str) -> None:
         self.killed = why
         try:
@@ -120,6 +127,12 @@ class Engine:
         dog.cancel()
         if getattr(self, "killed", None) and "err" not in out and out["done"] is None:
             out["err"] = "killed: " + self.killed
+        if "err" not in out and out["done"] is None:                # the engine closed its output without a DONE line: it ended; say how
+            try:
+                rc = self.p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                rc = None
+            out["err"] = f"engine ended without DONE, exit code {rc}; stderr tail: " + self.stderr_tail()
         out["wall_s"] = round(time.time() - t0, 2)
         return out
 

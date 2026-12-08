@@ -24,7 +24,7 @@ def with_ctx(argv: list[str], ctx: int = 8192) -> list[str]:
 def main() -> int:
     repo, cache, res, pkg = env_paths()
     kind = sys.argv[1]
-    want = sys.argv[2:] or ["plain", "mtp", "dflash2"]
+    want = sys.argv[2:] or (["plain", "mtp", "dflash2", "dflash2fix"] if kind == "compact" else ["plain", "mtp", "dflash2"])
     from strata_control import qwen4_family as F
     from serve import server
     base = cache / "data" / "models" / "qwen4-35b-a3b"
@@ -54,7 +54,7 @@ def main() -> int:
             cfg.update({F.MTP_MODE_KEY: "off", "drafting": "off", "mtp": False})
         elif arm == "mtp":
             cfg.update({F.MTP_MODE_KEY: "on", "drafting": "mtp"})
-        elif arm == "dflash2":
+        elif arm in ("dflash2", "dflash2fix"):
             cfg.update({F.MTP_MODE_KEY: "auto", "drafting": "dflash2"})
         return cfg
 
@@ -62,17 +62,27 @@ def main() -> int:
     for arm in want:
         try:
             argv = with_ctx(["--serve"] + [str(x) for x in server.engine_args(cfg_for(arm), str(exe), announce=False)])
+            if arm == "dflash2fix":                      # the flags strata-q4-lite says "unknown option" to are taken out: --draft-fallback X, --mtp-draft-vocab X
+                for fl in ("--draft-fallback", "--mtp-draft-vocab"):
+                    while fl in argv:
+                        i = argv.index(fl)
+                        del argv[i:i + 2]
         except Exception as e:  # noqa: BLE001
             record(res, f"{PFX}{build} drafter {arm}", "FAIL", error=f"argv: {type(e).__name__}: {e}"[:250])
             continue
-        has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv}[arm]
+        has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv}[arm]
         eng = None
         try:
             eng = Engine(exe, argv, env, log=logs / f"{arm}.stderr", ready_timeout=900)
-            eng.gen(warm, 8)
+            s0 = eng.gen(doc_prompt(tok, repo, 200), 4)
+            if s0.get("err"):
+                raise RuntimeError("first request (200-token prompt): " + s0["err"])
+            w = eng.gen(warm, 8)
+            if w.get("err"):
+                raise RuntimeError("4K warm-up request: " + w["err"])
             r = eng.gen(prompt, N_GEN)
         except Exception as e:  # noqa: BLE001
-            record(res, f"{PFX}{build} drafter {arm}", "FAIL", error=str(e)[:250], argv=" ".join(argv)[-400:], argv_has_this_drafter=has)
+            record(res, f"{PFX}{build} drafter {arm}", "FAIL", error=str(e)[:900], argv=" ".join(argv)[-400:], argv_has_this_drafter=has)
             continue
         finally:
             if eng:
