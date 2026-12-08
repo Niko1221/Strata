@@ -500,6 +500,11 @@ def _strix_halo_cards_ok() -> bool:
         return False
 
 
+# xwing dev: the Ryzen AI Max PRO 390 / Radeon 8050S reports 32 CUs. The stock
+# guard (20/40 only) rejects it and silently drops --parallel on gfx1151.
+STRIX_HALO_CARD_CUS = (*STRIX_HALO_CARD_CUS, 32)
+
+
 _HALO_ACTIVE_CACHE: dict = {}
 
 
@@ -817,6 +822,7 @@ STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
+                      "--expert-frac": 1, "--ple-io": 1,   # xwing dev: the staged 0.1.75.1 halo engine takes both; keep the qualified settings
                       **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
@@ -824,7 +830,7 @@ STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "-
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
 STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
-                                  "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
+                                  "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
 STRATA_TOP_K_CAP = 64
