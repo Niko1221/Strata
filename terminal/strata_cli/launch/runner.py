@@ -33,7 +33,7 @@ from strata_cli.launch import access as acc
 from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
-from strata_cli.launch.custom import custom_alias
+from strata_cli.launch.custom import custom_alias, qwen4_gguf_pair
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
@@ -1698,6 +1698,11 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+            if s.custom_label and self.is_qwen4():
+                from strata_control import qwen4_family
+                if qwen4_family.is_gguf_build(model):
+                    for role, shard in qwen4_gguf_pair(p).items():
+                        args += ["--gguf-file", f"{role}={shard}"]
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
@@ -1710,7 +1715,7 @@ class Runner:
             args += self.installed_card_args()
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
-            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
+            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--gguf-file", "--move-data",
                     "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")

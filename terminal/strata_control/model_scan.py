@@ -83,6 +83,7 @@ def _read_gguf(path: Path) -> dict:
     arch = meta.get("general.architecture")
     return {"format": "gguf", "version": version, "arch": arch, "name": meta.get("general.name") or meta.get("general.basename"),
             "file_type": meta.get("general.file_type"), "split_no": meta.get("split.no"), "split_count": meta.get("split.count"),
+            "split_tensors_count": meta.get("split.tensors.count"),
             "projector": meta.get("clip.projector_type"), "tensors": int(tensors), "tensor_names": names}
 
 

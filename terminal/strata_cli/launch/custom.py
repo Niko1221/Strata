@@ -129,6 +129,47 @@ def use_import(s: Any, catalog: Any, label: object) -> str:
     return s.custom_id
 
 
+def qwen4_gguf_pair(source: Path) -> dict[str, Path]:
+    """The trunk and PLE files of an unambiguous local Qwen4 GGUF split."""
+    from strata_control import model_scan
+
+    pairs: dict[str, list[tuple[str, Path]]] = {}
+    try:
+        chosen = source.is_file()
+        selected = model_scan.SHARD.match(source.name) if chosen else None
+        if chosen and (selected is None or selected["count"] != "00002"):
+            return {}
+        for path in (source.parent if chosen else source).iterdir():
+            match = model_scan.SHARD.match(path.name)
+            if not match or match["count"] != "00002" or not path.is_file():
+                continue
+            if selected and match["base"] != selected["base"]:
+                continue
+            pairs.setdefault(match["base"], []).append((match["no"], path))
+    except OSError:
+        return {}
+
+    found = []
+    for group in pairs.values():
+        if sorted(index for index, _ in group) != ["00001", "00002"]:
+            continue
+        first, second = (path for _, path in sorted(group))
+        if chosen and source not in (first, second):
+            continue
+        trunk, ple = model_scan.identity(first), model_scan.identity(second)
+        names = {header["name"] for header in (trunk, ple) if header.get("name")}
+        totals = {header["split_tensors_count"] for header in (trunk, ple) if header.get("split_tensors_count") is not None}
+        tensors = trunk.get("tensors", 0) + ple.get("tensors", 0)
+        if (trunk.get("arch") == "qwen4exp" and ple.get("arch") in (None, "qwen4exp")
+                and (trunk.get("split_count"), trunk.get("split_no")) == (2, 0)
+                and (ple.get("split_count"), ple.get("split_no")) == (2, 1)
+                and len(names) <= 1 and totals == {tensors}
+                and model_scan.role_from_content(trunk, first.name) == "model"
+                and model_scan.role_from_content(ple, second.name) == "ple"):
+            found.append({"shard1": first, "shard2": second})
+    return found[0] if len(found) == 1 else {}
+
+
 def weight_bytes(source: str | os.PathLike) -> int:
     """The size of the person's files (read only): the file, every shard of a split set, or the model files of a folder."""
     p = Path(source)
