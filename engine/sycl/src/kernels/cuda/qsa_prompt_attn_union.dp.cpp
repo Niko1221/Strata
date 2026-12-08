@@ -35,15 +35,16 @@ class qsa_union_attn;
 namespace {
 namespace jm = sycl::ext::oneapi::experimental::matrix;
 namespace jmi = sycl::ext::intel::experimental::matrix;
-constexpr int HD = 256, G = 12, TQ = 8, ROWS = TQ * G;      // 96 rows: tile query j, head h -> row j * 12 + h
-constexpr int SG = 16, NSG = ROWS / 8, THREADS = SG * NSG;  // 12 sub-groups
+constexpr int HD = 256;
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
+constexpr int TQ = 8, ROWS = TQ * G;                         // tile query j, head h -> row j * G + h
+constexpr int SG = 16, NSG = ROWS / 8, THREADS = SG * NSG;   // 2 sub-groups per 16-row group
 constexpr int CH = 64, RG = ROWS / 16, PS = CH + 8;          // union cells per chunk, row groups, P row stride
 constexpr int RANGE = 16384;                                 // union build: cells per local bitmap pass
 constexpr int BUILD_THREADS = 256;
 constexpr int64_t TILES = 256;                               // tiles per (build, attention) launch pair
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_prompt_attn_union is compiled for core/geometry.hpp");
+static_assert(HD == strata::core::kCompiledGeometry.head_dim && ROWS > 0 && ROWS % 16 == 0,
+              "qsa_prompt_attn_union requires head_dim == 256 and (8 * n_head / n_head_kv) divisible by 16");
 
 // a work-group's global staging slot, in halves: Q^T, then the chunk's K and V
 constexpr size_t QT_H = (size_t) HD * ROWS, K_H = (size_t) CH * HD, V_H = (size_t) CH * HD;
