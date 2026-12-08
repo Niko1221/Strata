@@ -8,14 +8,17 @@ export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
 export const qwen4LoopReady = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_LOOP_READY): boolean => {
-  const b = String(build ?? '').toLowerCase();
-  return (['compact', 'balanced', 'ultra'].includes(b) || isQwen4GgufBuild(b)) && table[`${isQwen4GgufBuild(b) ? 'gguf' : 'strata'}/${String(backend || 'cuda').toLowerCase()}`] === true;
+  const b = String(build ?? '').toLowerCase(), be = String(backend || 'cuda').toLowerCase();
+  if (['compact', 'balanced', 'ultra'].includes(b) && be === 'sycl') return QWEN4_STRATA_SYCL_READY.loop === true;
+  return (['compact', 'balanced', 'ultra'].includes(b) || isQwen4GgufBuild(b)) && table[`${isQwen4GgufBuild(b) ? 'gguf' : 'strata'}/${be}`] === true;
 };
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today (qwen4_family.py STRATA_BUILD_FLAG_READY; server/qwen4.mjs mirrors it too; the host test pins the three together): false = "coming with the engine". The GGUF build has them all. */
 export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: false, loop: true, parallel: false });
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming (qwen4_family.py STRATA_METAL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
 export const QWEN4_STRATA_METAL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
-const qwen4StrataTable = (backend: string | null | undefined, table: Readonly<Record<string, boolean>>, metalTable: Readonly<Record<string, boolean>>) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : table;
+/** A .strata tier on Intel Arc: Drafting, Loop and pictures ON for the serving SYCL strata-q4-lite port (qwen4_family.py STRATA_SYCL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
+export const QWEN4_STRATA_SYCL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
+const qwen4StrataTable = (backend: string | null | undefined, table: Readonly<Record<string, boolean>>, metalTable: Readonly<Record<string, boolean>>) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : String(backend ?? '').toLowerCase() === 'sycl' ? QWEN4_STRATA_SYCL_READY : table;
 export const qwen4MtpReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).mtp === true; };
 export const qwen4VisionReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).vision === true; };
 /** The K/V cache format (qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS; server/qwen4.mjs mirrors it too; the host test parses the Python and pins the three together): the GGUF build (UD-Q4_K_XL) takes
@@ -46,9 +49,9 @@ export const qwen4Contexts = (build?: string | null): number[] => [...(isQwen4Gg
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD): listed after the three, never recommended, no PLE choice of their own; the same flow for every quant. */
-export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL'] as const;
+export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S'] as const;
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)' });
+export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
 export const qwen4GgufBuildOf = (model?: string | null): string | null => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, ''); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };

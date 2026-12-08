@@ -6,6 +6,7 @@ against a local bare repository and a fake `gh`.
 """
 import copy
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -235,6 +236,69 @@ class AssembleAndCheck(unittest.TestCase):
         sums.write_text("".join(ln + "\n" for ln in sums.read_text(encoding="utf-8").splitlines() if name not in ln), encoding="utf-8")
         self.assertEqual(self.fx.check(dict(self.fx.plan_data, retained_assets=[name])), [])          # a retained name that is not there is no error
 
+    def write_up(self, name, data):
+        """Write a file into the upload folder and list the folder in SHA256SUMS.txt again."""
+        (self.fx.up / name).write_bytes(data)
+        files = sorted(p.name for p in self.fx.up.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+        (self.fx.up / "SHA256SUMS.txt").write_text("".join("%s  %s\n" % (rp.sha256_file(self.fx.up / n), n) for n in files), encoding="utf-8")
+
+    def test_a_held_install_line_must_be_the_live_one_with_its_retained_archive(self):
+        """0.1.76 attach without a Mac update: the feeds carry no Mac Control, the Mac line of the live install-manifest.txt stays for install.sh."""
+        name, data = "strata-control-9.9.7-macos-arm64.tar.gz", b"the Mac Control of the live release"
+        line = "macos-arm64 9.9.7 %s %s %d" % (name, hashlib.sha256(data).hexdigest(), len(data))
+        (self.fx.dir / "live" / "install-manifest.txt").write_text("linux-x86_64 9.9.7 strata-control-9.9.7-linux-x86_64.tar.gz %s 5\n%s\n" % ("d" * 64, line), encoding="utf-8")
+        self.write_up(name, data)
+        new = (self.fx.up / "install-manifest.txt").read_text(encoding="utf-8")
+        self.write_up("install-manifest.txt", (new + line + "\n").encode())
+        held = dict(self.fx.plan_data, retained_assets=[name], held_install_lines=[line])
+        self.assertEqual(self.fx.check(held), [])
+        self.assertIn("install-manifest.txt has 2 lines besides the held ones", "\n".join(self.fx.check(dict(self.fx.plan_data, retained_assets=[name]))))
+        other = line.replace("9.9.7 strata", "9.9.6 strata")                       # not the live line
+        self.write_up("install-manifest.txt", (new + other + "\n").encode())
+        self.assertIn("is not a line of the live install-manifest.txt", "\n".join(self.fx.check(dict(held, held_install_lines=[other]))))
+        self.write_up("install-manifest.txt", (new + line + "\n").encode())
+        self.assertIn("is not in the plan's retained_assets", "\n".join(self.fx.check(dict(held, retained_assets=[]))))
+        self.write_up(name, b"another file")
+        self.assertIn("is missing or differs from the line", "\n".join(self.fx.check(held)))
+        with self.assertRaises(rp.PlanError):
+            rp.load_plan(write_plan(self.fx.dir, dict(held, held_install_lines=["macos-arm64 9.9.7"]), "plan-bad.json"))
+
+    def test_a_flat_row_at_another_version_is_held_only_by_a_rule_with_the_release_tag(self):
+        """0.1.76 attach: the Mac q4-lite 0.1.75.1 row stays word for word (flat url, its file already on the release) while the plan's engine_version moves on."""
+        import feed_tool as ft
+        from strata_control import signing
+        name = "strata-engine-9.9.7-macos-arm64-metal.tar.gz"
+        manifest = json.dumps({"id": "strata-engine", "version": "9.9.7"}).encode()
+        tgz = self.fx.dir / name
+        with tarfile.open(tgz, "w:gz") as t:
+            info = tarfile.TarInfo("engine-component.json")
+            info.size = len(manifest)
+            t.addfile(info, io.BytesIO(manifest))
+        data = tgz.read_bytes()
+        row = dict(live_entry(url=name, sha=hashlib.sha256(data).hexdigest()), platform="macos-arm64", backend="metal", variant="", archs=["apple-gpu"],
+                   min_driver={}, size=len(data), manifest_sha256=hashlib.sha256(manifest).hexdigest())
+        live = self.fx.dir / "live" / "strata-feed.json"
+        doc = json.loads(live.read_text(encoding="utf-8"))
+        doc["engine"]["packages"].append(row)
+        live.write_text(json.dumps(doc), encoding="utf-8")
+        feed = json.loads((self.fx.up / "strata-feed.json").read_text(encoding="utf-8"))
+        feed["engine"]["packages"].append(row)
+        payload = (json.dumps(feed, indent=1, sort_keys=True) + "\n").encode("utf-8")
+        key = ft._load_key(self.fx.key_dir / "feed-key.json")
+        (self.fx.up / "strata-feed.json.sig").write_text(json.dumps(signing.sign_bytes(key, payload)) + "\n", encoding="utf-8")
+        self.write_up("strata-feed.json", payload)
+        self.write_up(name, data)
+        rule = {"prefix": "strata-engine-9.9.7-macos-arm64", "tag": "v9.9.9", "version": "9.9.7"}
+        plan = dict(self.fx.plan_data, carried=self.fx.plan_data["carried"] + [rule])
+        self.assertEqual(self.fx.check(plan), [])
+        version = "%s has version 9.9.7, the plan says 9.9.8" % name
+        self.assertIn(version, "\n".join(self.fx.check()))                                                 # no rule
+        self.assertIn(version, "\n".join(self.fx.check(dict(plan, carried=self.fx.plan_data["carried"] + [dict(rule, tag="v9.9.7")]))))  # another release
+        self.assertIn(version, "\n".join(self.fx.check(dict(plan, carried=self.fx.plan_data["carried"] + [dict(rule, version="9.9.6")]))))  # another version
+        doc["engine"]["packages"][-1] = dict(row, manifest_sha256="e" * 64)
+        live.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertIn("held %s differs from the live feed entry of v9.9.7" % name, "\n".join(self.fx.check(plan)))
+
     def test_finalize_assets_orders_the_feed_last(self):
         root = self.fx.out
         finalize_assets.finalize(root)
@@ -354,6 +418,12 @@ class Plan(unittest.TestCase):
         self.assertEqual(names["windows"], "Strata-%s-windows-x64-setup.exe" % plan["app_version"])
         self.assertIn(names["appimage"] + ".sig", rp.plain_files(plan))
         self.assertNotIn(names["dmg"] + ".sig", rp.plain_files(plan))
+        self.assertIn(names["mac_app"], rp.plain_files(plan))
+        nomac = dict(plan, without=["dmg", "macapp"])          # 0.2.29: the Mac app stays on the earlier release; Windows and Linux installers and latest.json ship
+        self.assertNotIn(names["mac_app"], rp.plain_files(nomac))
+        self.assertNotIn(names["mac_app"] + ".sig", rp.plain_files(nomac))
+        self.assertIn("latest.json", rp.plain_files(nomac))
+        self.assertIn(names["windows"] + ".sig", rp.plain_files(nomac))
         lean = dict(plan, without=["installers", "aarch64"])
         self.assertNotIn("latest.json", rp.plain_files(lean))
         self.assertNotIn("strata-feed-linux-aarch64.json", rp.plain_files(lean))

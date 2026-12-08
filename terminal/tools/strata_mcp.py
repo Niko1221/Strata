@@ -27,6 +27,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import glob
 import importlib.util
 import itertools
 import json
@@ -918,8 +919,8 @@ class Strata:
             S = self.setup_module()
             left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2", "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
             mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
-            if mtp and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-                left += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES
+            if mtp and not (folder / qwen4_family.gguf_mtp_rt_name(build) / "dense.bin").is_file():
+                left += qwen4_fit.gguf_mtp_fetch_bytes(build)
             return round((left + (qwen4_fit.LOOP_BYTES if loop and qwen4_family.loop_ready(build, pc["backend"]) else 0)) / 1e9, 1)
         names = qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
                                                vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
@@ -959,20 +960,21 @@ class Strata:
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
         pick = qwen4_fit.engine_pick(backend, arch)
-        return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
-                "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
+        return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": (build == qwen4_family.GGUF_BUILD) if backend == "sycl" else adv["recommended"]["build"] == build,       # Intel Arc: UD-Q4_K_XL is the recommendation, the tiers an option
+                "recommended_build": qwen4_family.GGUF_BUILD if backend == "sycl" else adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": self.qwen4_download_gb(build, ram, usable, adv["download_gb"], vision=vision, loop=loop and qwen4_family.loop_ready(build, backend)), "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.GGUF_QUANTS[build]["hint"] if qwen4_family.is_gguf_build(build) else None,
                 "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name"), backend), "mtp_available": qwen4_family.mtp_ready(build, backend),
+                "dflash2_ready": qwen4_family.dflash2_ready(build, backend, [f"sm_{arch}"] if backend == "cuda" and arch else None),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
                 "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
                 "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
-                "notes": self._qwen4_notes(cards, backend, pick)}
+                "notes": [*self._qwen4_notes(cards, backend, pick), *([qwen4_family.INTEL_TIER_NOTE] if qwen4_family.sycl_tier(build, backend) else [])]}
 
     @staticmethod
     def _qwen4_notes(cards, backend, pick) -> list:
@@ -1978,6 +1980,9 @@ class Strata:
                     d = self.qwen4_size(f, m)
                     if not d:
                         continue
+                    from strata_control import qwen4_family as _q4f
+                    if _q4f.gsq_hidden(m, "metal"):                    # ISTA-DASLab's GSQ-RCO builds: the Metal engine has no kernels for their expert types
+                        continue
                     tag = (fd.get("tag", "") + m).lower()
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
@@ -2388,7 +2393,7 @@ class Strata:
 
 
 SHARD_NAME = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
-TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-(UD-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
+TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-((?:UD|GSQ-RCO)-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
 DEFAULT_MMPROJ_BYTES = 907_543_008          # the Flash-Next picture reader (mmproj BF16), when a family does not pin its size
 
 
@@ -2513,6 +2518,41 @@ def files_here(S, family: str, model: str, models_dir: Path, vision: bool) -> di
     return {"complete": have == total, "left_gb": round(max(0, total - have) / 1e9, 1), "total_gb": round(total / 1e9, 1)}
 
 
+def _ledger_bytes(part: Path) -> int | None:
+    """The bytes a resumable download's piece ledger (<name>.part.chunks: {"total", "chunk", "done": [[from, to), ...]}) says are in, or None
+    when there is no readable ledger.  The file length runs ahead of this: the pieces are written out of order."""
+    try:
+        data = json.loads(part.with_name(part.name + ".chunks").read_text(encoding="utf-8"))
+        chunk, total = int(data["chunk"]), int(data["total"])
+        return sum(max(0, min(int(b) * chunk, total) - int(a) * chunk) for a, b in data["done"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def split_file_bytes(p: Path) -> int:
+    """What a file that is fetched as parts (`<name>.part-NN`, each joined into `<name>.joining` and removed: setup.ling32_fetch_parts) has on
+    disk so far: the joined bytes plus the part in flight (by its piece ledger when there is one).  0 when nothing of it is there.  The final
+    `<name>` only exists after the last part, so a model over 42 GiB showed "0.0 of 87.7 GB" for the whole download (#7804)."""
+    have = 0
+    try:
+        joining = p.with_name(p.name + ".joining")
+        if joining.is_file():
+            have += joining.stat().st_size
+        for q in p.parent.glob(glob.escape(p.name) + ".part-*"):
+            tail = q.name[len(p.name) + len(".part-"):]
+            num, _, rest = tail.partition(".")
+            if not num.isdigit() or rest not in ("", "part"):   # .done, .chunks, .src marks are not data
+                continue
+            size = q.stat().st_size
+            if rest == "part":
+                got = _ledger_bytes(q)
+                size = size if got is None else min(size, got)
+            have += size
+    except OSError:
+        pass
+    return have
+
+
 def files_progress(prog: dict, job: dict, files: list) -> dict:
     """One honest download figure for a model in parts: every part counted (finished, partial, waiting), the picture reader as a part
     of its own, and a part list the screen can name ("part 2 of 4").  The finished state needs EVERY part: a first shard that is whole
@@ -2523,6 +2563,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
     for f in files:
         p = Path(f["path"])
         part = p.with_name(p.name + ".part")
+        pieces = False                                   # fetched as parts (.part-NN / .joining): the log's figure is for one part only
         try:
             if part.is_file():
                 state, have = "downloading", part.stat().st_size
@@ -2530,11 +2571,14 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
                 state, have = "done", p.stat().st_size
             else:
                 state, have = "waiting", 0
+                got = split_file_bytes(p)
+                if got:
+                    state, have, pieces = "downloading", got, True
         except OSError:
             state, have = "waiting", 0
         total = f.get("bytes") or (have if state == "done" else 0)
         named = p.name in str(log.get("file", "")) or (f.get("role") == "vision" and str(log.get("file", "")).startswith("vision encoder"))
-        if state == "downloading" and cur_gb and named:   # the log line names this file (setup calls the picture reader "vision encoder")
+        if state == "downloading" and cur_gb and named and not pieces:   # the log line names this file (setup calls the picture reader "vision encoder")
             # The .part file is as long as the furthest byte written, which the parallel pieces push to the full size well before the
             # download is done: the pieces setup counts are the truth.
             have = min(have, int(float(log.get("done_gb") or 0) * 1e9)) if have else have
@@ -2863,13 +2907,13 @@ def rocm_smi_gpus() -> list:
 
 # ------------------------------------------------------------------------------------------------ the tools
 GPUS_PATTERN = r"all|\d{1,2}(,\d{1,2}){1,7}"
-MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,48}"
+MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 
 
 def tool_defs(models: dict, families: dict, contexts: list) -> list:
     port = {"type": "integer", "minimum": 1024, "maximum": 65535,
             "description": "the server's port (default: the installed model's port, usually 8080)"}
-    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 49,
+    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 128,
                        "description": "an installed model's id as strata_status lists it (e.g. 'q2_0', "
                                       "'coder-iq1_m', 'swift-iq3_xxs'); default: the most recently used one"}
     ro = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -3381,17 +3425,15 @@ class Tools:
         if arc:
             from strata_control import intel_app
             ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
-            if md.get("qwen4"):
-                raise ToolError("Qwen4-35B-A3B is not offered on Intel Arc cards in this release")
             if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
-                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
+                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
-                                "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
+                                "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)

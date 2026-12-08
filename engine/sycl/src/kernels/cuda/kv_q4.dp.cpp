@@ -115,15 +115,11 @@ __dpct_inline__ uint16_t q4_group(float x, int lane, uint8_t &byte) {
     int q = sycl::vec<float, 1>{(x * id + 8.5f)}
                 .convert<int, sycl::rounding_mode::rtz>()[0];
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    const uint8_t qhi = dpct::experimental::shift_sub_group_left(
-        0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), qc,
-        16);
-    byte = (uint8_t) (qc | (qhi << 4));
+    // #6673: widen 8-bit nibble to 32-bit before the 16-lane sub-group shift on IGC Xe2.
+    const uint32_t qhi = dpct::experimental::shift_sub_group_left(
+        0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
+        static_cast<uint32_t>(qc), 16);
+    byte = (uint8_t) (qc | ((qhi & 0x0fu) << 4));
     (void) lane;
     return f16_from_f32(d);
 }
@@ -249,8 +245,7 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->submit([&](sycl::handler &cgh) {
@@ -279,8 +274,7 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
     const dpct::dim3 grid((unsigned)s.n_head_kv, (unsigned)(s.head_dim / QK4_0),
                           (unsigned)(n_steps * planes));
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->submit([&](sycl::handler &cgh) {
@@ -319,10 +313,10 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                           (unsigned)(s.head_dim / QK4_0));
     dpct::queue_ptr cs = strata::q_of(stream);
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
-    for (int is_v = 0; is_v < 2; ++is_v)
+    const int planes = (v_q4 == nullptr || (v_q4 == k_q4 && V == K)) ? 1 : 2;
+    for (int is_v = 0; is_v < planes; ++is_v)
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(cs, __FILE__, __func__, __LINE__)->template parallel_for<
             dpct_kernel_name<class kv_append_q4_batch_kernel_11c37a>>(
@@ -347,8 +341,7 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     const int rows_per_block = 4;
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class kv_gather_q4_kernel_300c16>>(

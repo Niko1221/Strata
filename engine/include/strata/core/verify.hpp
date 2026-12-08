@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include <array>
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
@@ -33,6 +34,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/spec/ubtree.hpp"
 
 #include <cuda_runtime.h>
 
@@ -131,6 +133,21 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Spec S2 (STRATA_UBTREE): verify a compact T<=8 rooted tree (Bole/TreeWY GDN + QSA ancestor append).
+    bool run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                  int32_t* out, std::string& err);
+    /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
+    void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
+    /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
+    bool linear_graph_ready(int T) const {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (T < 1 || T > strata::kernels::kVerifyLongT) return false;
+        return (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr;
+#else
+        (void) T;
+        return false;
+#endif
+    }
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
@@ -274,6 +291,8 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+    /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
+    bool commit_tree(const int32_t* path, int n_keep, std::string& err);
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -306,6 +325,11 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
+    /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
+    /// Must be paired with commit_slot_prefixes_wait() before the next batch window or state read.
+    bool commit_slot_prefixes_async(const int* keep, std::string& err);
+    bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
@@ -521,6 +545,9 @@ private:
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+    bool batch_commit_pending_ = false;    ///< commit_slot_prefixes_async launched on cs_ awaiting wait
+    bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
+    std::chrono::steady_clock::time_point batch_commit_t0_{};
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
@@ -620,8 +647,11 @@ private:
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
+    std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
+    bool batch_ple_pending_ = false;
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
-    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
+    bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
+                     bool allow_ple_overlap = false);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -720,6 +750,7 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -734,7 +765,7 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
-    double prof_t_sum_[strata::kernels::kVerifyLongT + 1][2][kProfPer] = {};   // the same per window size T (1..16), for profile_by_t_report
+    std::vector<std::array<std::array<double, kProfPer>, 2>> prof_t_sum_;      // per window size T (1..kVerifyLongT), allocated lazily when profiling
     int64_t prof_t_win_[strata::kernels::kVerifyLongT + 1] = {};
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
@@ -767,6 +798,18 @@ private:
     // scores; see run()); without it only [0] is ever captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+    const strata::spec::TreePlan* active_tree_ = nullptr;
+    bool tree_rec_ = false;
+    bool tree_seq_gdn_ = false;
+    cudaGraphExec_t exec_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    cudaGraphExec_t exec_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    bool launched_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    bool launched_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    cudaGraphExec_t commit_tree_exec_ = nullptr;
+    int32_t *h_tree_parent_ = nullptr, *m_tree_parent_ = nullptr, *d_tree_parent_ = nullptr;
+    uint32_t *h_tree_anc_ = nullptr, *m_tree_anc_ = nullptr, *d_tree_anc_ = nullptr;
+    int32_t* step_tree_attn_ = nullptr;
+    int32_t *h_tree_commit_ = nullptr, *m_tree_commit_ = nullptr, *d_tree_commit_ = nullptr;
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;

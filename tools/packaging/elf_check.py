@@ -13,11 +13,68 @@ import struct
 import sys
 from pathlib import Path
 
-DT_RPATH, DT_RUNPATH = 15, 29
+DT_STRTAB, DT_STRSZ, DT_RPATH, DT_RUNPATH = 5, 10, 15, 29
+PT_LOAD, PT_DYNAMIC = 1, 2
 
 
 def is_elf(data: bytes) -> bool:
     return len(data) >= 64 and data[:4] == b"\x7fELF"
+
+
+def dynstr_mapped(data: bytes) -> bool:
+    """True unless the ELF image has PT_LOAD program headers and its dynamic string table (DT_STRTAB..DT_STRTAB+DT_STRSZ) falls outside
+    every PT_LOAD segment (#7663: running objcopy --strip-debug after patchelf --set-rpath leaves .dynstr unmapped so ld.so exits 127)."""
+    if not is_elf(data):
+        return True
+    is64 = data[4] == 2
+    e = "<" if data[5] == 1 else ">"
+    try:
+        if is64:
+            phoff, shoff = struct.unpack_from(e + "QQ", data, 0x20)
+            phentsize, phnum, shentsize, shnum = struct.unpack_from(e + "HHHH", data, 0x36)
+        else:
+            phoff, shoff = struct.unpack_from(e + "II", data, 0x1C)
+            phentsize, phnum, shentsize, shnum = struct.unpack_from(e + "HHHH", data, 0x2A)
+        if phnum == 0:
+            return True
+        loads: list[tuple[int, int]] = []
+        dyn_ranges: list[tuple[int, int]] = []
+        for i in range(phnum):
+            o = phoff + i * phentsize
+            if is64:
+                ptyp, _flags, poff, pvaddr, _ppaddr, pfilesz, _pmemsz, _palign = struct.unpack_from(e + "IIQQQQQQ", data, o)
+            else:
+                ptyp, poff, pvaddr, _ppaddr, pfilesz, _pmemsz, _flags, _palign = struct.unpack_from(e + "IIIIIIII", data, o)
+            if ptyp == PT_LOAD:
+                loads.append((pvaddr, pfilesz))
+            elif ptyp == PT_DYNAMIC:
+                dyn_ranges.append((poff, pfilesz))
+        if not loads:
+            return True
+        if not dyn_ranges and shnum > 0:
+            for i in range(shnum):
+                o = shoff + i * shentsize
+                fmt = "IIQQQQIIQQ" if is64 else "IIIIIIIIII"
+                _name, typ, _flags, _addr, off, size, _link, _info, _align, _entsize = struct.unpack_from(e + fmt, data, o)
+                if typ == 6:
+                    dyn_ranges.append((off, size))
+        step = 16 if is64 else 8
+        for off, size in dyn_ranges:
+            strtab: int | None = None
+            strsz = 1
+            for p in range(off, off + size, step):
+                tag, val = struct.unpack_from(e + ("qQ" if is64 else "iI"), data, p)
+                if tag == 0:
+                    break
+                if tag == DT_STRTAB:
+                    strtab = val
+                elif tag == DT_STRSZ:
+                    strsz = max(1, val)
+            if strtab is not None and not any(vaddr <= strtab and strtab + strsz <= vaddr + filesz for vaddr, filesz in loads):
+                return False
+        return True
+    except (struct.error, ValueError, IndexError):
+        return True
 
 
 def runpath_entries(data: bytes) -> list[str]:
@@ -61,12 +118,15 @@ def bad_entries(data: bytes) -> list[str]:
 
 
 def problems(path: Path) -> list[str]:
-    """For a file on disk: one line per RUNPATH / RPATH entry that is not $ORIGIN based."""
+    """For a file on disk: one line per RUNPATH / RPATH entry that is not $ORIGIN based, plus an unmapped .dynstr check (#7663)."""
     try:
         data = Path(path).read_bytes()
     except OSError:
         return []
-    return [f"{Path(path).name}: RUNPATH names {p!r}: it must be $ORIGIN only (build with CMAKE_BUILD_WITH_INSTALL_RPATH=ON and CMAKE_INSTALL_RPATH=$ORIGIN)" for p in bad_entries(data)]
+    out = [f"{Path(path).name}: RUNPATH names {p!r}: it must be $ORIGIN only (build with CMAKE_BUILD_WITH_INSTALL_RPATH=ON and CMAKE_INSTALL_RPATH=$ORIGIN)" for p in bad_entries(data)]
+    if not dynstr_mapped(data):
+        out.append(f"{Path(path).name}: .dynstr (DT_STRTAB) is not covered by any PT_LOAD segment (strip/objcopy must run before patchelf)")
+    return out
 
 
 MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")

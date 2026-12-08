@@ -45,6 +45,9 @@ mod shell;
 // Plain std, built on every platform so its decisions are tested everywhere; only the Linux window process uses it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fontguard;
+// Linux AppImage: absolute paths in the image-loader and input-method module caches (#8031).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod modulecache;
 // The same for the DMA-BUF renderer choice (#5417).
 mod renderer_choice;
 #[cfg(target_os = "linux")]
@@ -1384,6 +1387,14 @@ fn run_window_process() -> ! {
         let dirs = fontguard::font_dirs(&env);
         if let Some(conf) = fontguard::config_for(&env, &desktoplog::data_dir().join("fonts"), &dirs, Path::new(fontguard::SYSTEM_CONFIG)) {
             std::env::set_var("FONTCONFIG_FILE", conf);
+        }
+    }
+    // The AppImage names its GTK image-loader and input-method modules by bare file name; where that finds nothing the window aborts at the first SVG icon (#8031, #8580, #7607).
+    // The caches are copied with absolute paths and the variables the AppImage set are pointed at the copies (modulecache.rs). Only this process, before GTK starts.
+    {
+        let env = |k: &str| std::env::var(k).ok();
+        for (var, file) in modulecache::fixes(&env, &desktoplog::data_dir().join("module-caches")) {
+            std::env::set_var(var, file);
         }
     }
     // The shell is this process's parent: when it is gone (killed, crashed, logged off) the window goes too.

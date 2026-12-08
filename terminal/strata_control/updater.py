@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -262,6 +263,7 @@ class State:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
             _atomic_mod.replace(temp, self.path)
+            _ENGINE_MEMO.clear()          # the pin or the bookkeeping may have changed: the engine a start picks is answered again (#7614)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -314,6 +316,18 @@ def _amd_card_names() -> list[str]:
         return []
 
 
+def _installed_model_cuda_devices(environ=None) -> list[int] | None:
+    """The NVIDIA cards (nvidia-smi numbers) the run config of an installed model names: the same config the update's test start uses (discover_run_config).  None when there is none or it
+    names no card; best effort, never raises."""
+    try:
+        path = discover_run_config(environ)
+        if path is None:
+            return None
+        return ec.cuda_devices_of_config(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:                                       # noqa: BLE001 - a card list that cannot be read leaves every card counted
+        return None
+
+
 def detect_hardware(environ=None) -> dict:
     """What the package choice depends on. Read-only probes of tools that are already installed (nvidia-smi, rocminfo, sysfs);
     ``STRATA_ENGINE_BACKEND`` overrides the backend like it does for a start. Anything unreadable is left empty, which the
@@ -331,11 +345,22 @@ def detect_hardware(environ=None) -> dict:
     if backend == "cuda":
         hw["nvidia_driver"] = ec.nvidia_driver_version()
         hw["cuda_archs"] = ec.cuda_archs_present()
+        if len(hw["cuda_archs"]) > 1:                          # several cards: the cards an installed model runs on decide the build (#8520), else every card counts
+            devices = _installed_model_cuda_devices(environ)
+            if devices:
+                hw["cuda_devices"] = devices
+                hw["cuda_archs"] = ec.narrow_archs(hw["cuda_archs"], devices)
     elif backend == "hip":
         hw["gfx"] = _gfx_names()
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 
@@ -610,12 +635,48 @@ def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
 
 
-def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
-    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden."""
+#: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
+#: by far the largest cost of an update run, and one `strata update` asked the same question three times (one decision per pass) plus
+#: once for the prune check. One answer is remembered per (folder, backend, runtime, what the disk holds): a changed package or state
+#: file gives another key, and `State.save()` drops the whole memo, so nothing that changed the pin or the packages inside this process
+#: is ever answered from before the change. A few small reads instead of hashing the engine bytes again.
+_ENGINE_MEMO: dict = {}
+_ENGINE_MEMO_MAX = 8                    # roots, not answers: one per components folder this process looked at (tests make many)
+
+
+def _engine_world(root: Path) -> tuple:
+    """A cheap fingerprint of everything `ec.resolve` reads besides backend and runtime: every package's manifest content and the
+    update state file's stat (the pin a start honours lives in it). Small reads only, no engine bytes (#7614)."""
+    packages = []
     try:
-        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
-    except ec.EngineMissing as exc:
-        return None, str(exc)
+        for folder in sorted(ec.engine_dir(root).iterdir(), key=lambda item: item.name):
+            try:
+                packages.append((folder.name, hashlib.sha256((folder / ec.MANIFEST).read_bytes()).hexdigest()))
+            except OSError:
+                packages.append((folder.name, None))
+    except OSError:
+        pass
+    try:
+        info = (root / ec.UPDATE_STATE).stat()
+        state_file = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        state_file = None
+    return tuple(packages), state_file
+
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden.
+    The full resolve is remembered per disk state (#7614); `State.save()` and a changed folder or state file invalidate it."""
+    key = (str(root), hardware.get("backend"), hardware.get("runtime"), _engine_world(Path(root)))
+    if key not in _ENGINE_MEMO:
+        if len(_ENGINE_MEMO) >= _ENGINE_MEMO_MAX:
+            _ENGINE_MEMO.clear()
+        try:
+            answer = (ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None)
+        except ec.EngineMissing as exc:
+            answer = (None, str(exc))
+        _ENGINE_MEMO[key] = answer
+    return _ENGINE_MEMO[key]
 
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:

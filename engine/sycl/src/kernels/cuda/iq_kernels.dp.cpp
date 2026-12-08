@@ -406,6 +406,35 @@ __dpct_inline__ float vec_dot_iq3_s_q8_1(const void *__restrict__ vbq,
     return d * sumi;
 }
 
+__dpct_inline__ float vec_dot_iq1_s_q8_1(const void *__restrict__ vbq,
+                                         const block_q8_1 *__restrict__ bq8_1,
+                                         const int &kbx, const int &iqs) {
+    const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
+    const int qs_packed = get_int_b2(bq1->qs, iqs);
+    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const uint16_t qh = bq1->qh[iqs];
+    int sumi = 0;
+    int sumy = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int grid = iq1s_grid_gpu[qs[l0 / 2] | (((qh >> (3 * (l0 / 2))) & 0x07) << 8)];
+        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
+        const int grid1 = (grid >> 4) & 0x0F0F0F0F;
+        const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
+        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+        sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+        sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+    }
+    const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    const int sc = 2 * ((qh >> 12) & 0x07) + 1;
+    const float d = sycl::vec<sycl::half, 1>(bq1->d)
+                        .convert<float, sycl::rounding_mode::automatic>()[0] *
+                    bq8_1[iqs].ds[0];
+    return d * sc * (sumi + delta * sumy);
+}
+
 __dpct_inline__ float vec_dot_iq1_m_q8_1(const void *__restrict__ vbq,
                                          const block_q8_1 *__restrict__ bq8_1,
                                          const int &kbx, const int &iqs) {
@@ -839,6 +868,66 @@ __dpct_inline__ float vec_dot_q8_0_q8_1(const void *__restrict__ vbq,
     return d8_0 * d8_1 * ((float) sumi);
 }
 
+__dpct_inline__ int ld_i32_b2_or_b4(const void* p, int i) {
+    return (((uintptr_t) p & 3u) == 0u) ? get_int_b4(p, i) : get_int_b2(p, i);
+}
+// Q2_K (ggml type 10, 84 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 4-bit scale & min).
+__dpct_inline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                        const int& kbx, const int& iqs) {
+    const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+    const uint8_t* q = b->qs + 32 * n;
+    const int* u = (const int*) bq8_1[iqs].qs;
+    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
+        const int q1 = (ld_i32_b2_or_b4(q, k + 4) >> shift) & 0x03030303;
+        sumi0 = ggml_cuda_dp4a(q0, u[k], sumi0);
+        sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
+        sumi1 = ggml_cuda_dp4a(q1, u[k + 4], sumi1);
+        sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
+    }
+    const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
+    const int sumi = sumi0 * (int) (sc0 & 0x0F) + sumi1 * (int) (sc1 & 0x0F);
+    const int sumu = sumu0 * (int) (sc0 >> 4) + sumu1 * (int) (sc1 >> 4);
+    const sycl::float2 dm = (b->dm).template convert<float, sycl::rounding_mode::automatic>();
+    const float d8 = bq8_1[iqs].ds[0];
+    return d8 * (dm.x() * (float) sumi - dm.y() * (float) sumu);
+}
+// Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
+__dpct_inline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
+    const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
+                   is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
+                   is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
+                             ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
+    return us - 32;
+}
+__dpct_inline__ int q3_k_sub4_swar(uint32_t ql, uint32_t hm) {
+    return (int) (ql | ((hm ^ 0x01010101u) * 0xFCu));
+}
+__dpct_inline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                        const int& kbx, const int& iqs) {
+    const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+    const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+    const uint8_t* q = b->qs + 32 * n;
+    const int* u = (const int*) bq8_1[iqs].qs;
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+        const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+        sumi0 = ggml_cuda_dp4a(q3_k_sub4_swar(ql0, hm0), u[k], sumi0);
+        const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
+        const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
+        sumi1 = ggml_cuda_dp4a(q3_k_sub4_swar(ql1, hm1), u[k + 4], sumi1);
+    }
+    const int s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+    const int s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
+    const float d3 = sycl::vec<sycl::half, 1>(b->d).convert<float, sycl::rounding_mode::automatic>()[0];
+    return d3 * bq8_1[iqs].ds[0] * (float) (sumi0 * s0 + sumi1 * s1);
+}
+
 // NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
 // kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12),
 // so the scale is halved here - matching ggml-cpu and CUDA bit-for-bit (NaN 0x7F -> 0).
@@ -893,6 +982,10 @@ template<int TY> struct TqInfo;
 template<> struct TqInfo<144> { using block_t = block_tq2_t; };   // byte-aligned, no K
 template<> struct TqInfo<145> { using block_t = block_tqk6; static constexpr int K = 6; };
 template<> struct TqInfo<146> { using block_t = block_tqk7; static constexpr int K = 7; };
+// Gyro-L: pair trellis (64 steps x K bits, 2 weights per step), the TQ2_T codebook's first pair
+template<> struct TqInfo<147> { using block_t = block_tqp5; static constexpr int K = 5; };
+template<> struct TqInfo<148> { using block_t = block_tqp6; static constexpr int K = 6; };
+template<> struct TqInfo<149> { using block_t = block_tqp7; static constexpr int K = 7; };
 __dpct_inline__ float tq_h2f(uint32_t bits) { return (float) sycl::bit_cast<sycl::half>((uint16_t) bits); }
 // the four unscaled weights of the step with state s: (a.x, a.y, b.x, b.y)
 __dpct_inline__ void tq_step(uint32_t s, float (&w)[4]) {
@@ -963,6 +1056,63 @@ __dpct_inline__ float vec_dot_tq_q8_1(const void* __restrict__ vbq, const block_
     return tq_apply(tq_load<TY>(vbq, kbx, iqs), bq8_1, iqs);
 }
 
+// Gyro-L pair trellis (147 TQP5, 148 TQP6, 149 TQP7), transcribed from src/kernels/cuda/iq_kernels.cu.  Step t's
+// state is the 16 stream bits from bit (63 - t)*K, LSB-first, circular over 64*K bits; its 2 weights are the FIRST
+// pair of TQ2_T state s, i.e. tq_lut_i8[x >> 21].  A lane is 8 steps (16 values), so the q8_1 side is tq_apply's.
+template<int TY>
+__dpct_inline__ void tqp_states8(const uint8_t* __restrict__ qs, int lane, uint32_t s[8]) {
+    constexpr int K = TqInfo<TY>::K, NB = 8 * K, NW = K + 2 < 8 ? K + 2 : 8;
+    const int pidx = (7 - lane) * K;
+    uint64_t w = 0;
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const int idx0 = pidx + j;
+        w |= (uint64_t) qs[idx0 < NB ? idx0 : idx0 - NB] << (8 * j);
+    }
+    const int i8 = pidx + 8;
+    const uint32_t hi = K == 7 ? (uint32_t) qs[i8 < NB ? i8 : i8 - NB] : 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int sh = (7 - i) * K;
+        const uint32_t lo = (uint32_t) (w >> sh);
+        const uint32_t top = sh > 48 ? (uint32_t) (hi << (64 - sh)) : 0u;
+        s[i] = (lo | top) & 0xFFFFu;
+    }
+}
+template<int TY>
+__dpct_inline__ void tqp_states8_cheap(const uint8_t* __restrict__ qs, int lane, uint32_t s[8]) {
+    constexpr int K = TqInfo<TY>::K, NB = 8 * K;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t off = (uint32_t) (63 - (8 * lane + i)) * (uint32_t) K;
+        const uint32_t i0 = off >> 3;
+        const uint32_t i1 = i0 + 1 < (uint32_t) NB ? i0 + 1 : 0;
+        const uint32_t i2 = i1 + 1 < (uint32_t) NB ? i1 + 1 : 0;
+        const uint32_t w = (uint32_t) qs[i0] | ((uint32_t) qs[i1] << 8) | ((uint32_t) qs[i2] << 16);
+        s[i] = (w >> (off & 7)) & 0xFFFFu;
+    }
+}
+template<int TY>
+__dpct_inline__ TqLane tq_load_tqp(const void* __restrict__ vbq, int kbx, int iqs) {
+    const auto* b = (const typename TqInfo<TY>::block_t*) vbq + kbx;
+    uint32_t s[8];
+    tqp_states8<TY>(b->qs, iqs / 4, s);
+    TqLane r;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t x0 = (s[2 * i] & TQ_STATE_MASK) * 0x9e3779b1u;
+        const uint32_t x1 = (s[2 * i + 1] & TQ_STATE_MASK) * 0x9e3779b1u;
+        r.q[i] = (int) ((uint32_t) tq_lut_i8[x0 >> 21] | ((uint32_t) tq_lut_i8[x1 >> 21] << 16));
+    }
+    r.d = tq_h2f(b->d);
+    return r;
+}
+template<int TY>
+__dpct_inline__ float vec_dot_tqp_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                       const int& kbx, const int& iqs) {
+    return tq_apply(tq_load_tqp<TY>(vbq, kbx, iqs), bq8_1, iqs);
+}
+
 // ---------------------------------------------------------------- the formats
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> 
@@ -986,8 +1136,14 @@ template<> struct Fmt<10022> : Fmt<22> {
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1<true>(v, y, kbx, iqs); } };
 template<> struct Fmt<10016> : Fmt<16> {
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xxs_q8_1<true>(v, y, kbx, iqs); } };
+template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;
+    static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 8, step = 1;
+    static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 8, step = 1;
+    static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); }
     static float dot_word_expand(const void* v, const block_q8_1* y, int kbx, int iqs) {
@@ -1052,25 +1208,31 @@ template<> struct Fmt<145> { static constexpr int qk = 128, ipb = 8, step = 4;
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<145>(v, y, kbx, iqs); } };
 template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<146>(v, y, kbx, iqs); } };
+// Gyro-L pair trellis: 8 lanes of 8 steps (16 values) per 128-value block
+#define STRATA_TQP_FMT(T) template<> struct Fmt<T> { static constexpr int qk = 128, ipb = 8, step = 4; \
+    static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tqp_q8_1<T>(v, y, kbx, iqs); } };
+STRATA_TQP_FMT(147)
+STRATA_TQP_FMT(148)
+STRATA_TQP_FMT(149)
+#undef STRATA_TQP_FMT
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 #endif
-// Q5_K (and Q6_K with the option) downs: what a UD file carries at an expert width divisible by 256 (512, 1024; Qwen3.6's UD-Q4_K_XL
-// has Q5_K / Q6_K downs), as the CUDA list has had them; the lane kernels are the gate/up's (Fmt / KqSplit of 13 and 14)
+// Unsloth UD-* and GSQ-RCO down experts carry K-quants, Q5_1, Q8_0, Q2_K, Q3_K, and i-quants at expert width 512.
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
 #endif
 #ifdef STRATA_Q6K_EXPERTS
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #else
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
 #endif
 
 __dpct_inline__ float warp_sum(float v) {
@@ -1249,7 +1411,113 @@ template<int TY> struct Split;
 // per-entry ones, which call Fmt<TY>::dot per column exactly as before #242 (the launchers test kSplit at compile
 // time, so the multi kernels are never instantiated for a type without a Split).
 template<int TY> inline constexpr bool kSplit = false;
-template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 22 || TY == 29);
+template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 19 || TY == 22 || TY == 29);
+
+template<> inline constexpr bool kSplit<19> = true;
+template<> struct Split<19> {   // IQ1_S
+    struct W { int g[8]; float delta; int sc; float dw; };
+    template<bool STAGE_GRID = false>
+    static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
+        const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
+        const int qs_packed = get_int_b2(bq1->qs, iqs);
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const uint16_t qh = bq1->qh[iqs];
+        const uint32_t* grid_lut;
+        if constexpr (STAGE_GRID) grid_lut = s_grid;
+        else grid_lut = iq1s_grid_gpu;
+        W r;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int grid = grid_lut[qs[l0 / 2] | (((qh >> (3 * (l0 / 2))) & 0x07) << 8)];
+            r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+            r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        r.delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+        r.sc = 2 * ((qh >> 12) & 0x07) + 1;
+        r.dw = sycl::vec<sycl::half, 1>(bq1->d).convert<float, sycl::rounding_mode::automatic>()[0];
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+        int sumy = 0;
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+            const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+            sumi = ggml_cuda_dp4a(r.g[l0 + 0], u0, sumi);
+            sumi = ggml_cuda_dp4a(r.g[l0 + 1], u1, sumi);
+            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+        }
+        const float d = r.dw * bq8_1[iqs].ds[0];
+        return d * r.sc * (sumi + r.delta * sumy);
+    }
+};
+template<> inline constexpr bool kSplit<10> = true;
+template<> struct Split<10> {   // Q2_K
+    struct W { int q[8]; int s0, s1, m0, m1; sycl::half2 dm; };
+    template<bool STAGE_GRID = false>
+    static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+        const uint8_t* q = b->qs + 32 * n;
+        W r;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r.q[k] = (ld_i32_b2_or_b4(q, k) >> shift) & 0x03030303;
+        const uint8_t sc0 = b->scales[2 * iqs + 0], sc1 = b->scales[2 * iqs + 1];
+        r.s0 = (int) (sc0 & 0x0F); r.m0 = (int) (sc0 >> 4);
+        r.s1 = (int) (sc1 & 0x0F); r.m1 = (int) (sc1 >> 4);
+        r.dm = b->dm;
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi0 = ggml_cuda_dp4a(r.q[k], u[k], sumi0);
+            sumu0 = ggml_cuda_dp4a(0x01010101, u[k], sumu0);
+            sumi1 = ggml_cuda_dp4a(r.q[k + 4], u[k + 4], sumi1);
+            sumu1 = ggml_cuda_dp4a(0x01010101, u[k + 4], sumu1);
+        }
+        const int sumi = sumi0 * r.s0 + sumi1 * r.s1;
+        const int sumu = sumu0 * r.m0 + sumu1 * r.m1;
+        const sycl::float2 dm = (r.dm).template convert<float, sycl::rounding_mode::automatic>();
+        const float d8 = bq8_1[iqs].ds[0];
+        return d8 * (dm.x() * (float) sumi - dm.y() * (float) sumu);
+    }
+};
+template<> inline constexpr bool kSplit<11> = true;
+template<> struct Split<11> {   // Q3_K
+    struct W { int w[8]; int s0, s1; float d; };
+    template<bool STAGE_GRID = false>
+    static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+        const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+        const uint8_t* q = b->qs + 32 * n;
+        W r;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t ql = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+            const uint32_t hm = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+            r.w[k] = q3_k_sub4_swar(ql, hm);
+        }
+        r.s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+        r.s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
+        r.d = sycl::vec<sycl::half, 1>(b->d).convert<float, sycl::rounding_mode::automatic>()[0];
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* u = (const int*) bq8_1[iqs].qs;
+        int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sumi0 = ggml_cuda_dp4a(r.w[k], u[k], sumi0);
+            sumi1 = ggml_cuda_dp4a(r.w[k + 4], u[k + 4], sumi1);
+        }
+        return r.d * bq8_1[iqs].ds[0] * (float) (sumi0 * r.s0 + sumi1 * r.s1);
+    }
+};
 
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
@@ -1910,6 +2178,21 @@ template<int TY> struct SplitTq {
 template<> struct Split<144> : SplitTq<144> {};
 template<> struct Split<145> : SplitTq<145> {};
 template<> struct Split<146> : SplitTq<146> {};
+// Gyro-L TQP (147-149): the pair layout needs tq_load_tqp, not tq_load, so its split is its own trait (as on CUDA)
+template<int TY> struct SplitTqp {
+    using W = TqLane;
+    template<bool STAGE_GRID = false>
+    static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        return tq_load_tqp<TY>(vbq, kbx, iqs);
+    }
+    static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) { return tq_apply(r, bq8_1, iqs); }
+};
+template<> inline constexpr bool kSplit<147> = true;
+template<> inline constexpr bool kSplit<148> = true;
+template<> inline constexpr bool kSplit<149> = true;
+template<> struct Split<147> : SplitTqp<147> {};
+template<> struct Split<148> : SplitTqp<148> {};
+template<> struct Split<149> : SplitTqp<149> {};
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
@@ -2258,7 +2541,7 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
         */
         item_ct1.barrier();
         return s_buf;
-    } else if constexpr (TY == 29) {
+    } else if constexpr (TY == 19 || TY == 29) {
         sycl::uint2 *dst = (sycl::uint2 *)s_buf;
         const sycl::uint2 *src = (const sycl::uint2 *)iq1s_grid_gpu;
 #pragma unroll
@@ -2277,7 +2560,7 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
 
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 struct IqGridWords {
-    static constexpr int value = !STAGE_GRID ? 4 : (TY == 22 || TY == 29) ? 2048 : (TY == 17) ? 1024 : (TY == 16) ? 512 : 4;
+    static constexpr int value = !STAGE_GRID ? 4 : (TY == 19 || TY == 22 || TY == 29) ? 2048 : (TY == 17) ? 1024 : (TY == 16) ? 512 : 4;
 };
 
 // mmvq_kernel with the columns taken NC at a time.  After warp_sum every lane holds the same sum, so lane c stores
@@ -2603,6 +2886,9 @@ template <> struct KqSplit<144> : KqSplitTq<144> {};
 template <> struct KqSplit<145> : KqSplitTq<145> {};
 template <> struct KqSplit<146> : KqSplitTq<146> {};
 template <int TY> struct KqSplitFromSplit : Split<TY> { static constexpr bool has = true; };
+template <> struct KqSplit<147> : KqSplitFromSplit<147> {};
+template <> struct KqSplit<148> : KqSplitFromSplit<148> {};
+template <> struct KqSplit<149> : KqSplitFromSplit<149> {};
 template <> struct KqSplit<23> : KqSplitFromSplit<23> {};
 template <> struct KqSplit<12> : KqSplitFromSplit<12> {};
 template <> struct KqSplit<13> : KqSplitFromSplit<13> {};
@@ -3504,6 +3790,40 @@ inline void dq_iq3_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     store_run<dst_t, 8>(y, v);
 }
 template <typename dst_t>
+inline void dq_iq1_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
+    const block_iq1_s* x = (const block_iq1_s*) vx;
+    const int64_t il = tid % 4, ib = tid / 4;
+    dst_t* y = yy + 32 * ib + 8 * il;
+    const uint16_t qh = x[ibs].qh[ib];
+    const float d = (float) x[ibs].d * (2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    uint32_t grid32[2];
+    const int8_t* q = (const int8_t*) grid32;
+    grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((qh >> (3 * il)) & 7) << 8)];
+    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
+    grid32[0] &= 0x0f0f0f0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
+}
+template <typename dst_t>
+inline void dq_q2_k(const void *vx, int64_t ibs, dst_t *yy, int tid) {
+    const block_q2_K* x = (const block_q2_K*) vx + ibs;
+    const sycl::float2 dm = (x->dm).template convert<float, sycl::rounding_mode::automatic>();
+    const float d = dm.x(), dmin = dm.y();
+    const int n = tid >> 4, il = tid & 15;
+    const uint8_t* q = x->qs + 32 * n;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int shift = 2 * j;
+        const uint8_t sc0 = x->scales[8 * n + 2 * j + 0];
+        const uint8_t sc1 = x->scales[8 * n + 2 * j + 1];
+        const float dl0 = d * (sc0 & 0xF), ml0 = dmin * (sc0 >> 4);
+        const float dl1 = d * (sc1 & 0xF), ml1 = dmin * (sc1 >> 4);
+        yy[128 * n + 32 * j + il + 0]  = cvt<dst_t>(dl0 * (float) ((q[il + 0]  >> shift) & 3) - ml0);
+        yy[128 * n + 32 * j + il + 16] = cvt<dst_t>(dl1 * (float) ((q[il + 16] >> shift) & 3) - ml1);
+    }
+}
+template <typename dst_t>
 inline void dq_iq1_m(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq1_m* x = (const block_iq1_m*) vx;
     const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
@@ -3812,6 +4132,33 @@ inline void dq_tq(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     store_run<dst_t, 8>(y, v);
 }
 
+// TQP (Gyro-L): the step's 2 weights are the first pair of TQ2_T state s
+__dpct_inline__ void tqp_pair(uint32_t s, float (&w)[2]) {
+    const uint32_t* lut = (const uint32_t*) tq_lut_f16;
+    const uint32_t x = (s & TQ_STATE_MASK) * 0x9e3779b1u;
+    const uint32_t pa = lut[x >> 21];
+    w[0] = tq_h2f(pa & 0xFFFFu);
+    w[1] = tq_h2f(pa >> 16);
+}
+template <int TY, typename dst_t>
+inline void dq_tqp(const void *vx, int64_t ibs, dst_t *yy, int tid) {
+    const int blk = tid >> 4, l = (tid >> 1) & 7, half = tid & 1;
+    const auto* b = (const typename TqInfo<TY>::block_t*) vx + 2 * ibs + blk;
+    const float d = tq_h2f(b->d);
+    uint32_t s[8];
+    tqp_states8_cheap<TY>(b->qs, l, s);
+    dst_t* y = yy + blk * 128 + 16 * l + 8 * half;
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float w[2];
+        tqp_pair(s[4 * half + i], w);
+        v[2 * i + 0] = d * w[0];
+        v[2 * i + 1] = d * w[1];
+    }
+    store_run<dst_t, 8>(y, v);
+}
+
 // Every type below must also be in is_iq() (BF16: embed_type_supported): the host entry points refuse the others,
 // so the default is unreachable.
 template <typename dst_t>
@@ -3824,11 +4171,13 @@ dq_dispatch(int ty, const void *vx, int64_t ibs, dst_t *y, int tid) {
             break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid);
             break;
+        case 19: dq_iq1_s(vx, ibs, y, tid); break;
         case 20: dq_iq4_nl(vx, ibs, y, tid); break;
         case 21: dq_iq3_s(vx, ibs, y, tid); break;
         case 22: dq_iq2_s(vx, ibs, y, tid); break;
         case 29: dq_iq1_m(vx, ibs, y, tid); break;
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
+        case 10: dq_q2_k(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
@@ -3844,6 +4193,9 @@ dq_dispatch(int ty, const void *vx, int64_t ibs, dst_t *y, int tid) {
         case 144: dq_tq<144>(vx, ibs, y, tid); break;
         case 145: dq_tq<145>(vx, ibs, y, tid); break;
         case 146: dq_tq<146>(vx, ibs, y, tid); break;
+        case 147: dq_tqp<147>(vx, ibs, y, tid); break;
+        case 148: dq_tqp<148>(vx, ibs, y, tid); break;
+        case 149: dq_tqp<149>(vx, ibs, y, tid); break;
         default: break;
     }
 }
@@ -3892,7 +4244,7 @@ __dpct_inline__ void dequant_gu_kernel(
 
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 144 || t == 145 || t == 146 || t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 || t == 40 ||
+    return t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149 || t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 || t == 40 ||
 #ifdef STRATA_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;
 #else
@@ -5854,10 +6206,418 @@ void launch_ps_down(unsigned groups,dpct::queue_ptr s,const unsigned long long* 
  else launch_pvr<true,DownPackedRegisterKernel>(groups,s,p,st,n,dst,x,L,out,nullptr);
 }
 
+// ---------------------------------------------------------------- SYCL port: STRATA_IQ_DECODE_FAST=1 (opt-in)
+//
+// Cheaper weight decodes for the lane kernels above (native_gu_kernel / native_down_kernel at 8 lanes a row, the
+// default).  Every part here gives the same integers to the same finish, in the same float order, as Multi<TY> /
+// Fmt<TY>::dot, and each entry keeps its lane-strided k order and lanes_sum, so the outputs are bit for bit those of
+// the current kernels (native_grouped_parity --iq checks it).
+#include "iq_decode_tables.inc"
+namespace iq_fast {
+__dpct_inline__ sycl::uint4 ks_mask(uint32_t code7) { return reinterpret_cast<const sycl::uint4*>(kIqKsignMask)[code7 & 0x7F]; }
+__dpct_inline__ int sgn(uint32_t g, uint32_t m, uint32_t m1) { return (int) ((g ^ m) + m1); }   // m1 = m & 0x01010101
+__dpct_inline__ float h2f(const sycl::half& h) {
+    return sycl::vec<sycl::half, 1>(h).convert<float, sycl::rounding_mode::automatic>()[0];
+}
+// Q2_0: the 8 two-bit fields of b (bits 0-7) -> 4 bytes, field i as byte i, each c -> c - 1
+__dpct_inline__ uint32_t q2_spread4(uint32_t b) {
+    uint32_t t = (b | (b << 12)) & 0x000F000Fu;
+    t = (t | (t << 6)) & 0x03030303u;
+    return (t + 0x7F7F7F7Fu) ^ 0x80808080u;   // no carry: c + 0x7F <= 0x82
+}
+__dpct_inline__ void acts8(const block_q8_1* y, int iqs, int* u, float& ds) {   // = Multi<18>::acts
+#pragma unroll
+    for (int j = 0; j < 8; ++j) u[j] = get_int_b4(y[iqs / 2].qs, j);
+    ds = y[iqs / 2].ds[0];
+}
+}  // namespace iq_fast
+
+// The decode of one part as Multi<TY>: prep (the weights, from the block at `blk`), acts, finish.  BS = block bytes.
+template <int TY> struct IqFast { static constexpr bool has = false; };
+template <> struct IqFast<16> {   // iq2_xxs: as vec_dot_iq2_xxs_q8_1
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xxs);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq2_xxs* bq2 = (const block_iq2_xxs*) blk;
+        const sycl::int2 qq = load8_a2((const uint8_t*) bq2->qs + 4 * iqs);   // q2 | aux32
+        const uint32_t q2 = (uint32_t) qq.x(), aux32 = (uint32_t) qq.y();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const sycl::uint2 g = ((const sycl::uint2*) iq2xxs_grid)[(q2 >> (8 * k)) & 0xFF];
+            const sycl::uint4 s = iq_fast::ks_mask(aux32 >> (7 * k));
+            m.w[2 * k + 0] = iq_fast::sgn(g.x(), s.x(), s.z());
+            m.w[2 * k + 1] = iq_fast::sgn(g.y(), s.y(), s.w());
+        }
+        m.a = (int) (aux32 >> 27 | 1);
+        m.d = iq_fast::h2f(bq2->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { iq_fast::acts8(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) {
+        const int sumi = (s0 + s1) * m.a / 8;
+        const float d = m.d * ds;
+        return d * sumi;
+    }
+};
+template <> struct IqFast<17> {   // iq2_xs: as vec_dot_iq2_xs_q8_1
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_xs);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq2_xs* bq2 = (const block_iq2_xs*) blk;
+        const sycl::int2 qq = load8_a2((const uint8_t*) bq2->qs + 4 * iqs);
+        const uint32_t lo = (uint32_t) qq.x(), hi = (uint32_t) qq.y();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = ((k < 2 ? lo : hi) >> (16 * (k & 1))) & 0xFFFF;
+            const sycl::uint2 g = ((const sycl::uint2*) iq2xs_grid)[q & 0x1FF];
+            const sycl::uint4 s = iq_fast::ks_mask(q >> 9);
+            m.w[2 * k + 0] = iq_fast::sgn(g.x(), s.x(), s.z());
+            m.w[2 * k + 1] = iq_fast::sgn(g.y(), s.y(), s.w());
+        }
+        m.a = bq2->scales[iqs / 2] & 0x0F;
+        m.b = bq2->scales[iqs / 2] >> 4;
+        m.d = iq_fast::h2f(bq2->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { iq_fast::acts8(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) {
+        const int sumi = (s0 * m.a + s1 * m.b + (s0 + s1) / 2) / 4;
+        const float d = m.d * ds;
+        return d * sumi;
+    }
+};
+template <> struct IqFast<18> {   // iq3_xxs: as Multi<18>
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_xxs);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq3_xxs* bq3 = (const block_iq3_xxs*) blk;
+        const sycl::int2 qq = load8_a2(bq3->qs + 4 * iqs);
+        const uint32_t aux32 = (uint32_t) load4_a2(bq3->qs + 4 * (QK_K / 16 + iqs / 2));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = (uint32_t) (k < 2 ? qq.x() : qq.y());
+            const uint32_t i0 = (w >> (16 * (k & 1))) & 0xFF, i1 = (w >> (16 * (k & 1) + 8)) & 0xFF;
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * k));
+            const uint32_t s0 = (uint32_t) swar_ne4(signs & 0x08040201), s1 = (uint32_t) swar_ne4(signs & 0x80402010);
+            m.w[2 * k + 0] = iq_fast::sgn(iq3xxs_grid[i0], s0, s0 & 0x01010101u);
+            m.w[2 * k + 1] = iq_fast::sgn(iq3xxs_grid[i1], s1, s1 & 0x01010101u);
+        }
+        m.a = (int) (aux32 >> 28);
+        m.d = iq_fast::h2f(bq3->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { Multi<18>::acts(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return Multi<18>::finish(s0, s1, m, ds); }
+};
+template <> struct IqFast<21> {   // iq3_s: as Multi<21>
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq3_s);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq3_s* bq3 = (const block_iq3_s*) blk;
+        const sycl::int2 qq = load8_a2(bq3->qs + 4 * iqs);
+        const uint32_t sp = (uint32_t) load4_a2(bq3->signs + 4 * (iqs / 2));
+        const int qh = bq3->qh[iqs / 2];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = (uint32_t) (k < 2 ? qq.x() : qq.y());
+            const int l0 = 2 * k;
+            const int i0 = (int) ((w >> (16 * (k & 1))) & 0xFF) | ((qh << (8 - l0)) & 0x100);
+            const int i1 = (int) ((w >> (16 * (k & 1) + 8)) & 0xFF) | ((qh << (7 - l0)) & 0x100);
+            const uint32_t b = (sp >> (8 * k)) & 0xFF;
+            const uint32_t s0 = (uint32_t) swar_ne4(((b & 0x03) << 7) | ((b & 0x0C) << 21));
+            const uint32_t s1 = (uint32_t) swar_ne4(((b & 0x30) << 3) | ((b & 0xC0) << 17));
+            m.w[2 * k + 0] = iq_fast::sgn(iq3s_grid[i0], s0, s0 & 0x01010101u);
+            m.w[2 * k + 1] = iq_fast::sgn(iq3s_grid[i1], s1, s1 & 0x01010101u);
+        }
+        m.a = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+        m.d = iq_fast::h2f(bq3->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { Multi<21>::acts(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return Multi<21>::finish(s0, s1, m, ds); }
+};
+template <> struct IqFast<22> {   // iq2_s: as Multi<22>
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_iq2_s);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq2_s* bq2 = (const block_iq2_s*) blk;
+        const uint32_t qs = (uint32_t) load4_a2(bq2->qs + 4 * (iqs / 2));
+        const uint32_t sp = (uint32_t) load4_a2(bq2->qs + 4 * (QK_K / 32 + iqs / 2));
+        const int qh = bq2->qh[iqs / 2];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int gi = (int) ((qs >> (8 * k)) & 0xFF) | ((qh << (8 - 2 * k)) & 0x300);
+            const sycl::uint2 g = ((const sycl::uint2*) iq2s_grid)[gi];
+            const uint32_t b = (sp >> (8 * k)) & 0xFF;
+            const uint32_t s0 = (uint32_t) swar_ne4(((b & 0x03) << 7) | ((b & 0x0C) << 21));
+            const uint32_t s1 = (uint32_t) swar_ne4(((b & 0x30) << 3) | ((b & 0xC0) << 17));
+            m.w[2 * k + 0] = iq_fast::sgn(g.x(), s0, s0 & 0x01010101u);
+            m.w[2 * k + 1] = iq_fast::sgn(g.y(), s1, s1 & 0x01010101u);
+        }
+        m.a = bq2->scales[iqs / 2] & 0x0F;
+        m.b = bq2->scales[iqs / 2] >> 4;
+        m.d = iq_fast::h2f(bq2->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { Multi<22>::acts(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return Multi<22>::finish(s0, s1, m, ds); }
+};
+template <> struct IqFast<42> {   // q2_0 (down): as Multi<42>
+    static constexpr bool has = true; static constexpr int NW = 8, BS = sizeof(block_q2_0);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_q2_0* bq = (const block_q2_0*) blk;
+        const sycl::int2 qq = load8_a2(bq->qs + 8 * iqs);   // the part's four int16 fields
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = ((uint32_t) (j < 2 ? qq.x() : qq.y()) >> (16 * (j & 1))) & 0xFFFF;
+            m.w[2 * j + 0] = (int) iq_fast::q2_spread4(q & 0xFF);
+            m.w[2 * j + 1] = (int) iq_fast::q2_spread4(q >> 8);
+        }
+        m.d = bq->d;
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { Multi<42>::acts(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return Multi<42>::finish(s0, s1, m, ds); }
+};
+template <> struct IqFast<20> {   // iq4_nl (down): as Multi<20>, the codebook through the position tables
+    static constexpr bool has = true; static constexpr int NW = 4, BS = sizeof(block_iq4_nl);
+    __dpct_inline__ static void prep(const uint8_t* blk, int iqs, MultiW& m) {
+        const block_iq4_nl* bq4 = (const block_iq4_nl*) blk;
+        const sycl::int2 qq = load8_a2(bq4->qs + 4 * iqs);
+        const sycl::uint2* T = reinterpret_cast<const sycl::uint2*>(kIqNlPos);
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const uint32_t aux = (uint32_t) (l ? qq.y() : qq.x());
+            const sycl::uint2 t0 = T[0 * 256 + (aux & 0xFF)], t1 = T[1 * 256 + ((aux >> 8) & 0xFF)];
+            const sycl::uint2 t2 = T[2 * 256 + ((aux >> 16) & 0xFF)], t3 = T[3 * 256 + (aux >> 24)];
+            m.w[2 * l + 0] = (int) (t0.x() | t1.x() | t2.x() | t3.x());   // the low nibbles
+            m.w[2 * l + 1] = (int) (t0.y() | t1.y() | t2.y() | t3.y());   // the high nibbles
+        }
+        m.d = iq_fast::h2f(bq4->d);
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) { Multi<20>::acts(y, iqs, u, ds); }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return Multi<20>::finish(s0, s1, m, ds); }
+};
+
+// R rows x E entries per lane.  The loop walks block pointers: with LANES % ipb == 0, lane `sub` always takes part
+// iqs = step * (sub % ipb) of the blocks sub / ipb, + LANES / ipb, ... - the k order of row_dot_lanes / row_dot_multi_iq,
+// and each entry's sum and lanes_sum are theirs.
+template <int TY, int LANES, int R, int E>
+__dpct_inline__ void rows_dot_fast(const uint8_t* const* rows, const block_q8_1* const* xs, int nb, int sub,
+                                   float (&out)[R][E]) {
+    using M = IqFast<TY>;
+    using F = Fmt<TY>;
+    static_assert(LANES % F::ipb == 0, "a lane's part index must be fixed");
+    constexpr int KSTEP = LANES / F::ipb, XB = F::qk / 32;
+    const int iqs = F::step * (sub % F::ipb);
+    const int kb0 = sub / F::ipb;
+    float s[R][E];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int e = 0; e < E; ++e) s[r][e] = 0.f;
+    const uint8_t* wp[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wp[r] = rows[r] + (size_t) kb0 * M::BS;
+    const block_q8_1* xp[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) xp[e] = xs[e] + (size_t) kb0 * XB;
+    for (int kbx = kb0; kbx < nb; kbx += KSTEP) {
+        int u[E][8];
+        float ds[E];
+#pragma unroll
+        for (int e = 0; e < E; ++e) { M::acts(xp[e], iqs, u[e], ds[e]); xp[e] += KSTEP * XB; }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            MultiW m;
+            M::prep(wp[r], iqs, m);
+            wp[r] += KSTEP * M::BS;
+#pragma unroll
+            for (int e = 0; e < E; ++e) {
+                int s0 = 0, s1 = 0;
+#pragma unroll
+                for (int j = 0; j < M::NW / 2; ++j) s0 = ggml_cuda_dp4a(m.w[j], u[e][j], s0);
+#pragma unroll
+                for (int j = M::NW / 2; j < M::NW; ++j) s1 = ggml_cuda_dp4a(m.w[j], u[e][j], s1);
+                s[r][e] += M::finish(s0, s1, m, ds[e]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int e = 0; e < E; ++e) out[r][e] = lanes_sum<LANES>(s[r][e]);
+}
+
+// native_gu_kernel with the IqFast decodes, RPL rows per lane (row0, row0 + 256 / LN, ...), the entries in chunks
+// of 4, 2 and 1 as row_entries
+template <int TG, int LN, int RPL>
+__dpct_inline__ void native_gu_kernel_fast(
+    const unsigned long long *__restrict__ grp_ptr,
+    const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
+    const int32_t *__restrict__ ent_tok, const block_q8_1 *__restrict__ xq,
+    NativeExpertLayout L, float *__restrict__ gate, float *__restrict__ up) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int ng = *n_groups;
+    if ((int) item_ct1.get_group(1) >= ng) return;
+    constexpr int RB = 256 / LN;
+    const int lid = (int) item_ct1.get_local_id(2);
+    const int rib = lid / LN, sub = lid % LN;
+    const int row0 = (int) item_ct1.get_group(2) * RB * RPL + rib;
+    const int nrows = (int) (2 * L.n_ff);
+    if (row0 >= nrows) return;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    size_t off[RPL];
+    float* dst[RPL];
+    bool live[RPL];
+#pragma unroll
+    for (int i = 0; i < RPL; ++i) {
+        const int v = row0 + i * RB;
+        live[i] = v < nrows;
+        const int vv = live[i] ? v : row0;   // a row past the end reads row0 again and is not written
+        const bool is_up = vv >= L.n_ff;
+        const int r = is_up ? vv - (int) L.n_ff : vv;
+        off[i] = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        dst[i] = (is_up ? up : gate) + r;
+    }
+    for (int g = (int) item_ct1.get_group(1); g < ng; g += (int) item_ct1.get_group_range(1)) {
+        const uint8_t* base = (const uint8_t*) grp_ptr[g];
+        const uint8_t* rows[RPL];
+#pragma unroll
+        for (int i = 0; i < RPL; ++i) rows[i] = base + off[i];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        int e = e0;
+        auto pass = [&](auto ec) {
+            constexpr int EC = decltype(ec)::value;
+            const block_q8_1* xs[EC];
+#pragma unroll
+            for (int j = 0; j < EC; ++j) xs[j] = xq + (size_t) ent_tok[e + j] * xb;
+            float o[RPL][EC];
+            rows_dot_fast<TG, LN, RPL, EC>(rows, xs, nb, sub, o);
+            if (sub == 0)
+#pragma unroll
+                for (int i = 0; i < RPL; ++i)
+                    if (live[i])
+#pragma unroll
+                        for (int j = 0; j < EC; ++j) dst[i][(size_t) (e + j) * L.n_ff] = o[i][j];
+            e += EC;
+        };
+        for (; e + 4 <= e1;) pass(std::integral_constant<int, 4>{});
+        if (e + 2 <= e1) pass(std::integral_constant<int, 2>{});
+        if (e < e1) pass(std::integral_constant<int, 1>{});
+    }
+}
+
+// native_down_kernel with the IqFast decodes, RPL rows per lane
+template <int TD, int LN, int RPL>
+__dpct_inline__ void native_down_kernel_fast(
+    const unsigned long long *__restrict__ grp_ptr,
+    const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
+    const int32_t *__restrict__ ent_dst, const block_q8_1 *__restrict__ hq,
+    NativeExpertLayout L, float *__restrict__ out) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int ng = *n_groups;
+    if ((int) item_ct1.get_group(1) >= ng) return;
+    constexpr int RB = 256 / LN;
+    const int lid = (int) item_ct1.get_local_id(2);
+    const int rib = lid / LN, sub = lid % LN;
+    const int r0 = (int) item_ct1.get_group(2) * RB * RPL + rib;
+    if (r0 >= L.n_embd) return;
+    const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    int rr[RPL];
+    bool live[RPL];
+#pragma unroll
+    for (int i = 0; i < RPL; ++i) {
+        const int r = r0 + i * RB;
+        live[i] = r < L.n_embd;
+        rr[i] = live[i] ? r : r0;
+    }
+    for (int g = (int) item_ct1.get_group(1); g < ng; g += (int) item_ct1.get_group_range(1)) {
+        const uint8_t* base = (const uint8_t*) grp_ptr[g] + L.down_off;
+        const uint8_t* rows[RPL];
+#pragma unroll
+        for (int i = 0; i < RPL; ++i) rows[i] = base + (size_t) rr[i] * L.d_row;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        int e = e0;
+        auto pass = [&](auto ec) {
+            constexpr int EC = decltype(ec)::value;
+            const block_q8_1* xs[EC];
+#pragma unroll
+            for (int j = 0; j < EC; ++j) xs[j] = hq + (size_t) (e + j) * hb;
+            float o[RPL][EC];
+            rows_dot_fast<TD, LN, RPL, EC>(rows, xs, nb, sub, o);
+            if (sub == 0)
+#pragma unroll
+                for (int i = 0; i < RPL; ++i)
+                    if (live[i])
+#pragma unroll
+                        for (int j = 0; j < EC; ++j) out[(size_t) ent_dst[e + j] * L.n_embd + rr[i]] = o[i][j];
+            e += EC;
+        };
+        for (; e + 4 <= e1;) pass(std::integral_constant<int, 4>{});
+        if (e + 2 <= e1) pass(std::integral_constant<int, 2>{});
+        if (e < e1) pass(std::integral_constant<int, 1>{});
+    }
+}
+
+// STRATA_IQ_DECODE_FAST=1 takes the IqFast kernels for the formats in STRATA_IQ_DECODE_FAST_FMTS (ggml type ids,
+// comma separated; default all of them: 16, 17, 18, 21, 22 gate/up and 20, 42 down).  Read once, at the first
+// expert call, as the other switches; the parity test overrides it with native_expert_set_iq_decode_fast.
+int g_iq_fast_force = -1;   // >= 0 overrides the environment
+bool iq_fast_on(int ty) {
+    static const bool env = [] {
+        const bool b = env_on("STRATA_IQ_DECODE_FAST");
+        if (b) std::fprintf(stderr, "strata: STRATA_IQ_DECODE_FAST=1 (cheaper IQ decodes in the grouped expert kernels)\n");
+        return b;
+    }();
+    static const uint64_t fmts = [] {   // bit t: type t
+        const char* v = std::getenv("STRATA_IQ_DECODE_FAST_FMTS");
+        if (v == nullptr || v[0] == '\0') return ~(uint64_t) 0;
+        uint64_t m = 0;
+        for (const char* p = v; *p != '\0';) {
+            char* end = nullptr;
+            const long t = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (t >= 0 && t < 64) m |= (uint64_t) 1 << t;
+            p = *end == ',' ? end + 1 : end;
+        }
+        return m;
+    }();
+    const bool on = g_iq_fast_force >= 0 ? g_iq_fast_force != 0 : env;
+    return on && ty >= 0 && ty < 64 && ((fmts >> ty) & 1) != 0;
+}
+constexpr int kIqFastRows = 2;   // rows per lane: 16-lane sub-groups of 8 lanes x 2 rows
+template <int TG, int LN>
+bool launch_gu_fast(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
+                    const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
+                    const NativeExpertLayout &L, float *gate, float *up) {
+    if constexpr (!(TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22) || LN != 8) { return false; }
+    else {
+        if (!iq_fast_on(TG)) return false;
+        constexpr int ROWS = (256 / LN) * kIqFastRows;
+        const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
+        auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+        s->parallel_for<dpct_kernel_name<class native_gu_fast, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)), exp_props,
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                native_gu_kernel_fast<TG, LN, kIqFastRows>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            });
+        return true;
+    }
+}
+template <int TD, int LN>
+bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
+                      const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
+                      const NativeExpertLayout &L, float *out) {
+    if constexpr (!(TD == 20 || TD == 42) || LN != 8) { return false; }
+    else {
+        if (!iq_fast_on(TD)) return false;
+        constexpr int ROWS = (256 / LN) * kIqFastRows;
+        const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
+        auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+        s->parallel_for<dpct_kernel_name<class native_down_fast, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)), exp_props,
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                native_down_kernel_fast<TD, LN, kIqFastRows>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            });
+        return true;
+    }
+}
+
 template <int TG, int LN, bool KM = true>
 void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
                     const NativeExpertLayout &L, float *gate, float *up, bool bounded = false) {
+    if (launch_gu_fast<TG, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;   // STRATA_IQ_DECODE_FAST=1
     // #3153's explicit opt-ins first (STRATA_PRIVATE_* / STRATA_SYCL_*, all off unless set), then the head's #4185 defaults
     if constexpr(TG==16 && LN==8 && KM) {
         if(L.n_embd==2560 && L.n_ff==640 && !g_old_kernels && !g_split_multi && p16_enabled(s->get_device())) {
@@ -5965,6 +6725,7 @@ template <int TD, int LN, bool KM = true>
 void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
+    if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
@@ -6034,6 +6795,9 @@ void launch_gu(dpct::dim3 grid, dpct::queue_ptr s,
                const int32_t *n_groups, const int32_t *ent_tok,
                const block_q8_1 *X, const NativeExpertLayout &L, float *gate,
                float *up, bool bounded = false) {
+    if (!g_old_kernels && !g_split_multi && gu_lanes() == 8 &&
+        launch_gu_fast<TG, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up))
+        return;   // STRATA_IQ_DECODE_FAST=1
     if constexpr (TG == 21) {
 #if !STRATA_GRID_SLM
         static const bool reuse = strata::bm_default_on("STRATA_IQ3S_GU_ROW_REUSE", s->get_device());
@@ -6110,6 +6874,9 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
                  const int32_t *n_groups, const int32_t *ent_dst,
                  const block_q8_1 *hq, const NativeExpertLayout &L,
                  float *out) {
+    if (!g_old_kernels && !g_split_multi && down_lanes() == 8 &&
+        launch_down_fast<TD, 8>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out))
+        return;   // STRATA_IQ_DECODE_FAST=1
     if constexpr (TD == 42) {
         if (!g_old_kernels && !g_split_multi && down_lanes() == 8 &&
             q2_word_expand_enabled(s->get_device())) {
@@ -6137,6 +6904,8 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 void native_expert_set_kq_split(bool on) { g_kq_split = on; }
+// native_grouped_parity --iq: the STRATA_IQ_DECODE_FAST kernels on (1) or off (0) whatever the environment says, -1 the environment's
+void native_expert_set_iq_decode_fast(int on) { g_iq_fast_force = on; }
 bool iq_old_kernels() { return g_old_kernels; }
 
 // APR (prism.hadamard): see iq_kernels.hpp.  A block that is not a power of two in [2, 1024] dividing the row width exits with a
@@ -6199,11 +6968,13 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
+        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
@@ -6218,6 +6989,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);   // APR trellis types
         case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
         case 146: return (size_t) (n / 128) * sizeof(block_tqk7);
+        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
+        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
+        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
     }
@@ -7985,11 +8759,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 // 8x8x16 (DG2), 256 GRF.  Per expert i of the group: Y_i = X_i . W_i^T, rows back to back (cnt[i] each).
 // gate/up: up_i != nullptr, virtual row 2r = gate row r, 2r+1 = up row r (iq_dequant_gu_f16's interleave).
 namespace xmxg {
-// Sub-group width = the XMX tile N: 8 (DG2, 8x8x16) or 16 (Xe2, 8x16x16; CMake STRATA_XMX_SG16 for an AOT bmg / lnl build)
-#ifdef STRATA_XMX_SG16
-constexpr int kSgW = 16;
+#if defined(STRATA_NO_DG2_XMX)
+#define STRATA_IQ_HAVE_XMX_SG16 0
+#define STRATA_IQ_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG16)
+#define STRATA_IQ_HAVE_XMX_SG16 1
+#define STRATA_IQ_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG8_ONLY)
+#define STRATA_IQ_HAVE_XMX_SG16 0
+#define STRATA_IQ_HAVE_XMX_SG8 1
 #else
-constexpr int kSgW = 8;
+#define STRATA_IQ_HAVE_XMX_SG16 1
+#define STRATA_IQ_HAVE_XMX_SG8 1
 #endif
 namespace jm = sycl::ext::oneapi::experimental::matrix;
 struct Grp {
@@ -7999,23 +8780,23 @@ struct Grp {
     int tstart[kXmxGroupMax + 1];
     int n;
 };
-template <int SGM_, int SGN_, int MT_, int NT_>
+template <int SG_, int SGM_, int SGN_, int MT_, int NT_>
 struct Cfg {
-    static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_, KS = 32, SG = kSgW;
-    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * kSgW, WG = SGM * SGN * kSgW;
+    static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_, KS = 32, SG = SG_;
+    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * SG_, WG = SGM * SGN * SG_;
 };
 template <class C, class Name>
 void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, const Grp& gp, int ntiles, int N, int K) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, SG = C::SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
-#ifndef STRATA_NO_DG2_XMX
-    constexpr int TN = kSgW;
+#if STRATA_IQ_HAVE_XMX_SG16 || STRATA_IQ_HAVE_XMX_SG8
+    constexpr int TN = SG;
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::half, 1> sa(BM * LDA, h), sb(BN * LDB, h);
         auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
-                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSgW)]] {
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int t = (int) it.get_group(0);
             int e = 0;
@@ -8096,7 +8877,7 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
                         // IQ4_XS keeps the (sub-run, 32-block) split: tid = sub * 8 + (o32 >> 5).
                         const bool run8 = ty == 2 || ty == 3 || ty == 6 || ty == 7 || ty == 8 ||
                                           ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 ||
-                                          ty == 29 || ty == 40 || ty == 42 || ty == 144 || ty == 145 || ty == 146;
+                                          ty == 29 || ty == 40 || ty == 42 || (ty >= 144 && ty <= 149);
                         const int tid = run8 ? (o >> 3) : (sub * 8 + (o32 >> 5));
                         dq_dispatch<sycl::half>(ty, base, ibs, pb + r * LDB - o32, tid);
                     }
@@ -8145,14 +8926,12 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
     std::exit(1);
 #endif
 }
-class k_xg_small; class k_xg_big;
-#ifdef STRATA_XMX_SG16
-using Small = Cfg<2, 4, 4, 2>;   // 64 x 128 (8 sub-groups of 16)
-using Big = Cfg<4, 2, 4, 4>;     // 128 x 128
-#else
-using Small = Cfg<2, 8, 4, 2>;   // 64 x 128
-using Big = Cfg<4, 4, 4, 4>;     // 128 x 128
-#endif
+class k_xg_small_16; class k_xg_big_16;
+class k_xg_small_8;  class k_xg_big_8;
+using Small16 = Cfg<16, 2, 4, 4, 2>;   // 64 x 128 (Xe2 SG16)
+using Big16   = Cfg<16, 4, 2, 4, 4>;   // 128 x 128 (Xe2 SG16)
+using Small8  = Cfg<8,  2, 8, 4, 2>;   // 64 x 128 (Alchemist SG8)
+using Big8    = Cfg<8,  4, 4, 4, 4>;   // 128 x 128 (Alchemist SG8)
 template <class C>
 int fill(Grp& gp, const int32_t* cnt, int n) {
     int t = 0, o = 0;
@@ -8176,12 +8955,34 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
     sycl::queue& q = *strata::q_of(stream);
     const auto* Xh = reinterpret_cast<const sycl::half*>(X);
     const bool gu = b != nullptr;
-    if (tot / n < 96) {
-        const int nt = xmxg::fill<xmxg::Small>(gp, cnt, n);
-        xmxg::launch<xmxg::Small, xmxg::k_xg_small>(q, ty, gu, Xh, Y, gp, nt, N, K);
+    const bool use_sg16 =
+#if STRATA_IQ_HAVE_XMX_SG16 && STRATA_IQ_HAVE_XMX_SG8
+        (strata::intel_gpu_gen(q.get_device()) == strata::IntelGpuGen::Battlemage);
+#elif STRATA_IQ_HAVE_XMX_SG16
+        true;
+#else
+        false;
+#endif
+    if (use_sg16) {
+#if STRATA_IQ_HAVE_XMX_SG16
+        if (tot / n < 96) {
+            const int nt = xmxg::fill<xmxg::Small16>(gp, cnt, n);
+            xmxg::launch<xmxg::Small16, xmxg::k_xg_small_16>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        } else {
+            const int nt = xmxg::fill<xmxg::Big16>(gp, cnt, n);
+            xmxg::launch<xmxg::Big16, xmxg::k_xg_big_16>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        }
+#endif
     } else {
-        const int nt = xmxg::fill<xmxg::Big>(gp, cnt, n);
-        xmxg::launch<xmxg::Big, xmxg::k_xg_big>(q, ty, gu, Xh, Y, gp, nt, N, K);
+#if STRATA_IQ_HAVE_XMX_SG8
+        if (tot / n < 96) {
+            const int nt = xmxg::fill<xmxg::Small8>(gp, cnt, n);
+            xmxg::launch<xmxg::Small8, xmxg::k_xg_small_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        } else {
+            const int nt = xmxg::fill<xmxg::Big8>(gp, cnt, n);
+            xmxg::launch<xmxg::Big8, xmxg::k_xg_big_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        }
+#endif
     }
     check("iq_xmx_grouped");
 }
