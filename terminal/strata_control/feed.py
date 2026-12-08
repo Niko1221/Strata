@@ -730,7 +730,9 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
 
 
 #: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
-#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows say "intel-arc" (JIT): no rule.
+#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
+#: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
+#: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
 SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
 
 
@@ -759,9 +761,13 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
     here = [str(a) for a in (hardware.get("intel_archs") or [])]
     built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
-    if (pkg.backend == "sycl" and pkg.platform.startswith("windows") and here and built and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM)
-            and not any(a in built for a in here)):
-        reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
+    if pkg.backend == "sycl" and built and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
+        if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
+        elif pkg.platform.startswith("linux") and not here:
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, and this PC's Intel GPU could not be read")      # Linux follow-up: fail closed, a package with no SPIR-V fallback never goes to a card nobody could identify
+        elif pkg.platform.startswith("linux") and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # the same words as on Windows
     need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
     if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
         reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")

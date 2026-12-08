@@ -13,6 +13,7 @@ Strata Control itself would pick (strata_control/engine_component.py detect_back
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 #: What the install says when an Arc card is chosen and the model's files are not on the computer (the Terminal's own sentence, "Intel cards do not
 #: download models yet", in the app's words: the picker's entry is "Use your own GGUF…").
@@ -116,6 +117,29 @@ def windows_intel_archs(adapters=None) -> list[str]:
                 arch = intel_arch_of(ad.get("device"))
                 if arch not in out:
                     out.append(arch)
+        return out
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
+def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
+    """The architecture tokens (INTEL_DEVICE_ARCH) of every Intel (vendor 0x8086) graphics card of this Linux PC, in card order, duplicates kept out: the PCI vendor and device id files of
+    /sys/class/drm/cardN/device (a connector entry like card0-DP-1 is not a card).  A card whose id cannot be read is left out; [] when there is none or the probe fails (the caller treats [] as
+    "unknown": engine_fit_reasons fails closed for a package built ahead of time).  Read only; the same table as the Windows probe.  Never raises."""
+    try:
+        out: list[str] = []
+        for card in sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name)):
+            if "-" in card.name:
+                continue
+            try:
+                if (card / "device" / "vendor").read_text().strip().lower() != "0x8086":
+                    continue
+                did = (card / "device" / "device").read_text().strip()
+            except OSError:
+                continue
+            arch = intel_arch_of(did)
+            if arch not in out:
+                out.append(arch)
         return out
     except Exception:                                          # noqa: BLE001
         return []

@@ -140,6 +140,10 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
             bad.append("%s: signed by %s, not the release key %s" % (fname, f.key_id, plan["release_key_id"]))
         live_f = json.loads((live_dir / fname).read_text(encoding="utf-8"))
         live_by_name = {p["url"].rsplit("/", 1)[-1]: p for p in (*live_f["engine"]["packages"], *live_f.get("shape_engines", {}).get("packages", []))}
+        for e in (*f.engine, *f.shape_engines):          # INT-0178 Linux follow-up: a row the plan says must carry a min_runtime (a package built ahead of time that only a newer Control may install)
+            want_mr = (plan.get("row_min_runtime") or {}).get(e.url.rsplit("/", 1)[-1])
+            if want_mr is not None and e.min_runtime != want_mr:
+                bad.append("%s: %s has min_runtime %s, the plan says %s" % (fname, e.url.rsplit("/", 1)[-1], e.min_runtime, want_mr))
         for e in (*f.engine, *f.shape_engines):
             if e.url.startswith("https://"):
                 nm = e.url.rsplit("/", 1)[-1]
