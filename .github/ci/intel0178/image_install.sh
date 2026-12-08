@@ -8,7 +8,7 @@ export SSL_CERT_FILE=/ci-ca.crt CURL_CA_BUNDLE=/ci-ca.crt REQUESTS_CA_BUNDLE=/ci
 test -s /ci-ca.crt
 printf 'Acquire::https::CaInfo "/ci-ca.crt";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99ci-ca
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends curl gnupg ca-certificates build-essential git python3 python3-pip python3-venv pkg-config xz-utils unzip file binutils zlib1g-dev
+apt-get install -y -qq --no-install-recommends curl gnupg ca-certificates build-essential git python3 python3-pip python3-venv pkg-config xz-utils unzip file binutils zlib1g-dev ocl-icd-libopencl1
 curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor > /usr/share/keyrings/oneapi.gpg
 echo "deb [signed-by=/usr/share/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneapi.list
 apt-get update -qq

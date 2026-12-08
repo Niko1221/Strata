@@ -40,6 +40,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && (inputs.job == 'qwen4-0178' || inputs.job == 'qwen4-0178-build') }}
     runs-on: [self-hosted, Linux, X64, Intel]
     timeout-minutes: 180
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
     steps:
       - uses: actions/checkout@v4
         with:

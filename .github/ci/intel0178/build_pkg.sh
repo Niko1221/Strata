@@ -1,11 +1,11 @@
 #!/bin/bash
 # Build the Linux Intel SYCL package of this tree EXACTLY as the release does (tools/packaging/build_sycl_port_linux.sh, portable SPIR-V JIT) inside ubuntu:22.04 + oneAPI 2026.1.
 # usage: build_pkg.sh <repo> <results dir> <package dir>
-#   builds (or reuses) the image strata-ci/sycl-u2204:oneapi2026.1-v1, runs the packager, then verifies the package, writes the tar.gz and its sha256 into <package dir>.
+#   builds (or reuses) the image strata-ci/sycl-u2204:oneapi2026.1-v2, runs the packager, then verifies the package, writes the tar.gz and its sha256 into <package dir>.
 set -uo pipefail
 REPO=$(cd "${1:?repo}" && pwd); RES=${2:?results dir}; PKG=${3:?package dir}
 mkdir -p "$RES" "$PKG"
-IMG=strata-ci/sycl-u2204:oneapi2026.1-v1
+IMG=strata-ci/sycl-u2204:oneapi2026.1-v2
 CA=/etc/ssl/certs/ca-certificates.crt
 PROXY_ENV="-e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy -e NO_PROXY"
 CA_ENV="-e SSL_CERT_FILE=/ci-ca.crt -e CURL_CA_BUNDLE=/ci-ca.crt -e REQUESTS_CA_BUNDLE=/ci-ca.crt -e PIP_CERT=/ci-ca.crt"

@@ -5,7 +5,7 @@
 set -uo pipefail
 REPO=$(cd "${1:?repo}" && pwd); P=$(cd "${2:?package folder}" && pwd); RES=${3:?results}; WANT=${4:?version}
 mkdir -p "$RES"
-IMG=strata-ci/sycl-u2204:oneapi2026.1-v1
+IMG=strata-ci/sycl-u2204:oneapi2026.1-v2
 OUT="$RES/verify.txt"; : > "$OUT"
 log() { echo "$*" | tee -a "$OUT"; }
 fail=0
