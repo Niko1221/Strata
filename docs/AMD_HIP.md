@@ -595,14 +595,18 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
-## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
+## RX 7900 XT and the Navi 22 cards: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
-host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
-must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
-PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
-default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
-keeps the default CPU code.
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies to the RX 7900 XT and to the three
+desktop Navi 22 cards, which are one chip with parts turned off: the RX 6700 XT, the RX 6750 XT (the same 40 CUs and 12 GB at higher
+clocks) and the RX 6700 (36 CUs, 10 GB). The RX 6750 XT and the RX 6700 take the RX 6700 XT's paths; the numbers below were not
+measured on them. The card must name itself "RX 7900 XT", "RX 6700 XT", "RX 6750 XT" or "RX 6700" (an XTX, a GRE or a laptop chip
+with the same PCI ID is refused; the PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
+default paths. The AVX-512 expert rows and the q4lite CPU expert pool run only on a CPU with AVX-512; an AVX2 CPU keeps the default
+code for those. The `strata` CPU prompt share that the switch arms on the Navi 22 cards (`STRATA_RDNA23_NO_PF_SHARE` below) runs on
+an AVX2 CPU too, with the AVX2 expert kernels. On an RX 6700 with a Ryzen 7 5700X3D (AVX2) it computed about half of the missed
+experts of an 80K and a 128K prompt and took 10% and 22% off their prompt time (the n-gram reads left out); under EXACT it computed none.
 
 It changes the answers in the last bits. `STRATA_RDNA23_EXACT=1` (with `STRATA_RDNA23=1`) keeps the parts that are meant to give
 the same bits as the default kernels and leaves the lossy ones off: on a q4lite (`strata-q4-lite`) prompt the CPU takes no expert
@@ -610,7 +614,7 @@ the GPU would run on its matrix cores, on `strata` the adaptive expert overlap (
 turned on, and the drafter's reduced vocabulary is off. EXACT means the same greedy answers and the golden test's top-1 and KL
 inside its band, not bit for bit. What still differs from the switch-off path:
 
-- the `strata` CPU prompt share (the AVX-512 expert rows) uses the C library's `expf` where the GPU expert uses the GPU's `__expf`,
+- the AVX-512 expert rows of the `strata` CPU prompt share use the C library's `expf` where the GPU expert uses the GPU's `__expf`,
   so a SiLU can differ in the last bit;
 - these RDNA23 defaults are believed to give the same bits but are not gated by EXACT and have no identity gate yet:
   `STRATA_FUSE_HITS`, `STRATA_ONE_TOKEN_COMMIT`, `STRATA_QFUSE_HC`, `STRATA_I8_DEFER`, `STRATA_GU_NT512`, `STRATA_PF_SHARE_OWN`,
@@ -633,7 +637,7 @@ The other switches act only when `STRATA_RDNA23=1` took the card:
 | `STRATA_RDNA23_RDNA2_PF=0` | strata-q4-lite | on (6700 XT) | No RDNA2 prompt kernels for chunks of 16+ tokens (EXACT already leaves out the lossy ones: the dense matrix-core floor 16 and the 6700 XT expert rows) |
 | `STRATA_RDNA23_NO_PLE_MMAP=1` | strata-q4-lite | the n-gram table is mapped | Read the n-gram table as without the switch |
 | `STRATA_RDNA23_SELFTEST=1` | strata-q4-lite | off | Print the CPU pool's self-test (the AVX-512 pool against the scalar CPU expert, bit for bit; the GPU is not part of it) and exit; also `--rdna23-selftest` |
-| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the 6700 XT | No CPU share of the prompt experts |
+| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the Navi 22 cards | No CPU share of the prompt experts |
 | `STRATA_RDNA23_FORCE_7900_SHARE=1` | strata | off | Arm that CPU share on the 7900 XT too |
 | `STRATA_RDNA23_NO_I8_CPU=1` | strata | on | No int8 CPU expert pairs in the CPU prompt share (under EXACT they run only for chunks of 1,536 tokens or more) |
 | `STRATA_RDNA23_KEEP_PCIE=1` | strata | `--pcie-frac 0` when not given | Keep the default `--pcie-frac` (missed experts may run on the GPU over PCIe); EXACT keeps it too |
