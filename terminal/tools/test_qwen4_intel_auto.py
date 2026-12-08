@@ -212,6 +212,89 @@ class NamedDrafterNeedsTheBuildOnTheCard(unittest.TestCase):
         self.assertEqual(qwen4_fit.mtp_mode_resolved("on", 31.79, True, "UD-Q6_K_XL", None, "sycl"), "on")             # a shared-memory pool: not judged here
 
 
+class WhatTheLinesSay(unittest.TestCase):
+    """GATE-INTEL, tip 48db640ebb, the Control's own builder on a B70: (1) `strata launch --plan` printed the fixed "Drafting: MTP sidecar (on ...)" for every Qwen4 build while the argv was plain; (2) the
+    "draft layer is off ... does not fit" note was printed twice in one start (the generic start's drafting.apply and sycl_drafter_cfg)."""
+    B70 = 31.79 * 1024.0
+
+    def test_the_words_of_an_auto_that_starts_plain(self):
+        self.assertEqual(drafting.qwen4_plain_note("sycl"), drafting.QWEN4_PLAIN_SYCL)
+        for be in ("cuda", "hip", "metal", None):
+            self.assertEqual(drafting.qwen4_plain_note(be), drafting.QWEN4_PLAIN)
+        d = drafting.decide("auto", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
+        self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_PLAIN_SYCL))
+        self.assertNotIn("experts don't all fit", d.note)                       # UD-Q4_K_XL is resident on a B70: the CUDA sentence would be false
+        d = drafting.decide("auto", model_name=name("GSQ-RCO-IQ3_S"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
+        self.assertEqual(d.drafter, "mtp")
+        d = drafting.decide("auto", model_name=name("Ultra"), family="qwen4-35b-a3b", backend="cuda", archs=["sm_89"], vram_mib=24 * 1024.0)
+        self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_PLAIN))
+
+    def plan_line(self, build, mode, vram_mib):
+        import tempfile
+        from unittest import mock
+        from strata_cli.launch import settings as S
+        from strata_cli.launch.runner import Runner
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        cfg = {"model_name": name(build), "backend": "sycl", "args": ["--native", "x.gguf"], "drafting": mode}
+        with Home():
+            runner = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model=build, context=131072, vision="off", drafting=mode), catalog=catalog(HW_12))
+            runner._split_expected = False
+            with mock.patch.object(Runner, "installed_state", return_value=(None, cfg)), mock.patch.object(drafting, "detect_hardware", return_value=("sycl", [])), \
+                    mock.patch.object(drafting, "card_vram_mib", return_value=vram_mib), mock.patch.object(Runner, "is_qwen4", return_value=True):
+                return runner.drafting_plan_line()
+
+    def test_the_plan_line_follows_the_real_decision(self):
+        auto_q4 = self.plan_line("UD-Q4_K_XL", "auto", self.B70)
+        self.assertTrue(auto_q4.startswith("Drafting: off ("), auto_q4)
+        self.assertIn("plain decoding with the lookup drafter", auto_q4)
+        self.assertTrue(self.plan_line("UD-Q6_K_XL", "mtp", self.B70).startswith("Drafting: off (the draft layer is off for this build on this card"))
+        self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")        # it fits: the draft layer stays
+        self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")
+
+    def test_the_cuda_plan_line_is_the_old_one(self):
+        from unittest import mock
+        from strata_cli.launch import settings as S
+        from strata_cli.launch.runner import Runner
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        with Home():
+            runner = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", context=131072, vision="off"), catalog=catalog(HW_12))
+            with mock.patch.object(Runner, "installed_state", return_value=(None, {"model_name": name("UD-Q4_K_XL"), "backend": "cuda", "args": []})), \
+                    mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_89"])), mock.patch.object(Runner, "is_qwen4", return_value=True):
+                self.assertEqual(runner.drafting_plan_line(), "Drafting: MTP sidecar (on; --mtp off turns it off)")
+
+    def test_the_note_is_printed_once_in_a_start(self):
+        import io
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from serve import server
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m = root / "m"
+            m.mkdir()
+            rt = m / "mtp-rt"
+            rt.mkdir()
+            (rt / "dense.bin").write_bytes(b"x")
+            for n in ("trunk40.gguf", "shard2.gguf", "profile.bin", "Qwen4-35B-A3B-Compact.strata", "ple.gguf", "MTP.strata"):
+                (m / n).write_bytes(b"x")
+            pack = root / "pack"
+            pack.mkdir()
+            exe = root / ("strata.exe" if os.name == "nt" else "strata")
+            exe.write_bytes(b"strata stub\n--mtp-draft-vocab FILE (or --mtp DIR\n--draft-fallback\n")
+            for build, mode, vram in (("UD-Q6_K_XL", "mtp", self.B70), ("UD-Q6_K_XL", "dflash2", self.B70), ("Compact", "mtp", 8 * 1024.0), ("Compact", "dflash2", 8 * 1024.0)):
+                if build == "Compact":
+                    args = F.engine_args(m / "Qwen4-35B-A3B-Compact.strata", ple=m / "ple.gguf", ctx=131072, device=0, backend="sycl")
+                    cfg = {"exe": str(exe), "arch": F.ARCH, "backend": "sycl", "model_name": name(build), "args": args, "qwen4_mtp": str(m / "MTP.strata"), "qwen4_mtp_mode": "auto", "drafting": mode}
+                else:
+                    args = F.gguf_engine_args(m / "trunk40.gguf", m / "shard2.gguf", pack=pack, profile=m / "profile.bin", ctx=65536, kv="int8", backend="sycl")
+                    cfg = {"exe": str(exe), "arch": F.ARCH, "backend": "sycl", "model_name": name(build), "args": args, "qwen4_mtp": str(rt), "qwen4_mtp_mode": "auto", "drafting": mode}
+                buf = io.StringIO()
+                with mock.patch.object(drafting, "hardware_for", return_value=("sycl", [])), mock.patch.object(server, "drafting_vram_mib", return_value=vram), redirect_stdout(buf):
+                    server.engine_args(cfg, str(exe), announce=True)
+                self.assertEqual(buf.getvalue().count("does not fit in video memory"), 1, (build, mode, buf.getvalue()))
+
+
 class NoKvResidentOnIntel(unittest.TestCase):
     """GATE-INTEL (B70, 0.1.78 engine, UD-Q4_K_XL, 4K prompt, 64 greedy tokens): the default `--kv-resident 32768` at 128K changes the answer from the first token (0/64 against the 20K reference) and decodes 15%
     slower (137 against 161 tok/s); the same 128K and 64K starts without it are 64/64.  Intel Arc gets no --kv-resident from setup; CUDA, HIP and Metal keep it."""

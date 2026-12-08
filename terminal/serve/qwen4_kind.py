@@ -237,7 +237,7 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True) -> dict:
         return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}      # Auto means plain here: no note (it is what Auto means), as drafting.intel_plain
     if not note:
         return cfg
-    if announce:
+    if announce and is_strata_build(cfg):                  # (a GGUF build: the generic start's drafting.apply says it, once; a .strata tier does not go through it)
         drafting.remember_note(note)
         print(f"[strata] {drafting.line('off', note)}", flush=True)
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}

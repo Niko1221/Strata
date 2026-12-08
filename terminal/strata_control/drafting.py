@@ -1326,6 +1326,12 @@ NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
 QWEN4_PLAIN = "Auto: this model's experts don't all fit the card, and plain decoding is faster there; Drafting MTP turns it on"
+QWEN4_PLAIN_SYCL = "Auto: on an Intel Arc card plain decoding with the lookup drafter is the faster start for this build; Drafting MTP turns the draft layer on"      # (INT-0178: what Auto means on Intel, qwen4_fit.mtp_auto_off_build)
+
+
+def qwen4_plain_note(backend: str | None) -> str:
+    """The words of an Auto that starts plain: the Intel one on Intel Arc (the build may fit the card, and plain is still the faster start), the CUDA one elsewhere."""
+    return QWEN4_PLAIN_SYCL if str(backend or "").strip().lower() == "sycl" else QWEN4_PLAIN
 FETCH_HINT = "Run strata drafting fetch to get the DFlash2 drafter now."
 DIDNT_START = "DFlash2 didn't start"          # Auto picked DFlash2, the engine ended before it was ready, and the start was repeated once with the MTP (serve/server.py)
 NOT_SERVED = NOT_HERE
@@ -2086,7 +2092,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
         if asked != "dflash2":
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
-                return Decision(asked, "off", QWEN4_PLAIN)
+                return Decision(asked, "off", qwen4_plain_note(backend))
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
         if not qwen4_arch_ok(backend, archs):
@@ -2430,7 +2436,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if asked == "auto" and qwen4_auto_plain(backend, name, vram_mib):             # Qwen4 Ultra on a CUDA card that cannot hold its experts: Auto starts it plain (qwen4_fit.MTP_AUTO_OFF_BUILDS); a named MTP still wins
             cfg["mtp"] = False
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off", QWEN4_PLAIN)
+            return Decision(asked, "off", qwen4_plain_note(backend))
         return Decision(asked, "mtp")
     mtp_here = mtp_ready(args)
     vocab = vocab_path(args, data_dir)
