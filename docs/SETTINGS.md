@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (565)
+## Switches you can turn on (569)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -65,6 +65,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DENSE_F32` | number | NVIDIA | [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-12-p40-sm61-kernels/README.md) |
 | `STRATA_DENSE_I8_TC` | number | NVIDIA and AMD | - |
 | `STRATA_DENSE_I8_TC_L2ACT` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_TC_Q8_ONLY` | number | NVIDIA and AMD | - |
 | `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
 | `STRATA_DENSE_XMX` | on / off | Intel Arc | - |
 | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -137,6 +138,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HC_Q8_FAST` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_HC_Q8_Q4` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_HC_Q8_TC` | number | NVIDIA and AMD | - |
+| `STRATA_HC_Q8_UP_FAST` | number | NVIDIA and AMD | - |
 | `STRATA_HC_REQ8` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_HEAD_HOST` | on / off | NVIDIA and AMD | - |
 | `STRATA_HEAD_WIDE2` | on / off | NVIDIA and AMD | - |
@@ -295,6 +297,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_IO_PREFETCH_DEPTH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ3S_MT1` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ3S_WIDE` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_IQ3_SH9` | number | NVIDIA and AMD | - |
 | `STRATA_IQ512_FUSED_MAX` | number | CPU | - |
 | `STRATA_IQ_DECODE_FAST` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_IQ_DECODE_FAST_FMTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -509,6 +512,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RESIDENT_PLAN_FAST` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
+| `STRATA_ROUTER_FUSED` | number | NVIDIA and AMD | - |
 | `STRATA_ROUTER_WIDE` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROUTE_PER_TOKEN` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ROUTE_PRIOR` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |

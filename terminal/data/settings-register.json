@@ -6626,6 +6626,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_I8_TC_Q8_ONLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3862,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in guard for STRATA_DENSE_I8_TC (0=off default, 1=on): restricts dense_i8_tc_mmvq at T<=8 to Q8_0 (type 8) and large Q6_K outputs (n_out>=16384, e.g. lm_head), keeping sub-8-bit Q4_K/Q5_K/IQ4_XS/Q6_K dense projections on native_mmvq_il.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_MMQ",
    "backends": [
     "cuda-hip",
@@ -15432,6 +15465,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7554,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/program/generate.cpp",
      "line": 5119,
      "backend": "cuda-hip",
@@ -17433,6 +17472,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in tensor-core Q8 hidden-combine kernel in engine/src/kernels/cuda/fused_gr.cu:3907",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_Q8_UP_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP decoupled Q8_0 HC up path on q4_lite CUDA (0=off default, 1=fast with 4-CTA DSM cluster, 2=fast without cluster). Pairs exact-FP32 launch_down_fast_pfs with gr_up_q8_tc_q4_fast_kernel (FROM_MID=false at T=1, gr_mid + FROM_MID=true at T>=2).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -35638,6 +35710,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ3_SH9",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7547,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP 9th-route Q8_0 shared-expert fusion and NT=512 GU + 8-lane sub-warp Down for IQ3_S(21), IQ3_XXS(18), IQ2_S(22), and IQ4_XS(23) on q4_lite CUDA sm_75+ (0=off default, 1=on). Also accelerates routed-only IQ layers when enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ4XS512_MIN",
    "backends": [
     "cpu"
@@ -46508,7 +46613,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7532,
+     "line": 7559,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67099,6 +67204,39 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTER_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 3963,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP single-launch 65-CTA fused BF16 router GEMV (+ shared-expert gate aux CTA) + top-8 (+ optional all-resident deterministic plan) for q4_lite (N=2048, NE=256, K=8) at T=1 and T=5..8 on CUDA sm_70+ (0=off default, 1=on; skips T=2..4).",
    "retire_after": "",
    "retired_in": ""
   },
