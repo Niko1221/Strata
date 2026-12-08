@@ -93,6 +93,7 @@ Not checked, and why:
 - Nothing was run on two cards, and no token or logit comparison with the CUDA engine was made. The IQ3_XXS and IQ2_S dots scale the sub-block sums exactly; the CUDA / HIP engine's dots use
   the truncating integer form (the bit contract written at the top of ../src/iqdot_hip.cuh) there, so the two builds can differ in the last bits of those two formats.
 - Linux: built clean (0 errors, 0 warnings) in an ubuntu:22.04 container with oneAPI DPC++ 2026.1.1 and oneMKL 2026.1, SPIR-V JIT, glibc ceiling GLIBC_2.34 on every binary; not run (no GPU in the container) and not built ahead-of-time (no ocloc in the image).
+- Linux dense products: `pf_sgemm` (the f32 router / indexer / alpha-beta products) reaches oneMKL's sgemm through `gemm_f32_f32` (src/gemm_own.dp.hpp), the same call as in the pull request; only the PR's profiler note on that call is gone (the shipping `kprof.hpp` has no such function). The step has not been timed here: Intel's two-card speed run should look at it.
 
 Not in this build: the Intel-specific "native" prompt kernels of the pull request (`FNX_PF_NATIVE*`), which depend on the shipping engine's prefill kernels and were not ported;
 the shared-memory expert arena (`Store`); DFlash2; `--vision`.
