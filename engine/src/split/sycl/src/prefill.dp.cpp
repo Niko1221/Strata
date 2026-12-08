@@ -728,19 +728,7 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
         strata::kprof::enabled()
         ? "dense f32 N=" + std::to_string(rows) + " K=" + std::to_string(cols)
         : std::string());
-#if FNX_ONEMKL
-    const float one = 1.0f, zero = 0.0f;
-    sycl::event event;
-    ckb(DPCT_CHECK_ERROR(event = oneapi::mkl::blas::column_major::gemm(
-            (p.blas)->get_queue(), oneapi::mkl::transpose::trans,
-            oneapi::mkl::transpose::nontrans, rows, C, cols, one, W, cols, x,
-            cols, zero, out, ldo)), "sgemm");
-    if (strata::kprof::native_library_events())
-        strata::kprof::note_named(&p.blas->get_queue(), event, "oneMKL.sgemm M=" +
-            std::to_string(rows) + " N=" + std::to_string(C) + " K=" + std::to_string(cols));
-#else
     gemm_f32_f32(p.blas, W, rows, cols, x, C, out, ldo);
-#endif
 }
 #if !FNX_HIP && !FNX_SYCL
 // the Lt problem for n rows of the down GEMM (cached): out[t][r] = W[r] . X[t], W f16 [LR][D], X f16 [n][D], out f32 [n][LR]

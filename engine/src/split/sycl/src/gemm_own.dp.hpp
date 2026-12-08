@@ -73,9 +73,8 @@ inline void tiled_tn(sycl::queue& q, const TW* W, int rows, int cols, const TX* 
 inline void gemm_f16_f32(BlasPtr h, const sycl::half* W, int rows, int cols, const sycl::half* X, int C, float* out, int ldo) {
 #if FNX_ONEMKL
     const float one = 1.0f, zero = 0.0f;
-    const int s = dpct::blas::gemm(h, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, rows, C, cols, &one, W, dpct::library_data_t::real_half,
-                                   cols, X, dpct::library_data_t::real_half, cols, &zero, out, dpct::library_data_t::real_float, ldo, dpct::compute_type::f32);
-    if (s != 0) throw std::runtime_error("prefill: gemm: " + std::to_string(s));
+    dpct::blas::gemm(h, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, rows, C, cols, &one, W, dpct::library_data_t::real_half, cols, X,
+                     dpct::library_data_t::real_half, cols, &zero, out, dpct::library_data_t::real_float, ldo, dpct::compute_type::f32);
 #else
     sycl::queue& q = h->get_queue();
     if (strata::prefill::xmxd::gemm_tn(q, strata::prefill::xmxd::Elem::f16, reinterpret_cast<const uint16_t*>(W), cols, reinterpret_cast<const uint16_t*>(X),
