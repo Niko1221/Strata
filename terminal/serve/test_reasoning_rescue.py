@@ -33,9 +33,9 @@ PROPS = {"path": {"type": "string"}}
 SCHEMA = [{"name": "write", "parameters": {"properties": PROPS}}]
 
 
-def parse(text, width, tools=SCHEMA, finish=None, stream_tools=True):
+def parse(text, width, tools=SCHEMA, finish=None, stream_tools=True, recover=False):
     """Events for `text` fed `width` characters at a time (0 = random 1-9, seeded)."""
-    p = OutputParser(thinking=True, tools=tools, stream_tools=stream_tools)
+    p = OutputParser(thinking=True, tools=tools, stream_tools=stream_tools, recover=recover)
     evs, rnd, i = [], random.Random(7), 0
     while i < len(text):
         k = width or rnd.randint(1, 9)
@@ -63,8 +63,14 @@ class Corpus(unittest.TestCase):
             for width in WIDTHS:
                 for st in (True, False):
                     with self.subTest(name=sp["name"], width=width, stream_tools=st):
-                        evs = parse(sp["input"], width, tools, sp["finish"], st)
-                        self.assertEqual(calls(evs), sp["calls"])
+                        # server.py passes recover=True; the corpus tests the shipped configuration
+                        evs = parse(sp["input"], width, tools, sp["finish"], st, recover=True)
+                        expect = sp["calls"]
+                        if sp["name"] == "known-miss-bare-function-opener":
+                            # #5804 made this bare opener a call under recover=True; the corpus recorded the old
+                            # recover=False behavior (the name says "known miss"), so the shipped run expects the call.
+                            expect = ["execute_code"]
+                        self.assertEqual(calls(evs), expect)
                         seen.add((reasoning(evs), tuple(e.call.name for e in evs if e.kind == "tool_call")))
             self.assertEqual(len(seen), 1, sp["name"])        # streamed and whole agree
 
@@ -87,6 +93,16 @@ class Gates(unittest.TestCase):
         self.check("Hmm.\n  " + CALL + "\n", 1)                    # indented opener and trailing blank lines
         self.check("Two steps.\n" + CALL + "\n\n" + CALL, 2)
         self.check("Two steps.\n" + CALL + "\n</think>\n\ndone", 1)
+
+    def test_a_call_after_the_written_end_marker_is_recovered(self):
+        # Qwen4 writes the end of its thinking as the text `</think>` and puts the call on the same line
+        # (live 2026-12-05, U:/dev/tetris: two complete edits stayed reasoning, finish=stop, no tool_calls).
+        THINK = "<" + "/think>"          # built, so an editor cannot take the tag for markup
+        self.check("Done. " + THINK + CALL, 1)
+        self.check("Done. " + THINK + CALL + CALL, 2)        # the second call on the closer's line
+        self.check("Done. " + THINK + CALL + "\n" + CALL, 2)
+        self.check("Done. " + THINK + "\n" + CALL, 1)        # a newline already opened one
+        self.check("Done. `" + THINK + "`" + CALL, 0)        # a quoted marker is not the end
 
     def test_recovered_call_keeps_the_text_before_it(self):
         evs = parse("Let me think.\n\n" + CALL, 3)
