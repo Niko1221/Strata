@@ -200,7 +200,8 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
 
 def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | None = None) -> dict[str, Any]:
     """Compare a preset's identity with the current one: ``state`` is fresh, soft (re-check offered) or hard (settings
-    are not applied on their own; re-tune offered). ``reasons`` are plain words."""
+    are not applied on their own; re-tune offered). ``reasons`` are plain words. ``recheck`` is False only when a hard
+    change needs a new tune: a tuning made on an older engine is hard but the short re-check can refresh it (#8162)."""
     old = preset.get("identity") or {}
     hard: list[str] = []
     soft: list[str] = []
@@ -235,10 +236,10 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
     if last_ok and (today or time.time()) - last_ok > DEFAULT_LAST_OK_DAYS * 86400:
         soft.append("it has not been checked for a while")
     if hard:
-        return {"state": "hard", "reasons": hard + soft}
+        return {"state": "hard", "reasons": hard + soft, "recheck": hard == [older]}
     if soft:
-        return {"state": "soft", "reasons": soft}
-    return {"state": "fresh", "reasons": []}
+        return {"state": "soft", "reasons": soft, "recheck": True}
+    return {"state": "fresh", "reasons": [], "recheck": True}
 
 
 # --------------------------------------------------------------------------- the store
