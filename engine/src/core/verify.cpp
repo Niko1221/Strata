@@ -886,6 +886,9 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
     if (commit_done_) cudaEventDestroy(commit_done_);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (taps_ready_ev_) cudaEventDestroy(taps_ready_ev_);
+#endif
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
     if (prof_pin_) cudaFreeHost(prof_pin_);
@@ -1004,6 +1007,33 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
     }
     return true;
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+bool Verifier::enable_taps_ready_event(std::string& err) {
+    if (taps_ready_ev_ != nullptr) return true;
+    if (!tap_on_ || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr
+#ifdef STRATA_WITH_LOOP
+        || cyclic()
+#endif
+    ) {
+        err = "verify: taps_ready_event requires single-stage tapping verifier";
+        return false;
+    }
+    for (const auto& row : exec_)
+        for (cudaGraphExec_t e : row)
+            if (e != nullptr) { err = "verify: taps_ready_event must be enabled before graph capture"; return false; }
+    for (const auto& row : exec_nr_)
+        for (cudaGraphExec_t e : row)
+            if (e != nullptr) { err = "verify: taps_ready_event must be enabled before graph capture"; return false; }
+    const OnDevice on_device(device_);
+    if (cudaEventCreateWithFlags(&taps_ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        err = std::string("verify: taps_ready_ev_ create: ") + cudaGetErrorString(cudaGetLastError());
+        taps_ready_ev_ = nullptr;
+        return false;
+    }
+    return true;
+}
+#endif
 
 // STRATA_TAP_FILE: one record per row of the window: int32 position, int32 input token, then n_taps x n_embd floats
 void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
@@ -3947,6 +3977,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
         return true;
     }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !tree_rec_ && T <= kVerifyMaxT) {
+        if (cudaEventRecordWithFlags(taps_ready_ev_, cs, cudaEventRecordExternal) != cudaSuccess) {
+            err = "verify: record taps_ready_ev_";
+            return false;
+        }
+    }
+#endif
 
     // ---- the head, T columns, and the argmax of each.  The final mixer and the head matvec take at most
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
@@ -5064,6 +5102,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         (void) launch_o->query();
 #else
         (void) cudaStreamQuery(cs_);
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
+#if defined(STRATA_VERIFY_HGL)
+            && !threaded_launch
+#endif
+        ) {
+            taps_launch_cb_(T, pos0);
+        }
 #endif
         VDBG("launched\n");
     }
