@@ -161,7 +161,7 @@ __device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float&
         const uint32_t u = __float_as_uint(req);
         int e = (int) ((u >> 23) & 0xFFu) - 127;
         if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(127, e));
+        e = max(-126, min(126, e));
         ue8m0 = (uint8_t) (e + 127);
         inv = __uint_as_float((uint32_t) (127 - e) << 23);
     } else {
@@ -1244,8 +1244,11 @@ const DevState& dev_state() {
             const int mj = strata::cc_major_of(major);
             const int mn = strata::cc_minor_of(minor);
             if (kShapeOk && mj == 12 && (mn == 0 || mn == 1) && sms > 0) {
+                cudaFuncAttributes fa{};
                 int occ = 0;
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fp8_mxf_tc_kernel<T_IQ3_S, true>, NT, 0) ==
+                if (cudaFuncGetAttributes(&fa, fp8_mxf_tc_kernel<T_IQ3_S, true>) == cudaSuccess &&
+                    fa.binaryVersion >= 120 && fa.binaryVersion < 130 &&
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fp8_mxf_tc_kernel<T_IQ3_S, true>, NT, 0) ==
                         cudaSuccess &&
                     occ > 0) {
                     st.ok = true;
@@ -1254,22 +1257,24 @@ const DevState& dev_state() {
                 } else {
                     (void) cudaGetLastError();
                 }
-                if constexpr (kShapeOk256) {
-                    int min_occ = 8;
-                    const bool ok_v3 =
-                        setup_v3_inst<T_IQ3_S, true>(min_occ) && setup_v3_inst<T_IQ3_XXS, true>(min_occ) &&
-                        setup_v3_inst<T_IQ2_S, true>(min_occ) && setup_v3_inst<T_IQ4_XS, true>(min_occ) &&
-                        setup_v3_inst<T_Q4_K, true>(min_occ) && setup_v3_inst<T_Q5_K, true>(min_occ) &&
-                        setup_v3_inst<T_Q6_K, true>(min_occ) && setup_v3_inst<T_Q8_0, true>(min_occ) &&
-                        setup_v3_inst<T_IQ4_NL, false, false>(min_occ) && setup_v3_inst<T_IQ4_NL, false, true>(min_occ) &&
-                        setup_v3_inst<T_Q4_K, false, false>(min_occ) && setup_v3_inst<T_Q4_K, false, true>(min_occ) &&
-                        setup_v3_inst<T_Q5_K, false, false>(min_occ) && setup_v3_inst<T_Q5_K, false, true>(min_occ) &&
-                        setup_v3_inst<T_Q6_K, false, false>(min_occ) && setup_v3_inst<T_Q6_K, false, true>(min_occ) &&
-                        setup_v3_inst<T_Q5_1, false, false>(min_occ) && setup_v3_inst<T_Q5_1, false, true>(min_occ) &&
-                        setup_v3_inst<T_Q8_0, false, false>(min_occ) && setup_v3_inst<T_Q8_0, false, true>(min_occ);
-                    if (ok_v3) {
-                        st.v3_ok = true;
-                        st.occ_v3 = min_occ;
+                if (st.ok) {
+                    if constexpr (kShapeOk256) {
+                        int min_occ = 8;
+                        const bool ok_v3 =
+                            setup_v3_inst<T_IQ3_S, true>(min_occ) && setup_v3_inst<T_IQ3_XXS, true>(min_occ) &&
+                            setup_v3_inst<T_IQ2_S, true>(min_occ) && setup_v3_inst<T_IQ4_XS, true>(min_occ) &&
+                            setup_v3_inst<T_Q4_K, true>(min_occ) && setup_v3_inst<T_Q5_K, true>(min_occ) &&
+                            setup_v3_inst<T_Q6_K, true>(min_occ) && setup_v3_inst<T_Q8_0, true>(min_occ) &&
+                            setup_v3_inst<T_IQ4_NL, false, false>(min_occ) && setup_v3_inst<T_IQ4_NL, false, true>(min_occ) &&
+                            setup_v3_inst<T_Q4_K, false, false>(min_occ) && setup_v3_inst<T_Q4_K, false, true>(min_occ) &&
+                            setup_v3_inst<T_Q5_K, false, false>(min_occ) && setup_v3_inst<T_Q5_K, false, true>(min_occ) &&
+                            setup_v3_inst<T_Q6_K, false, false>(min_occ) && setup_v3_inst<T_Q6_K, false, true>(min_occ) &&
+                            setup_v3_inst<T_Q5_1, false, false>(min_occ) && setup_v3_inst<T_Q5_1, false, true>(min_occ) &&
+                            setup_v3_inst<T_Q8_0, false, false>(min_occ) && setup_v3_inst<T_Q8_0, false, true>(min_occ);
+                        if (ok_v3) {
+                            st.v3_ok = true;
+                            st.occ_v3 = min_occ;
+                        }
                     }
                 }
             }

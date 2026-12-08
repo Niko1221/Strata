@@ -422,6 +422,7 @@ struct State {
                                  uint8_t* dst_sf, cudaStream_t s) {
         if (ggml_type != 8 && ggml_type != 14) return false;
         if (ggml_type == 14 && (K & 255) != 0) return false;
+        if (((uintptr_t) w_blocks & 1u) != 0 || ((uintptr_t) dst_fp8 & 7u) != 0) return false;
         const int nb = K >> 5;
         const int kb_pad = (nb + 3) & ~3;
         const int rows_pad = (rows + 127) & ~127;
@@ -565,6 +566,7 @@ struct State {
         if (!hit) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
             const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+            const size_t slab_mark = slab_used;
             const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
             if (!cached) {
                 if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
@@ -579,7 +581,10 @@ struct State {
             } else if (dequant_fn != nullptr && dequant_buf != nullptr && dequant_fn(dequant_ctx, dequant_buf)) {
                 ok_w = quantize_16(dequant_buf, false, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s);
             }
-            if (!ok_w) return false;
+            if (!ok_w) {
+                if (cached) slab_used = slab_mark;
+                return false;
+            }
             if (cached) wcache.push_back({w_key, w_type, N, K, p_wfp8, p_wsf});
         }
 
@@ -601,7 +606,15 @@ struct State {
         if (T_rem > 0) {
             const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
             copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
-            if (cudaGetLastError() != cudaSuccess) return false;
+            const cudaError_t te = cudaGetLastError();
+            if (te != cudaSuccess) {
+                if (beta != 0.0f) {
+                    std::fprintf(stderr, "strata prefill: MXFP8 copy_tail_rows_kernel failed after beta!=0 matmul: %s\n",
+                                 cudaGetErrorString(te));
+                    std::exit(1);
+                }
+                return false;
+            }
         }
         if (!logged) {
             logged = true;
@@ -632,13 +645,17 @@ struct State {
         if (!find_cached(w_key, -2, N, K, p_wfp8, p_wsf)) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
             const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+            const size_t slab_mark = slab_used;
             const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
             if (!cached) {
                 if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
                 p_wfp8 = w_fp8;
                 p_wsf = w_sf;
             }
-            if (!quantize_16(w_bf16, true, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s)) return false;
+            if (!quantize_16(w_bf16, true, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s)) {
+                if (cached) slab_used = slab_mark;
+                return false;
+            }
             if (cached) wcache.push_back({w_key, -2, N, K, p_wfp8, p_wsf});
         }
 
@@ -650,6 +667,7 @@ struct State {
                 return false;
             }
             copy_sf_tail_kernel<<<1, 256, 0, s>>>(X_sf, tx_sf, (int) T_al, (int) T_rem, kb_pad);
+            if (cudaGetLastError() != cudaSuccess) return false;
             ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, X_fp8 + (size_t) T_al * (size_t) K, tx_sf, ty_f, (int) N, 16, (int) K,
                             (int) N, 0.0f, s)) {
@@ -660,7 +678,15 @@ struct State {
         if (T_rem > 0) {
             const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
             copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
-            if (cudaGetLastError() != cudaSuccess) return false;
+            const cudaError_t te = cudaGetLastError();
+            if (te != cudaSuccess) {
+                if (beta != 0.0f) {
+                    std::fprintf(stderr, "strata prefill: MXFP8 prequant copy_tail_rows_kernel failed after beta!=0 matmul: %s\n",
+                                 cudaGetErrorString(te));
+                    std::exit(1);
+                }
+                return false;
+            }
         }
         if (!logged) {
             logged = true;

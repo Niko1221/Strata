@@ -6406,7 +6406,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "core",
-   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 on sm_80+ under nv8211 (STRATA_SM120_PERF=1 / STRATA_SM86_PERF=1 / STRATA_NV8211=1; 0-ULP bit-exact, 0 disables, 1 forces on).",
+   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0 disables, 1 forces on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -6434,7 +6434,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ under nv8211 (STRATA_SM120_PERF=1 / STRATA_SM86_PERF=1 / STRATA_NV8211=1; 0-ULP bit-exact, 0 disables, 1 forces on).",
+   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0-ULP bit-exact; 0 disables, 1 forces on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -17096,6 +17096,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5329,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
     {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 5541,
@@ -52267,7 +52273,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Fuse xn_fp8 MXFP8 quantization into R16 HC write and dispatch directly to cuBLASLt MXFP8 hc_down GEMM on sm_120 (requires STRATA_PF_MXFP8=1 + STRATA_PF_R16=1 + STRATA_PF_FUSE_INJECT=1).",
+   "note": "Enable MXFP8 hc_down GEMM on sm_120 (requires STRATA_PF_MXFP8=1): fuses xn_fp8 quant into R16 HC write at T>=4096 when STRATA_PF_R16=1 and STRATA_PF_FUSE_INJECT=1, and allows unfused run_16 for N>=256, K>=8192 at T>=1024.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52279,7 +52285,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 446,
+     "line": 530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52300,7 +52306,7 @@
    "last_date": "2026-12-07",
    "status": "research",
    "owner": "prefill",
-   "note": "Minimum output width for opt-in MXFP8 dense prefill; 256 on the 2048/4/256 geometry, 1024 otherwise.",
+   "note": "Minimum output width for opt-in MXFP8 dense prefill (default 1024; set 512 to cover 512-wide projections).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52312,7 +52318,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 452,
+     "line": 535,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52333,7 +52339,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "minimum prompt tokens for MXFP8 dense prefill (active with STRATA_PF_MXFP8=1) in engine/src/prefill/gemm_mxfp8.cuh:441",
+   "note": "Minimum prompt tokens for MXFP8 dense prefill (active with STRATA_PF_MXFP8=1, default 1024) in engine/src/prefill/gemm_mxfp8.cuh:535",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63998,7 +64004,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "core",
    "note": "Fuse QSA output gate + Q8_1 quantization directly into split decode attention merge when STRATA_QSA_SPLIT_ATTN>0 (default on under split attn; 0 disables).",
    "retire_after": "",

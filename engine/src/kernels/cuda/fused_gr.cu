@@ -4336,8 +4336,8 @@ static int hc_q8_fast_mode() {
 template <int T>
 __global__ void __launch_bounds__(THREADS) gr_mid_q8_tc_q4_fast_kernel(GrMulti m, const float* part, float* ssg) {
 #if STRATA_GR_Q8_TC_SM80
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // REVIEW-NV S4: wait before trigger
     constexpr int NB_UP = LR / 32;
     __shared__ float rsS[HC];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -4638,7 +4638,7 @@ static bool gr_up_q4_cluster_ok() {
     static std::atomic<int> ok[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    int cur = ok[dev].load(std::memory_order_relaxed);
+    int cur = ok[dev].load(std::memory_order_acquire);
     if (cur == 0) {
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
@@ -4662,7 +4662,7 @@ static bool gr_up_q4_cluster_ok() {
                           clusters >= 1;
         (void) cudaGetLastError();
         cur = good ? 1 : -1;
-        ok[dev].store(cur, std::memory_order_relaxed);
+        ok[dev].store(cur, std::memory_order_release);
     }
     return cur > 0;
 }
@@ -4690,8 +4690,10 @@ static void launch_gr_up_q4_fast(const GrMulti& m, const float* part, const floa
         cfg.stream = st;
         cfg.attrs = at;
         cfg.numAttrs = n_attr;
-        (void) cudaLaunchKernelEx(&cfg, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, m, part, ssg);
-        return;
+        if (cudaLaunchKernelEx(&cfg, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, m, part, ssg) == cudaSuccess) {
+            return;
+        }
+        (void) cudaGetLastError();
     }
     launch_pdl(gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false>, dim3(UP8_BLOCKS), dim3(THREADS), 0, st, m, part, ssg);
 }
@@ -4775,14 +4777,26 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         static_assert(!(N == 2048 && HC == 4 && LR == 256) ||
                       ((LR / 32) <= WARPS && PR % 4 == 0 && (Q8_NKC * PR + Q8_NKC + HC + (LR / 32) + LR / 4) <= D),
                       "q4_lite HC Q8 scratch layout exceeds allocation");
-        static const bool q4_sm80_bin = [] {
+        const bool q4_sm80_bin = []() -> bool {
 #if defined(__HIPCC__)
             return false;
 #else
-            cudaFuncAttributes fa{};
-            const bool ok = cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_8_kernel<1, false>) == cudaSuccess && fa.binaryVersion >= 80;
-            if (!ok) (void) cudaGetLastError();
-            return ok;
+            static std::atomic<int> bin_ok[64]{};
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+            int cur = bin_ok[dev].load(std::memory_order_acquire);
+            if (cur == 0) {
+                cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+                const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+                cudaFuncAttributes fa{};
+                const bool ok = cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_8_kernel<1, false>) == cudaSuccess &&
+                                fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+                if (!ok) (void) cudaGetLastError();
+                if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+                cur = ok ? 1 : -1;
+                bin_ok[dev].store(cur, std::memory_order_release);
+            }
+            return cur > 0;
 #endif
         }();
 #if !defined(__HIPCC__)

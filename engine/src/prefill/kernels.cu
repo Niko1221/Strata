@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 
 // ---- Scaled-FP16 Hyper-Connection Residual (STRATA_PF_R16=1, clean-room MIT)
 // Stores R16 = fp16(R * 0.25f) (10-bit mantissa, range +-262,016), halving all 78 HC read + write DRAM hops.
-// Schedule tuned on RTX 5090 sm_120 (1,200 NVRTC trials): L2 prefetch next stream, nc.L2::256B loads, .wt R stores,
+// Schedule tuned on RTX 5090 sm_120 (1,200 NVRTC trials): L2 prefetch next stream, L2::256B loads, .wt R stores,
 // zero SMEM xs staging (register-only ss), STACK:0.
 __device__ __forceinline__ uint2 r16_ld_u2_nc256(const uint2* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2064,7 +2064,7 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
 // STRATA_GDN_TC=1: gdn_rec_chunked with the scan on the tensor cores (gdn_tc_scan_kernel, gdn_tc.cuh) and the prep
 // that also writes its f16 images (gdn_tc_prep_kernel, scratch gdn_tc_scratch), 48 blocks of 256 threads in one wave.  An error return means nothing was launched: the card is below
 // sm_80, has fewer than 48 SMs, or less than 122 KB of shared memory a block.
-// value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4 (or the probe's tc_tiles) asks; automatic otherwise
+// value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4|8 (or the probe's tc_tiles) asks; automatic otherwise
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 4 ? 4 : pr->tc_tiles >= 2 ? 2 : 1;
@@ -2126,45 +2126,54 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
+    {   // Check sm_80+ binary/PTX support BEFORE setting dynamic SMEM attributes.
+        static std::atomic<int> bin80_ok[64]{};   // 0 = unchecked, 1 = ok, -1 = binary lacks sm_80+ code
+        int ok80 = bin80_ok[dev].load(std::memory_order_acquire);
+        if (ok80 == 0) {
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess &&
+                fa.binaryVersion >= 80 && fa.ptxVersion >= 80) ok80 = 1;
+            else { cudaGetLastError(); ok80 = -1; }
+            bin80_ok[dev].store(ok80, std::memory_order_release);
+        }
+        if (ok80 < 0) return cudaErrorNotSupported;
+    }
     {   // once a device
-        static bool attrs[3][64] = {};
+        static std::atomic<int> attrs[3][64]{};   // 0 = unchecked, 1 = ok, -1 = failed
         const int ai = nm && split ? 2 : (split ? 1 : 0);
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+        int st_attr = attrs[ai][dev].load(std::memory_order_acquire);
+        if (st_attr == 0) {
+            bool ok = true;
+            auto set_smem = [&](const void* fn, size_t bytes) {
+                if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) != cudaSuccess) ok = false;
+            };
             if (split) {
-                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmem<4, 3>);
-                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmem<4, 2>);
-                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmem<4, 1>);
-                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<8, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmem<8, 1>);
+                set_smem((const void*) gdn_tc_scan_kernel<false, true, 3, 2>, kTcScanSmemSplit);
+                set_smem((const void*) gdn_tc_scan_8c_kernel<4, 3>, kTcScan8cSmem<4, 3>);
+                set_smem((const void*) gdn_tc_scan_8c_kernel<4, 2>, kTcScan8cSmem<4, 2>);
+                set_smem((const void*) gdn_tc_scan_8c_kernel<4, 1>, kTcScan8cSmem<4, 1>);
+                set_smem((const void*) gdn_tc_scan_8c_kernel<8, 1>, kTcScan8cSmem<8, 1>);
                 cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             }
             if (ai == 2) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                set_smem((const void*) gdn_tc_scan_kernel<true, true>, kTcScanSmemSplitNorm);
+                set_smem((const void*) gdn_tc_scan_kernel<true, true, 2>, kTcScanSmemSplitNorm);
+                set_smem((const void*) gdn_tc_scan_kernel<true, true, 1>, kTcScanSmemSplitNorm);
             } else if (split) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                set_smem((const void*) gdn_tc_scan_kernel<false, true>, kTcScanSmemSplit);
+                set_smem((const void*) gdn_tc_scan_kernel<false, true, 2>, kTcScanSmemSplit);
+                set_smem((const void*) gdn_tc_scan_kernel<false, true, 1>, kTcScanSmemSplit);
+            } else {
+                set_smem((const void*) gdn_tc_scan_kernel<false>, kTcScanSmem<false>);
             }
-            else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
-            attrs[ai][dev] = true;
+            cudaGetLastError();
+            st_attr = ok ? 1 : -1;
+            attrs[ai][dev].store(st_attr, std::memory_order_release);
         }
-    }
-    static int bin80_ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = binary lacks sm_80+ code
-    {
-        int dev = -1;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
-        if (bin80_ok[dev] == 0) {
-            cudaFuncAttributes fa{};
-            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess &&
-                fa.binaryVersion >= 80 && fa.ptxVersion >= 80) bin80_ok[dev] = 1;
-            else { cudaGetLastError(); bin80_ok[dev] = -1; }
-        }
-        if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
+        if (st_attr < 0) return cudaErrorNotSupported;
     }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
