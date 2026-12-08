@@ -60,7 +60,10 @@ raw data in [`2026-12-05`](docs/bench-results/2026-12-05-community-jetson-thor-s
 [`2026-12-06` context sweep](docs/bench-results/2026-12-06-community-jetson-thor-sm110-ctx/README.md), and
 [`2026-12-07` real long-prompt scaling (4K..248K)](docs/bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/README.md)
 ([figure](docs/images/thor-long-prompt-256k.png): Qwen4 Compact holds `43.4 tok/s` decode at 216K prompt tokens
-vs `19.5 tok/s` for Hy4-Flash and `2.2 tok/s` for Qwen3.6);
+vs `19.5 tok/s` for Hy4-Flash and `2.2 tok/s` for Qwen3.6), and
+[`2026-12-08` acceleration A/B](docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/README.md)
+([decode](docs/images/thor-accel-decode.png), [long-prompt](docs/images/thor-accel-longprompt.png): Qwen4 `--spec 0`
+beats MTP by +23% prefill at 216K and +7% decode in `standard-v1`; Inkling DFlash 2 costs −13% single-stream);
 machine guide in [docs/JETSON_THOR.md](docs/JETSON_THOR.md). Packages on release
 [`v0.2.28-sor`](https://github.com/DobricLilujun/Strata/releases/tag/v0.2.28-sor).
 

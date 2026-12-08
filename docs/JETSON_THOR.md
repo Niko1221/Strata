@@ -247,7 +247,23 @@ The engine now carries an sm_110 speed table of five switches (`STRATA_SPEC_COST
 `STRATA_HC_UPMIX`, `STRATA_SIDE_MIXER`) - each measured on a Thor before it went in, `STRATA_SM110_PERF=0` turns the set
 off. Suite run against suite run - different sessions, labeled as such in the report: prompt +20% (4K) and +10% (16K),
 first answer 27% sooner at 4K, decode +8% at 4K and about -6% at 16K; the paired within-session evidence is the
-`ab-iq3s-*.jsonl` arm alternation. For drafting: at 120 W Qwen3.6 wants a deeper MTP window than the shipped default
+`ab-iq3s-*.jsonl` arm alternation.
+
+### Acceleration A/B across all served families (2026-12-08)
+
+Full paired drafter / spec-window / `STRATA_SM110_PERF=0` measurements are in
+[`docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/README.md`](bench-results/2026-12-08-community-jetson-thor-sm110-accel/README.md)
+([decode figure](images/thor-accel-decode.png), [long-prompt figure](images/thor-accel-longprompt.png)).
+Recommended Thor settings backed by those measurements:
+
+| Model | Recommended Thor setting | Evidence |
+| --- | --- | --- |
+| Qwen4-35B-A3B Compact (`strata-q4-lite`) | `--spec 0` (turn MTP off) | `standard-v1` 4K/16K decode **44.35 / 44.23** vs 41.41 / 42.08; 216K prefill **958 vs 780 tok/s** (+23%) |
+| Inkling-2-Mini SQ-20 (`strata-inkling`) | drafter off (disable DFlash 2) | `serving-smoke` serial **23.0 vs 20.1 tok/s** (+14% faster with DFlash 2 off; 4-up flat 28.9 vs 29.2) |
+| Hy4-Flash SQ-64 (`strata-hy4`) | keep `--draft dfly2` | 4-up **15.8 vs 14.7 tok/s** (+7%); 210K prefill **277 vs 258 tok/s** (TTFT 757.4 vs 812.3 s) |
+| Qwen3.6-35B-A3B UD-Q4_K_XL (`strata`) | keep `--mtp 2` (or test off for your workload) | `serving-smoke` serial **46.9 vs 39.1** (+20%), but `standard-v1` decode is identical (41.79 vs 41.77 / 24.67 vs 24.68) |
+
+For drafting: at 120 W Qwen3.6 wants a deeper MTP window than the shipped default
 (`--mtp 7` measured best, +5%; the default 2 even loses to drafting off), and at locked MAXN clocks depths 3-6 sit level
 with drafting off while the default 2 stays the worst cell - `--mtp 3` is the advice that survives both clock states.
 IQ3_S peaks at `--spec 4` with the cost rule on,

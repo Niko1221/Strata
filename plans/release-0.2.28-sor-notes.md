@@ -124,6 +124,20 @@ and [`docs/images/thor-long-prompt-256k.png`](docs/images/thor-long-prompt-256k.
 | 200,000 | 174,022 · 217.84 s · 798.9 · 42.79 tok/s | 174,010 · 490.67 s · 354.6 · 2.68 tok/s | 169,251 · 643.81 s · 262.9 · 20.20 tok/s |
 | 248,000 | 215,851 · 275.25 s · 784.2 · 43.37 tok/s | 215,839 · 862.84 s · 250.1 · 2.17 tok/s | 209,934 · 822.80 s · 255.1 · 19.54 tok/s |
 
+### Acceleration A/B (drafters, `--spec`, and `STRATA_SM110_PERF=0`)
+
+Full report: [`docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/README.md`](docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/README.md)
+([decode](docs/images/thor-accel-decode.png), [long-prompt](docs/images/thor-accel-longprompt.png)).
+
+| Model | Recommended Thor setting | Key measured difference |
+| --- | --- | --- |
+| Qwen4-35B-A3B Compact | `--spec 0` (MTP off) | `standard-v1` 4K/16K decode **44.35 / 44.23** vs 41.41 / 42.08; 216K prefill **958 vs 780 tok/s** (+23%) |
+| Inkling-2-Mini SQ-20 | drafter off (DFlash 2 off) | `serving-smoke` serial **23.0 vs 20.1 tok/s** (DFlash 2 slows serial by −13%; 4-up flat) |
+| Hy4-Flash SQ-64 | keep `--draft dfly2` | 4-up **15.8 vs 14.7 tok/s** (+7%); 210K prefill **277 vs 258 tok/s** |
+| Qwen3.6-35B-A3B UD-Q4_K_XL | `--mtp 2` (mixed) | `serving-smoke` serial **46.9 vs 39.1** (+20%); `standard-v1` decode identical (41.79 vs 41.77) |
+
+Two engine findings from the A/B run: (1) `0.1.75.2` refuses the existing IQ3_S native pack (`native_experts.txt: layer 0 blob is 2176000 B but its formats make 1392640`), so IQ3_S ran on `0.1.61`; (2) native IQ packs enforce `--spec >= 2` and cannot disable speculation completely.
+
 The DGX Spark figures are **a different machine running a different engine revision**: upstream's own
 Spark table (`docs/DGX_SPARK_LINUX.md`, Qwen3.8-Flash-Next IQ3_S, engine 0.2.7.1), same suite, same
 protocol. They were not run side by side. The per-cell ratios (Thor ÷ Spark):
