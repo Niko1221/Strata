@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (565)
+## Switches you can turn on (570)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -55,6 +55,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_CKPT_REREAD` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md), [PROMPT_CACHE_TAIL.md](PROMPT_CACHE_TAIL.md) |
 | `STRATA_CKPT_THREADS` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_CKPT_VRAM_SLOTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_COHERENT_SPIN_BACKOFF` | number | NVIDIA and AMD | - |
 | `STRATA_COLD_OVERLAP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
 | `STRATA_COLD_TRACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -366,6 +367,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_NVFP4_DEC_SM120` | on / off | NVIDIA | - |
 | `STRATA_NV_Q4` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_NV_Q4_EXACT` | on / off | NVIDIA and AMD | - |
+| `STRATA_OSP_COHERENT_FLAGS` | on / off | NVIDIA and AMD | - |
+| `STRATA_OSP_PREFIX_BRANCH` | number | NVIDIA and AMD | - |
 | `STRATA_OWNED_PRICE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [INTEL.md](INTEL.md) |
 | `STRATA_PARK_ASYNC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PARK_COPY_THREADS` | number | NVIDIA and AMD | - |
@@ -423,8 +426,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPED_LAUNCH_FIRST` | on / off | NVIDIA and AMD | - |
 | `STRATA_PIPED_MTP` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_PIPED_READ_PIECE` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+| `STRATA_PIPELINE_ASYNC_L1` | number | NVIDIA and AMD | - |
 | `STRATA_PIPELINE_AUTO` | text | NVIDIA and AMD, Intel Arc | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_PIPELINE_DEBUG` | on / off | NVIDIA and AMD, Intel Arc | [MULTI_GPU.md](MULTI_GPU.md) |
+| `STRATA_PIPELINE_HIGH_PRIO` | number | NVIDIA and AMD | - |
 | `STRATA_PIPE_ADAPT_EVERY` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
@@ -582,7 +587,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (268)
+## Switches that go back to earlier behaviour (269)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -752,6 +757,7 @@ version made it the default.
 | `STRATA_NVFP4_DOWN_SUB8` | on / off | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_NVFP4_GU_SUB16` | on / off | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_NV_CHUNK` | on / off | NVIDIA | v0.2.16 | [DETAILS.md](DETAILS.md) |
+| `STRATA_OSP_BONUS_UNDO_SKIP` | number | NVIDIA and AMD | - | - |
 | `STRATA_PF_FUSED_IQ2X` | text | AMD | v0.2.16 | - |
 | `STRATA_PF_FUSED_KQ` | text | NVIDIA and AMD | v0.2.16 | [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md), [QUANTS.md](QUANTS.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_PF_FUSED_KQD` | on / off | NVIDIA and AMD | v0.2.28 | - |

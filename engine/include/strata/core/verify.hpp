@@ -248,6 +248,19 @@ public:
     void set_handoff_flags(uint32_t* in_host, uint32_t* in_dev, uint32_t* out_host, uint32_t* out_dev) {
         hflag_in_h_ = in_host; hflag_in_d_ = in_dev; hflag_out_h_ = out_host; hflag_out_d_ = out_dev;
     }
+    /// Monotonic generation hand-off words (STRATA_OSP_COHERENT_FLAGS=1): mapped device pointers read by
+    /// wait_handoff_gen / handoff_publish_gen inside captured graphs.
+    void set_handoff_gen_ptrs(uint32_t* in_exp_dev, uint32_t* out_exp_dev, uint32_t* out_exp_host = nullptr) {
+        hflag_in_exp_d_ = in_exp_dev;
+        hflag_out_exp_d_ = out_exp_dev;
+        hflag_out_exp_h_ = out_exp_host;
+    }
+    void set_expected_handoff_gen(uint32_t in_gen, uint32_t out_gen) {
+        expected_in_gen_ = in_gen;
+        expected_out_gen_ = out_gen;
+    }
+    void set_expected_in_gen(uint32_t in_gen) { expected_in_gen_ = in_gen; }
+    void set_expected_out_gen(uint32_t out_gen) { expected_out_gen_ = out_gen; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -450,6 +463,11 @@ public:
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
     bool pl_commit_async(int n_keep, std::string& err);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush);
+    void set_pl_self_commit(bool on) { pl_self_commit_ = on; }
+    void set_retain_qsa_kv(bool on) { retain_qsa_kv_ = on; }
+    bool pl_commit_async_qsa_only(int n_keep, std::string& err, bool flush = true);
+    bool pl_restore_kv(int from_row, int keep_rows, std::string& err);
     /// Fold another verifier's counters and GPU profile into this one's (the two verifiers of one stage report once).
     void absorb_stats(Verifier& o);
     /// The watchdog's line for a pipelined verifier: in flight, layers served, the GPU's ring and flags, its events.
@@ -467,6 +485,9 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// Pinned host mirror of `final_R_all()` populated asynchronously after pipelined launches when enabled.
+    const float* final_R_host() const { return pl_R_pin_; }
+    void set_copy_final_R_host(bool on) { pl_R_copy_ = on; }
     /// DFlash2 (before init): keep the tensor of these target layers for every row of each window in a device buffer,
     /// tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  `block_input`: each id names the block input of the layer
     /// after it (after the hyper-connection mix and per-stream norm, before attention: the RadixArk/Qwen4 tap) instead of the layer's own
@@ -641,7 +662,17 @@ private:
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
-    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false;
+    float* pl_R_pin_ = nullptr;                ///< pinned host mirror of final_R_all() for non-P2P cross-GPU MTP
+    bool pl_R_copy_ = false;
+    bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false,
+         sentinel_armed_ = false;
+    cudaGraphExec_t nogdn_commit_exec_ = nullptr;
+    float* kcur_L_ = nullptr;
+    float* vcur_L_ = nullptr;
+    int64_t kcur_L_slots_ = 0;
+    bool pl_self_commit_ = false;
+    bool retain_qsa_kv_ = false;
+    bool pl_nogdn_req_ = false;
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
@@ -699,6 +730,11 @@ private:
     uint32_t* hflag_in_d_ = nullptr;
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's
     uint32_t* hflag_out_d_ = nullptr;
+    uint32_t* hflag_in_exp_d_ = nullptr; ///< set_handoff_gen_ptrs: mapped expected gen word (incoming / outgoing)
+    uint32_t* hflag_out_exp_d_ = nullptr;
+    uint32_t* hflag_out_exp_h_ = nullptr;
+    uint32_t expected_in_gen_ = 0;
+    uint32_t expected_out_gen_ = 0;
     uint32_t* hcount_d_ = nullptr;       ///< handoff_publish's block counter (device memory)
     uint32_t* herr_h_ = nullptr;         ///< the bounded hand-off wait gave up (mapped; the reading stage's)
     uint32_t* herr_d_ = nullptr;
@@ -747,6 +783,7 @@ private:
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
