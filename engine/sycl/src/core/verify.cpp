@@ -1380,7 +1380,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                            nullptr);
                     } else if (st.kv_manifold_bits != 0)
                         kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
-                                                 st.kv_manifold_bits, s, cs, &st.host);
+                                                 st.kv_manifold_bits, s, cs, &st.host, st.mf_sink_k, st.mf_sink_v,
+                                                 st.mf_sink_mask);
                     else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
@@ -1404,7 +1405,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
                     } else if (st.kv_manifold_bits != 0)
                         kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                                vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host);
+                                                vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host,
+                                                st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
                     else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);

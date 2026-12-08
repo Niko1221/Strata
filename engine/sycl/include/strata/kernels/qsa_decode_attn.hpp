@@ -27,10 +27,13 @@ struct QsaAttnPools {
     const int8_t* v_q = nullptr;
     const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
     const uint16_t* v_scale = nullptr;
-    const uint8_t* k_q4 = nullptr;      ///< q4_0 (144 B/head) or manifold_4b (132 B/head) / manifold_2b (68 B/head)
+    const uint8_t* k_q4 = nullptr;      ///< q4_0 (144 B/head) or manifold_{2,3,4,5}b (68/100/132/164 B/head)
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
-    uint8_t manifold_bits = 0;          ///< 0: off (q4_0 when k_q4 != null), 2: manifold_2b, 4: manifold_4b (kv_manifold.hpp)
+    const uint16_t* mf_sink_k = nullptr;    ///< optional exact FP16 sinks [4][kv_head][head_dim] (rotated domain)
+    const uint16_t* mf_sink_v = nullptr;
+    const uint32_t* mf_sink_mask = nullptr; ///< device bitmask: bit p set iff exact sink at logical pos p is valid
+    uint8_t manifold_bits = 0;          ///< 0: off, 2/3/4/5: manifold_{2,3,4,5}b (kv_manifold.hpp)
 };
 
 /// Batch windows: every query's own K/V pools - query z reads p[z] (z < n).  n = 0: the call's one `pools`.

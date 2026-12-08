@@ -241,6 +241,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
+    if (st.mf_sink_mask != nullptr) dpct::get_in_order_queue().memset(st.mf_sink_mask, 0, sizeof(uint32_t)).wait();
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();

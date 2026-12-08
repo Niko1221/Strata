@@ -41,8 +41,8 @@ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const 
         r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
         r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
         r.n = 3;
-    } else if (fmt == kKvManifold2 || fmt == kKvManifold4) {
-        const int bits = fmt == kKvManifold2 ? 2 : 4;
+    } else if (fmt == kKvManifold2 || fmt == kKvManifold3 || fmt == kKvManifold4 || fmt == kKvManifold5) {
+        const int bits = fmt == kKvManifold2 ? 2 : (fmt == kKvManifold3 ? 3 : (fmt == kKvManifold4 ? 4 : 5));
         const int bytes = rows * (int) kv_manifold_bytes_per_head((int) s.head_dim, bits);
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
@@ -263,7 +263,9 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
                rows * kv_q4_bytes_per_head((int) s.head_dim);
     if (fmt == kKvManifold2) return rows * kv_manifold_bytes_per_head((int) s.head_dim, 2) * 2;
+    if (fmt == kKvManifold3) return rows * kv_manifold_bytes_per_head((int) s.head_dim, 3) * 2;
     if (fmt == kKvManifold4) return rows * kv_manifold_bytes_per_head((int) s.head_dim, 4) * 2;
+    if (fmt == kKvManifold5) return rows * kv_manifold_bytes_per_head((int) s.head_dim, 5) * 2;
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;

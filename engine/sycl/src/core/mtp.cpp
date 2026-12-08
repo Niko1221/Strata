@@ -1100,7 +1100,7 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         if (!no_batch_kv && st_.kv_manifold_bits != 0)
-            kv_append_manifold_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, st_.kv_manifold_bits, s, cs, &st_.host);
+            kv_append_manifold_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, st_.kv_manifold_bits, s, cs, &st_.host, st_.mf_sink_k, st_.mf_sink_v, st_.mf_sink_mask);
         else if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
@@ -1110,7 +1110,8 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
             for (int t = 0; t < T; ++t) {
                 if (st_.kv_manifold_bits != 0)
                     kv_append_manifold_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                                            vcur_ + t * NKV * HD, st_.kv_manifold_bits, s, cs, &st_.host);
+                                            vcur_ + t * NKV * HD, st_.kv_manifold_bits, s, cs, &st_.host,
+                                            st_.mf_sink_k, st_.mf_sink_v, st_.mf_sink_mask);
                 else if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                       vcur_ + t * NKV * HD, s, cs, &st_.host);

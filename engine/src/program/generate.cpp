@@ -5431,22 +5431,22 @@ int main(int argc, char** argv) {
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" &&
-        o.kv != "manifold_2b" && o.kv != "manifold_4b") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0, k8v4, manifold_2b or manifold_4b\n");
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b or manifold_5b\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
-        o.kv != "manifold_2b" && o.kv != "manifold_4b") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, manifold_2b or manifold_4b\n");
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b or manifold_5b\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_4b" ? 4 : 0));
+    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");

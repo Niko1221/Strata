@@ -209,7 +209,7 @@ void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
 void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
-void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = (bits == 2 || bits == 4) ? bits : 0; }
+void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = (bits >= 2 && bits <= 5) ? bits : 0; }
 int qsa_kv_manifold() { return g_kv_manifold_bits; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
@@ -817,6 +817,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
+    if (g_kv_manifold_bits != 0)
+        n += (uint64_t) strata::kernels::kManifoldNumSinks * s.n_head_kv * s.head_dim * 2 * 2 + 64;  // exact FP16 sinks + mask
     return align_up16(n) + 256;
 }
 
@@ -912,6 +914,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+    if (st.kv_manifold_bits != 0) {
+        const uint64_t sink_elems = (uint64_t) strata::kernels::kManifoldNumSinks * s.n_head_kv * s.head_dim;
+        st.mf_sink_k = c.take<uint16_t>(sink_elems);
+        st.mf_sink_v = c.take<uint16_t>(sink_elems);
+        st.mf_sink_mask = c.take<uint32_t>(1);
+        cudaMemset(st.mf_sink_mask, 0, sizeof(uint32_t));
+    }
     st.idx_pooled_rows = p.pooled_rows;
     const uint64_t idx_pooled_begin = c.used;
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
@@ -1020,6 +1029,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         const size_t mf_row = (size_t) strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, st.kv_manifold_bits);
         cudaMemsetAsync(st.k_q4, 0, rows * mf_row, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * mf_row, cs);
+        if (st.mf_sink_mask != nullptr) cudaMemsetAsync(st.mf_sink_mask, 0, sizeof(uint32_t), cs);
     } else if (st.kv_q4) {
         cudaMemsetAsync(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -1045,7 +1055,14 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
     if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
-    else if (st.kv_manifold_bits != 0) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.manifold_bits = (uint8_t) st.kv_manifold_bits; }
+    else if (st.kv_manifold_bits != 0) {
+        pools.k_q4 = st.k_q4;
+        pools.v_q4 = st.v_q4;
+        pools.mf_sink_k = st.mf_sink_k;
+        pools.mf_sink_v = st.mf_sink_v;
+        pools.mf_sink_mask = st.mf_sink_mask;
+        pools.manifold_bits = (uint8_t) st.kv_manifold_bits;
+    }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
@@ -1270,7 +1287,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_manifold_bits != 0) {
-    strata::kernels::kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, st.kv_manifold_bits, s, stream, &st.host);
+    strata::kernels::kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, st.kv_manifold_bits, s, stream, &st.host, st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
 } else if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
