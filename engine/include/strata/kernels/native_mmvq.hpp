@@ -82,6 +82,17 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
+bool rdna_q4k_exact_lds_on();
+
+/// Opt-in (STRATA_HEAD_FUSED_ARGMAX=1, default 0): lossless 2-stage fused Q6_K LM head GEMV + argmax + nonfinite check.
+/// Returns true if launched on supported Wave32 RDNA2 (gfx1030) for n_in == 2048, n_out >= 32768,
+/// 1 <= ncols <= 8; false otherwise so caller falls back to standard GEMV + nonfinite + argmax.
+bool native_q6k_head_argmax_enabled() noexcept;
+bool native_q6k_head_argmax(const void* weights, const void* x_q8_1,
+                            int32_t* out_ids, uint32_t* out_nonfinite,
+                            unsigned long long* scratch_u64,
+                            int n_in, int n_out, int ncols, void* stream);
+
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
 
@@ -154,10 +165,16 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
+/// S26 STRATA_LFUSE2: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same ggml_type / n_in / input, possibly
+/// unequal n_out1 != n_out2, 1 <= ncols <= 8, in ONE launch (bitwise equal per output to two native_mmvq calls).
+/// Returns false cleanly (nothing launched) if unsupported.
+bool native_mmvq_pair2(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                       float* y1, float* y2, int n_in, int n_out1, int n_out2, int ncols, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]

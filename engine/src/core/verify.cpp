@@ -899,6 +899,9 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (head_argmax_u64_) cudaFree(head_argmax_u64_);
+#endif
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
@@ -1380,6 +1383,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (strata::kernels::native_q6k_head_argmax_enabled() && head_argmax_u64_ == nullptr) {
+        if (cudaMalloc((void**) &head_argmax_u64_, 16 * sizeof(unsigned long long)) != cudaSuccess) {
+            err = "verify: head argmax scratch allocation failed";
+            return false;
+        }
+    }
+#endif
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -4053,6 +4064,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         head_bitplane_used_ = true;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    } else if (!logits_dump && strata::kernels::native_q6k_head_argmax_enabled() &&
+                               head_->type() == 14 && HT >= 1 && HT <= 8 && head_argmax_u64_ != nullptr &&
+                               strata::kernels::native_q6k_head_argmax(head_->weights(), xq_, m_out_ + h0, nf_dst,
+                                                                       head_argmax_u64_, (int) N, (int) n_vocab_, HT, cs)) {
+                        head_bitplane_used_ = true;
+#endif
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,

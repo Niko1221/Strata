@@ -11,7 +11,7 @@
 
 namespace strata::kernels::s26ts {
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__) && !defined(__GFX9__)   // (permlanex16 / DPP row_xmask: gfx10+ only)
 __device__ __forceinline__ float xmov16(float v) {
     return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
                                                        false, false));
@@ -20,6 +20,18 @@ template <int O>
 __device__ __forceinline__ float xmov(float v) {
     if constexpr (O == 16) return xmov16(v);
     else return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + O, 0xf, 0xf, false));
+}
+#elif defined(__gfx906__)
+template <int O>
+__device__ __forceinline__ float xmov(float v) {
+    if constexpr (O == 1)
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xf, 0xf, false));
+    else if constexpr (O == 2)
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xf, 0xf, false));
+    else if constexpr (O == 8)
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x128, 0xf, 0xf, false));
+    else
+        return __shfl_xor_sync(0xffffffffu, v, O);
 }
 #else
 template <int O>
