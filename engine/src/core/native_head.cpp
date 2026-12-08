@@ -10,12 +10,15 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::core {
@@ -35,6 +38,39 @@ struct ScopedDev {
 
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+std::mutex g_embed_dev_mu;
+std::unordered_map<const void*, std::array<const void*, 64>> g_embed_dev_map;
+
+const void* native_embed_dev_ptr(void* host, const void* fallback) {
+    if (host == nullptr) return fallback;
+    int d = -1;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) {
+        (void) cudaGetLastError();
+        return fallback;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_embed_dev_mu);
+        const auto it = g_embed_dev_map.find(host);
+        if (it != g_embed_dev_map.end() && it->second[(size_t) d] != nullptr) {
+            return it->second[(size_t) d];
+        }
+    }
+    void* p = nullptr;
+    if (cudaHostGetDevicePointer(&p, host, 0) == cudaSuccess && p != nullptr) {
+        std::lock_guard<std::mutex> lk(g_embed_dev_mu);
+        g_embed_dev_map[host][(size_t) d] = p;
+        return p;
+    }
+    (void) cudaGetLastError();
+    return fallback;
+}
+
+void native_embed_forget(const void* host) {
+    if (host == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_embed_dev_mu);
+    g_embed_dev_map.erase(host);
 }
 }  // namespace
 
@@ -510,6 +546,7 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    native_embed_forget(host_);
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
@@ -628,11 +665,11 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
-    strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+    strata::kernels::iq_embed_rows(type_, native_embed_dev_ptr(host_, dev_), row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
-    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) native_embed_dev_ptr(host_, dev_) + (size_t) token * row_, n_embd_, out, stream);
 }
 
 }  // namespace strata::core

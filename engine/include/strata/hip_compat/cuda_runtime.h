@@ -10,8 +10,11 @@
 #endif
 #endif
 #include <cstdlib>
-#include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6 && __clang_major__ >= 18
+#include "hip57_clang_compat.hpp"
+#endif
+#include <hip/hip_runtime.h>
 // Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__

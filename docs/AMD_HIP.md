@@ -702,8 +702,10 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 | `--pipeline-windows 2` | 66.9 tok/s (+36%) | 353 tok/s |
 | plus `--trim-stage-weights` | +2% | 371 tok/s |
 
-Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
-a single-card run. Other measurements are under [History](#history--older-measurements).
+**Experimental Windows HIP 5.7 builds (single-arch `STRATA_HIP_GFX906` and heterogeneous `gfx906;gfx1030` COv4):** see [AMD_GFX906_WINDOWS.md](AMD_GFX906_WINDOWS.md) for the single-architecture `STRATA_HIP_GFX906` wave64 recipe and the heterogeneous `STRATA_ENABLE_HIP=ON` (`gfx906;gfx1030`, [build_hetero_hip57.cmd](../tools/build_hetero_hip57.cmd)) source build on the Windows HIP 5.7 SDK. These are opt-in source builds separate from the ready-made Windows packages.
+
+Not done on gfx906: setup detection and automatic build, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
+a single-card Linux run. Other measurements are under [History](#history--older-measurements).
 
 ## Tuning table
 

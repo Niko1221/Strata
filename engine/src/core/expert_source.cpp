@@ -4111,6 +4111,7 @@ bool FileExpertSource::pin_cache_complement(
             // Only with two or more CUDA devices (the reported case: every card maps the whole complement and the ring and
             // hand-off buffers of the split come on top); a one-card PC keeps the sizing it has always had, so its
             // resident RAM copy is not cut.
+#if (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)) || (defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6)
             uint64_t left = std::numeric_limits<uint64_t>::max();
             int devices = 0;
             if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
@@ -4137,6 +4138,7 @@ bool FileExpertSource::pin_cache_complement(
                     budget_bytes = cut;
                 }
             }
+#endif
         }
 #endif
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);

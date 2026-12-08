@@ -3962,6 +3962,33 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+#if defined(_WIN32) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+    // Windows HIP 5.7 WDDM PAL defaults GPU_MAX_HW_QUEUES=4. With --draft dflash2, the last
+    // stage in heterogeneous --layer-split mode carries ~9-11 active non-blocking streams
+    // (ver.cs_, copy_, side_, side2_, tap_cs_, prefill, dland.cs/dst_cs, df2.cs_/cs2_);
+    // overflowing 4 (or 8) queues forces ROCclr to multiplex active hipGraphExec_t streams onto
+    // a shared PAL hardware queue, causing PAL submit failures or silently dropped graphs on
+    // Wave32 cards (RX 6800). Raising the default to 16 for --draft dflash2 runs (leaving
+    // --pipeline-windows > 0 and any explicit GPU_MAX_HW_QUEUES override untouched) gives every
+    // stream a dedicated PAL hardware queue.
+    if (std::getenv("GPU_MAX_HW_QUEUES") == nullptr) {
+        bool has_pipeline_windows = false;
+        bool has_dflash2 = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--pipeline-windows" && i + 1 < argc && std::atoi(argv[i + 1]) > 0) {
+                has_pipeline_windows = true;
+            } else if (arg == "--draft-model" ||
+                       (arg == "--draft" && i + 1 < argc && std::string(argv[i + 1]) == "dflash2")) {
+                has_dflash2 = true;
+            }
+        }
+        if (has_dflash2 && !has_pipeline_windows) {
+            _putenv_s("GPU_MAX_HW_QUEUES", "16");
+            SetEnvironmentVariableA("GPU_MAX_HW_QUEUES", "16");
+        }
+    }
+#endif
     {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
         bool det = false;
         for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--deterministic") det = true;
@@ -14149,9 +14176,10 @@ int main(int argc, char** argv) {
                                                          std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
                                          : strata::kernels::kVerifyNarrowT;
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
-            std::vector<float*> hand((size_t) n_stages - 1, nullptr);
-            for (size_t si = 0; si < hand.size(); ++si) {
-                float*& h = hand[si];
+            std::vector<float*> hand_out((size_t) n_stages - 1, nullptr);
+            std::vector<float*> hand_in((size_t) n_stages - 1, nullptr);
+            for (size_t si = 0; si < hand_out.size(); ++si) {
+                float* h = nullptr;
                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                 const int dev_to = split_same ? dev_from : stages[si]->dev;
                 bool p2p_allocated = false;
@@ -14187,14 +14215,32 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!p2p_allocated) {
+                if (p2p_allocated) {
+                    hand_out[si] = h;
+                    hand_in[si] = h;
+                } else {
                     float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
                         return 1;
                     }
                     std::memset(hh, 0, hb);
+                    {
+                        const strata::core::OnDevice on_src(dev_from);
+                        if (cudaHostGetDevicePointer((void**) &hand_out[si], hh, 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off source pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    if (dev_to == dev_from) {
+                        hand_in[si] = hand_out[si];
+                    } else {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaHostGetDevicePointer((void**) &hand_in[si], hh, 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off destination pointer bind failed\n");
+                            return 1;
+                        }
+                    }
                 }
             }
             // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
@@ -14225,21 +14271,40 @@ int main(int argc, char** argv) {
             if (overlap_asked && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
-            std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
+            std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr),
+                                   hflag_d_out((size_t) n_stages - 1, nullptr),
+                                   hflag_d_in((size_t) n_stages - 1, nullptr);
             if (overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
-                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
+                    const int dev_from = i == 0 ? strata::core::primary_device() : stages[i - 1]->dev;
+                    const int dev_to = stages[i]->dev;
+                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off flag allocation failed\n");
                         return 1;
                     }
                     std::memset(hflag_h[i], 0, 64);
+                    {
+                        const strata::core::OnDevice on_src(dev_from);
+                        if (cudaHostGetDevicePointer((void**) &hflag_d_out[i], hflag_h[i], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off flag source pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    if (dev_to == dev_from) {
+                        hflag_d_in[i] = hflag_d_out[i];
+                    } else {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaHostGetDevicePointer((void**) &hflag_d_in[i], hflag_h[i], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off flag destination pointer bind failed\n");
+                            return 1;
+                        }
+                    }
                 }
             split_drive.base = &drive;
             split_drive.n = n_stages;
             for (int st = 0; st < n_stages; ++st) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
-                                        st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
+                                        st == 0 ? nullptr : hand_in[(size_t) st - 1], st + 1 < n_stages ? hand_out[(size_t) st] : nullptr);
                 if (hrows > strata::kernels::kVerifyNarrowT) stage_ver(st).set_handoff_rows(hrows);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
@@ -14247,9 +14312,9 @@ int main(int argc, char** argv) {
 #endif
                 if (overlap)
                     stage_ver(st).set_handoff_flags(st == 0 ? nullptr : hflag_h[(size_t) st - 1],
-                                                    st == 0 ? nullptr : hflag_d[(size_t) st - 1],
+                                                    st == 0 ? nullptr : hflag_d_in[(size_t) st - 1],
                                                     st + 1 < n_stages ? hflag_h[(size_t) st] : nullptr,
-                                                    st + 1 < n_stages ? hflag_d[(size_t) st] : nullptr);
+                                                    st + 1 < n_stages ? hflag_d_out[(size_t) st] : nullptr);
                 split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
@@ -14262,15 +14327,21 @@ int main(int argc, char** argv) {
                 // a visit's hand-out is the next visit's stage's hand-in
                 const auto itin = strata::kernels::build_loop_itinerary(g.n_layers, g.qsa_interval, stage_begin);
                 const size_t hbc = (size_t) hrows * (size_t) strata::core::Verifier::cyclic_handoff_floats(g) * sizeof(float);
-                std::vector<float*> cyc_in((size_t) n_stages, nullptr);
-                for (float*& h : cyc_in) {
-                    float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hbc, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                auto dev_of = [&](int st) -> int {
+                    return (st == 0 || split_same) ? strata::core::primary_device() : stages[(size_t) st - 1]->dev;
+                };
+                std::vector<float*> cyc_h((size_t) n_stages, nullptr), cyc_in((size_t) n_stages, nullptr);
+                for (int st = 0; st < n_stages; ++st) {
+                    if (cudaHostAlloc((void**) &cyc_h[(size_t) st], hbc, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the cyclic layer-split hand-off allocation failed\n");
                         return 1;
                     }
-                    std::memset(hh, 0, hbc);
+                    std::memset(cyc_h[(size_t) st], 0, hbc);
+                    const strata::core::OnDevice on_st(dev_of(st));
+                    if (cudaHostGetDevicePointer((void**) &cyc_in[(size_t) st], cyc_h[(size_t) st], 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: the cyclic layer-split hand-off input pointer bind failed\n");
+                        return 1;
+                    }
                 }
                 std::vector<std::vector<strata::kernels::LoopVisit>> per((size_t) n_stages);
                 std::vector<std::vector<float*>> outs((size_t) n_stages);
@@ -14279,7 +14350,16 @@ int main(int argc, char** argv) {
                     const int s = itin[j].owner;
                     cyc_hops.push_back({&stage_ver(s), (int) per[(size_t) s].size()});
                     per[(size_t) s].push_back(itin[j]);
-                    outs[(size_t) s].push_back(itin[j].head ? nullptr : cyc_in[(size_t) itin[j + 1].owner]);
+                    float* out_dev = nullptr;
+                    if (!itin[j].head) {
+                        const int next_s = itin[j + 1].owner;
+                        const strata::core::OnDevice on_s(dev_of(s));
+                        if (cudaHostGetDevicePointer((void**) &out_dev, cyc_h[(size_t) next_s], 0) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: the cyclic layer-split hand-off output pointer bind failed\n");
+                            return 1;
+                        }
+                    }
+                    outs[(size_t) s].push_back(out_dev);
                 }
                 for (int st = 0; st < n_stages; ++st)
                     stage_ver(st).set_cyclic(std::move(per[(size_t) st]), std::move(outs[(size_t) st]), cyc_in[(size_t) st], &cyc_hops);
@@ -14336,22 +14416,40 @@ int main(int argc, char** argv) {
         if (pipe) {
             const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
-            std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
-            for (float*& h : hand_b) {
+            std::vector<float*> hand_b_out((size_t) n_stages - 1, nullptr);
+            std::vector<float*> hand_b_in((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
+            for (size_t si = 0; si < hand_b_out.size(); ++si) {
+                const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
+                const int dev_to = split_same ? dev_from : stages[si]->dev;
                 float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
                 }
                 std::memset(hh, 0, hb);
+                {
+                    const strata::core::OnDevice on_src(dev_from);
+                    if (cudaHostGetDevicePointer((void**) &hand_b_out[si], hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off source pointer bind failed\n");
+                        return 1;
+                    }
+                }
+                if (dev_to == dev_from) {
+                    hand_b_in[si] = hand_b_out[si];
+                } else {
+                    const strata::core::OnDevice on_dst(dev_to);
+                    if (cudaHostGetDevicePointer((void**) &hand_b_in[si], hh, 0) != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off destination pointer bind failed\n");
+                        return 1;
+                    }
+                }
             }
-            ver_b.set_stage(0, split_at[0], nullptr, hand_b[0]);
+            ver_b.set_stage(0, split_at[0], nullptr, hand_b_out[0]);
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const bool last = st + 1 == n_stages;
-                gs.ver_b.set_stage(split_at[(size_t) st - 1], last ? -1 : split_at[(size_t) st], hand_b[(size_t) st - 1],
-                                   last ? nullptr : hand_b[(size_t) st]);
+                gs.ver_b.set_stage(split_at[(size_t) st - 1], last ? -1 : split_at[(size_t) st], hand_b_in[(size_t) st - 1],
+                                   last ? nullptr : hand_b_out[(size_t) st]);
                 const strata::core::OnDevice on(gs.dev);
                 strata::core::VerifyHits vs;
                 vs.d_res = gs.d_res;
@@ -14425,9 +14523,23 @@ int main(int argc, char** argv) {
             int dev_id = 0;
             int64_t first = 0, flushed = 0;
             std::vector<int64_t> reached;
-            std::vector<int> slot0, nt;
+            std::vector<int> slot0, nt, stage_dev;
             std::vector<cudaStream_t> cs;   // per stage: its copies into the landing (on the stage's own card)
-            ~Df2PromptLand() { if (dev != nullptr) { cudaSetDevice(dev_id); cudaFree(dev); } }
+            float* bounce = nullptr;        // reusable portable pinned host bounce buffer for non-P2P cross-GPU copies
+            size_t bounce_bytes = 0;
+            cudaStream_t dst_cs = nullptr;  // destination copy stream on dev_id for H2D bounce
+            ~Df2PromptLand() {
+                if (bounce != nullptr) { (void) cudaFreeHost(bounce); bounce = nullptr; }
+                if (dst_cs != nullptr) { const strata::core::OnDevice on_d(dev_id); (void) cudaStreamDestroy(dst_cs); dst_cs = nullptr; }
+                for (size_t k = 0; k < cs.size(); ++k) {
+                    if (cs[k] != nullptr && k < stage_dev.size()) {
+                        const strata::core::OnDevice on_s(stage_dev[k]);
+                        (void) cudaStreamDestroy(cs[k]);
+                        cs[k] = nullptr;
+                    }
+                }
+                if (dev != nullptr) { const strata::core::OnDevice on_d(dev_id); (void) cudaFree(dev); dev = nullptr; }
+            }
         } dland;
         auto df2_stage_prefill = [&](int k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[(size_t) k - 1]->sp; };
         auto df2_stage_prompt_taps_reserve = [&](std::string& why) -> bool {
@@ -14435,11 +14547,13 @@ int main(int argc, char** argv) {
             dland.nt.assign((size_t) n_stages, 0);
             dland.slot0.assign((size_t) n_stages, 0);
             dland.reached.assign((size_t) n_stages, 0);
+            dland.stage_dev.assign((size_t) n_stages, strata::core::primary_device());
             const auto tap_style = o.draft_tap_block ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
                 dland.slot0[(size_t) k] = strata::core::tap_plan::slot0(df2.tap_layers(), tap_style, (int) lb, (int) nl);
                 dland.nt[(size_t) k] = (int) strata::core::tap_plan::stage_layers(df2.tap_layers(), tap_style, (int) lb, (int) le, (int) nl).size();
+                dland.stage_dev[(size_t) k] = (k == 0 || split_same) ? strata::core::primary_device() : stages[(size_t) k - 1]->dev;
             }
             const strata::core::OnDevice on_d(df2.device());
             dland.dev_id = df2.device();
@@ -14452,7 +14566,7 @@ int main(int argc, char** argv) {
             dland.cs.assign((size_t) n_stages, nullptr);
             for (int k = 0; k < n_stages; ++k) {
                 if (dland.nt[(size_t) k] == 0) continue;
-                const strata::core::OnDevice on_s(k == 0 ? 0 : stages[(size_t) k - 1]->dev);
+                const strata::core::OnDevice on_s(dland.stage_dev[(size_t) k]);
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
                 if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, o.draft_tap_block)) return false;
             }
@@ -14467,10 +14581,63 @@ int main(int argc, char** argv) {
                     const int64_t row = pos0 - dland.first;
                     if (row < 0 || row + rows > 2048) { e = "DFlash2 prompt taps: rows outside the landing"; return false; }
                     const size_t w = (size_t) dland.nt[(size_t) k] * N * 4;
-                    cudaError_t ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, w, w,
-                                                       (size_t) rows, cudaMemcpyDefault, dland.cs[(size_t) k]);
-                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
-                    if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
+                    if (rows > 0 && w > 0) {
+                        const int s_dev = dland.stage_dev[(size_t) k];
+                        float* const dst = dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N;
+                        const size_t dst_pitch = ntot * N * 4;
+                        bool copied = false;
+                        if (s_dev == dland.dev_id) {
+                            const strata::core::OnDevice on_s(s_dev);
+                            cudaError_t ce = cudaMemcpy2DAsync(dst, dst_pitch, taps, w, w, (size_t) rows,
+                                                               cudaMemcpyDeviceToDevice, dland.cs[(size_t) k]);
+                            if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
+                            if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
+                            copied = true;
+                        } else {
+                            int can_peer = 0;
+                            if (cudaDeviceCanAccessPeer(&can_peer, dland.dev_id, s_dev) == cudaSuccess && can_peer != 0) {
+                                const strata::core::OnDevice on_s(s_dev);
+                                cudaError_t ce = cudaMemcpy2DAsync(dst, dst_pitch, taps, w, w, (size_t) rows,
+                                                                   cudaMemcpyDefault, dland.cs[(size_t) k]);
+                                if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
+                                if (ce == cudaSuccess) copied = true;
+                                else (void) cudaGetLastError();
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        if (!copied) {
+                            const size_t need = (size_t) rows * w;
+                            if (dland.bounce == nullptr || need > dland.bounce_bytes) {
+                                if (dland.bounce != nullptr) { (void) cudaFreeHost(dland.bounce); dland.bounce = nullptr; dland.bounce_bytes = 0; }
+                                if (cudaHostAlloc((void**) &dland.bounce, need, cudaHostAllocPortable) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    e = "DFlash2 prompt taps: pinned host bounce allocation failed";
+                                    return false;
+                                }
+                                dland.bounce_bytes = need;
+                            }
+                            {
+                                const strata::core::OnDevice on_s(s_dev);
+                                cudaError_t ce = cudaMemcpy2DAsync(dland.bounce, w, taps, w, w, (size_t) rows,
+                                                                   cudaMemcpyDeviceToHost, dland.cs[(size_t) k]);
+                                if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
+                                if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps D2H: ") + cudaGetErrorString(ce); return false; }
+                            }
+                            {
+                                const strata::core::OnDevice on_d(dland.dev_id);
+                                if (dland.dst_cs == nullptr &&
+                                    cudaStreamCreateWithFlags(&dland.dst_cs, cudaStreamNonBlocking) != cudaSuccess) {
+                                    e = "DFlash2 prompt taps: destination copy stream";
+                                    return false;
+                                }
+                                cudaError_t ce = cudaMemcpy2DAsync(dst, dst_pitch, dland.bounce, w, w, (size_t) rows,
+                                                                   cudaMemcpyHostToDevice, dland.dst_cs);
+                                if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.dst_cs);
+                                if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps H2D: ") + cudaGetErrorString(ce); return false; }
+                            }
+                        }
+                    }
                     if (dland.flushed < 0) dland.flushed = pos0;   // the first delivered row: a request that resumes reads from there on
                     dland.reached[(size_t) k] = pos0 + rows;
                     int64_t m = INT64_MAX;

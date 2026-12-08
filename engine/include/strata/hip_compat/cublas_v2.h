@@ -2,10 +2,9 @@
 #include <hipblas/hipblas.h>
 #include <hipblas/hipblas-version.h>
 
-#if hipblasVersionMajor == 0
-// Ubuntu's hipBLAS 0.54 has no workspace API or compute-type enum. Use its
-// underlying rocBLAS API directly, including ownership of the real handle,
-// so the engine's explicit workspace contract is preserved.
+#if hipblasVersionMajor < 2
+// Older hipBLAS (0.x / 1.x, including HIP 5.7's 1.1.0) lacks hipblasSetWorkspace and the compute-type v2 enum.
+// Map directly to the underlying rocBLAS handle and APIs so the explicit workspace contract is preserved.
 #include <rocblas/rocblas.h>
 #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
 #define CUBLAS_DEFAULT_MATH 0
@@ -21,6 +20,8 @@
 #define cublasHandle_t rocblas_handle
 #define cublasSetStream rocblas_set_stream
 #define cublasSetWorkspace rocblas_set_workspace
+#define cublasSgemm rocblas_sgemm
+#define cublasSgemmStridedBatched rocblas_sgemm_strided_batched
 #define cublasStatus_t rocblas_status
 
 inline rocblas_status cublasSetMathMode(rocblas_handle h, int mode) {
@@ -35,9 +36,20 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
     const void* b, rocblas_datatype b_type, int ldb, const void* beta,
     void* c, rocblas_datatype c_type, int ldc,
     rocblas_datatype compute_type, rocblas_gemm_algo algo) {
-    return rocblas_gemm_ex(h, trans_a, trans_b, m, n, k, alpha,
+    return (rocblas_gemm_ex)(h, trans_a, trans_b, m, n, k, alpha,
         a, a_type, lda, b, b_type, ldb, beta, c, c_type, ldc,
         c, c_type, ldc, compute_type, algo, 0, 0);
+}
+inline rocblas_status cublasGemmStridedBatchedEx(rocblas_handle h, rocblas_operation trans_a,
+    rocblas_operation trans_b, int m, int n, int k, const void* alpha,
+    const void* a, rocblas_datatype a_type, int lda, rocblas_stride stride_a,
+    const void* b, rocblas_datatype b_type, int ldb, rocblas_stride stride_b, const void* beta,
+    void* c, rocblas_datatype c_type, int ldc, rocblas_stride stride_c, int batch_count,
+    rocblas_datatype compute_type, rocblas_gemm_algo algo) {
+    return (rocblas_gemm_strided_batched_ex)(h, trans_a, trans_b, m, n, k, alpha,
+        a, a_type, lda, stride_a, b, b_type, ldb, stride_b, beta,
+        c, c_type, ldc, stride_c, c, c_type, ldc, stride_c,
+        batch_count, compute_type, algo, 0, 0);
 }
 #else
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F

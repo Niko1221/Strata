@@ -78,18 +78,29 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
 
 __device__ __forceinline__ float wsum(float v) {
+#if !defined(__gfx906__)
     v += STRATA_GR_DPP(v, 0xB1);
     v += STRATA_GR_DPP(v, 0x4E);
     v += STRATA_GR_DPP(v, 0x141);
     v += STRATA_GR_DPP(v, 0x140);
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
     return v;
 }
 
 __device__ __forceinline__ float max8(float v) {
+#if !defined(__gfx906__)
     v = fmaxf(v, STRATA_GR_DPP(v, 0x161));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x162));
     v = fmaxf(v, STRATA_GR_DPP(v, 0x164));
+#else
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+#endif
     return v;
 }
 
@@ -580,8 +591,14 @@ bool rdna_gr_enabled() {
     }();
     if (env == 0) return false;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return env == 1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (g_gr_off[dev]) return false;
+    static int w32[64] = {};
+    if (w32[dev] == 0) {
+        cudaDeviceProp p{};
+        w32[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 2 : 1;
+    }
+    if (w32[dev] != 2) return false;
     if (env == 1) return true;
     static int arch_ok[64] = {};
     if (arch_ok[dev] == 0) {

@@ -644,6 +644,7 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     cudaDeviceProp p{};
     uint64_t budget = 0, usage = 0;
     std::string err = "no CUDA device properties";
+#if (!defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)) || (defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6)
     if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
         strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
         limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
@@ -653,6 +654,14 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
         return true;
     }
     (void) cudaGetLastError();
+#else
+    // Legacy Windows HIP (< 6) device properties have no DXGI LUID; use the RAM cap below.
+    (void) dev;
+    (void) p;
+    (void) budget;
+    (void) usage;
+    err = "GPU LUID unavailable on HIP < 6";
+#endif
     const uint64_t ram = strata::platform::total_physical_memory();
     if (ram == 0) return false;
     limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;

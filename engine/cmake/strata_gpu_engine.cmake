@@ -321,6 +321,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  if(WIN32 AND (STRATA_HIP_GFX906 OR STRATA_ENABLE_HIP) AND CMAKE_HIP_COMPILER_VERSION AND CMAKE_HIP_COMPILER_VERSION VERSION_LESS 18)
+    # HIP clang 17 + recent MSVC STL cannot parse condition_variable_any's
+    # constrained make_shared friend in C++20. This helper only needs C++17.
+    set_source_files_properties(src/core/remote_expert_opt.cu PROPERTIES COMPILE_OPTIONS "-std=c++17")
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
