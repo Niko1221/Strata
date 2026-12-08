@@ -808,7 +808,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
+        // Not `faulted`: the threaded path below sends a table that was touched at open but not locked here for its
+        // hints (#7930), and the small-batch path for such a table returns before it.
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
