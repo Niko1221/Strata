@@ -16,12 +16,12 @@ Strata has three parts:
   `Strata-0.2.29-windows-x64-setup.exe`, `Strata-0.2.29-linux-x86_64.AppImage`, `Strata-0.2.28-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
-- **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
-  it and watches it. Agents use this part.
-- **The engine and the server** (`src/`, `include/`, `metal/`, `sycl/` for the C++/CUDA/HIP/SYCL/Metal engine;
-  `serve/` for the Python server with an OpenAI- and Anthropic-compatible API and a web page). `setup.py`, started by
-  `START-HERE.bat` or `setup.sh`, is setup from a source checkout, for developers. The release paths are the
-  installer and `strata launch`.
+- **The Terminal** (`terminal/strata.py`, `terminal/strata_cli/`, `terminal/strata_control/`):
+  the `strata` command. It sets up a model, serves it and watches it. Agents use this part.
+- **The engine and the server** (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/` for the
+  C++/CUDA/HIP/SYCL/Metal engine; `terminal/serve/` for the Python server with an OpenAI- and Anthropic-compatible API
+  and a web page). `terminal/setup.py`, started by `START-HERE.bat` or `setup.sh`, is setup from a source checkout,
+  for developers. The release paths are the installer and `strata launch`.
 
 ## Installing Strata for a user
 
@@ -58,6 +58,10 @@ short version is:
 4. Connect the user's apps: `strata connect` lists them, `strata connect <app> --check` sends one prompt and one tool
    call the way that app does.
 
+Setup is done when the model is loaded and answers a real request, or `strata connect <app> --check` passes. Exit code
+0 alone is not enough: `strata launch` can return after downloading a model it could not start
+([AI_SETUP.md, steps 5 and 6](docs/AI_SETUP.md)).
+
 Keep the server on `127.0.0.1` unless the user asks for more. Beyond it an API key is recommended: `--access lan` makes one for you, and `--no-api-key` serves without one (a warning, never a refusal; on a public tunnel the warning is stronger). Source setup (`START-HERE.bat`, `setup.sh`) is the fallback for a developer or for a system with no release package; it is
 documented in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md). Those wrappers exist in a source checkout, not in the
 released app. Do not tell an app user to find a `.bat` file.
@@ -73,7 +77,7 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
 - Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`). The app's UI
   tests run with `npm test` in `app/host`. Setup's own tests run without a GPU or downloads:
-  `python tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
+  `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
 - **Before a merge run the whole check, not the folder you changed:** `python tools/check` (the steps GitHub's "Checks" workflow runs; `--list`
   names them, `--only STEP` runs one). It covers `terminal/tests` (py-tests), `terminal/serve` (py-serve), `terminal/tools` and `tools`
   (py-tools), the host's typecheck, tests and build, the config snapshot, the docs checks and the CPU CMake preset. A change to a switch or a
