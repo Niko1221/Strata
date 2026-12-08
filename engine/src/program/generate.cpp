@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -132,6 +133,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -1171,6 +1173,10 @@ struct Options {
     /// the batched path)
     int64_t short_read = 64;
     bool short_read_set = false;       // --short-read given: the class default (Prefill::short_read_default) does not apply
+    /// --prefill-yield-tokens N (--serve --batch, opt-in): a prompt read beside decoding slots goes in N-token pieces
+    /// with one decode step for every slot between two (prefill_yield.hpp).  -1 = not given (STRATA_PREFILL_YIELD_TOKENS
+    /// decides; unset = off), 0 = off.
+    int64_t prefill_yield_tokens = -1;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -1386,6 +1392,9 @@ void usage() {
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, or 24 on Windows Strix Halo with a\n"
                  "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
+                 "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
+                 "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
+                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
                  "  --prefill-head-alias --serve: unload the native output head while each fresh prompt is read,\n"
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -4326,6 +4335,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
@@ -4365,18 +4375,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
-#if defined(STRATA_GPU_METAL)
-            if (v != "output") {   // the Metal window writes each layer's completed output itself (metal/src/engine/window.cpp); nothing there takes the block input
-                std::fprintf(stderr, "strata generate: --draft-tap block-input is not implemented on the Metal engine (its taps are the layer's completed output)\n");
-                return 2;
-            }
-#else
             if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
             else if (v != "output") {
                 std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
                 return 2;
             }
-#endif
         }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
@@ -7318,6 +7321,7 @@ int main(int argc, char** argv) {
     // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
     const bool df2_first = [&] {
         if (!multi_gpu || stages.empty() || o.draft != "dflash2" || o.draft_auto) return false;
+        if (strata::comm::split_dflash2::enabled()) return false;   // STRATA_SPLIT_DFLASH2: always run DFlash2 on final (head) stage
         const char* e = std::getenv("STRATA_DF2_STAGE");
         return e != nullptr && std::string(e) == "first";
     }();
@@ -8489,7 +8493,7 @@ int main(int argc, char** argv) {
         return false;   // (no per-slot drafters on Metal: one card, and the Metal drafter has no clones)
 #endif
         if (off || !(o.draft == "dflash2" && !o.draft_auto && o.batch >= 2 && o.serve && !split_same)) return false;
-        if (forced) return true;
+        if (forced || strata::comm::split_dflash2::enabled()) return true;
         // an explicit --draft dflash2 with --batch N turns the slots' drafts on (the launcher sends that pair only when the user picks DFlash2; --draft auto and the MTP
         // draft layer are unchanged).  On one card that is all; on a layer split only where the slots would run as one group (the pipelined groups carry no drafts)
         return stages.empty() || batch_groups_for(false).groups <= 1;
@@ -14518,6 +14522,15 @@ int main(int argc, char** argv) {
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
+                if (df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
+                    const auto sp_plan = strata::comm::split_dflash2::plan_pipeline_taps(
+                        split_at, (int) g.n_layers, (int) g.n_embd, df2.tap_layers(), o.draft_tap_block);
+                    ver.set_split_tap_forward(df2.landing(), df2.device());
+                    std::fprintf(stderr, "strata serve: STRATA_SPLIT_DFLASH2: head stage CUDA%d, forwarding %d/%d tap(s) (%.1f KiB/row) "
+                                         "from earlier stage(s) alongside boundary handoff\n",
+                                 df2.device(), sp_plan.forwarded_taps, sp_plan.total_taps,
+                                 (double) sp_plan.forwarded_bytes_per_row / 1024.0);
+                }
                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +
@@ -22820,6 +22833,113 @@ int main(int argc, char** argv) {
                         q0 = q;   // done, or the give-way was not taken there: the rest goes on the same way
                     }
                     return true;
+                }
+                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
+                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
+                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
+                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
+                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
+                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
+                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
+                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
+                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
+                // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+                static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
+                    o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+                if (py_tokens > 0) {
+                    namespace pyr = strata::program::prefill_yield;
+                    static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+                    pyr::ReadState py_rs;
+                    py_rs.tokens = py_tokens;
+                    py_rs.exact = py_exact;
+                    py_rs.writers = batch_on();
+                    py_rs.text_only = req_imgs.empty();
+                    py_rs.other_concurrent = conc1;
+                    py_rs.lends_experts = !o.no_prefill_borrow;
+                    py_rs.grid = planned ? plan.chunk : C;
+                    const int64_t py_piece = pyr::sub_piece(py_rs);
+                    if (py_piece > 0) {
+                        const int64_t py_a = a0;
+                        const auto py_t0 = Clock::now();
+                        const int64_t py_rows0 = pipe_rows;
+                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        double py_dec_ms = 0.0;
+                        int64_t q = a0;
+                        while (q < b0) {
+                            const int64_t r = pyr::piece_end(q, b0, py_piece);
+                            if (!run(q, r)) return false;
+                            ++py_pieces;
+                            q = r;
+                            if (q >= b0) break;
+                            int ys = -1;
+                            const bool grid_pt = pyr::on_grid(py_a, q, py_rs.grid);
+                            {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid) is
+                                // for this read
+                                std::lock_guard<std::mutex> lk(in_mu);
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                    if (it->rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->c_str() + 6);
+                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                        it = in_lines.erase(it);
+                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
+                                        ys = std::atoi(it->c_str() + 7);
+                                        it = in_lines.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                            }
+                            if (ys >= 0 && give_way(ys, q, e)) return false;
+                            if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
+                            const auto td = Clock::now();
+                            in_prompt_read = true;
+                            if (piped) {   // one window per active group, then nothing in flight before the next piece
+                                pyr::PipedRound round(pg.size());
+                                round.start([&](int gi) { return group_active(gi); });
+                                for (bool over = !round.owes_any(); !over;) {
+                                    if (!pump(true)) {
+                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                        return false;
+                                    }
+                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
+                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
+                                }
+                                if (!pipe_drain()) {
+                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                    return false;
+                                }
+                                if (round.stuck) ++py_stuck;
+                            } else if (!batch_step()) {
+                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
+                                return false;
+                            }
+                            in_prompt_read = false;
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                            ++il_parts;
+                            il_ms += ms;
+                            ++py_rounds;
+                            py_dec_ms += ms;
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
+                                                     "(%.1f ms)\n", (long long) q, ms);
+                                std::fflush(stderr);
+                            }
+                        }
+                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
+                            std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
+                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                         (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
+                                         (long long) py_pieces,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                         (long long) py_rounds, py_dec_ms,
+                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                               : "",
+                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                         " rounds where a group could not start").c_str()
+                                                      : "");
+                        if (q >= b0) return true;
+                        a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
+                    }
                 }
                 // Opt-in (#1906): on the pipelined slot groups a read goes in pieces of STRATA_PIPED_READ_PIECE tokens
                 // (whole chunks).  A piece's end has the pipeline drained, so a waiting shorter request can take
