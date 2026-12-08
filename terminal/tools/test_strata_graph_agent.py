@@ -1,0 +1,126 @@
+"""CPU-only tests for Strata's explicit graph-context tool loop."""
+import json
+import unittest
+from unittest.mock import patch
+import strata_graph_agent as A
+
+
+def graph_result():
+    return {
+        "schema": "repository-adaptive-context.v1", "resolved_seed": "anchor-1",
+        "retrieval": {"pages": 2, "pending_literal_queues": 0, "retrieval_queue_exhausted": True,
+                      "prefix_sha256": "a" * 64, "previous_prefix_verified": False,
+                      "projection_modes": ["read_only_legacy_fts_fallback"]},
+        "traversal": {"profile": "discovery", "returned_nodes": 2, "frontier_count": 0,
+            "withheld_relationship_counts": {"OBSERVED_HEAD": 1},
+            "nodes": [
+                {"node": {"node_id": "anchor-1", "node_type": "NativeTraceAnchor",
+                          "properties": {"host": "x1-370", "session_id": "s1", "span_id": "p:1"}},
+                 "depth": 0, "path": []},
+                {"node": {"node_id": "worktree-1", "node_type": "ObservedGitWorktree",
+                          "properties": {"host": "x1-370", "worktree": "/repo", "head": "a" * 40}},
+                 "depth": 1, "path": [{"edge": {"relationship": "RECORDED_SESSION_PROJECT_MATCHES_OBSERVED_WORKTREE"},
+                     "evidence_class": "project_context_hint", "traversed_from": "anchor-1", "traversed_to": "worktree-1"}]},
+            ]},
+        "archive_complete": False, "verification_claims_supported": False,
+    }
+
+
+class GraphAgentTests(unittest.TestCase):
+    def test_tool_args_are_bounded_and_reject_traversal(self):
+        self.assertEqual(A.validate_tool_args({"literals": ["src/main.rs"]})["page_budget"], 4)
+        for args in ({"literals": ["../secret.rs"]}, {"literals": ["src//main.rs"]},
+                     {"literals": ["src/main.rs"], "node_limit": 65},
+                     {"literals": ["src/main.rs"], "extra": "ignored"},
+                     {"literals": ["src/main.rs", "src/main.rs"]}):
+            with self.subTest(args=args), self.assertRaises(A.GraphAgentError):
+                A.validate_tool_args(args)
+
+    def test_only_loopback_api_is_allowed(self):
+        self.assertEqual(A.validate_local_base("http://127.0.0.1:1234"), "http://127.0.0.1:1234")
+        for url in ("http://192.168.1.2:1234", "https://127.0.0.1:1234", "http://user@127.0.0.1:1234"):
+            with self.subTest(url=url), self.assertRaises(A.GraphAgentError):
+                A.validate_local_base(url)
+
+    def test_compact_result_contains_discovery_not_verification_claims(self):
+        value = json.loads(A.compact_context(graph_result()))
+        self.assertEqual(value["traversal"]["returned_nodes"], 2)
+        self.assertEqual(value["retrieval"]["projection_modes"], ["read_only_legacy_fts_fallback"])
+        self.assertEqual(value["traversal"]["nodes"][1]["properties"]["worktree"], "/repo")
+        self.assertFalse(value["verification_claims_supported"])
+        self.assertFalse(value["archive_complete"])
+        self.assertNotIn("body", json.dumps(value))
+
+    def test_model_tool_call_executes_bridge_then_returns_final_answer(self):
+        replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "call-1", "type": "function",
+                    "function": {"name": "repository_context", "arguments": json.dumps({"literals": ["src/main.rs"]})}
+                }]
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Found trace context."}}]},
+        ]
+        requests, bridge_args = [], []
+        def model_call(body):
+            requests.append(body)
+            return replies.pop(0)
+        def bridge(args):
+            bridge_args.append(args)
+            return graph_result()
+        result = A.run_agent("Investigate src/main.rs", enable_repository_context=True,
+                             model="strata/test", model_call=model_call, bridge_call=bridge)
+        self.assertEqual(result["answer"], "Found trace context.")
+        self.assertEqual(result["tool_rounds"], 1)
+        self.assertEqual(bridge_args[0]["literals"], ["src/main.rs"])
+        self.assertEqual(requests[0]["tools"][0]["function"]["name"], "repository_context")
+        tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_messages[0]["tool_call_id"], "call-1")
+        self.assertIn("strata-repository-context-tool-result.v1", tool_messages[0]["content"])
+
+    def test_context_tool_requires_explicit_opt_in(self):
+        with self.assertRaises(A.GraphAgentError):
+            A.run_agent("hello", enable_repository_context=False, model="strata/test",
+                        model_call=lambda body: {})
+
+    def test_multiple_tool_calls_are_not_executed_in_parallel(self):
+        replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c1", "function": {"name": "repository_context", "arguments": '{"literals":["a.rs"]}'}},
+                    {"id": "c2", "function": {"name": "repository_context", "arguments": '{"literals":["b.rs"]}'}},
+                ]
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Parallel calls were not run."}}]},
+        ]
+        ran = []
+        def bridge(args):
+            ran.append(args)
+            return graph_result()
+        result = A.run_agent("check two paths", enable_repository_context=True, model="strata/test",
+                             model_call=lambda body: replies.pop(0), bridge_call=bridge)
+        self.assertEqual(ran, [])
+        self.assertEqual(result["answer"], "Parallel calls were not run.")
+
+    def test_bridge_uses_pinned_host_key_and_never_shell(self):
+        seen = {}
+        class Done:
+            returncode = 0
+            stdout = json.dumps(graph_result()).encode()
+        def fake_run(command, **kwargs):
+            seen["command"] = command
+            seen["kwargs"] = kwargs
+            return Done()
+        with patch.object(A.subprocess, "run", fake_run):
+            A.call_repository_bridge({"literals": ["src/main.rs"]})
+        command = seen["command"]
+        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("HostKeyAlias=x1-370", command)
+        self.assertNotIn("shell", seen["kwargs"])
+        payload = json.loads(seen["kwargs"]["input"])
+        self.assertEqual(payload["authorization"], A.AUTH)
+        self.assertEqual(payload["literals"], ["src/main.rs"])
+
+
+if __name__ == "__main__":
+    unittest.main()
