@@ -1,0 +1,207 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import strata_graph_benchmark as B
+import strata_graph_agent as A
+import summarize_strata_graph_benchmark as S
+
+
+def context_result():
+    return {
+        "schema": "repository-adaptive-context.v1",
+        "resolved_seed": {"literal": "hermes_cli/runtime_provider.py"},
+        "collection_provenance": {
+            "independent_host_attestation_verified": False,
+            "receipt_claims_independently_verified": False,
+            "transports": [{"host": "x1-370", "observations": 3, "transport_claim": "local_process"}],
+        },
+        "retrieval": {
+            "pages": 1, "pending_literal_queues": 0,
+            "projection_modes": ["read_only_legacy_fts_fallback"],
+            "retrieval_queue_exhausted": True, "prefix_sha256": "a" * 64,
+            "previous_prefix_verified": False,
+        },
+        "traversal": {
+            "profile": "discovery", "returned_nodes": 1, "frontier_count": 0,
+            "withheld_relationship_counts": {},
+            "nodes": [{
+                "node": {"node_id": "anchor-1", "node_type": "NativeTraceAnchor",
+                         "properties": {"host": "x1-370", "session_id": "session-1", "span_id": "span-1"}},
+                "depth": 0, "path": [],
+            }],
+        },
+        "archive_complete": False, "verification_claims_supported": False,
+    }
+
+
+class GraphBenchmarkTests(unittest.TestCase):
+    def test_no_context_sends_no_tools_and_never_calls_bridge(self):
+        captured = []
+
+        def model_call(body):
+            captured.append(body)
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": "No graph context."}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+
+        def bridge(_):
+            raise AssertionError("no_context must not call the graph bridge")
+
+        result = B.run_static_agent(
+            "Explain the issue", mode="no_context", model="strata/test",
+            model_call=model_call, bridge_call=bridge,
+        )
+        self.assertEqual(result["mode"], "no_context")
+        self.assertEqual(result["answer"], "No graph context.")
+        self.assertEqual(result["usage"]["total_tokens"], 25)
+        self.assertEqual(result["tool_events"], [])
+        self.assertNotIn("tools", captured[0])
+        self.assertNotIn("tool_choice", captured[0])
+
+    def test_fixed_context_injects_one_bounded_result_without_tools(self):
+        captured, bridge_args = [], []
+
+        def model_call(body):
+            captured.append(body)
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": "One fixed retrieval."}}],
+                "usage": {"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100},
+            }
+
+        def bridge(args):
+            bridge_args.append(args)
+            return context_result()
+
+        result = B.run_static_agent(
+            "Investigate provider routing", mode="fixed_context", model="strata/test",
+            context_args={"literals": ["hermes_cli/runtime_provider.py"], "page_budget": 1},
+            enable_repository_context=True, model_call=model_call, bridge_call=bridge,
+        )
+        self.assertEqual(result["mode"], "fixed_context")
+        self.assertEqual(result["answer"], "One fixed retrieval.")
+        self.assertEqual(bridge_args[0]["page_budget"], 1)
+        self.assertEqual(result["tool_events"][0]["trace_anchors"], 1)
+        self.assertEqual(result["tool_events"][0]["pages"], 1)
+        self.assertFalse(result["tool_events"][0]["archive_complete"])
+        self.assertIn("strata-repository-context-tool-result.v1", captured[0]["messages"][0]["content"])
+        self.assertNotIn("tools", captured[0])
+        self.assertNotIn("tool_choice", captured[0])
+
+    def test_fixed_context_requires_explicit_opt_in(self):
+        with self.assertRaisesRegex(A.GraphAgentError, "explicit"):
+            B.run_static_agent(
+                "Investigate provider routing", mode="fixed_context", model="strata/test",
+                context_args={"literals": ["hermes_cli/runtime_provider.py"]},
+                enable_repository_context=False, model_call=lambda body: {},
+            )
+
+    def test_fixed_context_rechecks_admission_after_retrieval(self):
+        statuses = [
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"loaded": True, "activity": {"in_flight": 1}},
+        ]
+        bridge_calls = []
+        with patch.object(A, "http_json", side_effect=statuses) as http:
+            with self.assertRaisesRegex(A.GraphAgentError, "busy"):
+                B.run_static_agent(
+                    "Investigate provider routing", mode="fixed_context", model="strata/test",
+                    context_args={"literals": ["hermes_cli/runtime_provider.py"]},
+                    enable_repository_context=True,
+                    bridge_call=lambda args: (bridge_calls.append(args) or context_result()),
+                )
+        self.assertEqual(len(bridge_calls), 1)
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in http.call_args_list],
+                         ["status", "status"])
+
+    def test_case_loader_rejects_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.jsonl"
+            row = {"id": "same", "prompt": "p", "literals": ["a.py"]}
+            path.write_text(json.dumps(row) + "\n" + json.dumps(row) + "\n")
+            with self.assertRaisesRegex(B.BenchmarkError, "duplicate"):
+                B.load_cases(path)
+
+    def test_default_dataset_has_seven_cases_and_negative_control(self):
+        cases = B.load_cases(B.DEFAULT_DATASET)
+        self.assertEqual(len(cases), 7)
+        negative = next(row for row in cases if row["id"] == "negative-control")
+        self.assertEqual(negative["literals"], ["__strata_eval_missing__/never_recorded.py"])
+        cardinality = next(row for row in cases if row["id"] == "provenance-cardinality")
+        self.assertEqual(cardinality["literals"], ["docs/deployment_runbook.md"])
+
+    def test_case_record_preserves_rubric_and_prompt_hash_without_raw_prompt(self):
+        case = {
+            "id": "fixture", "prompt": "private prompt text",
+            "literals": ["hermes_cli/runtime_provider.py"],
+            "rubric": ["distinguish sessions from records"],
+        }
+        with patch.object(B, "run_static_agent", return_value={"mode": "no_context", "answer": "ok"}):
+            record = B.run_case(case, mode="no_context", model="strata/test")
+        self.assertEqual(record["rubric"], case["rubric"])
+        self.assertEqual(record["literals"], case["literals"])
+        self.assertNotIn("private prompt text", json.dumps(record))
+        self.assertEqual(len(record["prompt_sha256"]), 64)
+
+    def test_fixed_context_retrieval_hold_is_recorded_without_inference(self):
+        case = {
+            "id": "missing", "prompt": "Check missing trace path",
+            "literals": ["__strata_eval_missing__/never_recorded.py"],
+        }
+        def bridge(_):
+            raise A.GraphAgentError("repository context unavailable")
+        record = B.run_case(
+            case, mode="fixed_context", model="strata/test",
+            model_call=lambda body: self.fail("no inference"),
+            bridge_call=bridge,
+        )
+        self.assertEqual(record["status"], "held")
+        self.assertEqual(record["result"]["hold_reason"], "repository context unavailable")
+        self.assertIsNone(record["result"]["answer"])
+
+    def test_summary_reports_cost_and_coverage_without_quality_score(self):
+        rows = [
+            {"case_id": "one", "mode": "no_context", "result": {
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                "model_rounds": [{"latency_ms": 200}], "tool_rounds": 0, "tool_events": [],
+            }},
+            {"case_id": "one", "mode": "fixed_context", "result": {
+                "usage": {"prompt_tokens": 180, "completion_tokens": 25, "total_tokens": 205},
+                "model_rounds": [{"latency_ms": 250}], "tool_rounds": 0,
+                "tool_events": [{"tool": "repository_context", "latency_ms": 40, "pages": 2,
+                                 "nodes": 8, "trace_anchors": 3}],
+            }},
+        ]
+        report = S.summarize(rows)
+        self.assertEqual(report["modes"]["no_context"]["completed_runs"], 1)
+        self.assertEqual(report["modes"]["no_context"]["held_runs"], 0)
+        self.assertEqual(report["modes"]["no_context"]["total_tokens"]["mean"], 120)
+        self.assertEqual(report["modes"]["fixed_context"]["retrieval_nodes"]["mean"], 8)
+        self.assertEqual(report["case_coverage"]["one"], ["fixed_context", "no_context"])
+        self.assertIn("does not score correctness", report["quality_note"])
+        self.assertNotIn("accuracy", report)
+
+    def test_summary_loader_rejects_unknown_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runs.jsonl"
+            path.write_text(json.dumps({"mode": "unknown", "result": {}}) + "\n")
+            with self.assertRaisesRegex(ValueError, "invalid benchmark record"):
+                S.load_results(path)
+
+    def test_result_append_is_jsonl_and_preserves_existing_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "runs.jsonl"
+            B.append_result(path, {"case_id": "one", "mode": "no_context"})
+            B.append_result(path, {"case_id": "two", "mode": "fixed_context"})
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual([row["case_id"] for row in rows], ["one", "two"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -116,3 +116,65 @@ OpenCode's live model catalog was queried after the config edit and lists
 strata-xwing/strata/qwen4-35b-a3b-compact. No inference request was sent by
 that catalog check. Hermes runtime resolution likewise confirms the named
 custom provider and endpoint without submitting a completion.
+
+## Controlled benchmark protocol
+
+The benchmark dataset at benchmarks/strata_graph_eval_v1.jsonl contains six
+engineering-history cases across provider resolution, MCP tooling, gateway
+session routing, delegation, model selection and a deliberately missing-path
+negative control. Each case carries exact path literals and a human-review
+rubric.
+
+Run one case per process, so admission is checked for each inference and no
+batch can flood a shared endpoint:
+
+    python3 terminal/tools/strata_graph_benchmark.py --case-id provider-resolution --mode no_context --output /tmp/strata-eval.jsonl
+    python3 terminal/tools/strata_graph_benchmark.py --case-id provider-resolution --mode fixed_context --enable-repository-context --output /tmp/strata-eval.jsonl
+    python3 terminal/tools/strata_graph_benchmark.py --case-id provider-resolution --mode adaptive --enable-repository-context --output /tmp/strata-eval.jsonl
+
+The three arms are:
+- no_context: same prompt, no graph retrieval and no tools.
+- fixed_context: one bounded retrieval is performed before inference and
+  inserted as static context; no tools are exposed to the model.
+- adaptive: Qwen4 receives the repository tool and decides when to retrieve
+  context through the existing bounded tool loop.
+
+The fixed-context arm rechecks /v1/status after retrieval and refuses to
+submit if another request entered the endpoint. The adaptive arm retains its
+existing zero-in-flight preflight. All arms use temperature zero and the
+same completion budget by default. Results store the prompt hash, exact
+literals, retrieval budget, answer, token usage, latency and tool metrics;
+the prompt itself is not duplicated into the result ledger.
+
+After collecting all arms, summarize measured cost and retrieval volume:
+
+    python3 terminal/tools/summarize_strata_graph_benchmark.py /tmp/strata-eval.jsonl
+
+The summary deliberately does not score answer quality. Use each case's
+rubric for blinded human review of factual correctness, evidence precision,
+source/session cardinality, uncertainty handling and hallucination control.
+Do not interpret lower token count as better if correctness or evidence
+coverage regresses.
+
+
+## Live retrieval coverage probe — December 8
+
+A read-only probe against the current x1-370 trace index established:
+
+- hermes_cli/runtime_provider.py alone has no automatic native trace seed.
+- hermes_cli/model_switch.py, tui_gateway/server.py, tools/mcp_tool.py and
+  tools/delegate_tool.py each resolve at least one native trace anchor.
+- Pairing model_switch.py first with runtime_provider.py second succeeds,
+  but returns only one trace anchor across two retrieval pages. The model
+  must not imply that both paths were independently observed.
+- docs/deployment_runbook.md returned eight traversal nodes: six
+  NativeTraceAnchor nodes, one ObservedGitWorktree and one ObservedGitStorage.
+  The six anchors had six distinct session IDs but one repeated source_identity.
+  This is six sessions, not six independent source identities.
+- The projection is still read_only_legacy_fts_fallback; the page receipt is
+  not authenticated, independent host attestation is false, and archive
+  completeness remains false.
+
+The provenance-cardinality case captures this distinction. These counts are
+a dated observation, not hard-coded expected output; future runs must derive
+them from the returned nodes and receipts.
