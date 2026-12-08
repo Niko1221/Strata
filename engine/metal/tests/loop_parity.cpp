@@ -178,6 +178,62 @@ int main() {
         const double e = rel(R.as<float>(), ref);
         check(e < TOL, "cross-pass mixer (in place): rel err " + sci(e));
     }
+    // ---- delta_rms_match (Looped-Qwen4 v4): acc = B tmp, scaled per (token, stream) to a target RMS, then combined
+    {
+        const std::vector<float> B = rnd((size_t) HD * RANK, 0.01f), tmpv = rnd((size_t) NT * RANK, 1.0f), ns = rnd((size_t) NT * HD, 1.0f),
+                                 g1 = rnd(HD, 0.01f), g2 = rnd(HD, 0.01f), rmsv = rnd(NT * HC, 1.0f);
+        std::vector<float> rpos(rmsv);
+        for (float& v : rpos) v = std::fabs(v) + 0.1f;   // the anchor's stream RMS (positive)
+        std::vector<double> acc((size_t) NT * HD, 0);
+        for (uint32_t t = 0; t < NT; ++t)
+            for (uint32_t j = 0; j < HD; ++j)
+                for (uint32_t r = 0; r < RANK; ++r) acc[(size_t) t * HD + j] += (double) tmpv[(size_t) t * RANK + r] * B[(size_t) j * RANK + r];
+        auto rms_of = [&](const auto& v, uint32_t t, uint32_t c) {
+            double s = 0;
+            for (uint32_t i = 0; i < N; ++i) { const double q = v[(size_t) t * HD + c * N + i]; s += q * q; }
+            return std::sqrt(s / N + EPS);
+        };
+        for (uint32_t mode = 0; mode < 2; ++mode) {
+            std::vector<double> ref((size_t) NT * HD);
+            const std::vector<float>& base = mode == 0 ? a : x;
+            for (uint32_t t = 0; t < NT; ++t)
+                for (uint32_t c = 0; c < HC; ++c) {
+                    const double tgt = mode == 0 ? (double) rpos[t * HC + c] : rms_of(base, t, c);
+                    const double sc = tgt / rms_of(acc, t, c);
+                    for (uint32_t i = 0; i < N; ++i) {
+                        const uint32_t j = c * N + i;
+                        const size_t k = (size_t) t * HD + j;
+                        const double d = acc[k] * sc, bv = base[k];
+                        ref[k] = mode == 1 ? bv + g2[j] * bv + g1[j] * d : bv + g1[j] * (ns[k] * rpos[t * HC + c] - bv) + g2[j] * d;
+                    }
+                }
+            mtl::Buffer bB = up(B), bt = up(tmpv), bacc = cx.alloc((size_t) NT * HD * 4), bbase = up(base), bns = up(ns), brms = up(rpos),
+                        bg1 = up(g1), bg2 = up(g2), R = mode == 1 ? bbase : cx.alloc((size_t) NT * HD * 4);
+            LoraArgs la{0, HD, RANK, 0, HD};
+            HcArgs ha{N, HC, HD, 0, EPS};
+            run("loop_proj_b", {mtl::Arg::B(bt), mtl::Arg::B(bB), mtl::Arg::B(bacc), mtl::Arg::V(la)}, HD / 256, NT);
+            run("loop_rm_comb", {mtl::Arg::B(bbase), mtl::Arg::B(bns), mtl::Arg::B(brms), mtl::Arg::B(bacc), mtl::Arg::B(bg1), mtl::Arg::B(bg2),
+                                 mtl::Arg::B(R), mtl::Arg::V(ha), mtl::Arg::V(mode)}, HC, NT);
+            const double e = rel(R.as<float>(), ref);
+            check(e < TOL, std::string(mode ? "delta_rms_match mixer (in place)" : "delta_rms_match entry") + ": rel err " + sci(e));
+        }
+    }
+    // ---- --loop-pullback: R += c_s (R - m)
+    {
+        const float c[4] = {-0.380894f, -0.435584f, -0.400372f, -0.216942f};
+        std::vector<double> ref((size_t) NT * HD);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = x[i] + (double) c[(i % HD) / N] * ((double) x[i] - a[i]);
+        mtl::Buffer R = up(x), m = up(a);
+        HcArgs ha{N, HC, HD, 0, EPS};
+        struct { float c[4]; } pc{{c[0], c[1], c[2], c[3]}};
+        run("loop_pullback", {mtl::Arg::B(R), mtl::Arg::B(m), mtl::Arg::V(ha), mtl::Arg::V(pc)}, HD / 256, NT);
+        const double e = rel(R.as<float>(), ref);
+        check(e < TOL, "loop_pullback (B2+ preset): rel err " + sci(e));
+        R = up(x);
+        struct { float c[4]; } z{{0, 0, 0, 0}};
+        run("loop_pullback", {mtl::Arg::B(R), mtl::Arg::B(m), mtl::Arg::V(ha), mtl::Arg::V(z)}, HD / 256, NT);
+        check(std::memcmp(R.ptr, x.data(), x.size() * 4) == 0, "loop_pullback with c = 0 leaves R bit-identical");
+    }
     std::printf("%s\n", failures ? "loop_parity: FAILED" : "loop_parity: all passed");
     return failures ? 1 : 0;
 }

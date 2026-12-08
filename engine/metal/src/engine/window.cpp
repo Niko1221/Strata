@@ -251,6 +251,7 @@ const int32_t* g_mrope_dev = nullptr;
 enum LoopT { kGdnQkv, kGdnZ, kGdnA, kGdnB, kGdnOut, kQsaQ, kQsaK, kQsaV, kQsaO, kMoeGate, kShGate, kShUp, kShDown, kAttn, kMlp, kLoopT };   // kAttn / kMlp: strata_dual_coda_loop_v1
 bool loop_adapter_wanted();   // loop.inc: --loop-adapter given
 void loop_coda_set(const char* sel);   // loop.inc: --loop-coda universal|compact
+void loop_pullback_set(const char* spec);   // loop.inc: --loop-pullback b2plus|c0,c1,c2,c3
 
 class Window {
 public:
@@ -439,6 +440,9 @@ private:
     void loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok);
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
+    void loop_proj_b(std::vector<mtl::Dispatch>& ds, size_t b_off, int rank, const mtl::Buffer& out, int ntok);
+    void loop_rm_comb(std::vector<mtl::Dispatch>& ds, uint32_t mode, const mtl::Buffer& base, const mtl::Buffer& ns, size_t g1, size_t g2, int ntok);
+    void loop_pullback(std::vector<mtl::Dispatch>& ds, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
 public:
     bool looped() const { return lp_ != nullptr; }
