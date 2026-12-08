@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 
@@ -201,6 +202,172 @@ namespace {
 
 constexpr int32_t kShadowSentinel = std::numeric_limits<int32_t>::max();
 constexpr size_t kShadowMaxPromptTokens = 32768;
+constexpr size_t kShadowV3MaxChunks = 4;        // up to 128K prompt tokens lazily reverse-chunked in 32K slices
+constexpr size_t kShadowChunkOverlap = 64;      // overlap across chunk seams so boundary matches never break
+constexpr size_t kShadowMaxReplyTokens = 16384; // cap <think>/reply shadow slice for bounded RAM
+
+// Parse a line-number prefix at the start of a line: optional <=8 spaces, 1..7 decimal digits (no multi-digit
+// leading zero), then one of '\t' (1), UTF-8 '→' \xE2\x86\x92 (2), '|' (3), or ':' (4, not followed by a digit).
+bool parse_line_num_prefix(const char* s, size_t len, int64_t& num_out, int& delim_out,
+                           size_t& body_off_out, bool& space_after_out) {
+    size_t i = 0;
+    while (i < len && i < 8 && s[i] == ' ') ++i;
+    const size_t d0 = i;
+    while (i < len && i - d0 < 7 && s[i] >= '0' && s[i] <= '9') ++i;
+    if (i == d0) return false;
+    if (i - d0 > 1 && s[d0] == '0') return false;   // reject 01:23 timestamps / zero-padded literals
+    int64_t val = 0;
+    for (size_t k = d0; k < i; ++k) val = val * 10 + (s[k] - '0');
+    if (val < 1 || i >= len) return false;
+    space_after_out = false;
+    const uint8_t c0 = (uint8_t) s[i];
+    if (c0 == '\t') {
+        num_out = val; delim_out = 1; body_off_out = i + 1;
+        return true;
+    }
+    if (c0 == 0xE2u && i + 2 < len && (uint8_t) s[i + 1] == 0x86u && (uint8_t) s[i + 2] == 0x92u) {
+        num_out = val; delim_out = 2; body_off_out = i + 3;
+        return true;
+    }
+    if (c0 == '|') {
+        num_out = val; delim_out = 3; body_off_out = i + 1;
+        space_after_out = (body_off_out < len && s[body_off_out] == ' ');
+        return true;
+    }
+    if (c0 == ':') {
+        if (i + 1 < len && s[i + 1] >= '0' && s[i + 1] <= '9') return false;   // reject 12:34 timestamps
+        num_out = val; delim_out = 4; body_off_out = i + 1;
+        space_after_out = (body_off_out < len && s[body_off_out] == ' ');
+        return true;
+    }
+    return false;
+}
+
+bool line_has_code_payload(const char* s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char) s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c >= '0' && c <= '9') continue;
+        return true;
+    }
+    return false;
+}
+
+// Inverse of GPT-2 bytes_to_unicode() (matching PackBpeCodec): returns raw byte 0..255 or -1.
+inline int gpt2_cp_to_byte(uint32_t cp) {
+    if ((cp >= 0xA1u && cp <= 0xACu) || (cp >= 0xAEu && cp <= 0xFFu)) return (int) cp;
+    if (cp >= 256u && cp <= 288u) return (int) (cp - 256u);           // 0x00..0x20
+    if (cp >= 289u && cp <= 322u) return (int) (0x7Fu + (cp - 289u)); // 0x7F..0xA0
+    if (cp == 323u) return 0xAD;
+    return -1;
+}
+
+// Zero-alloc GPT-2 / UTF-8 streaming line-number detector over prompt token pieces (0 decode/encode calls).
+struct LineNumPieceScanner {
+    char line_buf[128]{};
+    size_t line_len = 0;
+    bool line_has_payload = false;
+    bool has_prev = false;
+    int64_t prev_num = 0;
+    int prev_delim = 0;
+    int run_len = 0;
+    int run_payload_lines = 0;
+    bool found = false;
+
+    void flush_line() {
+        if (found) return;
+        int64_t num = 0;
+        int delim = 0;
+        size_t boff = 0;
+        bool sp = false;
+        if (parse_line_num_prefix(line_buf, line_len, num, delim, boff, sp)) {
+            const size_t content_off = boff + (sp ? 1u : 0u);
+            const bool payload = line_has_payload || (content_off < line_len && line_has_code_payload(line_buf + content_off, line_len - content_off));
+            if (has_prev && delim == prev_delim && num == prev_num + 1) {
+                ++run_len;
+                if (payload) ++run_payload_lines;
+            } else {
+                run_len = 1;
+                run_payload_lines = payload ? 1 : 0;
+            }
+            has_prev = true;
+            prev_num = num;
+            prev_delim = delim;
+            if (run_len >= 5 && run_payload_lines >= 2) found = true;
+        } else {
+            has_prev = false;
+            run_len = 0;
+            run_payload_lines = 0;
+        }
+        line_len = 0;
+        line_has_payload = false;
+    }
+
+    void push_byte(char c) {
+        if (found) return;
+        if (c == '\n') { flush_line(); return; }
+        if (c == '\r') return;
+        if (line_len < sizeof(line_buf)) {
+            line_buf[line_len++] = c;
+        } else if (!line_has_payload) {
+            const unsigned char uc = (unsigned char) c;
+            if (uc != ' ' && uc != '\t' && !(uc >= '0' && uc <= '9')) line_has_payload = true;
+        }
+    }
+
+    void feed_piece(const char* data, size_t len) {
+        if (found || data == nullptr || len == 0) return;
+        for (size_t i = 0; i < len && !found; ++i) {
+            const uint8_t b0 = (uint8_t) data[i];
+            if ((b0 & 0xE0u) == 0xC0u && i + 1 < len) {
+                const uint8_t b1 = (uint8_t) data[i + 1];
+                if ((b1 & 0xC0u) == 0x80u) {
+                    const uint32_t cp = ((uint32_t) (b0 & 0x1Fu) << 6) | (uint32_t) (b1 & 0x3Fu);
+                    const int byte = gpt2_cp_to_byte(cp);
+                    if (byte >= 0) {
+                        push_byte((char) byte);
+                        ++i;
+                        continue;
+                    }
+                }
+            }
+            push_byte((char) b0);
+        }
+    }
+};
+
+struct ThinkCueState {
+    bool saw_close = false;
+    char tail[8]{};
+    int tail_len = 0;
+
+    void reset() { saw_close = false; tail_len = 0; }
+
+    void push_byte(char c) {
+        if (tail_len == 8) {
+            for (int i = 0; i < 7; ++i) tail[i] = tail[i + 1];
+            tail[7] = c;
+        } else {
+            tail[tail_len++] = c;
+        }
+        if (tail_len == 8 && std::memcmp(tail, "</think>", 8) == 0) saw_close = true;
+    }
+
+    void feed_piece(const char* data, size_t len) {
+        if (data == nullptr || len == 0) return;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t b0 = (uint8_t) data[i];
+            if (b0 == 0xC4u && i + 1 < len) {
+                const uint8_t b1 = (uint8_t) data[i + 1];
+                if (b1 == 0xA0u) { push_byte(' '); ++i; continue; }
+                if (b1 == 0x8Au) { push_byte('\n'); ++i; continue; }
+                if (b1 == 0x89u) { push_byte('\t'); ++i; continue; }
+                if (b1 == 0x8Du) { push_byte('\r'); ++i; continue; }
+            }
+            push_byte((char) b0);
+        }
+    }
+};
 
 std::string prefix_lines(const std::string& raw, char prefix) {
     if (raw.empty()) return {};
@@ -233,11 +400,20 @@ public:
 
     bool empty() const { return tokens_.empty() || states_.empty(); }
 
-    void build(std::vector<int32_t> tokens) {
+    void build(std::vector<int32_t> tokens, bool prefer_long_cont = false) {
         clear();
         if (tokens.size() < 2) return;
         tokens_ = std::move(tokens);
         const size_t N = tokens_.size();
+
+        std::vector<uint8_t> cont_rem;
+        if (prefer_long_cont) {
+            cont_rem.assign(N, 0u);
+            for (size_t i = N - 1; i-- > 0;) {
+                cont_rem[i] = (tokens_[i + 1] == kShadowSentinel)
+                    ? 0u : (uint8_t) std::min<unsigned>(64u, (unsigned) cont_rem[i + 1] + 1u);
+            }
+        }
 
         states_.reserve(N * 2 + 1);
         states_.push_back(State{});
@@ -254,6 +430,7 @@ public:
             st.len = states_[(size_t) last].len + 1;
             if (p + 1 < N && tokens_[p + 1] != kShadowSentinel) {
                 st.last_valid_pos = (uint32_t) p;
+                st.cont_rem = prefer_long_cont ? cont_rem[p] : 1u;
                 st.has_valid = true;
             }
             states_.push_back(st);
@@ -290,7 +467,7 @@ public:
             last = cur;
         }
 
-        // O(N) counting sort by descending len to propagate rightmost valid continuation position up suffix links.
+        // O(N) counting sort by descending len to propagate best valid continuation position up suffix links.
         std::vector<int32_t> cnt(N + 1, 0);
         for (const State& s : states_) ++cnt[(size_t) s.len];
         for (size_t i = 1; i <= N; ++i) cnt[i] += cnt[i - 1];
@@ -303,8 +480,13 @@ public:
             const State& su = states_[(size_t) u];
             if (su.has_valid && su.link >= 0) {
                 State& sp = states_[(size_t) su.link];
-                if (!sp.has_valid || su.last_valid_pos > sp.last_valid_pos) {
+                const bool take = !sp.has_valid ||
+                    (prefer_long_cont
+                         ? (su.cont_rem > sp.cont_rem || (su.cont_rem == sp.cont_rem && su.last_valid_pos > sp.last_valid_pos))
+                         : (su.last_valid_pos > sp.last_valid_pos));
+                if (take) {
                     sp.last_valid_pos = su.last_valid_pos;
+                    sp.cont_rem = su.cont_rem;
                     sp.has_valid = true;
                 }
             }
@@ -363,6 +545,7 @@ private:
         int32_t head_edge = -1;
         uint32_t last_valid_pos = 0;
         bool has_valid = false;
+        uint8_t cont_rem = 0;
     };
     struct Edge {
         int32_t state = -1;
@@ -412,11 +595,13 @@ struct SilenceTracker {
     static constexpr int kWindow = 8;
     static constexpr int kSilentRounds = 16;
     std::array<uint8_t, kWindow> ring{};
+    std::array<uint16_t, kWindow> prop_ring{};
+    std::array<uint16_t, kWindow> acc_ring{};
     int count = 0;
     int pos = 0;
     int silent_for = 0;
 
-    void reset() { ring.fill(0); count = 0; pos = 0; silent_for = 0; }
+    void reset() { ring.fill(0); prop_ring.fill(0); acc_ring.fill(0); count = 0; pos = 0; silent_for = 0; }
 
     bool is_silenced() const { return silent_for > 0; }
 
@@ -428,17 +613,34 @@ struct SilenceTracker {
         return false;
     }
 
-    void observe(int proposed, int accepted) {
+    void observe(int proposed, int accepted, bool yield_mode = false) {
         if (proposed <= 0) return;
-        ring[(size_t) pos] = accepted > 0 ? 1u : 0u;
+        const int acc_clamped = std::clamp(accepted, 0, proposed);
+        ring[(size_t) pos] = acc_clamped > 0 ? 1u : 0u;
+        prop_ring[(size_t) pos] = (uint16_t) std::min(proposed, 65535);
+        acc_ring[(size_t) pos] = (uint16_t) std::min(acc_clamped, 65535);
         pos = (pos + 1) % kWindow;
         if (count < kWindow) ++count;
         if (count == kWindow) {
-            int hits = 0;
-            for (uint8_t h : ring) hits += (int) h;
-            if (hits == 0) {
+            bool silence = false;
+            if (!yield_mode) {
+                int hits = 0;
+                for (uint8_t h : ring) hits += (int) h;
+                silence = (hits == 0);
+            } else {
+                int sum_prop = 0, sum_acc = 0;
+                for (int i = 0; i < kWindow; ++i) {
+                    sum_prop += (int) prop_ring[(size_t) i];
+                    sum_acc += (int) acc_ring[(size_t) i];
+                }
+                // Yield < 0.25 AND mean accepted < 2.0 (closes the 1-token boilerplate loophole)
+                silence = (sum_prop > 0 && sum_acc * 4 < sum_prop && sum_acc < 2 * kWindow);
+            }
+            if (silence) {
                 silent_for = kSilentRounds;
                 ring.fill(0);
+                prop_ring.fill(0);
+                acc_ring.fill(0);
                 count = 0;
                 pos = 0;
             }
@@ -634,6 +836,75 @@ std::string shadow_json_escape(const std::string& raw) {
     return out;
 }
 
+bool shadow_strip_line_numbers(const std::string& raw, std::string& out) {
+    out.clear();
+    if (raw.empty()) return false;
+    struct LineInfo {
+        size_t s = 0, e = 0;        // [s, e) including trailing \r\n or \n
+        size_t body_off = 0;        // offset within line after delimiter
+        int64_t num = 0;
+        int delim = 0;
+        bool valid = false;
+        bool space_after = false;
+        bool has_payload = false;
+    };
+    std::vector<LineInfo> lines;
+    lines.reserve(64);
+    for (size_t i = 0; i < raw.size();) {
+        size_t j = i;
+        while (j < raw.size() && raw[j] != '\n') ++j;
+        const size_t e_no_nl = (j > i && raw[j - 1] == '\r') ? (j - 1) : j;
+        const size_t next = (j < raw.size()) ? (j + 1) : j;
+        LineInfo li;
+        li.s = i;
+        li.e = next;
+        if (parse_line_num_prefix(raw.data() + i, e_no_nl - i, li.num, li.delim, li.body_off, li.space_after)) {
+            li.valid = true;
+            const size_t c_off = li.body_off + (li.space_after ? 1u : 0u);
+            if (i + c_off < e_no_nl) {
+                li.has_payload = line_has_code_payload(raw.data() + i + c_off, e_no_nl - (i + c_off));
+            }
+        }
+        lines.push_back(li);
+        i = next;
+    }
+    bool any = false;
+    for (size_t i = 0; i < lines.size();) {
+        if (!lines[i].valid) { ++i; continue; }
+        size_t j = i + 1;
+        while (j < lines.size() && lines[j].valid &&
+               lines[j].delim == lines[j - 1].delim && lines[j].num == lines[j - 1].num + 1) {
+            ++j;
+        }
+        const size_t rlen = j - i;
+        if (rlen >= 5) {
+            int payload_n = 0;
+            bool all_space_after = (lines[i].delim == 3 || lines[i].delim == 4);
+            for (size_t k = i; k < j; ++k) {
+                if (lines[k].has_payload) ++payload_n;
+                const size_t line_end_no_nl = (lines[k].e > lines[k].s && raw[lines[k].e - 1] == '\n')
+                    ? ((lines[k].e - 1 > lines[k].s && raw[lines[k].e - 2] == '\r') ? lines[k].e - 2 : lines[k].e - 1)
+                    : lines[k].e;
+                // Only require trailing space on lines that actually have content after the delimiter
+                if (lines[k].s + lines[k].body_off < line_end_no_nl && !lines[k].space_after) {
+                    all_space_after = false;
+                }
+            }
+            if (payload_n >= 2) {
+                if (any) out.push_back('\n');
+                for (size_t k = i; k < j; ++k) {
+                    const size_t strip_n = lines[k].body_off + (all_space_after && lines[k].space_after ? 1u : 0u);
+                    const size_t from = std::min(lines[k].s + strip_n, lines[k].e);
+                    out.append(raw.data() + from, lines[k].e - from);
+                }
+                any = true;
+            }
+        }
+        i = j;
+    }
+    return any && !out.empty();
+}
+
 struct SuffixDrafter::ShadowState {
     ShadowCodec codec{};
     size_t prompt_len = 0;
@@ -642,15 +913,48 @@ struct SuffixDrafter::ShadowState {
 
     JsonCueState json_cue;
     DiffCueState diff_cue;
-    bool json_built = false;
-    bool diff_built = false;
-    ShadowSam json_sam;
-    ShadowSam diff_sam;
+    ThinkCueState think_cue;
+    size_t json_cue_pos = 0;
+    size_t diff_cue_pos = 0;
+    size_t think_close_pos = 0;
+
     SilenceTracker json_silence;
     SilenceTracker diff_silence;
+    SilenceTracker line_silence;
 
-    bool prompt_decoded = false;
-    std::string prompt_raw;
+    struct ChunkData {
+        bool decoded = false;
+        bool line_checked = false;
+        bool line_found = false;
+        bool json_built = false;
+        bool diff_built = false;
+        bool line_built = false;
+        std::string raw;
+        std::string stripped;
+        ShadowSam json_sam;
+        ShadowSam diff_sam;
+        ShadowSam line_sam;
+
+        void clear() {
+            decoded = false;
+            line_checked = false;
+            line_found = false;
+            json_built = false;
+            diff_built = false;
+            line_built = false;
+            raw.clear();
+            stripped.clear();
+            json_sam.clear();
+            diff_sam.clear();
+            line_sam.clear();
+        }
+    };
+    std::array<ChunkData, kShadowV3MaxChunks> chunks{};
+
+    size_t json_reply_indexed_to = 0;
+    size_t diff_reply_indexed_to = 0;
+    ShadowSam reply_json_sam;
+    ShadowSam reply_diff_sam;
 
     void reset_session() {
         prompt_len = 0;
@@ -658,49 +962,172 @@ struct SuffixDrafter::ShadowState {
         prompt_tail_checked = false;
         json_cue.reset();
         diff_cue.reset();
-        json_built = false;
-        diff_built = false;
-        json_sam.clear();
-        diff_sam.clear();
+        think_cue.reset();
+        json_cue_pos = 0;
+        diff_cue_pos = 0;
+        think_close_pos = 0;
         json_silence.reset();
         diff_silence.reset();
-        prompt_decoded = false;
-        prompt_raw.clear();
+        line_silence.reset();
+        for (auto& ch : chunks) ch.clear();
+        json_reply_indexed_to = 0;
+        diff_reply_indexed_to = 0;
+        reply_json_sam.clear();
+        reply_diff_sam.clear();
     }
 
-    bool ensure_prompt_decoded(const std::vector<int32_t>& hist) {
-        if (prompt_decoded) return !prompt_raw.empty();
-        prompt_decoded = true;
+    size_t num_chunks(size_t n_avail, bool v3) const {
+        if (n_avail == 0) return 0;
+        if (!v3) return 1;
+        const size_t need = (n_avail + kShadowMaxPromptTokens - 1) / kShadowMaxPromptTokens;
+        return std::min<size_t>(kShadowV3MaxChunks, std::max<size_t>(1, need));
+    }
+
+    bool chunk_bounds(size_t n_avail, size_t c, size_t& lo, size_t& hi) const {
+        if (n_avail == 0 || c >= kShadowV3MaxChunks) return false;
+        const size_t back = c * kShadowMaxPromptTokens;
+        if (back >= n_avail) return false;
+        const size_t base_hi = n_avail - back;
+        hi = (c == 0) ? n_avail : std::min(n_avail, base_hi + kShadowChunkOverlap);
+        lo = (base_hi > kShadowMaxPromptTokens) ? (base_hi - kShadowMaxPromptTokens) : 0;
+        return hi > lo;
+    }
+
+    bool ensure_chunk_decoded(const std::vector<int32_t>& hist, size_t c, bool v3) {
+        ChunkData& ch = chunks[c];
+        if (ch.decoded) return !ch.raw.empty();
+        ch.decoded = true;
         if (codec.decode == nullptr || prompt_len == 0) return false;
         const size_t n_avail = std::min(prompt_len, hist.size());
-        const size_t start = n_avail > kShadowMaxPromptTokens ? (n_avail - kShadowMaxPromptTokens) : 0;
-        if (!codec.decode(codec.ctx, hist.data() + start, n_avail - start, prompt_raw)) {
-            prompt_raw.clear();
+        size_t lo = 0, hi = 0;
+        if (!chunk_bounds(n_avail, c, lo, hi)) return false;
+        if (!codec.decode(codec.ctx, hist.data() + lo, hi - lo, ch.raw)) {
+            ch.raw.clear();
             return false;
         }
-        return !prompt_raw.empty();
+        if (v3 && !ch.raw.empty()) {
+            (void) shadow_strip_line_numbers(ch.raw, ch.stripped);
+            ch.line_checked = true;
+            ch.line_found = !ch.stripped.empty();
+        }
+        return !ch.raw.empty();
     }
 
-    void ensure_json_built(const std::vector<int32_t>& hist) {
-        if (json_built) return;
-        json_built = true;
-        if (codec.encode == nullptr || !ensure_prompt_decoded(hist)) return;
-        const std::string escaped = shadow_json_escape(prompt_raw);
-        if (escaped.size() == prompt_raw.size()) return;   // nothing escaped -> raw suffix already matches
+    bool ensure_chunk_line_checked(const std::vector<int32_t>& hist, size_t c) {
+        ChunkData& ch = chunks[c];
+        if (ch.line_checked) return ch.line_found;
+        ch.line_checked = true;
+        if (prompt_len == 0 || codec.piece == nullptr) return false;
+        const size_t n_avail = std::min(prompt_len, hist.size());
+        size_t lo = 0, hi = 0;
+        if (!chunk_bounds(n_avail, c, lo, hi)) return false;
+        LineNumPieceScanner sc;
+        for (size_t i = lo; i < hi && !sc.found; ++i) {
+            const char* data = nullptr;
+            size_t len = 0;
+            if (codec.piece(codec.ctx, hist[i], &data, &len)) sc.feed_piece(data, len);
+        }
+        sc.flush_line();
+        ch.line_found = sc.found;
+        return ch.line_found;
+    }
+
+    void ensure_json_chunk_built(const std::vector<int32_t>& hist, size_t c, bool v3) {
+        ChunkData& ch = chunks[c];
+        if (ch.json_built) return;
+        ch.json_built = true;
+        if (codec.encode == nullptr || !ensure_chunk_decoded(hist, c, v3)) return;
+        std::vector<int32_t> combined;
+        const std::string escaped = shadow_json_escape(ch.raw);
+        if (escaped.size() != ch.raw.size()) {
+            std::vector<int32_t> toks;
+            if (codec.encode(codec.ctx, escaped.data(), escaped.size(), toks) && toks.size() >= 2) {
+                combined = std::move(toks);
+            }
+        }
+        if (v3 && !ch.stripped.empty()) {
+            const std::string esc_s = shadow_json_escape(ch.stripped);
+            std::vector<int32_t> stoks;
+            if (codec.encode(codec.ctx, esc_s.data(), esc_s.size(), stoks) && stoks.size() >= 2) {
+                if (!combined.empty()) combined.push_back(kShadowSentinel);
+                combined.insert(combined.end(), stoks.begin(), stoks.end());
+            }
+        }
+        if (combined.size() >= 2) ch.json_sam.build(std::move(combined), v3);
+    }
+
+    void ensure_diff_chunk_built(const std::vector<int32_t>& hist, size_t c, bool v3) {
+        ChunkData& ch = chunks[c];
+        if (ch.diff_built) return;
+        ch.diff_built = true;
+        if (codec.encode == nullptr || !ensure_chunk_decoded(hist, c, v3)) return;
+        std::vector<int32_t> combined;
+        std::vector<int32_t> part;
+        auto append_prefixed = [&](const std::string& src) {
+            for (const char pref : {' ', '-', '+'}) {
+                const std::string view = prefix_lines(src, pref);
+                if (view.empty()) continue;
+                part.clear();
+                if (codec.encode(codec.ctx, view.data(), view.size(), part) && !part.empty()) {
+                    if (!combined.empty()) combined.push_back(kShadowSentinel);
+                    combined.insert(combined.end(), part.begin(), part.end());
+                }
+            }
+        };
+        append_prefixed(ch.raw);
+        if (v3 && !ch.stripped.empty()) append_prefixed(ch.stripped);
+        if (combined.size() >= 2) ch.diff_sam.build(std::move(combined), v3);
+    }
+
+    void ensure_line_chunk_built(const std::vector<int32_t>& hist, size_t c) {
+        ChunkData& ch = chunks[c];
+        if (ch.line_built) return;
+        ch.line_built = true;
+        if (codec.encode == nullptr || !ensure_chunk_line_checked(hist, c)) return;
+        if (!ensure_chunk_decoded(hist, c, true) || ch.stripped.empty()) return;
         std::vector<int32_t> toks;
-        if (codec.encode(codec.ctx, escaped.data(), escaped.size(), toks) && toks.size() >= 2) {
-            json_sam.build(std::move(toks));
+        if (codec.encode(codec.ctx, ch.stripped.data(), ch.stripped.size(), toks) && toks.size() >= 2) {
+            ch.line_sam.build(std::move(toks), true);
         }
     }
 
-    void ensure_diff_built(const std::vector<int32_t>& hist) {
-        if (diff_built) return;
-        diff_built = true;
-        if (codec.encode == nullptr || !ensure_prompt_decoded(hist)) return;
-        std::vector<int32_t> combined;
-        std::vector<int32_t> part;
-        for (const char pref : {' ', '-', '+'}) {
-            const std::string view = prefix_lines(prompt_raw, pref);
+    void ensure_reply_json_built(const std::vector<int32_t>& hist) {
+        if (codec.decode == nullptr || codec.encode == nullptr) return;
+        const bool has_think = think_close_pos > prompt_len + 8;
+        const bool has_reply_body = json_cue_pos > prompt_len + 48;
+        if (!has_think && !has_reply_body) return;
+        const size_t desired_end = std::max(has_think ? think_close_pos : size_t{0},
+                                            has_reply_body ? json_cue_pos : size_t{0});
+        const size_t target_end = std::min(hist.size(), desired_end);
+        if (target_end <= prompt_len + 8 || target_end <= json_reply_indexed_to) return;
+        json_reply_indexed_to = target_end;
+        const size_t lo = (target_end - prompt_len > kShadowMaxReplyTokens) ? (target_end - kShadowMaxReplyTokens) : prompt_len;
+        std::string rraw;
+        if (!codec.decode(codec.ctx, hist.data() + lo, target_end - lo, rraw) || rraw.empty()) return;
+        const std::string esc = shadow_json_escape(rraw);
+        if (esc.size() == rraw.size()) return;
+        std::vector<int32_t> toks;
+        if (codec.encode(codec.ctx, esc.data(), esc.size(), toks) && toks.size() >= 2) {
+            reply_json_sam.build(std::move(toks), true);
+        }
+    }
+
+    void ensure_reply_diff_built(const std::vector<int32_t>& hist) {
+        if (codec.decode == nullptr || codec.encode == nullptr) return;
+        const bool has_think = think_close_pos > prompt_len + 8;
+        const bool has_reply_body = diff_cue_pos > prompt_len + 48;
+        if (!has_think && !has_reply_body) return;
+        const size_t desired_end = std::max(has_think ? think_close_pos : size_t{0},
+                                            has_reply_body ? diff_cue_pos : size_t{0});
+        const size_t target_end = std::min(hist.size(), desired_end);
+        if (target_end <= prompt_len + 8 || target_end <= diff_reply_indexed_to) return;
+        diff_reply_indexed_to = target_end;
+        const size_t lo = (target_end - prompt_len > kShadowMaxReplyTokens) ? (target_end - kShadowMaxReplyTokens) : prompt_len;
+        std::string rraw;
+        if (!codec.decode(codec.ctx, hist.data() + lo, target_end - lo, rraw) || rraw.empty()) return;
+        std::vector<int32_t> combined, part;
+        for (const char pref : {'+', ' ', '-'}) {
+            const std::string view = prefix_lines(rraw, pref);
             if (view.empty()) continue;
             part.clear();
             if (codec.encode(codec.ctx, view.data(), view.size(), part) && !part.empty()) {
@@ -708,7 +1135,7 @@ struct SuffixDrafter::ShadowState {
                 combined.insert(combined.end(), part.begin(), part.end());
             }
         }
-        if (combined.size() >= 2) diff_sam.build(std::move(combined));
+        if (combined.size() >= 2) reply_diff_sam.build(std::move(combined), true);
     }
 
     void scan_prompt_tail_token(int32_t tok) {
@@ -725,13 +1152,14 @@ struct SuffixDrafter::ShadowState {
         }
     }
 
-    void scan_token(int32_t tok, JsonCueState& jc, DiffCueState& dc) const {
-        if (jc.triggered && dc.triggered) return;
+    void scan_token(int32_t tok, JsonCueState& jc, DiffCueState& dc, ThinkCueState* tc = nullptr) const {
+        if (jc.triggered && dc.triggered && (tc == nullptr || tc->saw_close)) return;
         const char* data = nullptr;
         size_t len = 0;
         if (codec.piece != nullptr && codec.piece(codec.ctx, tok, &data, &len)) {
             if (!jc.triggered) jc.feed_piece(data, len, false);
             if (!dc.triggered) dc.feed_piece(data, len);
+            if (tc != nullptr && !tc->saw_close) tc->feed_piece(data, len);
             return;
         }
         if (codec.decode != nullptr) {
@@ -739,6 +1167,7 @@ struct SuffixDrafter::ShadowState {
             if (codec.decode(codec.ctx, &tok, 1, tmp)) {
                 if (!jc.triggered) jc.feed_piece(tmp.data(), tmp.size(), false);
                 if (!dc.triggered) dc.feed_piece(tmp.data(), tmp.size());
+                if (tc != nullptr && !tc->saw_close) tc->feed_piece(tmp.data(), tmp.size());
             }
         }
     }
@@ -746,6 +1175,7 @@ struct SuffixDrafter::ShadowState {
 
 namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
+int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -755,9 +1185,17 @@ bool SuffixDrafter::v2_default() {
     return g_sfx_v2_default != 0;
 }
 
+void SuffixDrafter::set_v3_default(bool on) { g_sfx_v3_default = on ? 1 : 0; }
+
+bool SuffixDrafter::v3_default() {
+    if (const char* e = std::getenv("STRATA_SUFFIX_V3"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    return g_sfx_v3_default != 0;
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
     v2_ = v2_default();
+    v3_ = v3_default();
     ways_ = v2_ ? WAYS : 4;
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
@@ -770,6 +1208,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
+    v3_ = v3_default();
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -789,10 +1228,26 @@ void SuffixDrafter::set_prompt_len(size_t prompt_len) {
 }
 
 void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
-    if (!shadow_ || proposed <= 0) return;
+    if (proposed <= 0) return;
     const int src = source_override >= 0 ? source_override : last_source_;
-    if (src == 3) shadow_->json_silence.observe(proposed, accepted);
-    else if (src == 4) shadow_->diff_silence.observe(proposed, accepted);
+    // Stage 3A partial-accept cursor retention (cooldown = 0): advance confirmed cursor on accept,
+    // revert to last confirmed anchor on 0-accept miss so a spurious hit inside an edit hunk never loses lock.
+    if (v3_ && src == 1 && has_cursor_) {
+        if (accepted > 0) {
+            last_hit_end_ += (size_t) accepted;
+            last_hit_cur_ += (size_t) accepted;
+            confirmed_end_ = last_hit_end_;
+            confirmed_cur_ = last_hit_cur_;
+            cursor_confirmed_ = true;
+        } else if (cursor_confirmed_) {
+            last_hit_end_ = confirmed_end_;
+            last_hit_cur_ = confirmed_cur_;
+        }
+    }
+    if (!shadow_) return;
+    if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
+    else if (src == 4) shadow_->diff_silence.observe(proposed, accepted, v3_);
+    else if (src == 5) shadow_->line_silence.observe(proposed, accepted, v3_);
 }
 
 void SuffixDrafter::reset() {
@@ -803,7 +1258,10 @@ void SuffixDrafter::reset() {
     last_source_ = 0;
     last_hit_end_ = 0;
     last_hit_cur_ = 0;
+    confirmed_end_ = 0;
+    confirmed_cur_ = 0;
     has_cursor_ = false;
+    cursor_confirmed_ = false;
     if (shadow_) shadow_->reset_session();
 }
 
@@ -861,33 +1319,68 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     const size_t cur = n - 1;
     size_t best_end = 0;
     int best_len = 0;
+    int best_eff = 0;
+    bool best_in_prox = false;
+    const bool prox_active = v3_ && has_cursor_ && cursor_confirmed_ && cur > last_hit_cur_ &&
+                             (cur - last_hit_cur_) <= 512 && last_hit_end_ < cur;
 
     auto eval_cand = [&](size_t p) {
         if (p >= cur) return;
         int len = 0;
         while (len < max_match_ && len <= (int) p && hist_[p - (size_t) len] == hist_[cur - (size_t) len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }
+        if (!v3_) {
+            if (len > best_len) { best_len = len; best_end = p; }
+            return;
+        }
+        if (len < min_match_) return;
+        const bool in_prox = prox_active && p >= last_hit_end_ && p <= last_hit_end_ + 512;
+        const int eff = len + (in_prox ? 16 : 0);
+        if (eff > best_eff || (eff == best_eff && in_prox && best_in_prox && p < best_end)) {
+            best_eff = eff;
+            best_len = len;
+            best_end = p;
+            best_in_prox = in_prox;
+        }
     };
 
     // 1) O(1) sequential cursor hint: if the previous match continued sequentially, evaluate it first!
-    if (v2_ && has_cursor_ && cur > last_hit_cur_) {
+    if ((v2_ || v3_) && has_cursor_ && cur > last_hit_cur_) {
         const size_t adv = cur - last_hit_cur_;
-        if (adv <= 256 && last_hit_end_ + adv < cur) {
+        const size_t max_adv = v3_ ? 512 : 256;
+        if (adv <= max_adv && last_hit_end_ + adv < cur) {
             eval_cand(last_hit_end_ + adv);
         }
     }
 
+    const auto saturated = [&]() {
+        return v3_ ? (best_len >= max_match_ && (!prox_active || best_in_prox)) : (best_len >= max_match_);
+    };
+
     // 2) 6-gram index: immune to common 3-token code trigram collisions (indentation, braces, semicolons)!
-    if (v2_ && cur >= 5 && best_len < max_match_) {
+    if (v2_ && cur >= 5 && !saturated()) {
         if (const Slot* s6 = find_slot(table6_, key6_at(cur), false)) {
             for (int w = 0; w < s6->n; ++w) eval_cand(s6->pos[w]);
         }
     }
 
     // 3) 3-gram index fallback (for shorter 3..5-token matches)
-    if (best_len < max_match_) {
+    if (!saturated()) {
         if (const Slot* s = find_slot(table_, key3_at(cur), false)) {
             for (int w = 0; w < s->n; ++w) eval_cand(s->pos[w]);
+        }
+    }
+
+    // 4) Stage 3A forward-cursor proximity re-lock: after an edit hunk, scan [cursor+1, cursor+512] when a common
+    //    resuming trigram was evicted from the 8-way hash slot.
+    if (prox_active && !(best_in_prox && best_len >= 6)) {
+        const size_t scan_lo = std::max<size_t>(2, last_hit_end_ + 1);
+        const size_t scan_hi = std::min(cur, last_hit_end_ + 513);
+        const int32_t t0 = hist_[cur], t1 = hist_[cur - 1], t2 = hist_[cur - 2];
+        for (size_t q = scan_lo; q < scan_hi; ++q) {
+            if (hist_[q] == t0 && hist_[q - 1] == t1 && hist_[q - 2] == t2) {
+                eval_cand(q);
+                if (best_in_prox && best_len >= max_match_) break;
+            }
         }
     }
 
@@ -896,6 +1389,11 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     last_hit_end_ = best_end;
     last_hit_cur_ = cur;
     has_cursor_ = true;
+    if (best_len >= 6) {
+        confirmed_end_ = best_end;
+        confirmed_cur_ = cur;
+        cursor_confirmed_ = true;
+    }
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
     return k;
@@ -1023,8 +1521,15 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
     if (shadow_->cue_scanned < shadow_->prompt_len) shadow_->cue_scanned = shadow_->prompt_len;
     const size_t scan_lim = std::min(committed_len, hist_.size());
     while (shadow_->cue_scanned < scan_lim) {
-        shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue);
+        const bool had_j = shadow_->json_cue.triggered;
+        const bool had_d = shadow_->diff_cue.triggered;
+        const bool had_t = shadow_->think_cue.saw_close;
+        shadow_->scan_token(hist_[shadow_->cue_scanned], shadow_->json_cue, shadow_->diff_cue,
+                            v3_ ? &shadow_->think_cue : nullptr);
         ++shadow_->cue_scanned;
+        if (!had_j && shadow_->json_cue.triggered) shadow_->json_cue_pos = shadow_->cue_scanned;
+        if (!had_d && shadow_->diff_cue.triggered) shadow_->diff_cue_pos = shadow_->cue_scanned;
+        if (v3_ && !had_t && shadow_->think_cue.saw_close) shadow_->think_close_pos = shadow_->cue_scanned;
     }
 
     // Speculative tail [committed_len .. hist_.size()) uses local copies so rejected drafts never mutate cue state.
@@ -1040,27 +1545,72 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         want_json = j_probe.triggered;
         want_diff = d_probe.triggered;
     }
-    if (!want_json && !want_diff) return nl;
+    const bool want_line = v3_;
+    if (!want_json && !want_diff && !want_line) return nl;
 
+    const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+    const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
     int best_src = 0;
     ShadowSam::Match best_m{};
+    const ShadowSam* best_sam = nullptr;
+
+    auto consider = [&](const ShadowSam& sam, int src) {
+        if (sam.empty()) return;
+        const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
+        if (m.len > best_m.len) {
+            best_m = m;
+            best_src = src;
+            best_sam = &sam;
+        }
+    };
+
     const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
     if (want_json && !json_silenced) {
-        shadow_->ensure_json_built(hist_);
-        const ShadowSam::Match m = shadow_->json_sam.match(hist_, min_match_, max_match_);
-        if (m.len > best_m.len) { best_m = m; best_src = 3; }
+        if (v3_) {
+            shadow_->ensure_reply_json_built(hist_);
+            consider(shadow_->reply_json_sam, 3);
+        }
+        // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const bool already = shadow_->chunks[c].json_built;
+            if (!already) {
+                if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
+                shadow_->ensure_json_chunk_built(hist_, c, v3_);
+            }
+            consider(shadow_->chunks[c].json_sam, 3);
+        }
     }
     const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
     if (want_diff && !diff_silenced) {
-        shadow_->ensure_diff_built(hist_);
-        const ShadowSam::Match m = shadow_->diff_sam.match(hist_, min_match_, max_match_);
-        if (m.len > best_m.len) { best_m = m; best_src = 4; }
+        if (v3_) {
+            shadow_->ensure_reply_diff_built(hist_);
+            consider(shadow_->reply_diff_sam, 4);
+        }
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const bool already = shadow_->chunks[c].diff_built;
+            if (!already) {
+                if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
+                shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+            }
+            consider(shadow_->chunks[c].diff_sam, 4);
+        }
+    }
+    const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
+    if (want_line && !line_silenced) {
+        for (size_t c = 0; c < n_chunks; ++c) {
+            if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
+            const bool already = shadow_->chunks[c].line_built;
+            if (!already) {
+                if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
+                shadow_->ensure_line_chunk_built(hist_, c);
+            }
+            consider(shadow_->chunks[c].line_sam, 5);
+        }
     }
 
     // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-    if (best_src != 0 && (nl == 0 || best_m.len > last_match_)) {
-        const ShadowSam& sam = (best_src == 3) ? shadow_->json_sam : shadow_->diff_sam;
-        const int sk = sam.emit(best_m.cont_pos, max_k, out);
+    if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+        const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
         if (sk > 0) {
             last_match_ = best_m.len;
             last_source_ = best_src;
@@ -1077,8 +1627,9 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
                                  int* match_out, int* src_out) {
     const size_t n0 = hist_.size();
-    const bool prev_has = has_cursor_;
+    const bool prev_has = has_cursor_, prev_conf = cursor_confirmed_;
     const size_t prev_end = last_hit_end_, prev_cur = last_hit_cur_;
+    const size_t prev_cend = confirmed_end_, prev_ccur = confirmed_cur_;
     const int prev_match = last_match_, prev_source = last_source_;
     if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
     const int k = propose_impl(n0, max_k, out, /*tick_silence=*/false);
@@ -1086,8 +1637,11 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     if (src_out != nullptr) *src_out = last_source_;
     hist_.resize(n0);
     has_cursor_ = prev_has;
+    cursor_confirmed_ = prev_conf;
     last_hit_end_ = prev_end;
     last_hit_cur_ = prev_cur;
+    confirmed_end_ = prev_cend;
+    confirmed_cur_ = prev_ccur;
     last_match_ = prev_match;
     last_source_ = prev_source;
     return k;
