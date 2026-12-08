@@ -717,8 +717,14 @@ public:
             gemv_dense(W.ix_qk, xq, N, pj_ix_, as_.ix_width(), s, true);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
-        if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
+        const uint16_t* o16 = nullptr;
+        const bool o_code_ok = W.o.code == 4 || W.o.code == 5 || W.o.code == 6 || W.o.code == 8;
+        const bool want_o16 = !vm && gpu::g_pf_i8_dense > 0 && o_code_ok && N >= 16;
+        if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr, want_o16 ? &o16 : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
+        if (o16 != nullptr && gpu::dense_gemm_fwht_h16(W.o.p, W.o.code, W.o.rows, W.o.cols, o16, N, y, D_, s, W.o.qp, W.o.ep)) {
+            return true;
+        }
         if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
             gemv_dense_fwht(W.o, pj_o_, pj_r_, N, y, D_, s);
         }

@@ -613,7 +613,9 @@ bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& o, int ma
 }
 
 bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* q_proj, const float* k_proj, const float* v_proj,
-              const float* idx_qk, int N, int pos0, float* out, cudaStream_t stream, std::string& err, const AttnOptions& opt, AttnVerifyBuf* vb) {
+              const float* idx_qk, int N, int pos0, float* out, cudaStream_t stream, std::string& err, const AttnOptions& opt, AttnVerifyBuf* vb,
+              const uint16_t** o16_out) {
+    if (o16_out) *o16_out = nullptr;
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > sc.max_n) { err = "attn_run: N out of range of the scratch"; return false; }
     if (pos0 < 0 || pos0 + N > st.max_ctx) { err = "attn_run: context exceeds max_ctx"; return false; }
@@ -696,6 +698,14 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                 done = gpu::bw_qsa_prompt_tc_gqa16(sc.q, pools, st.kv_fmt, sc.sel_ids, sc.steps, sc.cap, q, N,
                                                    q_proj, out, bw::exact_mode(dev_bw), stream);
                 if (done) gated_done = true;
+            }
+            if (!done && o16_out && !vb && opt.prompt_tc && N >= 8 && (st.kv_fmt == kKvFp16 || st.kv_fmt == kKvInt8)) {
+                uint16_t* o16 = reinterpret_cast<uint16_t*>(sc.attn);
+                done = K::qsa_prompt_attn_batch_gated(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, q_proj, o16, s.q_width(), N, stream);
+                if (done) {
+                    *o16_out = o16;
+                    gated_done = true;
+                }
             }
             if (!done && opt.prompt_tc && N >= 8)
                 done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
