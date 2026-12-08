@@ -600,6 +600,32 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
     return None
 
 
+#: Intel Arc: a drafter picked BY NAME (MTP or DFlash2) is not started when the build does not fit the card with that drafter (GATE-INTEL, Arc Pro B70 Windows, 4K, 64 greedy tokens: UD-Q6_K_XL, partial VRAM, no
+#: drafter 64.3 tok/s, `--spec 2` lookup 139.0 and 64/64 identical, MTP 136.1 and 1/64; UD-Q4_K_XL, resident, MTP 163.0 and 64/64; the owner's table: DFlash2 1/64 at 16K on the same builds).  On Intel Arc the verify
+#: with a drafter is not lossless where the build spills out of video memory, so the start is plain + lookup (`--spec 2`), as Auto.  The fit is the B1 number with the drafter's own bytes: vram_need_gib (tiers),
+#: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
+QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
+SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
+
+
+def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
+    """Video memory (GiB) the whole `build` needs on an Intel Arc card WITH the named drafter (`mtp` or `dflash2`), at the default context; None for a name that is not a Qwen4 build."""
+    extra = (QWEN4_DFLASH2_BYTES if drafter == "dflash2" else 0) / GIB
+    if build in BUILD_BYTES:
+        return vram_need_gib(build, DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8") + extra
+    if build in GGUF_QUANT_NAMES:
+        return gguf_plan(None, None, ctx=DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8", build=build)[0] + extra
+    return None
+
+
+def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
+    """Intel Arc: True when a drafter named by the person must not start for `build` on a card of `vram_gib` (it does not fit with that drafter).  Unknown video memory or build: False."""
+    if not vram_gib:
+        return False
+    need = sycl_drafter_need_gib(build, drafter)
+    return need is not None and float(vram_gib) < need
+
+
 def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
     """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
     On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build)."""
@@ -675,6 +701,8 @@ def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None
 def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> str:
     """The draft-layer mode of a start: an explicit "on" or "off" wins; "auto" (or nothing said) is "auto" (the engine decides at start) where mtp_auto_on, else "off"."""
     w = str(word or "auto").lower()
+    if w == "on" and str(backend or "").lower() == "sycl" and not unified and sycl_drafter_unfit(build, vram_gib, "mtp"):          # Intel Arc: an On that does not fit the card is plain (SYCL_NOFIT_NOTE)
+        return "off"
     if w in ("on", "off"):
         return w
     return "auto" if mtp_auto_on(vram_gib, unified, build, card_name, backend) else "off"

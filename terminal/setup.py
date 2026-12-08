@@ -12880,6 +12880,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
         mtp_mode = "off"
         say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name"), model, backend))
+    elif mtp_mode == "on" and backend == "sycl" and not unified and qwen4_fit.sycl_drafter_unfit(model, vram_gib, "mtp"):          # Intel Arc: a draft layer asked for by name that does not fit the card changes the answers: off
+        mtp_mode = "off"
+        say("  " + qwen4_fit.SYCL_NOFIT_NOTE)
     if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model, backend) and qwen4_family.mtp_ready(model, backend)):
         if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False

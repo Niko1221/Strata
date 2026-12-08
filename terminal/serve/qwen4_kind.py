@@ -204,10 +204,50 @@ def split_config(cfg: dict) -> dict:
     return inner
 
 
+def _sycl_card_mib(cfg: dict) -> float | None:
+    """MiB of video memory of the Intel Arc card a start runs on (serve.server.drafting_vram_mib: None for several cards, a shared-memory iGPU or a card that cannot be read)."""
+    try:
+        from serve import server
+        return server.drafting_vram_mib(cfg, "sycl", [])
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def sycl_drafter_cfg(cfg: dict, announce: bool = True) -> dict:
+    """Intel Arc only (Control 0.1.78): the config with the draft layer OFF where no drafter may start (everything else is `cfg` itself).
+    * a drafter the person NAMED (Drafting MTP or DFlash2, or the sidecar mode On) for a Qwen4 build that does not fit the card with that drafter: plain + lookup and one plain note (GATE-INTEL B2: the verify with a
+      drafter is not lossless where the build spills out of video memory; qwen4_fit.sycl_drafter_unfit); a card whose video memory is not known keeps what it did before;
+    * Auto (nothing named): drafting.qwen4_auto_plain, the Intel rule of qwen4_fit.mtp_auto_off_build (GSQ-RCO builds and Compact / Balanced that fit the card get the draft layer; every other build starts plain)."""
+    if str(cfg.get("backend") or "").lower() != "sycl" or not is_qwen4(cfg) or draft_layer_off(cfg):
+        return cfg
+    from strata_control import drafting, qwen4_family, qwen4_fit
+    name = cfg.get("model_name")
+    build = qwen4_family.build_of_model_name(name) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    if build is None:
+        return cfg
+    named = str(cfg.get("drafting") or "").strip().lower()
+    mode = str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").strip().lower()
+    vram = _sycl_card_mib(cfg)
+    note = ""
+    if named in ("mtp", "dflash2") or mode == "on":
+        drafter = "dflash2" if named == "dflash2" else "mtp"
+        if vram and qwen4_fit.sycl_drafter_unfit(build, vram / 1024.0, drafter):
+            note = drafting.QWEN4_SYCL_NOFIT
+    elif drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
+        return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}      # Auto means plain here: no note (it is what Auto means), as drafting.intel_plain
+    if not note:
+        return cfg
+    if announce:
+        drafting.remember_note(note)
+        print(f"[strata] {drafting.line('off', note)}", flush=True)
+    return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
+
+
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
+    cfg = sycl_drafter_cfg(cfg, announce)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
@@ -522,6 +562,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
     from strata_control import qwen4_family, user_args
+    cfg = sycl_drafter_cfg(cfg, announce)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     args = [str(a) for a in cfg.get("args") or []]
     mine = user_args.capture(cfg)
     if mine:
