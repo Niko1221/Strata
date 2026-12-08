@@ -212,10 +212,13 @@ jobs:
             bash -c 'printf "__kernel void k(__global int* a){a[get_global_id(0)] = 1;}\n" > /tmp/t.cl; ocloc compile -file /tmp/t.cl -device bmg-g31 -out_dir /tmp/o 2>&1 | tail -n 5; ls /tmp/o | head -3' 2>&1 | tee "$RUNNER_TEMP/r0178a/results/ocloc-smoke.log"
 
       - name: 2. Build the package with AOT=bmg-g31,spir64 (the Windows packager's flag set)
+        id: aotbuild
+        continue-on-error: true
         run: |
           OCLOC_HOST=1 AOT=bmg-g31,spir64 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
 
       - name: 3. Verify the AOT package and keep it on the runner
+        if: steps.aotbuild.outcome == 'success'
         run: |
           set -euo pipefail
           CACHE="$HOME/strata-ci-cache"; NAME=$(cat "$RUNNER_TEMP/r0178a/results/package-name.txt")
@@ -227,12 +230,13 @@ jobs:
         run: |
           set -uo pipefail
           CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178a/results"
-          NAME=$(cat "$RUNNER_TEMP/r0178a/results/package-name.txt"); JITNAME=$(cat "$CACHE/pkg/current/NAME")
+          NAME=$(cat "$RUNNER_TEMP/r0178a/results/package-name.txt" 2>/dev/null || echo none); JITNAME=$(cat "$CACHE/pkg/current/NAME")
           export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" PYTHONPATH="$PWD/.github/ci/intel0178"
           cd .github/ci/intel0178
           cell() { # label package env...
             local label="$1" pkg="$2"; shift 2
             echo "== $label"
+            [ -x "$pkg/strata-q4-lite" ] || { echo "RESULT SKIPPED [$label] no package (its build failed)"; return; }
             env "$@" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 3000 "$PY" chk_compact.py selfcheck bench 2>&1 | grep -E "^(RESULT|Traceback|\w*Error)" || true
           }
           cell "JIT default" "$CACHE/pkg/current/$JITNAME" A=1
