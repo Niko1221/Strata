@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 5 5600, 78 GiB RAM, Linux](bench-results/2026-12-08-community-rtx-3090-qwen4-35b-a3b-0177/README.md):
+  official Strata `0.2.29` (`strata-q4-lite` `0.1.77` vs same-day `0.1.75.1`), `Qwen4-35B-A3B` Unsloth `UD-Q6_K_XL` and `UD-IQ4_XS` at native 512K (`int8` KV, `engram-Q8_0`, GPU vision), comparing `2026-12-07` MTP vs `DFlash2 selq4` (spilled Q6: DFlash2 wins `240.7 vs 230.9 tok/s` via +228 resident experts; resident IQ4_XS: 1207 MTP wins `305.1 vs 293.9 tok/s` overall while DFlash2 wins thinking code `319.6 vs 287.6`) plus a C-T-C audit of 19 opt-in `0.1.77` switches (`PF_HC_REGION` + `PF_FUSE_COMBINE_WRITE` + `PF_FUSE_INJECT` bit-exact `+5.0% / +4.3%` at 4K/43K; `SELECT_F16=1` `+19.3%` at 285K; `HC_Q8_FAST=1` `+3.3%` decode; notes `NV8211 + HC_Q8_FAST` prose interaction and `TOPK_WIDE_V2` `-3.1%` regression; 480K 3/3 needles + GPU vision pass).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
