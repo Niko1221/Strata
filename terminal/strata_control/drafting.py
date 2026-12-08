@@ -1458,6 +1458,32 @@ def _read_form(path: Path) -> str | None:
         return None
 
 
+#: Intel Arc, a .strata tier (Compact / Balanced / Ultra): the SYCL strata-q4-lite parser takes `--draft --draft-model --draft-conf --draft-tap --draft-vocab --draft-cap --dflash2` but NOT the `--draft-fallback none`
+#: and `--mtp-draft-vocab FILE` that engine_flags() writes (it answers "unknown option --draft-fallback", exit 2), although its `--features` says dflash2=1.  So a DFlash2 picked by name on such an engine starts what Auto
+#: starts for that build (the draft layer where Auto uses it, else plain + lookup) and says so.  Decided from the program itself (engine_form), not from the backend alone: a SYCL engine that has the flags gets DFlash2.
+QWEN4_SYCL_TIER_DF2 = "DFlash2 is not available for the Strata builds on Intel Arc yet"
+QWEN4_SYCL_TIER_DF2_MTP = QWEN4_SYCL_TIER_DF2 + "; this start uses the draft layer (MTP) instead"
+QWEN4_SYCL_TIER_DF2_PLAIN = QWEN4_SYCL_TIER_DF2 + "; this start is plain with lookup, as Auto starts this build on this card"
+
+
+def sycl_tier_df2_unflagged(backend: str | None, engine: str | os.PathLike[str] | None, tier: bool) -> bool:
+    """Intel Arc only: is this a .strata tier whose engine program (the one that will start) lacks the flags of a DFlash2-alone start (engine_form == FORM_NONE)?  An engine nobody can read (no path, a reference that does
+    not resolve, an unreadable file) is not known to lack them: False, what it did before.  Never raises."""
+    if not tier or not engine or str(backend or "").strip().lower() != "sycl":
+        return False
+    try:
+        text = str(engine)
+        from strata_control import engine_component as ec
+        if ec.is_reference(text):
+            resolved = ec.resolve_reference(text)
+            if resolved is None:
+                return False
+            text = str(resolved)
+        return engine_form(text) == FORM_NONE
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
 def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
                  tap: str | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
@@ -2063,6 +2089,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
         tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        if sycl_tier_df2_unflagged(backend, engine, tier):
+            return "off" if qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"      # Intel Arc tier whose engine has no DFlash2-alone flags: what Auto starts (QWEN4_SYCL_TIER_DF2)
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
                              and engine_reads_qwen4_dflash2(engine, strata_tier=tier)) else "mtp"
     if asked == "auto" and intel_plain(backend, model_name):
@@ -2103,6 +2131,10 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
                 return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        if sycl_tier_df2_unflagged(backend, engine, tier):
+            if qwen4_auto_plain(backend, model_name, vram_mib):
+                return Decision(asked, "off", QWEN4_SYCL_TIER_DF2_PLAIN)
+            return Decision(asked, "mtp", QWEN4_SYCL_TIER_DF2_MTP) if have_mtp else Decision(asked, "off", NONE_HERE)
         if not qwen4_arch_ok(backend, archs):
             return Decision(asked, "mtp", NOT_THIS_CARD) if have_mtp else Decision(asked, "off", NONE_HERE)
         if not (ENGINE_SERVES_DFLASH2 and engine_reads_qwen4_dflash2(engine, strata_tier=tier)):
@@ -2399,6 +2431,13 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend)
+            if sycl_tier_df2_unflagged(backend, engine, tier):          # Intel Arc: no --draft-fallback / --mtp-draft-vocab in this engine: what Auto starts, and the person is told
+                cfg["args"] = strip_draft_flags(args)
+                if qwen4_auto_plain(backend, name, vram_mib):
+                    cfg["mtp"] = False
+                    cfg["args"] = strip_mtp_flags(cfg["args"])
+                    return Decision(asked, "off", QWEN4_SYCL_TIER_DF2_PLAIN)
+                return Decision(asked, "mtp", QWEN4_SYCL_TIER_DF2_MTP)
             form = FORM_FILE if tier else engine_form(engine)
             vocab = vocab_path(args, data)
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:

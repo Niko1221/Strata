@@ -3,6 +3,7 @@ the drafter (qwen4_fit.vram_need_gib(build, DEFAULT_CONTEXT, mtp=True) for a tie
 a card that cannot be read start plain + lookup.  MTP and DFlash2 by name stay selectable.  CUDA, HIP and Metal are unchanged."""
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -349,6 +350,102 @@ class Q2KXLisIntelOnly(unittest.TestCase):
             self.assertEqual(row["backends"], ("cuda", "hip", "sycl"))
         self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("sycl",))
+
+
+class SyclTierDflash2WithoutTheFlags(unittest.TestCase):
+    """INT-0178 (found on the Linux lane, confirmed on the release binary): the SYCL strata-q4-lite takes `--draft --draft-model --draft-conf --draft-tap --draft-vocab --draft-cap --dflash2` but not the
+    `--draft-fallback none` and `--mtp-draft-vocab FILE` of a DFlash2-alone start ("unknown option --draft-fallback", exit 2), although `--features` says dflash2=1.  DFlash2 picked by name on a Compact /
+    Balanced / Ultra tier on Intel Arc therefore starts what Auto starts for that build, and says so once.  Decided from the engine program (drafting.engine_form), so an engine that has the flags keeps DFlash2,
+    and CUDA / HIP / Metal never look at it.  STRATA_SYCL_Q4LITE_EXE: the real Windows package's strata-q4-lite.exe (only its bytes are read here, the program is never started)."""
+    B70 = 31.79 * 1024.0
+    REAL = os.environ.get("STRATA_SYCL_Q4LITE_EXE") or r"C:\Users\AI-Server\Desktop\Strata\phaseA-tests\rel0178\stage\winpkg\0.1.78-windows-x86_64-sycl-port\strata-q4-lite.exe"
+    NOTE = "DFlash2 is not available for the Strata builds on Intel Arc yet"
+    FEATURES = {"dflash2": "1", "mtp": "1", "vision": "1", "loop": "1", "serve": "1", "strata_tiers": "1"}
+
+    def exe(self, root, flagged):
+        exe = root / ("strata-q4-lite.exe" if os.name == "nt" else "strata-q4-lite")
+        text = b"strata-q4-lite stub\nfeatures dflash2=1\n--draft --draft-model --draft-conf --draft-tap --draft-vocab --draft-cap --dflash2\n"
+        exe.write_bytes(text + (b"--mtp-draft-vocab FILE (or --mtp DIR\n--draft-fallback\n" if flagged else b""))
+        return exe
+
+    def start(self, root, exe, build, mode, backend="sycl", announce=False, vram=None):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from serve import qwen4_kind, server
+        m = root / "m"
+        m.mkdir(exist_ok=True)
+        for n in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-Balanced.strata", "Qwen4-35B-A3B-Ultra.strata", "ple.gguf", "MTP.strata"):
+            (m / n).write_bytes(b"x")
+        args = F.engine_args(m / ("Qwen4-35B-A3B-%s.strata" % build), ple=m / "ple.gguf", ctx=131072, device=0, backend=backend)
+        cfg = {"exe": str(exe), "arch": F.ARCH, "backend": backend, "model_name": name(build), "args": args, "qwen4_mtp": str(m / "MTP.strata"), "qwen4_mtp_mode": "auto", "drafting": mode}
+        buf = io.StringIO()
+        archs = [] if backend == "sycl" else ["sm_86"]
+        with mock.patch.object(drafting, "hardware_for", return_value=(backend, archs)), mock.patch.object(server, "drafting_vram_mib", return_value=vram or self.B70), \
+                mock.patch.object(qwen4_kind, "features", return_value=dict(self.FEATURES)), mock.patch.object(drafting, "qwen4_pack_ready", return_value=True), \
+                mock.patch.object(drafting, "qwen4_pack_path", return_value=root / "pack.bin"), redirect_stdout(buf):
+            argv = server.engine_args(cfg, str(exe), announce=announce)
+        return argv, buf.getvalue()
+
+    def check_engine(self, exe_for):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = exe_for(root)
+            self.assertEqual(drafting.engine_form(str(exe)), drafting.FORM_NONE)
+            for build in ("Compact", "Balanced", "Ultra"):
+                auto, _ = self.start(root, exe, build, "auto")
+                named, said = self.start(root, exe, build, "dflash2", announce=True)
+                for flag in ("--draft-fallback", "--mtp-draft-vocab", "--draft", "--draft-model"):
+                    self.assertNotIn(flag, named, (build, flag))
+                self.assertEqual(named, auto, build)                                         # the Auto start of that build, byte for byte
+                self.assertEqual(("--mtp" in auto), build != "Ultra", build)                 # (Compact / Balanced: the draft layer; Ultra: plain)
+                self.assertEqual(said.count(self.NOTE), 1, (build, said))
+                self.assertIn("this start is plain" if build == "Ultra" else "uses the draft layer", said, build)
+                self.assertEqual(self.start(root, exe, build, "auto", announce=True)[1].count(self.NOTE), 0)
+
+    def test_a_stub_without_the_flags(self):
+        self.check_engine(lambda root: self.exe(root, False))
+
+    def test_the_real_windows_package_engine(self):
+        if not Path(self.REAL).is_file():
+            self.skipTest("the Windows package's strata-q4-lite.exe is not on this machine (set STRATA_SYCL_Q4LITE_EXE)")
+        self.check_engine(lambda root: Path(self.REAL))
+
+    def test_an_engine_with_the_flags_keeps_dflash2(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = self.exe(root, True)
+            self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", str(exe), True))
+            for build in ("Compact", "Balanced", "Ultra"):
+                self.assertEqual(drafting.choice_of("dflash2", model_name=name(build), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70, engine=str(exe)), "dflash2", build)
+                argv, said = self.start(root, exe, build, "dflash2", announce=True)           # (the control: the same patches reach the DFlash2 flags when the engine has them)
+                self.assertIn("--draft-fallback", argv, build)
+                self.assertNotIn(self.NOTE, said, build)
+
+    def test_the_choice_and_the_decision_follow_what_auto_starts(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(self.exe(Path(tmp), False))
+            for build, auto in (("Compact", "mtp"), ("Balanced", "mtp"), ("Ultra", "off")):
+                kw = dict(model_name=name(build), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70, engine=exe)
+                self.assertEqual(drafting.choice_of("dflash2", **kw), auto, build)
+                self.assertEqual(drafting.choice_of("auto", **kw), auto, build)
+                dec = drafting.decide("dflash2", **kw)
+                self.assertEqual((dec.drafter, dec.note), (auto, drafting.QWEN4_SYCL_TIER_DF2_PLAIN if auto == "off" else drafting.QWEN4_SYCL_TIER_DF2_MTP), build)
+                self.assertFalse(dec.flags, build)
+
+    def test_cuda_hip_metal_and_a_gguf_build_never_look(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(self.exe(Path(tmp), False))
+            for be in ("cuda", "hip", "metal", None):
+                self.assertFalse(drafting.sycl_tier_df2_unflagged(be, exe, True), be)
+            self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", exe, False))       # a GGUF build (the `strata` program)
+            self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", None, True))       # no program known: what it did before
+            self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", str(Path(tmp) / "nothing.exe"), True))
+            self.assertEqual(drafting.choice_of("dflash2", model_name=name("Compact"), family="qwen4-35b-a3b", backend="cuda", archs=["sm_86"], vram_mib=24 * 1024.0, engine=exe), "dflash2")
 
 
 if __name__ == "__main__":
