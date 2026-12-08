@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <cfloat>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -839,6 +840,369 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
     attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ int qsa_v3_mul24(int a, int b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif
+}
+
+template <int KV_MODE>
+__device__ __forceinline__ void load_v4_cells_v3(
+    const QsaAttnPools& p, long long r0, long long r1, long long r2, long long r3, int d,
+    float& v0, float& v1, float& v2, float& v3) {
+    if constexpr (KV_MODE == 1) {
+        const int sc_g = d / KV_Q8_GROUP;
+        const int sc_stride = HD / KV_Q8_GROUP;
+        const uint16_t s0 = p.v_scale[r0 * sc_stride + sc_g];
+        const uint16_t s1 = p.v_scale[r1 * sc_stride + sc_g];
+        const uint16_t s2 = p.v_scale[r2 * sc_stride + sc_g];
+        const uint16_t s3 = p.v_scale[r3 * sc_stride + sc_g];
+        const int8_t q0 = p.v_q[r0 * HD + d];
+        const int8_t q1 = p.v_q[r1 * HD + d];
+        const int8_t q2 = p.v_q[r2 * HD + d];
+        const int8_t q3 = p.v_q[r3 * HD + d];
+        v0 = Q8_CODE(p, q0) * __half2float(__ushort_as_half(s0));
+        v1 = Q8_CODE(p, q1) * __half2float(__ushort_as_half(s1));
+        v2 = Q8_CODE(p, q2) * __half2float(__ushort_as_half(s2));
+        v3 = Q8_CODE(p, q3) * __half2float(__ushort_as_half(s3));
+    } else {
+        v0 = load_v1<KV_MODE>(p, r0, d);
+        v1 = load_v1<KV_MODE>(p, r1, d);
+        v2 = load_v1<KV_MODE>(p, r2, d);
+        v3 = load_v1<KV_MODE>(p, r3, d);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ float qsa_v3_dpp_add(float keep, float send) {
+#if defined(__gfx1030__)
+    if constexpr (M == 16) {
+        const int x = __float_as_int(send);
+        return keep + __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    } else {
+        float out;
+        if constexpr (M == 8) {
+            asm volatile("v_add_f32_dpp %0, %1, %2 row_xmask:8 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else if constexpr (M == 4) {
+            asm volatile("v_add_f32_dpp %0, %1, %2 row_xmask:4 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else if constexpr (M == 2) {
+            asm volatile("v_add_f32_dpp %0, %1, %2 row_xmask:2 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else {
+            asm volatile("v_add_f32_dpp %0, %1, %2 row_xmask:1 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        }
+        return out;
+    }
+#elif defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__)
+    return keep + shfl_x<true, M>(send);
+#else
+    return keep + __shfl_xor_sync(0xffffffffu, send, M);
+#endif
+}
+
+template <int M>
+__device__ __forceinline__ float qsa_v3_dpp_max(float keep, float send) {
+#if defined(__gfx1030__)
+    if constexpr (M == 16) {
+        const int x = __float_as_int(send);
+        return fmaxf(keep, __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false)));
+    } else {
+        float out;
+        if constexpr (M == 8) {
+            asm volatile("v_max_f32_dpp %0, %1, %2 row_xmask:8 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else if constexpr (M == 4) {
+            asm volatile("v_max_f32_dpp %0, %1, %2 row_xmask:4 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else if constexpr (M == 2) {
+            asm volatile("v_max_f32_dpp %0, %1, %2 row_xmask:2 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        } else {
+            asm volatile("v_max_f32_dpp %0, %1, %2 row_xmask:1 row_mask:0xf bank_mask:0xf" : "=v"(out) : "v"(send), "v"(keep));
+        }
+        return out;
+    }
+#elif defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__)
+    return fmaxf(keep, shfl_x<true, M>(send));
+#else
+    return fmaxf(keep, __shfl_xor_sync(0xffffffffu, send, M));
+#endif
+}
+
+__device__ __forceinline__ float reduce8_v3_gfx1030(const float (&part)[8], int lane) {
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r4[i] = qsa_v3_dpp_add<16>(hi ? part[i + 4] : part[i], hi ? part[i] : part[i + 4]);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r2[i] = qsa_v3_dpp_add<8>(hi ? r4[i + 2] : r4[i], hi ? r4[i] : r4[i + 2]);
+    }
+    const bool hi4 = (lane & 4) != 0;
+    float r1 = qsa_v3_dpp_add<4>(hi4 ? r2[1] : r2[0], hi4 ? r2[0] : r2[1]);
+    r1 = qsa_v3_dpp_add<2>(r1, r1);
+    return qsa_v3_dpp_add<1>(r1, r1);
+}
+
+__device__ __forceinline__ float reduce12_v3_gfx1030(const float (&part)[16], int lane) {
+    float r8[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r8[i] = qsa_v3_dpp_add<16>(hi ? part[i + 8] : part[i], hi ? part[i] : part[i + 8]);
+    }
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r4[i] = qsa_v3_dpp_add<8>(hi ? r8[i + 4] : r8[i], hi ? r8[i] : r8[i + 4]);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 4) != 0;
+        r2[i] = qsa_v3_dpp_add<4>(hi ? r4[i + 2] : r4[i], hi ? r4[i] : r4[i + 2]);
+    }
+    const bool hi2 = (lane & 2) != 0;
+    const float r1 = qsa_v3_dpp_add<2>(hi2 ? r2[1] : r2[0], hi2 ? r2[0] : r2[1]);
+    return qsa_v3_dpp_add<1>(r1, r1);
+}
+
+__device__ __forceinline__ float warp_sum_v3_gfx1030(float v) {
+    v = qsa_v3_dpp_add<16>(v, v);
+    v = qsa_v3_dpp_add<8>(v, v);
+    v = qsa_v3_dpp_add<4>(v, v);
+    v = qsa_v3_dpp_add<2>(v, v);
+    return qsa_v3_dpp_add<1>(v, v);
+}
+
+__device__ __forceinline__ float warp_max_v3_gfx1030(float v) {
+    v = qsa_v3_dpp_max<16>(v, v);
+    v = qsa_v3_dpp_max<8>(v, v);
+    v = qsa_v3_dpp_max<4>(v, v);
+    v = qsa_v3_dpp_max<2>(v, v);
+    return qsa_v3_dpp_max<1>(v, v);
+}
+
+template <int KV_MODE>
+__device__ __forceinline__ void attn_chunk_v3_gfx1030_body(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_chunks, int cap, long long scratch_stride) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx906__) && !defined(__GFX9__)
+    const int bz = (int) blockIdx.z;
+    q += (size_t) qsa_v3_mul24(bz, qsa_v3_mul24(n_kv_heads, G)) * HD;
+    ids += (size_t) bz * (size_t) cap;
+    step += (size_t) qsa_v3_mul24(bz, kStepCount);
+    part_acc += (size_t) bz * (size_t) scratch_stride;
+    part_m += (size_t) bz * (size_t) scratch_stride;
+    part_l += (size_t) bz * (size_t) scratch_stride;
+    __shared__ __align__(16) float sq[G][HD];
+    __shared__ __align__(16) float spt[CHUNK][G];
+    __shared__ long long srow[CHUNK];
+    float* const spt_flat = &spt[0][0];
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = (int) blockIdx.x, kvh = (int) blockIdx.y;
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = qsa_v3_mul24(kvh, n_chunks) + chunk;
+    const int slot_g = qsa_v3_mul24(slot, G);
+    if (n_here <= 0) {
+        if (t < G) { part_m[slot_g + t] = -FLT_MAX; part_l[slot_g + t] = 0.0f; }
+        return;
+    }
+    const size_t q_kvh_base = (size_t) qsa_v3_mul24(kvh, G) * HD;
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i & (HD - 1);
+        sq[i >> 8][d ^ ((d >> 3) & 0x1c)] = q[q_kvh_base + i];
+    }
+    if (t < CHUNK) {
+        long long r = -1;
+        if (t < n_here) {
+            const int cell = ids[c0 + t];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[t] = r;
+    }
+    __syncthreads();
+
+    constexpr int NC = 2;
+    constexpr int kRedN = (G <= 8) ? 8 : 16;
+    const int hd = (G <= 8) ? (lane >> 2) : head_of_lane(lane);
+    const int qbase = (lane * 8) ^ (lane & 0x1c);
+    for (int i = 0; i < CHUNK / WARPS; i += NC) {
+        int cc[NC];
+        bool all_ok = true;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            cc[j] = warp + WARPS * (i + j);
+            all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
+        }
+        if (all_ok) {
+            float kk[NC][8];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+            float pp[NC][kRedN];
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][qbase]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][qbase ^ 4]);
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
+                               kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                for (int h = G; h < kRedN; ++h) pp[j][h] = 0.0f;
+                if constexpr (G <= 8) {
+                    const float sj = reduce8_v3_gfx1030(pp[j], lane);
+                    if ((lane & 3) == 0 && hd < G) spt_flat[qsa_v3_mul24(cc[j], G) + hd] = sj * scale;
+                } else {
+                    const float sj = reduce12_v3_gfx1030(pp[j], lane);
+                    if ((lane & 1) == 0 && hd < G) spt_flat[qsa_v3_mul24(cc[j], G) + hd] = sj * scale;
+                }
+            }
+        } else {
+            for (int k = 0; k < NC; ++k) {
+                const int c = cc[k];
+                if (c >= n_here || srow[c] < 0) {
+                    if (lane < G) spt_flat[qsa_v3_mul24(c, G) + lane] = -FLT_MAX;
+                    continue;
+                }
+                float k8[8];
+                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                float part[kRedN];
+#pragma unroll
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][qbase]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][qbase ^ 4]);
+                    part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                }
+#pragma unroll
+                for (int h = G; h < kRedN; ++h) part[h] = 0.0f;
+                if constexpr (G <= 8) {
+                    const float s = reduce8_v3_gfx1030(part, lane);
+                    if ((lane & 3) == 0 && hd < G) spt_flat[qsa_v3_mul24(c, G) + hd] = s * scale;
+                } else {
+                    const float s = reduce12_v3_gfx1030(part, lane);
+                    if ((lane & 1) == 0 && hd < G) spt_flat[qsa_v3_mul24(c, G) + hd] = s * scale;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (int h = warp; h < G; h += WARPS) {
+        const int s_a = qsa_v3_mul24(lane, G) + h;
+        const int s_b = qsa_v3_mul24(lane + 32, G) + h;
+        const float a = spt_flat[s_a], b = spt_flat[s_b];
+        const float m = warp_max_v3_gfx1030(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        spt_flat[s_a] = ea;
+        spt_flat[s_b] = eb;
+        const float l = warp_sum_v3_gfx1030(ea + eb);
+        if (lane == 0) { part_m[slot_g + h] = m; part_l[slot_g + h] = l; }
+    }
+    __syncthreads();
+
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    int c = 0;
+    for (; c + 4 <= n_here; c += 4) {
+        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+        if ((r0 | r1 | r2 | r3) < 0) break;
+        float v0, v1, v2, v3;
+        load_v4_cells_v3<KV_MODE>(p, r0, r1, r2, r3, t, v0, v1, v2, v3);
+        fold_cell<G>(acc, spt_flat + qsa_v3_mul24(c, G), v0);
+        fold_cell<G>(acc, spt_flat + qsa_v3_mul24(c + 1, G), v1);
+        fold_cell<G>(acc, spt_flat + qsa_v3_mul24(c + 2, G), v2);
+        fold_cell<G>(acc, spt_flat + qsa_v3_mul24(c + 3, G), v3);
+    }
+    for (; c < n_here; ++c) {
+        if (srow[c] < 0) continue;
+        fold_cell<G>(acc, spt_flat + qsa_v3_mul24(c, G), load_v1<KV_MODE>(p, srow[c], t));
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) part_acc[((size_t) (slot_g + h)) * HD + t] = acc[h];
+#else
+    (void) q; (void) p; (void) ids; (void) step; (void) n_kv_heads; (void) page_size; (void) scale;
+    (void) part_acc; (void) part_m; (void) part_l; (void) n_chunks; (void) cap; (void) scratch_stride;
+#endif
+}
+
+template <int KV_MODE>
+__global__ void
+#if defined(__gfx1030__)
+__launch_bounds__(THREADS, (G <= 8 ? 3 : 2))
+#else
+__launch_bounds__(THREADS)
+#endif
+attn_chunk_v3_gfx1030_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                             const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                             float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                             int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_v3_gfx1030_body<KV_MODE>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                        part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+template <int KV_MODE>
+__global__ void
+#if defined(__gfx1030__)
+__launch_bounds__(THREADS, (G <= 8 ? 3 : 2))
+#else
+__launch_bounds__(THREADS)
+#endif
+attn_chunk_slots_v3_gfx1030_kernel(const float* __restrict__ q, QsaAttnLegacySlots ps, const int32_t* __restrict__ ids,
+                                   const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                                   float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                                   int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_v3_gfx1030_body<KV_MODE>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                        part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+
+template <int KV_MODE>
+__global__ void
+#if defined(__gfx1030__)
+__launch_bounds__(THREADS, (G <= 8 ? 3 : 2))
+#else
+__launch_bounds__(THREADS)
+#endif
+attn_chunk_slots64_v3_gfx1030_kernel(const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps,
+                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ step, int n_kv_heads,
+                                     int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
+                                     float* __restrict__ part_l, int n_chunks, int cap, long long stride) {
+    const QsaAttnPools p = unpack_attn_slot<KV_MODE>(ps.p[blockIdx.z]);
+    attn_chunk_v3_gfx1030_body<KV_MODE>(q, p, ids, step, n_kv_heads, page_size, scale,
+                                        part_acc, part_m, part_l, n_chunks, cap, stride);
+}
+
+template <int KV_MODE>
+__global__ void
+#if defined(__gfx1030__)
+__launch_bounds__(THREADS, (G <= 8 ? 3 : 2))
+#else
+__launch_bounds__(THREADS)
+#endif
+attn_chunk_rows_v3_gfx1030_kernel(const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
+                                  const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+                                  float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+                                  int n_chunks, int cap, long long scratch_stride) {
+    attn_chunk_v3_gfx1030_body<KV_MODE>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                        part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+}
+#endif  // __HIPCC__ && !STRATA_HIP_GFX906
 #endif  // STRATA_ATTN_PRE75_BUILT
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* part_acc_,
@@ -1117,6 +1481,38 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
                    stride);
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+bool qsa_attn_v3_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_ATTN_V3");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool qsa_v3_wave32_hip_ok() {
+    static std::atomic<int> cache[64]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return false;
+    }
+    int a = cache[dev].load(std::memory_order_relaxed);
+    if (a == 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        a = (prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) ? 2 : 1;
+        cache[dev].store(a, std::memory_order_relaxed);
+    }
+    return a == 2;
+}
+
+bool qsa_v3_wave32_active() { return qsa_attn_v3_on() && qsa_v3_wave32_hip_ok(); }
+#endif
+
 // qsa_decode_attn_batch's chunk pass: `n_q` queries' partials into `scratch` (one stride each).  `kernel` < 0 is the
 // environment's choice (lane cell, gfx906 swizzle, STRATA_ATTN_DAILY / PR #540); 0 is attn_chunk_kernel and 1 PR #540's
 // kernel where it is built (the parity harness: never the environment).
@@ -1153,7 +1549,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
 #define STRATA_ATTN_LC(M) launch_pdl(attn_chunk_kernel<M, true>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
-        if (kv_mode == 3) STRATA_ATTN_LC(3);
+    if (kv_mode == 3) STRATA_ATTN_LC(3);
         else if (kv_mode == 2) STRATA_ATTN_LC(2);
         else if (kv_mode == 1) STRATA_ATTN_LC(1);
         else STRATA_ATTN_LC(0);
@@ -1194,6 +1590,18 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (kernel < 0 && !lane_cell && qsa_v3_wave32_active()) {
+        if (kv_mode == 3)
+            attn_chunk_v3_gfx1030_kernel<3><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 2)
+            attn_chunk_v3_gfx1030_kernel<2><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 1)
+            attn_chunk_v3_gfx1030_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            attn_chunk_v3_gfx1030_kernel<0><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
@@ -1314,6 +1722,24 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!lane_cell && qsa_v3_wave32_active()) {
+#define STRATA_ATTN_SLOTS_V3(M) do { if (use64) attn_chunk_slots64_v3_gfx1030_kernel<M><<<grid, THREADS, 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else attn_chunk_slots_v3_gfx1030_kernel<M><<<grid, THREADS, 0, st>>>(q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
+        if (kv_mode == 3) STRATA_ATTN_SLOTS_V3(3);
+        else if (kv_mode == 2) STRATA_ATTN_SLOTS_V3(2);
+        else if (kv_mode == 1) STRATA_ATTN_SLOTS_V3(1);
+        else STRATA_ATTN_SLOTS_V3(0);
+#undef STRATA_ATTN_SLOTS_V3
+        launch_merge(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                     (unsigned) n_q, st);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_slots: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
@@ -1321,7 +1747,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #else
 #define STRATA_ATTN_SLOTS_PRE75(M) do { if (use64) launch_pdl(attn_chunk_slots64_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
 #endif
-        if (kv_mode == 3) STRATA_ATTN_SLOTS_PRE75(3);
+    if (kv_mode == 3) STRATA_ATTN_SLOTS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_SLOTS_PRE75(2);
         else if (kv_mode == 1) STRATA_ATTN_SLOTS_PRE75(1);
         else STRATA_ATTN_SLOTS_PRE75(0);
@@ -1331,12 +1757,12 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     {
 #define STRATA_ATTN_SLOTS(M, LC) do { if (use64) launch_pdl(attn_chunk_slots64_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); else launch_pdl(attn_chunk_slots_kernel<M, LC>, grid, dim3(THREADS), 0, st, q, legacy, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride); } while (0)
         if (lane_cell) {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
+    if (kv_mode == 3) STRATA_ATTN_SLOTS(3, true);
             else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, true);
             else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
             else STRATA_ATTN_SLOTS(0, true);
         } else {
-            if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
+    if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
             else if (kv_mode == 2) STRATA_ATTN_SLOTS(2, false);
             else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, false);
             else STRATA_ATTN_SLOTS(0, false);
@@ -1398,6 +1824,18 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
     }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (qsa_v3_wave32_active()) {
+        if (kv_mode == 3)
+            attn_chunk_rows_v3_gfx1030_kernel<3><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 2)
+            attn_chunk_rows_v3_gfx1030_kernel<2><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 1)
+            attn_chunk_rows_v3_gfx1030_kernel<1><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            attn_chunk_rows_v3_gfx1030_kernel<0><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else
+#endif
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (use_pre75) {
 #if defined(__HIPCC__)
@@ -1405,7 +1843,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #else
 #define STRATA_ATTN_ROWS_PRE75(M) launch_pdl(attn_chunk_rows_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #endif
-        if (kv_mode == 3) STRATA_ATTN_ROWS_PRE75(3);
+    if (kv_mode == 3) STRATA_ATTN_ROWS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS_PRE75(2);
         else if (kv_mode == 1) STRATA_ATTN_ROWS_PRE75(1);
         else STRATA_ATTN_ROWS_PRE75(0);
@@ -1415,7 +1853,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     {
 #define STRATA_ATTN_ROWS(M) launch_pdl(attn_chunk_rows_kernel<M>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
-        if (kv_mode == 3) STRATA_ATTN_ROWS(3);
+    if (kv_mode == 3) STRATA_ATTN_ROWS(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
         else if (kv_mode == 1) STRATA_ATTN_ROWS(1);
         else STRATA_ATTN_ROWS(0);
@@ -1457,6 +1895,18 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (qsa_v3_wave32_active()) {
+        if (kv_mode == 3)
+            attn_chunk_v3_gfx1030_kernel<3><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+        else if (kv_mode == 2)
+            attn_chunk_v3_gfx1030_kernel<2><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+        else if (kv_mode == 1)
+            attn_chunk_v3_gfx1030_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+        else
+            attn_chunk_v3_gfx1030_kernel<0><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    } else
+#endif
 #if !defined(__HIPCC__)
     if (kv_mode == 1 && attn_v3_on())
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,

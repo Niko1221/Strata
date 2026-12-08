@@ -184,12 +184,20 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    bool allow_partial = false);
 #ifdef STRATA_Q4_OPT
 /// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8, or 1..64 LPT-sorted when STRATA_VERIFY_MAX_T>=16); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
-/// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
+/// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP by default unless opt-in flags are set, and false on Pascal).
 bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// 1-launch fused BF16 router GEMV (256x8, K=2048) + optional aux + top-8 + all-resident plan (opt-in on HIP Wave32).
+bool router_fused_plan_on();
+bool bf16_router_fused_plan_256x8(
+    const float* x, const void* w_bf16, const void* w_aux_bf16, float* y_aux,
+    float* logits_scratch, int32_t* ids, float* weights, int n_tok,
+    const int32_t* res_layer, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob, int32_t* plan,
+    long long capx, uint32_t* done_counter, void* stream, uint32_t* plan_err = nullptr);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
@@ -312,5 +320,10 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+
+#if !defined(STRATA_GPU_METAL)
+/// Self-contained Wave32 GDN/router kernel parity selftest against reference kernels (0-ULP bit-exact).
+bool verify_kernels_selftest(bool quiet = false);
+#endif
 
 }  // namespace strata::kernels

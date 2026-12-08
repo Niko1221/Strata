@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -447,6 +448,169 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+int mmvf_device_warp_size() {
+    static std::atomic<int> ws_cache[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int cached = ws_cache[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
+        int ws = 0;
+#if defined(__HIPCC__)
+        const bool ok = hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) == hipSuccess;
+#else
+        const bool ok = cudaDeviceGetAttribute(&ws, cudaDevAttrWarpSize, dev) == cudaSuccess;
+#endif
+        if (!ok) (void) cudaGetLastError();
+        cached = (ok && (ws == 64 || ws == 32)) ? ws : -1;
+        ws_cache[dev].store(cached, std::memory_order_relaxed);
+    }
+    return cached > 0 ? cached : 0;
+}
+
+bool is_wave64_dev() { return mmvf_device_warp_size() == 64; }
+
+bool mmvf_wave_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVF_WAVE");
+        const bool yes = v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        if (yes) std::fprintf(stderr, "strata mmvf wave: BF16 GEMVs of 2048 / 2560 / 4096 inputs as one wave32 per row (STRATA_MMVF_WAVE=1, bitwise)\n");
+        return yes;
+    }();
+    return on;
+}
+
+// STRATA_MMVF_WAVE=1 (opt-in on wave32): the 256-thread BF16 GEMV as ONE wave32 per row. Lane l executes the work
+// of virtual warps 0..7 in the same pair and FMA order, bitwise equal to bf16_f32_mmvf[_multi]_kernel<256>.
+template <int NIT, int NT, bool EXACT_T, bool AUX = false>
+__global__ void __launch_bounds__(128) bf16_mmvf_wave_kernel(const float* __restrict__ x, int64_t ldx,
+                                                            const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                            int64_t ldy, int n_in, int n_out, int n_tok,
+                                                            const uint16_t* __restrict__ w_aux = nullptr,
+                                                            float* __restrict__ y_aux = nullptr,
+                                                            int64_t ldy_aux = 0) {
+#if defined(__gfx906__) || defined(__GFX9__) || defined(STRATA_HIP_GFX906)
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy;
+    (void) n_in; (void) n_out; (void) n_tok;
+    (void) w_aux; (void) y_aux; (void) ldy_aux;
+    return;
+#else
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    if constexpr (EXACT_T) (void) n_tok;
+    if constexpr (!AUX) { (void) w_aux; (void) y_aux; (void) ldy_aux; }
+    constexpr int B = 256;
+    const int lane = (int) (threadIdx.x & 31u);
+    const int row = (int) blockIdx.x * (int) (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
+    const bool is_aux = AUX && (row == n_out);
+    if (row >= n_out + (AUX ? 1 : 0)) return;
+    const uint32_t* w2 = reinterpret_cast<const uint32_t*>(is_aux ? w_aux : (w + (size_t) row * n_in));
+    uint32_t wv[8][NIT];
+#pragma unroll
+    for (int vw = 0; vw < 8; ++vw)
+#pragma unroll
+        for (int q = 0; q < NIT; ++q) wv[vw][q] = __ldg(w2 + 32 * vw + lane + q * B);
+    float res[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        res[k] = 0.0f;
+        if (!EXACT_T && k >= n_tok) continue;
+        const float2* xk = reinterpret_cast<const float2*>(x + (size_t) k * ldx);
+        float v = 0.0f;
+#pragma unroll
+        for (int vw = 0; vw < 8; ++vw) {
+            float a = 0.0f;
+#pragma unroll
+            for (int q = 0; q < NIT; ++q) {
+                const float2 in = __ldg(xk + 32 * vw + lane + q * B);
+                a = __fmaf_rn(f32_from_bf16((uint16_t) wv[vw][q]), in.x, a);
+                a = __fmaf_rn(f32_from_bf16((uint16_t) (wv[vw][q] >> 16)), in.y, a);
+            }
+            a = mmvf_warp_sum(a);
+            v = lane == vw ? a : v;
+        }
+        res[k] = mmvf_warp_sum(v);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (EXACT_T || k < n_tok) {
+                if constexpr (AUX) {
+                    if (is_aux) y_aux[(size_t) k * ldy_aux] = res[k];
+                    else y[(size_t) k * ldy + row] = res[k];
+                } else {
+                    y[(size_t) k * ldy + row] = res[k];
+                }
+            }
+        }
+    }
+#endif
+}
+
+template <int NIT, bool AUX>
+void wave_launch_nit(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out,
+                     int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, cudaStream_t st) {
+    const unsigned blocks = (unsigned) ((n_out + (AUX ? 1 : 0) + 3) / 4);
+    static const bool exact58 = [] {
+        const char* v = std::getenv("STRATA_MMVF_WAVE_EXACT58");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    if (n_tok >= 5 && n_tok <= 8 && exact58) {
+        switch (n_tok) {
+            case 5: bf16_mmvf_wave_kernel<NIT, 5, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); return;
+            case 6: bf16_mmvf_wave_kernel<NIT, 6, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); return;
+            case 7: bf16_mmvf_wave_kernel<NIT, 7, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); return;
+            case 8: bf16_mmvf_wave_kernel<NIT, 8, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); return;
+        }
+    }
+    switch (n_tok) {
+        case 1: bf16_mmvf_wave_kernel<NIT, 1, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 2: bf16_mmvf_wave_kernel<NIT, 2, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 3: bf16_mmvf_wave_kernel<NIT, 3, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        case 4: bf16_mmvf_wave_kernel<NIT, 4, true, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+        default: bf16_mmvf_wave_kernel<NIT, 8, false, AUX><<<blocks, 128, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); break;
+    }
+}
+
+template <bool AUX>
+bool bf16_gemv_fp32_mmvf_wave_impl(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
+                                    int64_t ldy_aux, void* stream) {
+    if (is_wave64_dev() || mmvf_device_warp_size() != 32) return false;
+    if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_out <= 0 ||
+        n_out > std::numeric_limits<int>::max() - (AUX ? 1 : 0) ||
+        x == nullptr || w == nullptr || y == nullptr || (ldx & 1) != 0 || (n_tok > 1 && ldy < n_out) ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) != 0 || mmvf_block_size(n_in) != 256)
+        return false;
+    if (n_in != 2048 && n_in != 2560 && n_in != 4096) return false;
+    if constexpr (AUX) {
+        if (w_aux == nullptr || y_aux == nullptr || (n_tok > 1 && ldy_aux <= 0) ||
+            (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0 || (reinterpret_cast<uintptr_t>(y_aux) & 3u) != 0)
+            return false;
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    for (int t0 = 0; t0 < n_tok; t0 += 8) {
+        const int nt = n_tok - t0 < 8 ? n_tok - t0 : 8;
+        const float* xt = x + (size_t) t0 * ldx;
+        float* yt = y + (size_t) t0 * ldy;
+        float* yat = AUX ? (y_aux + (size_t) t0 * ldy_aux) : nullptr;
+        switch (n_in) {
+            case 2048: wave_launch_nit<4, AUX>(xt, ldx, w, yt, ldy, (int) n_in, (int) n_out, nt, w_aux, yat, ldy_aux, st); break;
+            case 2560: wave_launch_nit<5, AUX>(xt, ldx, w, yt, ldy, (int) n_in, (int) n_out, nt, w_aux, yat, ldy_aux, st); break;
+            case 4096: wave_launch_nit<8, AUX>(xt, ldx, w, yt, ldy, (int) n_in, (int) n_out, nt, w_aux, yat, ldy_aux, st); break;
+            default: return false;
+        }
+    }
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wave launch: ") + cudaGetErrorString(result));
+    return true;
+}
+
 }  // namespace
 
 #ifdef STRATA_Q4_OPT
@@ -580,6 +744,10 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
+    if (mmvf_wave_on() && n_out >= 64 && (n_tok >= 2 || strata::core::q4_opt_enabled()) &&
+        bf16_gemv_fp32_mmvf_wave_impl<true>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, stream)) {
+        return true;
+    }
 #ifdef STRATA_Q4_OPT
     if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
@@ -1227,6 +1395,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     const cudaStream_t st = (cudaStream_t) stream;
+    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;   // STRATA_MMVF_WAVE=1
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64 && n_tok <= 8) {   // (the opt-in rows kernels hold 8 columns: a wider window takes the switch below)
         const int ni = (int) n_in, no = (int) n_out;
@@ -1296,6 +1465,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+    if (mmvf_wave_on() && bf16_gemv_fp32_mmvf_wave(x, n_in, w, y, n_out, n_in, n_out, 1, stream)) return;   // STRATA_MMVF_WAVE=1
 #define STRATA_MMVF_CASE(N) case N: \
     bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
@@ -1326,6 +1496,11 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
     }
+}
+
+bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                              int64_t n_out, int n_tok, void* stream) {
+    return bf16_gemv_fp32_mmvf_wave_impl<false>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, stream);
 }
 
 }  // namespace strata::kernels
