@@ -193,8 +193,8 @@ def _repo_of(url) -> str:
     return m.group(1) if m else ""
 
 
-def _pin(name, size, sha, family, model, role, optional=False, source="", group=""):
-    return {"name": name, "size": int(size) if size else None, "sha": sha, "family": family, "model": model, "role": role, "optional": optional,
+def _pin(name, size, sha, family, model, role, optional=False, source="", group="", alt_shas=()):
+    return {"name": name, "size": int(size) if size else None, "sha": sha, "alt_shas": tuple(alt_shas), "family": family, "model": model, "role": role, "optional": optional,
             "source": source, "group": group}
 
 
@@ -206,7 +206,7 @@ def build_sets(setup=None) -> list[dict]:
         from strata_control import qwen4_family as q4
         fam = q4.FAMILY
         for build in q4.BUILDS:
-            pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files")
+            pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files", alt_shas=q4.FILES_EARLIER.get(n, ()))
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")], "optional": False},
                 {"role": "ple", "pins": [pins(q4.PLE_FILES[k], "ple") for k in q4.PLE_KINDS], "optional": False},
@@ -221,7 +221,7 @@ def build_sets(setup=None) -> list[dict]:
             src = f"Hugging Face {q4.gguf_source(build)[0]}"
             def gp(role, opt=False, _f=files, _b=build, _s=src):
                 n, size, sha = _f[role]
-                return _pin(n, size, sha, fam, _b, role, opt, _s)
+                return _pin(n, size, sha, fam, _b, role, opt, _s, alt_shas=q4.gguf_earlier_shas(_b, role))
             quant = q4.GGUF_QUANTS[build]
             # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
             ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
@@ -479,7 +479,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                         cache[key] = kept
                         dirty = True
                 if kept is not None and pin["sha"]:
-                    if kept == pin["sha"]:
+                    if kept in (pin["sha"], *pin.get("alt_shas", ())):
                         row["verified"] = "yes"
                     else:
                         row.update(verified="mismatch", note=f"{p.name} is not the published file (its checksum differs). It may be another version or a fine-tune. Your file is not changed.")
@@ -526,6 +526,8 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                 continue                                   # the draft layer of a GGUF build is built at install, not a file to download
             entry = {"name": pin["name"], "bytes": pin["size"], "sha256": pin["sha"], "role": slot["role"], "source": pin["source"],
                      "to": str(write_to / pin["name"]), "key": f"{pin['family']}|{s['model']}|{slot['role']}|{pin['name']}"}
+            if pin.get("alt_shas"):
+                entry["alt_sha256"] = list(pin["alt_shas"])
             if slot["optional"] and not wants.get({"vision": "vision", "mmproj": "vision", "mtp": "mtp", "loop": "loop"}.get(slot["role"], ""), False):
                 optional_missing.append({**entry, "optional": True})
             else:
