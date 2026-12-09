@@ -5329,6 +5329,60 @@ class ForcedToolChoice(unittest.TestCase):
         finally:
             self.svc.undeclared_tool_calls = "text"
 
+    def test_tool_name_case_fold_takes_the_declared_tool(self):
+        """"tool_name_case": "fold": OpenCode declares `bash`, Qwen4 writes `<function=Bash>`: a call of `bash` on both routes,
+        nothing rejected.  The default ("exact") keeps it text, as before."""
+        from serve.frontend import CALL_END, CALL_START
+        props = {"type": "object", "properties": {"command": {"type": "string"}}}
+        self.says(CALL_START + "\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n" + CALL_END)
+        tools = [{"type": "function", "function": {"name": "bash", "description": "run a command", "parameters": props}},
+                 {"type": "function", "function": {"name": "edit", "description": "edit a file", "parameters": props}}]
+        for stream in (False, True):
+            with self.subTest(default=True, stream=stream):
+                code, b = self.openai(stream=stream, tools=tools)
+                finish, calls, _ = self.call_of(code, b, stream)
+                self.assertEqual((finish, calls), ("stop", []))
+                self.assertEqual([r["name"] for r in self._rejected_of(b, stream) or []], ["Bash"])
+        self.svc.tool_name_case = "fold"
+        try:
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    code, b = self.openai(stream=stream, tools=tools)
+                    finish, calls, _ = self.call_of(code, b, stream)
+                    self.assertEqual((finish, calls), ("tool_calls", [("bash", {"command": "ls"})]))
+                    self.assertIsNone(self._rejected_of(b, stream))
+            body = {"model": "m", "max_tokens": 400, "messages": [{"role": "user", "content": "list the files"}],
+                    "tools": [{"name": "bash", "description": "run a command", "input_schema": props}]}
+            req = urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                msg = json.loads(r.read().decode())
+            self.assertEqual(msg["stop_reason"], "tool_use")
+            self.assertEqual([(c["name"], c["input"]) for c in msg["content"] if c["type"] == "tool_use"],
+                             [("bash", {"command": "ls"})])
+            self.assertNotIn("strata_rejected_tool_calls", msg)
+        finally:
+            self.svc.tool_name_case = "exact"
+
+    def test_tool_name_case_fold_does_not_guess_between_tools_that_differ_only_in_case(self):
+        """Two declared tools that differ only in case: with "fold", a third spelling stays text and is named as rejected."""
+        from serve.frontend import CALL_END, CALL_START
+        props = {"type": "object", "properties": {"command": {"type": "string"}}}
+        self.says(CALL_START + "\n<function=BASH>\n<parameter=command>\nls\n</parameter>\n</function>\n" + CALL_END)
+        tools = [{"type": "function", "function": {"name": n, "description": "run a command", "parameters": props}}
+                 for n in ("bash", "Bash")]
+        self.svc.tool_name_case = "fold"
+        try:
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    code, b = self.openai(stream=stream, tools=tools)
+                    finish, calls, _ = self.call_of(code, b, stream)
+                    self.assertEqual((finish, calls), ("stop", []))
+                    rejected = self._rejected_of(b, stream)
+                    self.assertEqual([(r["name"], r["reason"]) for r in rejected or []], [("BASH", "undeclared")])
+        finally:
+            self.svc.tool_name_case = "exact"
+
     def test_undeclared_tool_calls_setting(self):
         from serve.server import undeclared_tool_calls_setting
         old = os.environ.pop("STRATA_UNDECLARED_TOOL_CALLS", None)

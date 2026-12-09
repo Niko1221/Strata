@@ -953,6 +953,19 @@ def undeclared_tool_calls_setting(cfg: dict) -> str:
     return mode
 
 
+def tool_name_case_setting(cfg: dict) -> str:
+    """The config's "tool_name_case": "exact" (the default, when the config does not name it) runs a call only under a
+    name the request declared as written; "fold" also takes a declared name written in another case (`Bash` for a
+    declared `bash`) when it names exactly one declared tool, and returns the call under the declared spelling
+    (OutputParser.fold_name_case).  Anything else stops the start."""
+    mode = cfg.get("tool_name_case")
+    if mode is None:                                  # the environment names it too (STRATA_TOOL_NAME_CASE); the config wins
+        mode = os.environ.get("STRATA_TOOL_NAME_CASE") or "exact"
+    if mode not in ("exact", "fold"):
+        raise SystemExit(f"[strata] config \"tool_name_case\" must be \"exact\" or \"fold\", not {mode!r}")
+    return mode
+
+
 def tool_call_recovery_setting(cfg: dict) -> bool:
     """The config's "tool_call_recovery" (see OutputParser's recover): ON when the config does not name it (since 0.2.8; 0.2.7 and before: off),
     "tool_call_recovery": false turns it off. Anything but true or false stops the start."""
