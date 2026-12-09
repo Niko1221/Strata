@@ -143,3 +143,11 @@ The runner wrote exactly one held result with repeat_index=1 and
 repeat_count=3, then stopped. The result contained zero model rounds and
 zero model calls. This verifies that repeat mode does not turn a resource
 hold into three duplicate attempts.
+
+A second preserved development attempt,
+dev/agent-bench-dev-0177-par2-runs3/results.jsonl, also contains 21 held
+records (seven cases retried three times), this time all held by
+x1-370 fleet pressure guard. No model calls or token usage were recorded.
+The suite now fails fast on local or remote resource-admission holds instead
+of spending the remaining retry attempts on a gate that requires a resource
+change.

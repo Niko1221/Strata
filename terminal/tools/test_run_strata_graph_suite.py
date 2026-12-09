@@ -23,6 +23,44 @@ class SuiteRunnerTests(unittest.TestCase):
             [("case-1", "adaptive"), ("case-1", "no_context"), ("case-2", "adaptive")],
         )
 
+    def test_suite_fails_fast_on_resource_admission_hold(self):
+        import json
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "cases.jsonl"
+            dataset.write_text(json.dumps({
+                "id": "one", "prompt": "p", "literals": ["a.py"],
+            }) + "\n")
+            calls = []
+            def process_run(command, **kwargs):
+                calls.append(command)
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "case_id": "one", "mode": "no_context", "status": "held",
+                        "result": {
+                            "model": None,
+                            "hold_reason": "local inference host RAM reserve low",
+                        },
+                    }),
+                    stderr="",
+                )
+            replies = [
+                {"loaded": True, "activity": {"in_flight": 0}},
+                {"data": [{"id": "strata/test"}]},
+            ]
+            with self.assertRaisesRegex(S.SuiteError, "blocked by resource admission"):
+                S.run_suite(
+                    dataset=dataset, output=root / "results.jsonl",
+                    base_url="http://127.0.0.1:19184", model="strata/test",
+                    modes=("no_context",), status_call=lambda url, timeout=5: replies.pop(0),
+                    process_probe=lambda target_port: [],
+                    process_run=process_run, sleep=lambda _: self.fail("resource holds are not retried"),
+                    max_attempts=3,
+                )
+            self.assertEqual(len(calls), 1)
+
     def test_suite_pins_single_run_for_each_child_benchmark(self):
         import json
         from types import SimpleNamespace

@@ -257,11 +257,18 @@ def run_suite(
                 success = True
                 break
             held += 1
+            reason = (record.get("result") or {}).get("hold_reason")
             print(json.dumps({
                 "case_id": case_id, "mode": mode, "status": "held",
-                "attempt": attempt,
-                "reason": (record.get("result") or {}).get("hold_reason"),
+                "attempt": attempt, "reason": reason,
             }), flush=True)
+            if isinstance(reason, str) and (
+                reason.startswith("local inference host ")
+                or reason.startswith("x1-370 fleet pressure guard")
+            ):
+                raise SuiteError(
+                    f"{case_id}/{mode} blocked by resource admission: {reason}"
+                )
             sleep(poll_interval)
         if not success:
             raise SuiteError(f"{case_id}/{mode} remained held after {max_attempts} attempts")
