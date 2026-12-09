@@ -149,6 +149,11 @@ int main() {
                                    std::numeric_limits<uint64_t>::max(), 0), "maximal exact bound");
     check(!conversation_memory_admit(std::numeric_limits<uint64_t>::max(),
                                     std::numeric_limits<uint64_t>::max(), 1), "maximal sum overflow rejected");
+    // the restore floor: unset (-1) follows the parking floor byte for byte; an explicit 0 or more overrides it
+    check(conversation_restore_floor_mib(-1, 4096) == 4096, "the default restore floor is the parking floor");
+    check(conversation_restore_floor_mib(512, 4096) == 512, "an explicit restore floor overrides the parking floor");
+    check(conversation_restore_floor_mib(0, 4096) == 0, "zero is an explicit restore floor, not the default");
+    check(conversation_restore_floor_mib(-1, 0) == 0, "an unset restore floor follows a zero parking floor");
     // #3493: the budget used when --conversation-cache-mib is not given
     const auto GiB = [](uint64_t n) { return n << 30; };
     check(auto_conversation_cache_mib({}, 2560) == 0, "unknown telemetry: no cache");
