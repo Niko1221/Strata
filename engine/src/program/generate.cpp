@@ -5929,6 +5929,40 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // Opt-in STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
+    // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
+    if (const char* stk_env = std::getenv("STRATA_CUDA_STACK_BYTES"); stk_env != nullptr && stk_env[0] != '\0') {
+        char* endp = nullptr;
+        const unsigned long long req = std::strtoull(stk_env, &endp, 10);
+        if (endp == stk_env || *endp != '\0') {
+            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not an integer; ignored\n", stk_env);
+        } else if (req > 0) {
+            constexpr unsigned long long kMinStack = 64;
+            constexpr unsigned long long kMaxStack = 65536;
+            const size_t target = (size_t) std::min(std::max(req, kMinStack), kMaxStack);
+            (void) cudaFree(0);
+            size_t free_before = 0, total_b = 0, prev_lim = 0;
+            (void) cudaMemGetInfo(&free_before, &total_b);
+            (void) cudaDeviceGetLimit(&prev_lim, cudaLimitStackSize);
+            const cudaError_t se = cudaDeviceSetLimit(cudaLimitStackSize, target);
+            if (se != cudaSuccess) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%llu: cudaDeviceSetLimit(%zu) failed: %s\n",
+                             req, target, cudaGetErrorString(se));
+            } else {
+                size_t free_after = 0, cur_lim = 0;
+                (void) cudaMemGetInfo(&free_after, &total_b);
+                (void) cudaDeviceGetLimit(&cur_lim, cudaLimitStackSize);
+                const double delta_mib = ((double) free_after - (double) free_before) / 1048576.0;
+                std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%llu: cudaLimitStackSize %zu -> %zu B "
+                             "(reclaimed %+.1f MiB VRAM; free %.1f -> %.1f MiB)\n",
+                             req, prev_lim, cur_lim, delta_mib,
+                             (double) free_before / 1048576.0, (double) free_after / 1048576.0);
+            }
+        }
+    }
+#endif
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
     // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
