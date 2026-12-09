@@ -353,21 +353,101 @@ int main() {
         check(h0 > h1, "smaller-budget GPU0 holds more top-100 hot experts on layer 0");
         check(t10_0 >= 4 && t10_0 <= 7 && t10_0 + t10_1 == 10, "top-10 experts interleaved across both GPUs (low variance)");
         check(share0 > 0.48 && share0 < 0.52, "layer-0 expected hit load balanced within +/-2% of 50/50");
-        check(ep2_load_share0_of(nullptr) == 0.60, "default EP2 GPU0 load share is 0.60");
-        check(ep2_load_share0_of("0.45") == 0.45, "custom EP2 GPU0 load share parsed");
-        check(ep2_load_share0_of("2.0") == 0.90, "EP2 GPU0 load share clamped high");
 
-        // Verify cost-weighted default target_load_share0=0.60 shifts hot load onto smaller-capacity GPU0 while preserving union.
+        // Verify STRATA_EP2_CARD_COST parsing, probe normalization, and target share derivation.
         {
+            double c0 = 0.0, c1 = 0.0;
+            check(ep2_parse_card_cost("1.0,1.6", c0, c1) && std::fabs(c0 - 1.0) < 1e-9 && std::fabs(c1 - 1.6) < 1e-9,
+                  "parse STRATA_EP2_CARD_COST=1.0,1.6");
+            check(ep2_parse_card_cost("2.0, 3.2", c0, c1) && std::fabs(c0 - 1.0) < 1e-9 && std::fabs(c1 - 1.6) < 1e-9,
+                  "parse normalizes scale to min=1.0");
+            check(ep2_parse_card_cost("1.6:1.0", c0, c1) && std::fabs(c0 - 1.6) < 1e-9 && std::fabs(c1 - 1.0) < 1e-9,
+                  "parse colon-separated swapped costs");
+            check(ep2_parse_card_cost("1.0,50.0", c0, c1) && std::fabs(c0 - 1.0) < 1e-9 && std::fabs(c1 - 9.0) < 1e-9,
+                  "parse clamps extreme ratio to 9.0");
+            check(!ep2_parse_card_cost(nullptr, c0, c1) && !ep2_parse_card_cost("", c0, c1) &&
+                      !ep2_parse_card_cost("1.0", c0, c1) && !ep2_parse_card_cost("0,1.6", c0, c1) &&
+                      !ep2_parse_card_cost("-1,1.6", c0, c1) && !ep2_parse_card_cost("1.0,abc", c0, c1) &&
+                      !ep2_parse_card_cost("1.0,1.6,2.0", c0, c1),
+                  "invalid STRATA_EP2_CARD_COST strings rejected");
+            ep2_card_costs_from_ms(3.1, 4.96, c0, c1);
+            check(std::fabs(c0 - 1.0) < 1e-9 && std::fabs(c1 - 1.6) < 1e-9, "probe ms normalized to cost 1.0,1.6");
+            check(std::fabs(ep2_target_share0_from_costs(1.0, 1.6) - (1.6 / 2.6)) < 1e-9,
+                  "target hit share0 equalizes hits*cost for 1.0,1.6");
+            check(std::fabs(ep2_target_share0_from_costs(1.6, 1.0) - (1.0 / 2.6)) < 1e-9,
+                  "target hit share0 equalizes hits*cost for swapped 1.6,1.0");
+            ep2_card_costs_from_ms(0.0, 1.0, c0, c1);
+            check(c0 == 1.0 && c1 == 1.0, "non-positive probe ms falls back to 1.0,1.0");
+
+            // Probe slot selector spans low/mid/high arena with unique slots.
+            const auto pslots = ep2_select_probe_slots(4083, 64);
+            check(pslots.size() == 64, "probe selects 64 slots");
+            std::set<int32_t> pset(pslots.begin(), pslots.end());
+            check(pset.size() == 64, "probe slots strictly unique");
+            check(*pset.begin() < 100 && *pset.rbegin() > 3950, "probe slots span full arena");
+            check(ep2_select_probe_slots(10, 64).size() == 10, "probe slot count capped to n_slots");
+        }
+
+        // Verify speed-aware placement equalizes hits*cost for (1.0, 1.6), swapped (1.6, 1.0), and extreme (1.0, 3.0)
+        // while keeping exact per-card slot counts, maximal union, dup=0, and layer-grouped slot layout.
+        {
+            const Ep2ExpertUnionPlan up = ep2_plan_expert_union(ranked, 40, 256, lsb, b0, b1, -1, -1);
             std::vector<std::pair<int32_t, int32_t>> cp0, cp1;
-            uint64_t cu0 = 0, cu1 = 0;
-            ep2_partition_experts_bytes(ranked, 40, 256, lsb, b0, b1, -1, -1, cp0, cp1, cu0, cu1, 0.60);
-            check(cp0.size() == bp0.size() && cp1.size() == bp1.size(), "0.60 target preserves exact per-card slot counts");
-            double cw0 = 0.0, cw1 = 0.0;
-            for (const auto& pr : cp0) if (pr.first == 0) cw0 += ep2_expert_rank_weight(pr.second);
-            for (const auto& pr : cp1) if (pr.first == 0) cw1 += ep2_expert_rank_weight(pr.second);
-            const double cshare0 = cw0 / (cw0 + cw1);
-            check(cshare0 > 0.57 && cshare0 < 0.63, "0.60 target shifts layer-0 expected load to ~60/40");
+            const Ep2PlacementSummary s_norm = ep2_assign_expert_union(up, 1.0, 1.6, cp0, cp1);
+            check(cp0.size() == bp0.size() && cp1.size() == bp1.size(), "1.0,1.6 preserves exact per-card slot counts");
+            std::set<std::pair<int32_t, int32_t>> cu;
+            for (size_t i = 0; i < cp0.size(); ++i) {
+                check(cu.insert(cp0[i]).second, "cp0 unique");
+                if (i > 0) check(cp0[i].first >= cp0[i - 1].first, "cp0 layer-grouped for open_sized alignment");
+            }
+            for (size_t i = 0; i < cp1.size(); ++i) {
+                check(cu.insert(cp1[i]).second, "cp0/cp1 disjoint (dup=0)");
+                if (i > 0) check(cp1[i].first >= cp1[i - 1].first, "cp1 layer-grouped for open_sized alignment");
+            }
+            check(cu.size() == bu.size(), "1.0,1.6 preserves exact maximal union");
+            check(s_norm.expected_share0 > 0.58 && s_norm.expected_share0 <= 0.62,
+                  "1.0,1.6 shifts expected hit share0 toward 61.5% within GPU0 slot capacity");
+            check(s_norm.expected_time_ratio > 0.95 && s_norm.expected_time_ratio < 1.12,
+                  "1.0,1.6 brings expected time ratio close to 1.0 (capacity-clamped at 84/204 slots)");
+
+            // Realistic 2x1080Ti capacities (GPU0=4083, GPU1=5099, union=9182/10240): exact hits*cost equalization.
+            {
+                const Ep2ExpertUnionPlan up_bench = ep2_plan_expert_union(
+                    ranked, 40, 256, lsb, 20ull << 30, 20ull << 30, 4083, 5099);
+                std::vector<std::pair<int32_t, int32_t>> b0p, b1p;
+                const Ep2PlacementSummary sb_norm = ep2_assign_expert_union(up_bench, 1.0, 1.6, b0p, b1p);
+                check(b0p.size() == 4083 && b1p.size() == 5099, "bench 4083/5099 exact slot counts preserved");
+                check(sb_norm.expected_share0 > 0.605 && sb_norm.expected_share0 < 0.625,
+                      "bench 1.0,1.6 hits ~61.5% expected hit share on GPU0");
+                check(sb_norm.expected_time_ratio > 0.97 && sb_norm.expected_time_ratio < 1.03,
+                      "bench 1.0,1.6 equalizes expected routed-expert time within +/-3%");
+
+                const Ep2PlacementSummary sb_swap = ep2_assign_expert_union(up_bench, 1.6, 1.0, b0p, b1p);
+                check(b0p.size() == 4083 && b1p.size() == 5099, "bench swapped exact slot counts preserved");
+                check(sb_swap.expected_share0 > 0.375 && sb_swap.expected_share0 < 0.395,
+                      "bench swapped 1.6,1.0 hits ~38.5% expected hit share on GPU0 (61.5% on faster GPU1)");
+                check(sb_swap.expected_time_ratio > 0.97 && sb_swap.expected_time_ratio < 1.03,
+                      "bench swapped 1.6,1.0 equalizes expected routed-expert time within +/-3%");
+            }
+
+            // Rank-swapped (GPU0 slow 1.6, GPU1 fast 1.0): hottest experts go to GPU1.
+            std::vector<std::pair<int32_t, int32_t>> sp0, sp1;
+            const Ep2PlacementSummary s_swap = ep2_assign_expert_union(up, 1.6, 1.0, sp0, sp1);
+            check(sp0.size() == bp0.size() && sp1.size() == bp1.size(), "1.6,1.0 preserves exact per-card slot counts");
+            check(s_swap.expected_share0 > 0.36 && s_swap.expected_share0 < 0.41,
+                  "1.6,1.0 shifts expected hit share0 down to ~38.5% (GPU1 fast gets ~61.5%)");
+            check(s_swap.expected_time_ratio > 0.95 && s_swap.expected_time_ratio < 1.05,
+                  "1.6,1.0 equalizes expected routed-expert time across cards");
+            int swap_t100_0 = 0, swap_t100_1 = 0;
+            for (const auto& pr : sp0) if (pr.first == 0 && pr.second < 100) ++swap_t100_0;
+            for (const auto& pr : sp1) if (pr.first == 0 && pr.second < 100) ++swap_t100_1;
+            check(swap_t100_1 > swap_t100_0, "swapped faster GPU1 holds more top-100 hot experts");
+
+            // Extreme asymmetry (1.0, 3.0): saturates GPU0 with all hottest experts within capacity, union preserved.
+            std::vector<std::pair<int32_t, int32_t>> ep0, ep1;
+            const Ep2PlacementSummary s_ext = ep2_assign_expert_union(up, 1.0, 3.0, ep0, ep1);
+            check(ep0.size() == bp0.size() && ep1.size() == bp1.size(), "1.0,3.0 preserves exact slot counts");
+            check(s_ext.expected_share0 >= s_norm.expected_share0, "1.0,3.0 pushes at least as much load to GPU0");
         }
 
         // Tight remainder packing: when GPU0 has room for one 1.7 MB slot but not a 2.0 MB slot, it still packs a 1.7 MB slot.
@@ -508,11 +588,13 @@ int main() {
             // GPU1 is heavily loaded on L0 (10 vs 2), so L0 hot miss should go to GPU0 (coldest inactive victim = 1).
             // GPU0 is heavily loaded on L1 (10 vs 2), so L1 hot miss should go to GPU1 (coldest inactive victim = 3, higher profile rank).
             std::vector<float> ld0 = {2.0f, 10.0f}, ld1 = {10.0f, 2.0f};
-            const auto sw = ep2_plan_adaptive_swaps(NL, NE, usage, r0, r1, pr, act, ld0, ld1, 0.50, 2.0f, 1.5f, 2);
+            const auto sw = ep2_plan_adaptive_swaps(NL, NE, usage, r0, r1, pr, act, ld0, ld1, 1.0, 1.0, 2.0f, 1.5f, 2);
             check(sw.size() == 2, "capped to max_swaps=2");
-            check(sw[0].layer == 1 && sw[0].in_expert == 4 && sw[0].rank == 1 && sw[0].out_expert == 3 && sw[0].slot == 4,
+            check(sw[0].layer == 1 && sw[0].in_expert == 4 && sw[0].rank == 1 && sw[0].out_expert == 3 && sw[0].slot == 4 &&
+                      sw[0].peer_slot < 0,
                   "hottest miss on L1 routes to less-loaded GPU1 evicting coldest profile rank 3");
-            check(sw[1].layer == 0 && sw[1].in_expert == 6 && sw[1].rank == 0 && sw[1].out_expert == 1 && sw[1].slot == 1,
+            check(sw[1].layer == 0 && sw[1].in_expert == 6 && sw[1].rank == 0 && sw[1].out_expert == 1 && sw[1].slot == 1 &&
+                      sw[1].peer_slot < 0,
                   "L0 miss routes to less-loaded GPU0 skipping active victim 2 and evicting inactive victim 1");
             // Verify disjointness and uniqueness.
             std::set<std::pair<int32_t, int32_t>> ins, outs;
@@ -522,6 +604,41 @@ int main() {
                 check(act[(size_t) (s.layer * NE + s.out_expert)] == 0, "active expert never evicted");
                 check(ins.insert({s.layer, s.in_expert}).second, "unique in_expert");
                 check(outs.insert({s.layer, s.out_expert}).second, "unique out_expert");
+            }
+
+            // Speed-aware miss promotion: equal current loads (5, 5), cost=(1.0, 1.6) routes hot miss to faster GPU0;
+            // swapped cost=(1.6, 1.0) routes it to faster GPU1.
+            {
+                std::vector<float> u2(NL * NE, 0.0f);
+                u2[6] = 4.0f;  // miss on L0
+                std::vector<float> eq0 = {5.0f, 0.0f}, eq1 = {5.0f, 0.0f};
+                const auto sw_fast0 = ep2_plan_adaptive_swaps(NL, NE, u2, r0, r1, pr, act, eq0, eq1, 1.0, 1.6, 2.0f, 1.5f, 4);
+                check(sw_fast0.size() == 1 && sw_fast0[0].peer_slot < 0 && sw_fast0[0].rank == 0 &&
+                          sw_fast0[0].in_expert == 6 && sw_fast0[0].out_expert == 1,
+                      "speed-aware miss promotion prefers faster GPU0 and evicts its coldest inactive victim");
+                const auto sw_fast1 = ep2_plan_adaptive_swaps(NL, NE, u2, r0, r1, pr, act, eq0, eq1, 1.6, 1.0, 2.0f, 1.5f, 4);
+                check(sw_fast1.size() == 1 && sw_fast1[0].peer_slot < 0 && sw_fast1[0].rank == 1 &&
+                          sw_fast1[0].in_expert == 6 && sw_fast1[0].out_expert == 5,
+                      "speed-aware miss promotion prefers faster GPU1 when rank-swapped");
+            }
+
+            // Speed-aware cross-card hot<->cold rebalancing when no misses exist:
+            // GPU1 is 1.6x slower with equal hits (6, 6) -> time 6.0 vs 9.6; hot expert 3 on GPU1 swaps with coldest inactive expert 1 on GPU0.
+            {
+                std::vector<float> u3(NL * NE, 0.0f);
+                u3[3] = 2.5f;  // hot resident on slow GPU1 (slot 0)
+                u3[0] = 3.0f;  // hot resident on fast GPU0 (must not be evicted)
+                std::vector<float> l0_eq = {6.0f, 0.0f}, l1_eq = {6.0f, 0.0f};
+                const auto sw_x = ep2_plan_adaptive_swaps(NL, NE, u3, r0, r1, pr, act, l0_eq, l1_eq, 1.0, 1.6, 2.0f, 1.5f, 4);
+                check(sw_x.size() == 1, "plans one cross-card hot<->cold rebalancing swap");
+                check(sw_x[0].layer == 0 && sw_x[0].rank == 0 && sw_x[0].in_expert == 3 && sw_x[0].out_expert == 1 &&
+                          sw_x[0].slot == 1 && sw_x[0].peer_slot == 0,
+                      "moves hot expert 3 from slow GPU1:0 to fast GPU0:1, sending cold inactive expert 1 back to GPU1:0");
+
+                // Already time-balanced (ld0=8.0*1.0 == ld1=5.0*1.6): zero swaps (no thrashing).
+                std::vector<float> l0_bal = {8.0f, 0.0f}, l1_bal = {5.0f, 0.0f};
+                const auto sw_none = ep2_plan_adaptive_swaps(NL, NE, u3, r0, r1, pr, act, l0_bal, l1_bal, 1.0, 1.6, 2.0f, 1.5f, 4);
+                check(sw_none.empty(), "no cross-card swap when layer time is already balanced");
             }
         }
     }

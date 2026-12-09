@@ -338,6 +338,9 @@ private:
     bool verify_split_prefill_parity(const WeightTable& wt0, std::string& err);
     bool init_mailbox(std::string& err);
     bool probe_p2p(std::string& err);
+    bool probe_card_speed(ExpertCache& cache0, ExpertCache& cache1, ExpertSource& src,
+                          double& ms0_out, double& ms1_out, int64_t& probe_layer_out,
+                          int& probe_slots_out, int& probe_evals_out, std::string& err);
     bool init_decode_state(const SessionState& ss0, std::string& err);
     bool init_workspace(int rank, const SessionState& ss0, std::string& err);
     bool capture_rank(int rank, int T, std::string& err);
@@ -396,7 +399,7 @@ private:
     bool adapt_pending_[2] = {false, false};
     int64_t adapt_windows_ = 0;
     int64_t adapt_req_windows_ = 0;
-    double load_share0_ = 0.60;
+    double card_cost_[2] = {1.0, 1.0};
     float adapt_decay_ = 0.80f;
     const char* adapt_every_env_ = nullptr;
     const char* adapt_swaps_env_ = nullptr;
