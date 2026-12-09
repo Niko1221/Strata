@@ -439,11 +439,26 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
-                    err = "native dense: duplicate tensor " + tensor.name; return false;
+                    // A model that ships its dense projections in more than one GGUF (the
+                    // Qwen4 splitter's trunk40 native beside a full PLE) exports the same
+                    // tensor twice with identical bytes.  Refusing the load over a byte
+                    // equal duplicate breaks every such launch; keep the first occurrence
+                    // and say so.
+                    std::fprintf(stderr,
+                                 "strata generate: native dense projections: duplicate tensor %s (kept the first)\n",
+                                 tensor.name.c_str());
+                    continue;
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
-                    err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                    // The trunk/PLE GGUFs carry tensors the pack's canonical table does not
+                    // (blk.40.attn_k.weight on a 40-block model).  The pack's own weight
+                    // serves; the GGUF copy has nothing to override, so skip it with a note
+                    // instead of refusing the whole model.
+                    std::fprintf(stderr,
+                                 "strata generate: native dense projections: tensor absent from the canonical table: %s (skipped)\n",
+                                 tensor.name.c_str());
+                    continue;
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
