@@ -189,8 +189,22 @@ The table-off default holds. Report: `dev/bench-dev-0177-hipblaslt/`.
 utilization on this Halo card. `--parallel 4` holds. Report:
 `dev/bench-dev-0177-parallel2/`.
 
-Remaining candidate knobs on the 0.1.77 baseline: `STRATA_SH_STREAM=1`,
-`STRATA_PF_F16=1`.
+`STRATA_SH_STREAM=1` re-tested on dev 0.1.77: chat **40.10** (−6.5%), 4K
+prefill **733.5** (−4.1%), 16K prefill **714.5** (−2.3%), agent decode
+**37.50** (−1.1%), 4 clients **69.79** (+1.5%, noise) — all worse than OFF
+(chat 42.90, 4K 765.2, 16K 731.4, agent 37.90, 4 clients 68.74). The
+SH_STREAM-off default holds. Report: `dev/bench-dev-0177-shstream/`.
+
+`STRATA_PF_F16=1` re-tested on dev 0.1.77: chat **40.80** (−4.9%), 4K
+prefill **749.9** (−2.0%), 16K prefill **731.2** (~flat), agent decode
+**37.30** (−1.6%), 4 clients **71.62** (+4.2%) — mixed, worse on key
+single-stream metrics vs OFF (chat 42.90, 4K 765.2, 16K 731.4, agent 37.90,
+4 clients 68.74). The PF_F16-off default holds. Report:
+`dev/bench-dev-0177-pff16/`.
+
+Tuning complete on dev engine 0.1.77: all candidate knobs tested and rejected
+except the gfx1151 opt-in switch set itself. Final adopted config:
+`--expert-frac 0.8 --kv int8 --ple-io direct --parallel 4` + `STRATA_FAST=1`.
 
 ## Tuning plan (gfx1151, Linux)
 
