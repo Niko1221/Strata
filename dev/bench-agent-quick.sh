@@ -40,6 +40,11 @@ total=0
 for mode in $MODES; do
   for case_id in $CASES; do
     total=$((total + 1))
+    # no_context must NOT enable repository context; fixed_context/adaptive MUST.
+    CTX_FLAG=""
+    if [[ "$mode" != "no_context" ]]; then
+      CTX_FLAG="--enable-repository-context"
+    fi
     printf "   %-20s / %-30s ... " "$mode" "$case_id"
     out=$(STRATA_RUNS="$STRATA_RUNS" STRATA_MAX_RETRIES="$STRATA_MAX_RETRIES" \
       python3 "$REPO/terminal/tools/strata_graph_benchmark.py" \
@@ -49,7 +54,7 @@ for mode in $MODES; do
         --output "$OUTDIR/results_${mode}.jsonl" \
         --base-url "http://127.0.0.1:$DEV_PORT" \
         --model "$DEV_MODEL" \
-        --enable-repository-context \
+        $CTX_FLAG \
         --max-tokens 768 --timeout 120 2>&1) || true
     status=$(echo "$out" | python3 -c "
 import sys,json
