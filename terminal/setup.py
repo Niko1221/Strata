@@ -11569,7 +11569,15 @@ def qwen4_folder(a) -> Path:
     """Where the Qwen4-35B-A3B files live: --gguf-dir (the person's own folder or file), else <models>/qwen4-35b-a3b."""
     if getattr(a, "gguf_dir", None):
         p = Path(a.gguf_dir)
-        return p.parent if p.is_file() else p
+        p = p.parent if p.is_file() else p
+        # A Metal tier dir (<root>/metal/<build>) is the engine's run view, not the model root: the run config's --native
+        # points into it, so a reload that hands it back as --gguf-dir would otherwise double the path on every pass
+        # (<root>/metal/<build>/metal/<build>), and each reload would nest one level deeper.  Climb back to the model root.
+        if (p.parent.name == qwen4_family.METAL_SUBDIR
+                and p.name.lower() in {b.lower() for b in qwen4_family.BUILDS}
+                and p.parent.parent.name == qwen4_family.FAMILY):
+            return p.parent.parent
+        return p
     return Path(getattr(a, "models_dir", None) or (home() / "models")) / qwen4_family.FAMILY
 
 
