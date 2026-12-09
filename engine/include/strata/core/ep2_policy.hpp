@@ -322,6 +322,62 @@ inline Ep2AdaptWindowParams ep2_adapt_window_params(int64_t req_win,
     return p;
 }
 
+inline bool ep2_parse_card_cost(const char* env, double& cost0, double& cost1) {
+    if (env == nullptr || env[0] == '\0') return false;
+    char* end0 = nullptr;
+    const double c0 = std::strtod(env, &end0);
+    if (end0 == env || !(c0 > 0.0) || !std::isfinite(c0)) return false;
+    while (*end0 == ' ' || *end0 == '\t') ++end0;
+    if (*end0 != ',' && *end0 != ':') return false;
+    ++end0;
+    char* end1 = nullptr;
+    const double c1 = std::strtod(end0, &end1);
+    if (end1 == end0 || !(c1 > 0.0) || !std::isfinite(c1)) return false;
+    while (*end1 == ' ' || *end1 == '\t') ++end1;
+    if (*end1 != '\0') return false;
+    const double lo = std::min(c0, c1);
+    cost0 = std::min(9.0, c0 / lo);
+    cost1 = std::min(9.0, c1 / lo);
+    return true;
+}
+
+inline void ep2_card_costs_from_ms(double ms0, double ms1, double& cost0, double& cost1) {
+    if (!(ms0 > 0.0) || !(ms1 > 0.0) || !std::isfinite(ms0) || !std::isfinite(ms1)) {
+        cost0 = 1.0;
+        cost1 = 1.0;
+        return;
+    }
+    const double lo = std::min(ms0, ms1);
+    cost0 = std::min(9.0, ms0 / lo);
+    cost1 = std::min(9.0, ms1 / lo);
+}
+
+inline double ep2_target_share0_from_costs(double cost0, double cost1) {
+    if (!(cost0 > 0.0) || !(cost1 > 0.0) || !std::isfinite(cost0) || !std::isfinite(cost1)) return 0.50;
+    return std::max(0.10, std::min(0.90, cost1 / (cost0 + cost1)));
+}
+
+inline std::vector<int32_t> ep2_select_probe_slots(int64_t n_slots, int want) {
+    std::vector<int32_t> out;
+    if (n_slots <= 0 || want <= 0) return out;
+    const int n = (int) std::min<int64_t>(n_slots, (int64_t) want);
+    out.reserve((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        const int64_t base = ((int64_t) i * n_slots) / (int64_t) n;
+        const int64_t next = ((int64_t) (i + 1) * n_slots) / (int64_t) n;
+        const int64_t span = std::max<int64_t>(1, next - base);
+        const uint64_t h = ((uint64_t) (i + 1) * 6364136223846793005ull + 1442695040888963407ull) >> 32;
+        out.push_back((int32_t) (base + (int64_t) (h % (uint64_t) span)));
+    }
+    uint64_t st = 0x9e3779b97f4a7c15ull ^ (uint64_t) n_slots;
+    for (int i = n - 1; i > 0; --i) {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        const int j = (int) ((st >> 33) % (uint64_t) (i + 1));
+        std::swap(out[(size_t) i], out[(size_t) j]);
+    }
+    return out;
+}
+
 struct Ep2AdaptSwap {
     float gain = 0.0f;
     int32_t layer = 0;
@@ -329,6 +385,7 @@ struct Ep2AdaptSwap {
     int32_t out_expert = -1;
     int32_t rank = 0;
     int32_t slot = -1;
+    int32_t peer_slot = -1;  // >= 0: cross-card hot<->cold swap between (1-rank, peer_slot) and (rank, slot)
 };
 
 inline std::vector<Ep2AdaptSwap> ep2_plan_adaptive_swaps(
@@ -340,13 +397,13 @@ inline std::vector<Ep2AdaptSwap> ep2_plan_adaptive_swaps(
     const std::vector<uint8_t>& active_mask,
     const std::vector<float>& layer_load0,
     const std::vector<float>& layer_load1,
-    double target_share0, float min_usage, float min_gain, int max_swaps) {
-    std::vector<Ep2AdaptSwap> swaps;
-    if (n_layers <= 0 || n_expert <= 0 || max_swaps <= 0) return swaps;
+    double cost0, double cost1, float min_usage, float min_gain, int max_swaps) {
+    std::vector<Ep2AdaptSwap> miss_swaps, rebal_swaps;
+    if (n_layers <= 0 || n_expert <= 0 || max_swaps <= 0) return {};
     const size_t total = (size_t) (n_layers * n_expert);
-    if (usage.size() < total || res0.size() < total || res1.size() < total) return swaps;
-    const double s0 = std::max(0.10, std::min(0.90, target_share0));
-    const double s1 = 1.0 - s0;
+    if (usage.size() < total || res0.size() < total || res1.size() < total) return {};
+    double nc0 = 1.0, nc1 = 1.0;
+    ep2_card_costs_from_ms(cost0, cost1, nc0, nc1);
     const bool has_pr = profile_rank.size() >= total;
     const bool has_act = active_mask.size() >= total;
 
@@ -356,60 +413,137 @@ inline std::vector<Ep2AdaptSwap> ep2_plan_adaptive_swaps(
         int32_t e;
         int32_t slot;
     };
-    std::vector<Item> cand, v0, v1;
+    auto hot_first = [](const Item& a, const Item& b) {
+        return a.u != b.u ? a.u > b.u : a.pr < b.pr;
+    };
+    auto cold_first = [](const Item& a, const Item& b) {
+        return a.u != b.u ? a.u < b.u : a.pr > b.pr;
+    };
+    std::vector<Item> cand, v0, v1, h0, h1;
+    std::vector<uint8_t> touched((size_t) n_expert, 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         cand.clear();
         v0.clear();
         v1.clear();
+        h0.clear();
+        h1.clear();
+        std::fill(touched.begin(), touched.end(), (uint8_t) 0);
         const size_t base = (size_t) (l * n_expert);
         for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
             const size_t idx = base + (size_t) e;
             const int32_t r0 = res0[idx];
             const int32_t r1 = res1[idx];
             const int32_t pr = has_pr ? profile_rank[idx] : e;
+            const bool active = has_act && active_mask[idx] != 0;
             if (r0 < 0 && r1 < 0) {
                 if (usage[idx] >= min_usage) cand.push_back({usage[idx], pr, e, -1});
-            } else if (!has_act || active_mask[idx] == 0) {
-                if (r0 >= 0) v0.push_back({usage[idx], pr, e, r0});
-                else if (r1 >= 0) v1.push_back({usage[idx], pr, e, r1});
+            } else if (r0 >= 0) {
+                if (!active) v0.push_back({usage[idx], pr, e, r0});
+                if (usage[idx] >= min_usage) h0.push_back({usage[idx], pr, e, r0});
+            } else if (r1 >= 0) {
+                if (!active) v1.push_back({usage[idx], pr, e, r1});
+                if (usage[idx] >= min_usage) h1.push_back({usage[idx], pr, e, r1});
             }
         }
-        if (cand.empty() || (v0.empty() && v1.empty())) continue;
-        std::sort(cand.begin(), cand.end(), [](const Item& a, const Item& b) {
-            return a.u != b.u ? a.u > b.u : a.pr < b.pr;
-        });
-        auto cold_first = [](const Item& a, const Item& b) {
-            return a.u != b.u ? a.u < b.u : a.pr > b.pr;
-        };
+        std::sort(cand.begin(), cand.end(), hot_first);
         std::sort(v0.begin(), v0.end(), cold_first);
         std::sort(v1.begin(), v1.end(), cold_first);
 
         double ld0 = (size_t) l < layer_load0.size() ? (double) layer_load0[(size_t) l] : 0.0;
         double ld1 = (size_t) l < layer_load1.size() ? (double) layer_load1[(size_t) l] : 0.0;
         size_t i0 = 0, i1 = 0;
-        for (const Item& c : cand) {
-            const bool ok0 = (i0 < v0.size()) && (c.u >= v0[i0].u + min_gain);
-            const bool ok1 = (i1 < v1.size()) && (c.u >= v1[i1].u + min_gain);
-            if (!ok0 && !ok1) break;
-            int pick = 0;
-            if (ok0 && ok1) {
-                const float du = v0[i0].u - v1[i1].u;
-                if (du < -0.5f) pick = 0;
-                else if (du > 0.5f) pick = 1;
-                else pick = (ld0 / s0 <= ld1 / s1) ? 0 : 1;
-            } else {
-                pick = ok0 ? 0 : 1;
+        if (!cand.empty() && (!v0.empty() || !v1.empty())) {
+            for (const Item& c : cand) {
+                while (i0 < v0.size() && touched[(size_t) v0[i0].e]) ++i0;
+                while (i1 < v1.size() && touched[(size_t) v1[i1].e]) ++i1;
+                const bool ok0 = (i0 < v0.size()) && (c.u >= v0[i0].u + min_gain);
+                const bool ok1 = (i1 < v1.size()) && (c.u >= v1[i1].u + min_gain);
+                if (!ok0 && !ok1) break;
+                int pick = 0;
+                if (ok0 && ok1) {
+                    const float du = v0[i0].u - v1[i1].u;
+                    if (du < -0.5f) {
+                        pick = 0;
+                    } else if (du > 0.5f) {
+                        pick = 1;
+                    } else {
+                        const double d0 = std::max(0.0, (double) (c.u - v0[i0].u));
+                        const double d1 = std::max(0.0, (double) (c.u - v1[i1].u));
+                        const double t_if0 = std::max((ld0 + d0) * nc0, ld1 * nc1);
+                        const double t_if1 = std::max(ld0 * nc0, (ld1 + d1) * nc1);
+                        if (t_if0 < t_if1 - 1e-6) pick = 0;
+                        else if (t_if1 < t_if0 - 1e-6) pick = 1;
+                        else pick = (nc0 <= nc1) ? 0 : 1;
+                    }
+                } else {
+                    pick = ok0 ? 0 : 1;
+                }
+                const Item& vic = (pick == 0) ? v0[i0++] : v1[i1++];
+                miss_swaps.push_back({c.u - vic.u, (int32_t) l, c.e, vic.e, pick, vic.slot, -1});
+                touched[(size_t) c.e] = 1;
+                touched[(size_t) vic.e] = 1;
+                const double du_net = std::max(0.0, (double) (c.u - vic.u));
+                if (pick == 0) ld0 += du_net;
+                else ld1 += du_net;
             }
-            const Item& vic = (pick == 0) ? v0[i0++] : v1[i1++];
-            swaps.push_back({c.u - vic.u, (int32_t) l, c.e, vic.e, pick, vic.slot});
-            if (pick == 0) ld0 += (double) c.u;
-            else ld1 += (double) c.u;
+        }
+
+        // Cross-card hot<->cold rebalancing: when one card's expected layer time exceeds the other by >10%,
+        // swap a hot resident expert off the overloaded card with a cold inactive expert on the faster/underloaded card.
+        const double t0 = ld0 * nc0;
+        const double t1 = ld1 * nc1;
+        if (std::max(t0, t1) > std::min(t0, t1) * 1.10 + 1e-6) {
+            const int src_rk = (t1 > t0) ? 1 : 0;
+            const int dst_rk = 1 - src_rk;
+            std::vector<Item>& src_hot = (src_rk == 0) ? h0 : h1;
+            const std::vector<Item>& dst_cold = (dst_rk == 0) ? v0 : v1;
+            if (!src_hot.empty() && !dst_cold.empty()) {
+                std::sort(src_hot.begin(), src_hot.end(), hot_first);
+                size_t ci = 0;
+                for (const Item& h : src_hot) {
+                    if (touched[(size_t) h.e]) continue;
+                    while (ci < dst_cold.size() && touched[(size_t) dst_cold[ci].e]) ++ci;
+                    if (ci >= dst_cold.size()) break;
+                    const Item& v = dst_cold[ci];
+                    if (h.u < v.u + min_gain) break;
+                    const double du = (double) (h.u - v.u);
+                    const double ld_src = (src_rk == 0) ? ld0 : ld1;
+                    const double ld_dst = (dst_rk == 0) ? ld0 : ld1;
+                    const double c_src = (src_rk == 0) ? nc0 : nc1;
+                    const double c_dst = (dst_rk == 0) ? nc0 : nc1;
+                    const double t_before = std::max(ld_src * c_src, ld_dst * c_dst);
+                    const double t_after = std::max(std::max(0.0, ld_src - du) * c_src, (ld_dst + du) * c_dst);
+                    const double delta_t = t_before - t_after;
+                    if (delta_t < 0.5 * (double) min_gain) continue;
+                    rebal_swaps.push_back({(float) delta_t, (int32_t) l, h.e, v.e, dst_rk, v.slot, h.slot});
+                    touched[(size_t) h.e] = 1;
+                    touched[(size_t) v.e] = 1;
+                    ++ci;
+                    if (src_rk == 0) {
+                        ld0 = std::max(0.0, ld0 - du);
+                        ld1 += du;
+                    } else {
+                        ld1 = std::max(0.0, ld1 - du);
+                        ld0 += du;
+                    }
+                    if (std::max(ld0 * nc0, ld1 * nc1) <= std::min(ld0 * nc0, ld1 * nc1) * 1.10 + 1e-6) break;
+                }
+            }
         }
     }
-    std::stable_sort(swaps.begin(), swaps.end(), [](const Ep2AdaptSwap& a, const Ep2AdaptSwap& b) {
-        return a.gain > b.gain;
-    });
-    if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
+    auto by_gain = [](const Ep2AdaptSwap& a, const Ep2AdaptSwap& b) { return a.gain > b.gain; };
+    std::stable_sort(miss_swaps.begin(), miss_swaps.end(), by_gain);
+    std::stable_sort(rebal_swaps.begin(), rebal_swaps.end(), by_gain);
+    std::vector<Ep2AdaptSwap> swaps;
+    swaps.reserve(std::min<size_t>((size_t) max_swaps, miss_swaps.size() + rebal_swaps.size()));
+    for (const auto& s : miss_swaps) {
+        if ((int) swaps.size() >= max_swaps) break;
+        swaps.push_back(s);
+    }
+    for (const auto& s : rebal_swaps) {
+        if ((int) swaps.size() >= max_swaps) break;
+        swaps.push_back(s);
+    }
     return swaps;
 }
 
@@ -651,35 +785,40 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
 
 inline double ep2_expert_rank_weight(int layer_rank) {
     const int r = layer_rank > 0 ? layer_rank : 0;
-    return std::pow((double) r + 6.0, -0.65);
+    return 1.0 / std::sqrt((double) r + 6.0);
 }
 
-inline double ep2_load_share0_of(const char* env) {
-    if (env == nullptr || env[0] == '\0') return 0.60;
-    const double v = std::atof(env);
-    if (!(v > 0.0)) return 0.60;
-    return std::max(0.10, std::min(0.90, v));
-}
+struct Ep2ExpertUnionPlan {
+    int64_t n_layers = 0;
+    int64_t n_expert = 0;
+    int64_t cnt0 = 0;
+    int64_t cnt1 = 0;
+    uint64_t used0_bytes = 0;
+    uint64_t used1_bytes = 0;
+    std::vector<int64_t> n0;
+    std::vector<int64_t> n1;
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> layer_union;  // per layer: (expert, global_ord) hottest-first
+};
 
-inline double ep2_load_share0() {
-    return ep2_load_share0_of(std::getenv("STRATA_EP2_LOAD_RATIO"));
-}
+struct Ep2PlacementSummary {
+    double cost0 = 1.0;
+    double cost1 = 1.0;
+    double target_share0 = 0.50;
+    double expected_share0 = 0.50;
+    double expected_time_ratio = 1.0;  // (expected_share1 * cost1) / (expected_share0 * cost0)
+};
 
-inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int32_t>>& ranked,
-                                        int64_t n_layers, int64_t n_expert,
-                                        const std::vector<uint64_t>& layer_slot_bytes,
-                                        uint64_t budget0_bytes, uint64_t budget1_bytes,
-                                        int64_t cap0_slots, int64_t cap1_slots,
-                                        std::vector<std::pair<int32_t, int32_t>>& out0,
-                                        std::vector<std::pair<int32_t, int32_t>>& out1,
-                                        uint64_t& used0_bytes, uint64_t& used1_bytes,
-                                        double target_load_share0 = 0.50) {
-    out0.clear();
-    out1.clear();
-    used0_bytes = 0;
-    used1_bytes = 0;
-    if (n_layers <= 0 || n_expert <= 0 || (int64_t) layer_slot_bytes.size() < n_layers) return;
-    if ((budget0_bytes == 0 || cap0_slots == 0) && (budget1_bytes == 0 || cap1_slots == 0)) return;
+// Pass 1: exact byte-budgeted maximal union and per-layer slot counts (independent of card speed).
+inline Ep2ExpertUnionPlan ep2_plan_expert_union(const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                                int64_t n_layers, int64_t n_expert,
+                                                const std::vector<uint64_t>& layer_slot_bytes,
+                                                uint64_t budget0_bytes, uint64_t budget1_bytes,
+                                                int64_t cap0_slots, int64_t cap1_slots) {
+    Ep2ExpertUnionPlan plan{};
+    plan.n_layers = n_layers;
+    plan.n_expert = n_expert;
+    if (n_layers <= 0 || n_expert <= 0 || (int64_t) layer_slot_bytes.size() < n_layers) return plan;
+    if ((budget0_bytes == 0 || cap0_slots == 0) && (budget1_bytes == 0 || cap1_slots == 0)) return plan;
 
     uint64_t min_slot_b = UINT64_MAX;
     double sum_sb = 0.0;
@@ -691,7 +830,7 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
             ++valid_layers;
         }
     }
-    if (min_slot_b == UINT64_MAX || valid_layers == 0) return;
+    if (min_slot_b == UINT64_MAX || valid_layers == 0) return plan;
     const double avg_sb = sum_sb / (double) valid_layers;
     const double eff_b0 = (cap0_slots >= 0)
                               ? std::min((double) budget0_bytes, (double) cap0_slots * avg_sb)
@@ -701,15 +840,14 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
                               : (double) budget1_bytes;
 
     std::vector<uint8_t> seen((size_t) (n_layers * n_expert), 0);
-    std::vector<int64_t> n0((size_t) n_layers, 0);
-    std::vector<int64_t> n1((size_t) n_layers, 0);
-    std::vector<std::vector<std::pair<int32_t, int32_t>>> layer_union((size_t) n_layers);
-    int64_t cnt0 = 0, cnt1 = 0;
+    plan.n0.assign((size_t) n_layers, 0);
+    plan.n1.assign((size_t) n_layers, 0);
+    plan.layer_union.resize((size_t) n_layers);
     int32_t global_ord = 0;
 
     auto any_room = [&]() -> bool {
-        const bool r0 = (cap0_slots < 0 || cnt0 < cap0_slots) && (used0_bytes + min_slot_b <= budget0_bytes);
-        const bool r1 = (cap1_slots < 0 || cnt1 < cap1_slots) && (used1_bytes + min_slot_b <= budget1_bytes);
+        const bool r0 = (cap0_slots < 0 || plan.cnt0 < cap0_slots) && (plan.used0_bytes + min_slot_b <= budget0_bytes);
+        const bool r1 = (cap1_slots < 0 || plan.cnt1 < cap1_slots) && (plan.used1_bytes + min_slot_b <= budget1_bytes);
         return r0 || r1;
     };
 
@@ -719,27 +857,27 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
         if (sb == 0) return;
         const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
         if (seen[idx]) return;
-        const bool can0 = (cap0_slots < 0 || cnt0 < cap0_slots) && (used0_bytes + sb <= budget0_bytes);
-        const bool can1 = (cap1_slots < 0 || cnt1 < cap1_slots) && (used1_bytes + sb <= budget1_bytes);
+        const bool can0 = (cap0_slots < 0 || plan.cnt0 < cap0_slots) && (plan.used0_bytes + sb <= budget0_bytes);
+        const bool can1 = (cap1_slots < 0 || plan.cnt1 < cap1_slots) && (plan.used1_bytes + sb <= budget1_bytes);
         if (!can0 && !can1) return;
         seen[idx] = 1;
-        layer_union[(size_t) l].emplace_back(e, global_ord++);
+        plan.layer_union[(size_t) l].emplace_back(e, global_ord++);
         int target = 0;
         if (can0 && can1) {
-            const double lhs = (double) n0[(size_t) l] * eff_b1;
-            const double rhs = (double) n1[(size_t) l] * eff_b0;
+            const double lhs = (double) plan.n0[(size_t) l] * eff_b1;
+            const double rhs = (double) plan.n1[(size_t) l] * eff_b0;
             target = (lhs <= rhs) ? 0 : 1;
         } else {
             target = can0 ? 0 : 1;
         }
         if (target == 0) {
-            ++n0[(size_t) l];
-            ++cnt0;
-            used0_bytes += sb;
+            ++plan.n0[(size_t) l];
+            ++plan.cnt0;
+            plan.used0_bytes += sb;
         } else {
-            ++n1[(size_t) l];
-            ++cnt1;
-            used1_bytes += sb;
+            ++plan.n1[(size_t) l];
+            ++plan.cnt1;
+            plan.used1_bytes += sb;
         }
     };
 
@@ -752,45 +890,40 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
             admit_union(l, e);
         }
     }
+    return plan;
+}
 
-    // Pass 2: balance each layer's expected hit load across rank 0 and rank 1 while honoring exact (n0[l], n1[l]).
-    // Assign the excess |n1[l] - n0[l]| coldest tail experts to the larger-capacity rank first, then distribute the
-    // remaining paired hottest experts to equalize weighted load while keeping the top ranks interleaved (low variance).
-    const double share0 = std::max(0.05, std::min(0.95, target_load_share0));
+// Pass 2: speed-aware assignment of each layer's admitted union onto exact per-card capacities (n0[l], n1[l])
+// so expected routed-expert time equalizes (hits0 * cost0 == hits1 * cost1). Output pairs are layer-grouped so
+// slot k matches open_sized(layer-grouped sb) 1-to-1 regardless of card speed.
+inline Ep2PlacementSummary ep2_assign_expert_union(const Ep2ExpertUnionPlan& plan,
+                                                   double cost0, double cost1,
+                                                   std::vector<std::pair<int32_t, int32_t>>& out0,
+                                                   std::vector<std::pair<int32_t, int32_t>>& out1) {
+    out0.clear();
+    out1.clear();
+    Ep2PlacementSummary sum{};
+    ep2_card_costs_from_ms(cost0, cost1, sum.cost0, sum.cost1);
+    const double share0 = ep2_target_share0_from_costs(sum.cost0, sum.cost1);
     const double share1 = 1.0 - share0;
-    struct RankedPair {
-        int32_t ord;
-        int32_t l;
-        int32_t e;
-    };
-    std::vector<RankedPair> r0, r1;
-    r0.reserve((size_t) cnt0);
-    r1.reserve((size_t) cnt1);
-    for (int64_t l = 0; l < n_layers; ++l) {
-        const auto& u = layer_union[(size_t) l];
+    sum.target_share0 = share0;
+    if (plan.n_layers <= 0 || plan.layer_union.size() < (size_t) plan.n_layers) return sum;
+
+    out0.reserve((size_t) plan.cnt0);
+    out1.reserve((size_t) plan.cnt1);
+    double total_w0 = 0.0, total_w1 = 0.0;
+    std::vector<double> pref;
+    for (int64_t l = 0; l < plan.n_layers; ++l) {
+        const auto& u = plan.layer_union[(size_t) l];
         if (u.empty()) continue;
-        const int64_t m = std::min(n0[(size_t) l], n1[(size_t) l]);
-        const int64_t head_n = 2 * m;
-        int64_t rem0 = m;
-        int64_t rem1 = m;
-        double tail_w0 = 0.0, tail_w1 = 0.0;
-        const bool extra_on_0 = n0[(size_t) l] > n1[(size_t) l];
-        for (size_t i = (size_t) head_n; i < u.size(); ++i) {
-            const double wi = ep2_expert_rank_weight((int) i);
-            if (extra_on_0) {
-                r0.push_back({u[i].second, (int32_t) l, u[i].first});
-                tail_w0 += wi;
-            } else {
-                r1.push_back({u[i].second, (int32_t) l, u[i].first});
-                tail_w1 += wi;
-            }
-        }
-        std::vector<double> pref((size_t) head_n + 1, 0.0);
-        for (int64_t i = 0; i < head_n; ++i) pref[(size_t) i + 1] = pref[(size_t) i] + ep2_expert_rank_weight((int) i);
-        const double want0 = share0 * (pref[(size_t) head_n] + tail_w0 + tail_w1);
+        const int64_t n = (int64_t) u.size();
+        int64_t rem0 = plan.n0[(size_t) l];
+        int64_t rem1 = plan.n1[(size_t) l];
+        pref.assign((size_t) n + 1, 0.0);
+        for (int64_t i = 0; i < n; ++i) pref[(size_t) i + 1] = pref[(size_t) i] + ep2_expert_rank_weight((int) i);
+        const double want0 = share0 * pref[(size_t) n];
         double load0 = 0.0, load1 = 0.0;
-        const double ramp_n = std::max(1.0, std::min(24.0, (double) head_n));
-        for (int64_t i = 0; i < head_n; ++i) {
+        for (int64_t i = 0; i < n; ++i) {
             const double wi = pref[(size_t) i + 1] - pref[(size_t) i];
             int target = 0;
             if (rem0 <= 0) {
@@ -799,36 +932,60 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
                 target = 0;
             } else {
                 const double max0_skip = pref[(size_t) (i + 1 + rem0)] - pref[(size_t) (i + 1)];
-                const double min0_take = pref[(size_t) head_n] - pref[(size_t) (head_n - (rem0 - 1))];
-                if (load0 + tail_w0 + max0_skip < want0) {
+                const double min0_take = pref[(size_t) n] - pref[(size_t) (n - (rem0 - 1))];
+                const bool must0 = (load0 + max0_skip < want0);
+                const bool must1 = (load0 + wi + min0_take > want0);
+                if (must0 && !must1) {
                     target = 0;
-                } else if (load0 + tail_w0 + wi + min0_take > want0) {
+                } else if (must1 && !must0) {
                     target = 1;
+                } else if (must0 && must1) {
+                    const double err0 = (load0 + wi + min0_take) - want0;
+                    const double err1 = want0 - (load0 + max0_skip);
+                    target = (err0 <= err1) ? 0 : 1;
                 } else {
-                    const double prog = std::min(1.0, (double) (i + 1) / ramp_n);
-                    const double eff0 = (load0 + tail_w0 * prog) / share0;
-                    const double eff1 = (load1 + tail_w1 * prog) / share1;
-                    target = (eff0 <= eff1) ? 0 : 1;
+                    target = (load0 / share0 <= load1 / share1) ? 0 : 1;
                 }
             }
             if (target == 0) {
-                r0.push_back({u[(size_t) i].second, (int32_t) l, u[(size_t) i].first});
+                out0.emplace_back((int32_t) l, u[(size_t) i].first);
                 --rem0;
                 load0 += wi;
             } else {
-                r1.push_back({u[(size_t) i].second, (int32_t) l, u[(size_t) i].first});
+                out1.emplace_back((int32_t) l, u[(size_t) i].first);
                 --rem1;
                 load1 += wi;
             }
         }
+        total_w0 += load0;
+        total_w1 += load1;
     }
-    auto by_ord = [](const RankedPair& a, const RankedPair& b) { return a.ord < b.ord; };
-    std::sort(r0.begin(), r0.end(), by_ord);
-    std::sort(r1.begin(), r1.end(), by_ord);
-    out0.reserve(r0.size());
-    out1.reserve(r1.size());
-    for (const auto& p : r0) out0.emplace_back(p.l, p.e);
-    for (const auto& p : r1) out1.emplace_back(p.l, p.e);
+    const double total_w = total_w0 + total_w1;
+    if (total_w > 0.0) {
+        sum.expected_share0 = total_w0 / total_w;
+        const double t0 = sum.expected_share0 * sum.cost0;
+        const double t1 = (1.0 - sum.expected_share0) * sum.cost1;
+        sum.expected_time_ratio = (t0 > 0.0) ? (t1 / t0) : 1.0;
+    }
+    return sum;
+}
+
+inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                        int64_t n_layers, int64_t n_expert,
+                                        const std::vector<uint64_t>& layer_slot_bytes,
+                                        uint64_t budget0_bytes, uint64_t budget1_bytes,
+                                        int64_t cap0_slots, int64_t cap1_slots,
+                                        std::vector<std::pair<int32_t, int32_t>>& out0,
+                                        std::vector<std::pair<int32_t, int32_t>>& out1,
+                                        uint64_t& used0_bytes, uint64_t& used1_bytes,
+                                        double cost0 = 1.0, double cost1 = 1.0,
+                                        Ep2PlacementSummary* summary = nullptr) {
+    const Ep2ExpertUnionPlan plan = ep2_plan_expert_union(ranked, n_layers, n_expert, layer_slot_bytes,
+                                                          budget0_bytes, budget1_bytes, cap0_slots, cap1_slots);
+    used0_bytes = plan.used0_bytes;
+    used1_bytes = plan.used1_bytes;
+    const Ep2PlacementSummary sum = ep2_assign_expert_union(plan, cost0, cost1, out0, out1);
+    if (summary != nullptr) *summary = sum;
 }
 
 enum class Ep2WeightKind {

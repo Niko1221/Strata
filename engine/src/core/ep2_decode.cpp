@@ -505,7 +505,19 @@ bool Ep2Decode::init(const Config& cfg,
     adapt_pending_[1] = false;
     adapt_windows_ = 0;
     adapt_req_windows_ = 0;
-    load_share0_ = ep2_load_share0();
+    card_cost_[0] = 1.0;
+    card_cost_[1] = 1.0;
+    bool cost_from_env = false;
+    if (const char* cost_env = std::getenv("STRATA_EP2_CARD_COST"); cost_env != nullptr && cost_env[0] != '\0') {
+        if (ep2_parse_card_cost(cost_env, card_cost_[0], card_cost_[1])) {
+            cost_from_env = true;
+        } else {
+            std::fprintf(stderr,
+                         "strata ep2: ignoring invalid STRATA_EP2_CARD_COST=%s (expected \"c0,c1\" positive numbers); "
+                         "falling back to startup speed probe\n",
+                         cost_env);
+        }
+    }
     adapt_decay_ = ep2_adapt_decay();
     adapt_every_env_ = std::getenv("STRATA_EP2_ADAPT_EVERY");
     adapt_swaps_env_ = std::getenv("STRATA_EP2_ADAPT_SWAPS");
@@ -643,34 +655,71 @@ bool Ep2Decode::init(const Config& cfg,
     const uint64_t budget1 = free_budget_on(1);
     const int64_t cap0_slots = cache0.valid() ? cache0.slots() : -1;
     const int64_t cap1_slots = cfg.max_slots_gpu1 > 0 ? cfg.max_slots_gpu1 : -1;
-    std::vector<std::pair<int32_t, int32_t>> p0, p1;
-    uint64_t planned0_b = 0, planned1_b = 0;
-    ep2_partition_experts_bytes(ranked, g.n_layers, g.n_expert, layer_slot_bytes,
-                                budget0, budget1, cap0_slots, cap1_slots,
-                                p0, p1, planned0_b, planned1_b, load_share0_);
+    const Ep2ExpertUnionPlan uplan = ep2_plan_expert_union(
+        ranked, g.n_layers, g.n_expert, layer_slot_bytes,
+        budget0, budget1, cap0_slots, cap1_slots);
 
-    auto open_and_fill = [&](int rank, ExpertCache& ec, const std::vector<std::pair<int32_t, int32_t>>& pairs) -> bool {
+    auto open_cache_from_plan = [&](int rank, ExpertCache& ec, const std::vector<int64_t>& counts, int64_t total) -> bool {
+        OnDevice on(r_[rank].dev);
+        if (ec.valid()) ec.close();
+        if (total <= 0) return true;
+        std::vector<int64_t> sb;
+        sb.reserve((size_t) total);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const int64_t b = (int64_t) lay.blob_bytes(l);
+            for (int64_t k = 0; k < counts[(size_t) l]; ++k) sb.push_back(b);
+        }
+        return ec.open_sized(sb, g.n_layers, g.n_expert, err);
+    };
+
+    const auto fill_t0 = std::chrono::steady_clock::now();
+    if (!open_cache_from_plan(0, cache0, uplan.n0, uplan.cnt0) ||
+        !open_cache_from_plan(1, cache1_, uplan.n1, uplan.cnt1)) {
+        close();
+        return false;
+    }
+
+    const char* cost_source = cost_from_env ? "env" : "default";
+    if (!cost_from_env) {
+        double pms0 = 0.0, pms1 = 0.0;
+        int64_t probe_layer = -1;
+        int probe_slots = 0, probe_evals = 0;
+        if (!probe_card_speed(cache0, cache1_, src, pms0, pms1, probe_layer, probe_slots, probe_evals, err)) {
+            close();
+            return false;
+        }
+        if (pms0 > 0.0 && pms1 > 0.0) {
+            ep2_card_costs_from_ms(pms0, pms1, card_cost_[0], card_cost_[1]);
+            cost_source = "probe";
+            const double ts0 = ep2_target_share0_from_costs(card_cost_[0], card_cost_[1]);
+            std::fprintf(stderr,
+                         "strata ep2: card speed probe (%d scattered slots, layer %lld, %d evals): "
+                         "CUDA%d=%.2f ms CUDA%d=%.2f ms -> cost=%.2f,%.2f (target hits %.1f%%/%.1f%%)\n",
+                         probe_slots, (long long) probe_layer, probe_evals,
+                         r_[0].dev, pms0, r_[1].dev, pms1,
+                         card_cost_[0], card_cost_[1], ts0 * 100.0, (1.0 - ts0) * 100.0);
+        }
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> p0, p1;
+    const Ep2PlacementSummary psum = ep2_assign_expert_union(uplan, card_cost_[0], card_cost_[1], p0, p1);
+
+    auto fill_cache = [&](int rank, ExpertCache& ec, const std::vector<std::pair<int32_t, int32_t>>& pairs) -> bool {
         OnDevice on(r_[rank].dev);
         if (pairs.empty()) return true;
-        if (!ec.valid()) {
-            std::vector<int64_t> sb;
-            sb.reserve(pairs.size());
-            for (const auto& pr : pairs) sb.push_back((int64_t) lay.blob_bytes(pr.first));
-            if (!ec.open_sized(sb, g.n_layers, g.n_expert, err)) return false;
-        } else {
-            // Caller already opened cache0 (e.g. fixed --expert-cache); reset its residency to match p0.
-            ec.close();
-            std::vector<int64_t> sb;
-            sb.reserve(pairs.size());
-            for (const auto& pr : pairs) sb.push_back((int64_t) lay.blob_bytes(pr.first));
-            if (!ec.open_sized(sb, g.n_layers, g.n_expert, err)) return false;
-        }
         for (const auto& pr : pairs) {
             const int32_t slot = ec.admit(pr.first, pr.second);
-            if (slot == kNotResident) break;
-            const uint8_t* b = src.blob_stable(pr.first, pr.second);
-            if (b == nullptr || !ec.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first)))
+            if (slot == kNotResident) {
+                err = "ep2: expert cache slot exhaustion during fill";
                 return false;
+            }
+            const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
+            if ((int64_t) ec.slot_capacity(slot) < nb) {
+                err = "ep2: expert cache slot capacity mismatch during fill";
+                return false;
+            }
+            const uint8_t* b = src.blob_stable(pr.first, pr.second);
+            if (b == nullptr || !ec.fill_slot_blocking(slot, b, err, nb)) return false;
         }
         const int32_t s0 = ec.slot_of(pairs[0].first, pairs[0].second);
         if (s0 >= 0 && !ec.verify_slot(s0, src.blob_stable(pairs[0].first, pairs[0].second), err,
@@ -679,8 +728,7 @@ bool Ep2Decode::init(const Config& cfg,
         return true;
     };
 
-    const auto fill_t0 = std::chrono::steady_clock::now();
-    if (!open_and_fill(0, cache0, p0) || !open_and_fill(1, cache1_, p1)) {
+    if (!fill_cache(0, cache0, p0) || !fill_cache(1, cache1_, p1)) {
         close();
         return false;
     }
@@ -785,6 +833,16 @@ bool Ep2Decode::init(const Config& cfg,
                  (long long) union_resident_, (long long) total_pairs,
                  adapt_enabled_ ? "on" : "off",
                  stamps_every_ > 0 ? " stamps=on" : "", fill_s);
+    std::fprintf(stderr,
+                 "strata ep2: placement (source=%s, cost=%.2f,%.2f, target_hits=%.1f%%/%.1f%%, "
+                 "expected_hits=%.1f%%/%.1f%%, expected_time_ratio=%.2f, "
+                 "GPU%d=%lld GPU%d=%lld union=%lld/%lld dup=%lld)\n",
+                 cost_source, psum.cost0, psum.cost1,
+                 psum.target_share0 * 100.0, (1.0 - psum.target_share0) * 100.0,
+                 psum.expected_share0 * 100.0, (1.0 - psum.expected_share0) * 100.0,
+                 psum.expected_time_ratio,
+                 r_[0].dev, (long long) slots0_, r_[1].dev, (long long) slots1_,
+                 (long long) union_resident_, (long long) total_pairs, (long long) dup_resident_);
     print_vram_budget("init");
     return true;
 }
@@ -1027,6 +1085,174 @@ bool Ep2Decode::probe_p2p(std::string& err) {
     }
     std::fprintf(stderr, "strata ep2: mapped-host allreduce probe OK (CUDA%d <-> CUDA%d, 8192 B, %.1f us/AR, bit-exact)\n",
                  d0, d1, probe_us_);
+    return true;
+}
+
+bool Ep2Decode::probe_card_speed(ExpertCache& cache0, ExpertCache& cache1, ExpertSource& src,
+                                 double& ms0_out, double& ms1_out, int64_t& probe_layer_out,
+                                 int& probe_slots_out, int& probe_evals_out, std::string& err) {
+    ms0_out = 0.0;
+    ms1_out = 0.0;
+    probe_layer_out = -1;
+    probe_slots_out = 0;
+    probe_evals_out = 0;
+    if (!cache0.valid() || !cache1.valid() || cache0.slots() < 4 || cache1.slots() < 4) return true;
+
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || (int64_t) lay.fmt.size() < g_.n_layers) return true;
+
+    int64_t probe_layer = -1;
+    size_t blob_b = SIZE_MAX;
+    const uint8_t* blob = nullptr;
+    for (int64_t l = 0; l < g_.n_layers; ++l) {
+        const size_t b = (size_t) lay.blob_bytes(l);
+        if (b == 0 || b >= blob_b) continue;
+        const uint8_t* p = src.blob_stable(l, 0);
+        if (p == nullptr) continue;
+        probe_layer = l;
+        blob_b = b;
+        blob = p;
+    }
+    if (probe_layer < 0 || blob == nullptr) return true;
+
+    constexpr int kWantSlots = 64;
+    constexpr int kTimedPasses = 2;
+    ExpertCache* caches[2] = {&cache0, &cache1};
+    std::vector<int32_t> slots[2];
+    slots[0] = ep2_select_probe_slots(cache0.slots(), kWantSlots);
+    slots[1] = ep2_select_probe_slots(cache1.slots(), kWantSlots);
+    const int n_probe = std::min((int) slots[0].size(), (int) slots[1].size());
+    const int G = std::min(4, std::min(n_probe, (int) (max_t_ * g_.n_expert_used)));
+    const int n_batches = (G > 0) ? (n_probe / G) : 0;
+    if (G <= 0 || n_batches <= 0) return true;
+    const int n_used = n_batches * G;
+    for (int rk = 0; rk < 2; ++rk) {
+        for (int i = 0; i < n_used; ++i) {
+            if (caches[rk]->slot_capacity(slots[rk][(size_t) i]) < blob_b) return true;
+        }
+    }
+
+    const int ptr_off = ((4 + (G + 1) + 2 * G) + 1) & ~1;
+    const int batch_i32 = (ptr_off + 2 * G + 1) & ~1;
+    const size_t plan_bytes = (size_t) n_batches * (size_t) batch_i32 * sizeof(int32_t);
+
+    int32_t* d_plans[2] = {nullptr, nullptr};
+    cudaEvent_t ev_s[2] = {nullptr, nullptr};
+    cudaEvent_t ev_e[2] = {nullptr, nullptr};
+    struct Cleanup {
+        int dev[2];
+        int32_t** plans;
+        cudaEvent_t* es;
+        cudaEvent_t* ee;
+        ~Cleanup() {
+            for (int rk = 0; rk < 2; ++rk) {
+                OnDevice on(dev[rk]);
+                if (ee[rk]) cudaEventDestroy(ee[rk]);
+                if (es[rk]) cudaEventDestroy(es[rk]);
+                if (plans[rk]) cudaFree(plans[rk]);
+            }
+        }
+    } cleanup{{r_[0].dev, r_[1].dev}, d_plans, ev_s, ev_e};
+
+    std::vector<float> hx((size_t) g_.n_embd, 0.0f);
+    for (int64_t i = 0; i < g_.n_embd; ++i) hx[(size_t) i] = (float) ((i % 17) - 8) * 0.05f;
+    std::vector<int32_t> h_plans((size_t) n_batches * (size_t) batch_i32, 0);
+
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!ck(cudaMalloc((void**) &d_plans[rk], plan_bytes), "probe_card_speed plans", err) ||
+            !ck(cudaEventCreate(&ev_s[rk]), "probe_card_speed ev_s", err) ||
+            !ck(cudaEventCreate(&ev_e[rk]), "probe_card_speed ev_e", err))
+            return false;
+
+        std::fill(h_plans.begin(), h_plans.end(), 0);
+        for (int b = 0; b < n_batches; ++b) {
+            int32_t* pl = h_plans.data() + (size_t) b * (size_t) batch_i32;
+            pl[0] = G;
+            pl[1] = G;
+            pl[2] = 0;
+            int32_t* start = pl + 4;
+            int32_t* dst = start + (G + 1);
+            int32_t* tok = dst + G;
+            for (int j = 0; j < G; ++j) {
+                start[j] = j;
+                dst[j] = j;
+                tok[j] = 0;
+                const unsigned long long addr = (unsigned long long) caches[rk]->device_slot(slots[rk][(size_t) (b * G + j)]);
+                std::memcpy(pl + ptr_off + 2 * j, &addr, sizeof(addr));
+            }
+            start[G] = G;
+        }
+        if (!ck(cudaMemcpyAsync(d_plans[rk], h_plans.data(), plan_bytes, cudaMemcpyHostToDevice, r_[rk].cs),
+                "probe_card_speed upload plans", err) ||
+            !ck(cudaMemcpyAsync(r_[rk].mixed, hx.data(), (size_t) g_.n_embd * sizeof(float),
+                                cudaMemcpyHostToDevice, r_[rk].cs),
+                "probe_card_speed upload x", err))
+            return false;
+        strata::kernels::quantize_q8_1_rows(r_[rk].mixed, 1, g_.n_embd, r_[rk].nat_xq, r_[rk].cs);
+
+        uint8_t* dst0 = caches[rk]->device_slot(slots[rk][0]);
+        if (!ck(cudaMemcpyAsync(dst0, blob, blob_b, cudaMemcpyHostToDevice, r_[rk].cs),
+                "probe_card_speed h2d blob", err))
+            return false;
+        for (int i = 1; i < n_used; ++i) {
+            uint8_t* dst_i = caches[rk]->device_slot(slots[rk][(size_t) i]);
+            if (!ck(cudaMemcpyAsync(dst_i, dst0, blob_b, cudaMemcpyDeviceToDevice, r_[rk].cs),
+                    "probe_card_speed d2d blob", err))
+                return false;
+        }
+    }
+
+    const auto& f = lay.fmt[(size_t) probe_layer];
+    auto launch_pass = [&](int rk) {
+        auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+        if (f.had_d) {
+            L.had_block = f.had_block;
+            L.d_signs = r_[rk].had_sh;
+        }
+        for (int b = 0; b < n_batches; ++b) {
+            const int32_t* pl = d_plans[rk] + (size_t) b * (size_t) batch_i32;
+            const int32_t* p_counts = pl;
+            const int32_t* p_start = pl + 4;
+            const int32_t* p_dst = p_start + (G + 1);
+            const int32_t* p_tok = p_dst + G;
+            const unsigned long long* p_ptr = reinterpret_cast<const unsigned long long*>(pl + ptr_off);
+            strata::kernels::native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, G, G,
+                                                   r_[rk].nat_xq, r_[rk].hit_scratch, r_[rk].hit_out, r_[rk].cs);
+        }
+    };
+
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        launch_pass(rk);
+        (void) cudaStreamQuery(r_[rk].cs);
+    }
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!ck(cudaStreamSynchronize(r_[rk].cs), "probe_card_speed warmup sync", err)) return false;
+    }
+
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!ck(cudaEventRecord(ev_s[rk], r_[rk].cs), "probe_card_speed start", err)) return false;
+        for (int p = 0; p < kTimedPasses; ++p) launch_pass(rk);
+        if (!ck(cudaEventRecord(ev_e[rk], r_[rk].cs), "probe_card_speed stop", err)) return false;
+        (void) cudaStreamQuery(r_[rk].cs);
+    }
+
+    float fms[2] = {0.0f, 0.0f};
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!ck(cudaStreamSynchronize(r_[rk].cs), "probe_card_speed timed sync", err) ||
+            !ck(cudaEventElapsedTime(&fms[rk], ev_s[rk], ev_e[rk]), "probe_card_speed elapsed", err))
+            return false;
+    }
+
+    ms0_out = (double) fms[0];
+    ms1_out = (double) fms[1];
+    probe_layer_out = probe_layer;
+    probe_slots_out = n_used;
+    probe_evals_out = kTimedPasses * n_used;
     return true;
 }
 
@@ -4224,7 +4450,7 @@ bool Ep2Decode::maybe_adapt(int T, std::string& err) {
     if (!wait_adapt(err)) return false;
     const std::vector<Ep2AdaptSwap> swaps = ep2_plan_adaptive_swaps(
         NL, NE, adapt_usage_, host_res_[0], host_res_[1], profile_rank_, adapt_active_,
-        adapt_load_[0], adapt_load_[1], load_share0_, wp.min_usage, wp.min_gain, wp.max_swaps);
+        adapt_load_[0], adapt_load_[1], card_cost_[0], card_cost_[1], wp.min_usage, wp.min_gain, wp.max_swaps);
     for (float& v : adapt_usage_) v *= adapt_decay_;
     for (float& v : adapt_load_[0]) v *= adapt_decay_;
     for (float& v : adapt_load_[1]) v *= adapt_decay_;
@@ -4234,28 +4460,68 @@ bool Ep2Decode::maybe_adapt(int T, std::string& err) {
     bool dirty[2] = {false, false};
     int applied = 0;
     for (const Ep2AdaptSwap& s : swaps) {
-        const uint8_t* blob = src_->blob_stable(s.layer, s.in_expert);
-        if (blob == nullptr) continue;
         const size_t nb = (size_t) lay.blob_bytes(s.layer);
-        const int rk = s.rank;
-        ExpertCache& ec = (rk == 0) ? *cache0_ : cache1_;
-        uint8_t* dst = ec.device_slot(s.slot);
-        if (dst == nullptr) continue;
-        {
-            OnDevice on(r_[rk].dev);
-            if (!ck(cudaMemcpyAsync(dst, blob, nb, cudaMemcpyHostToDevice, r_[rk].adapt_cs), "adapt slot h2d", err))
-                return false;
-        }
-        src_->note_async_read(blob, nullptr);
-        ec.replace(s.layer, s.out_expert, s.in_expert);
+        const int dst_rk = s.rank;
         const size_t idx_out = (size_t) s.layer * (size_t) NE + (size_t) s.out_expert;
         const size_t idx_in = (size_t) s.layer * (size_t) NE + (size_t) s.in_expert;
-        host_res_[rk][idx_out] = kNotResident;
-        host_res_[rk][idx_in] = s.slot;
-        host_res_union_[idx_out] = kNotResident;
-        host_res_union_[idx_in] = 1;
-        dirty[rk] = true;
-        ++applied;
+        if (s.peer_slot >= 0) {
+            const int src_rk = 1 - dst_rk;
+            const uint8_t* blob_in = src_->blob_stable(s.layer, s.in_expert);
+            const uint8_t* blob_out = src_->blob_stable(s.layer, s.out_expert);
+            if (blob_in == nullptr || blob_out == nullptr) continue;
+            ExpertCache& ec_dst = (dst_rk == 0) ? *cache0_ : cache1_;
+            ExpertCache& ec_src = (src_rk == 0) ? *cache0_ : cache1_;
+            uint8_t* dst_ptr = ec_dst.device_slot(s.slot);
+            uint8_t* src_ptr = ec_src.device_slot(s.peer_slot);
+            if (dst_ptr == nullptr || src_ptr == nullptr) continue;
+            {
+                OnDevice on(r_[dst_rk].dev);
+                if (!ck(cudaMemcpyAsync(dst_ptr, blob_in, nb, cudaMemcpyHostToDevice, r_[dst_rk].adapt_cs),
+                        "adapt xcard in h2d", err))
+                    return false;
+            }
+            {
+                OnDevice on(r_[src_rk].dev);
+                if (!ck(cudaMemcpyAsync(src_ptr, blob_out, nb, cudaMemcpyHostToDevice, r_[src_rk].adapt_cs),
+                        "adapt xcard out h2d", err))
+                    return false;
+            }
+            src_->note_async_read(blob_in, nullptr);
+            src_->note_async_read(blob_out, nullptr);
+            ec_dst.replace(s.layer, s.out_expert, s.in_expert);
+            ec_src.replace(s.layer, s.in_expert, s.out_expert);
+            host_res_[dst_rk][idx_out] = kNotResident;
+            host_res_[dst_rk][idx_in] = s.slot;
+            host_res_[src_rk][idx_in] = kNotResident;
+            host_res_[src_rk][idx_out] = s.peer_slot;
+            const float du = std::max(0.0f, adapt_usage_[idx_in] - adapt_usage_[idx_out]);
+            adapt_load_[src_rk][(size_t) s.layer] = std::max(0.0f, adapt_load_[src_rk][(size_t) s.layer] - du);
+            adapt_load_[dst_rk][(size_t) s.layer] += du;
+            dirty[0] = true;
+            dirty[1] = true;
+            ++applied;
+        } else {
+            const uint8_t* blob = src_->blob_stable(s.layer, s.in_expert);
+            if (blob == nullptr) continue;
+            ExpertCache& ec = (dst_rk == 0) ? *cache0_ : cache1_;
+            uint8_t* dst = ec.device_slot(s.slot);
+            if (dst == nullptr) continue;
+            {
+                OnDevice on(r_[dst_rk].dev);
+                if (!ck(cudaMemcpyAsync(dst, blob, nb, cudaMemcpyHostToDevice, r_[dst_rk].adapt_cs), "adapt slot h2d", err))
+                    return false;
+            }
+            src_->note_async_read(blob, nullptr);
+            ec.replace(s.layer, s.out_expert, s.in_expert);
+            host_res_[dst_rk][idx_out] = kNotResident;
+            host_res_[dst_rk][idx_in] = s.slot;
+            host_res_union_[idx_out] = kNotResident;
+            host_res_union_[idx_in] = 1;
+            const float du = std::max(0.0f, adapt_usage_[idx_in] - adapt_usage_[idx_out]);
+            adapt_load_[dst_rk][(size_t) s.layer] += du;
+            dirty[dst_rk] = true;
+            ++applied;
+        }
     }
     if (applied == 0) return true;
 
