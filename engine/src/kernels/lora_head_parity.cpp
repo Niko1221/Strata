@@ -145,6 +145,31 @@ int main() {
         check(same, "a call on an uncovered (layer) slot leaves the logits untouched");
     }
 
+    std::printf("2b. a wide window in one slice: the same logits as two chunks\n");
+    {
+        // verify.cpp's single-pass head reads output.weight once for every row of the window and adds the
+        // adapter's delta afterwards; the narrow path adds after each chunk instead.  Both orders must land on
+        // the same logits, which is what lets the single-pass read stay on with a head adapter loaded.
+        constexpr int64_t TW = 12;               // a window of 12 rows, i.e. chunks of 8 and 4
+        const std::vector<double> wantW = reference_rows(TW);
+        up(dy, y0);
+        for (int64_t h0 = 0; h0 < TW; h0 += 8)
+            k::lora_apply(hs, dx + h0 * N, N, std::min<int64_t>(TW - h0, 8), dy + h0 * V, V, nullptr);
+        ck(cudaDeviceSynchronize(), "apply per chunk");
+        const std::vector<float> chunked = down(dy, (size_t) (TW * V));
+        up(dy, y0);
+        k::lora_apply(hs, dx, N, TW, dy, V, nullptr);
+        ck(cudaDeviceSynchronize(), "apply one slice");
+        const std::vector<float> whole = down(dy, (size_t) (TW * V));
+        bool bitwise = true;
+        for (size_t i = 0; i < whole.size(); ++i) bitwise &= whole[i] == chunked[i];
+        check(bitwise, "12 rows in one call == chunks of 8 and 4, bitwise");
+        const double e_chunked = rel_err(chunked, wantW, TW), e_whole = rel_err(whole, wantW, TW);
+        char what[128];
+        std::snprintf(what, sizeof what, "both orders against double: %.2e / %.2e (< 1e-5)", e_chunked, e_whole);
+        check(e_chunked < 1e-5 && e_whole < 1e-5, what);
+    }
+
     std::printf("3. the request switch\n");
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");

@@ -4111,8 +4111,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         // --lora on output.weight: the logits get s B (A mixed) added before the pick, so the heads that pick inside
         // their own kernel (bit-plane, the peer split; both exact argmax shortcuts of the same logits) step aside.
-        // The single-pass wide head steps aside too: the adapter's add runs per chunk, i.e. before that read writes
-        // the logits, so a single read over all T rows would overwrite the adds.
+        // The single-pass wide head does NOT step aside: it writes the logits for all T rows in one read, so the
+        // adapter's delta is added once, after that read (see below), instead of per chunk.
         const int64_t head_slot = strata::kernels::lora().slot(strata::kernels::LoraTarget::kHead);
         const bool head_lora = strata::kernels::lora().covers(head_slot);
         if (head_lora && strata::kernels::lora().n_out[(size_t) head_slot] != n_vocab_) {
@@ -4123,7 +4123,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool use_bitplane = !head_lora && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
-        const bool single_pass_head = !head_lora && head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
+        const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         const bool split_head = !head_lora && head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t();
@@ -4229,7 +4229,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
-        if (head_lora)   // --lora: this chunk's logits += s B (A mixed)
+        if (head_lora && !single_pass_head)   // --lora: this chunk's logits += s B (A mixed); the single read adds once
             strata::kernels::lora_apply(head_slot, head_mixed_ + (size_t) h0 * N, N, HT,
                                         head_logits_ + (size_t) h0 * (size_t) n_vocab_, n_vocab_, cs);
       }   // the head's column chunks
@@ -4246,6 +4246,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = std::string("verify head: ") + e.what();
                 return false;
             }
+            // The single read has written every row's logits (head_mixed_ holds all T of them by now), so the
+            // adapter's delta goes in one call over T rows.  T <= kVerifyMaxT <= 64 = kLoraCaptureTokens, so this
+            // stays capturable, and row by row it is the same sum that lora_head_parity checks on the kernel.
+            if (head_lora)
+                strata::kernels::lora_apply(head_slot, head_mixed_, N, T, head_logits_, n_vocab_, cs);
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
