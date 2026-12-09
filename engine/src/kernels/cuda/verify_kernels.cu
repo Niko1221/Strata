@@ -2007,7 +2007,15 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         return;
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
-    switch (n_tok) {
+    // opt-in STRATA_GDN_AB_MULTI_EXACT=1: 7- and 8-token windows take exact <7,true> / <8,true> instances; off (the default):
+    // upstream's <kVerifyNarrowT, false> (the sentinel -1 below lands in `default`)
+    static const bool ab_multi_exact = [] {
+        const char* v = std::getenv("STRATA_GDN_AB_MULTI_EXACT");
+        const bool f = v != nullptr && v[0] != '\0' && v[0] != '0';
+        if (f) std::fprintf(stderr, "[strata] STRATA_GDN_AB_MULTI_EXACT=1: gdn_ab_multi exact 7- and 8-token kernel instances\n");
+        return f;
+    }();
+    switch ((n_tok == 7 || n_tok == 8) && !ab_multi_exact ? -1 : n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 3: gdn_ab_multi_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
@@ -2665,7 +2673,15 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+// STRATA_Q4_FUSED_ROUTER: the fused 256 x 8 router/plan, match-any resident plan and fused MTP pick kernels.  CUDA (as upstream);
+// on wave32 HIP only in a -DSTRATA_HIP_WAVE32_KERNELS=ON build (hip_compat's __match_any_sync / __any_sync), and then reached only
+// under STRATA_Q4_OPT=1 (q4_opt_hip_forced).  The default HIP build compiles upstream's stubs.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906) && (!defined(__HIPCC__) || STRATA_HIP_WAVE32_KERNELS)
+#define STRATA_Q4_FUSED_ROUTER 1
+#else
+#define STRATA_Q4_FUSED_ROUTER 0
+#endif
+#if STRATA_Q4_FUSED_ROUTER
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA sm_70+ & wave32 HIP.
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
@@ -3179,7 +3195,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
-#endif   // STRATA_Q4_OPT && !STRATA_HIP_GFX906
+#endif   // STRATA_Q4_FUSED_ROUTER
 
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
@@ -3442,7 +3458,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+#if STRATA_Q4_FUSED_ROUTER
         if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+ / wave32 HIP, q4_lite)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
@@ -3463,7 +3479,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+#if STRATA_Q4_FUSED_ROUTER
 namespace {
 constexpr int kMtpPickBlocks = 32;
 constexpr int kMtpPickThreads = 256;
@@ -3782,10 +3798,13 @@ void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 #endif
 
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+#if STRATA_Q4_FUSED_ROUTER
 bool route_and_plan_256x8_supported() {
     if (!strata::core::q4_opt_enabled()) return false;
 #if defined(__HIPCC__)
+    // HIP: only under the explicit opt-in STRATA_Q4_OPT=1 (q4_opt_hip_forced); the STRATA_RDNA23 / Strix Halo q4_opt_enabled() alone keeps
+    // upstream's two-launch path (upstream built these kernels for CUDA only)
+    if (!strata::core::q4_opt_hip_forced()) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     cudaDeviceProp p{};
@@ -3827,7 +3846,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     }
     check("route_and_plan_256x8");
 }
-#elif defined(STRATA_Q4_OPT)   // gfx906 (wave64): keep the two-launch path
+#elif defined(STRATA_Q4_OPT)   // gfx906 (wave64) and the default HIP build: keep the two-launch path
 bool route_and_plan_256x8_supported() { return false; }
 void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
                           int32_t*, long long, void*, uint32_t*) {}

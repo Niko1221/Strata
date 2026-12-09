@@ -270,7 +270,12 @@ __global__ void route_publish_res(const float* __restrict__ logits, int32_t* __r
         ids_out[i] = id;
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
-    if (__syncthreads_or(any_miss)) {
+    __shared__ int miss_flag;   // (a shared flag instead of __syncthreads_or: the latter does not compile at -O0 on ROCm 6.2, gfx11)
+    if (t == 0) miss_flag = 0;
+    __syncthreads();
+    if (any_miss) atomicOr(&miss_flag, 1);
+    __syncthreads();
+    if (miss_flag) {
         if ((n & 3) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(x_out)) & 15u) == 0)
             for (int i = t; i < n / 4; i += 256) reinterpret_cast<float4*>(x_out)[i] = reinterpret_cast<const float4*>(x)[i];
         else

@@ -384,6 +384,10 @@ constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
+// the fetch registers of attn_part_wmma_gfx11_kernel: fp32 (upstream) or fp16 pairs (KV_F16)
+template <bool KV_F16> struct Df2KvReg { using T = float4; };
+template <> struct Df2KvReg<true> { using T = uint2; };
+
 template <bool KV_F16 = false>
 __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ q, const void* __restrict__ kring, const void* __restrict__ vring,
@@ -431,21 +435,26 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     for (int dt = 0; dt < 4; ++dt) O[dt] = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int k_end = min(k_begin + kDf2Chunk, nkeys);
+    // KV_F16 (STRATA_DF2_KV_F16=1: an FP16 ring) converts at fetch time and keeps fp16 in registers; the default <false> instance
+    // is upstream's float4 fetch with the conversion at the LDS store
+    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
+            reg[u] = v;
+        }
+    };
     auto fetch_h = [&](int k0, uint2 (&reg)[8], const void* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
             uint2 h2 = make_uint2(0u, 0u);
             if (k < nctx) {
-                if constexpr (KV_F16) {
-                    const _Float16* rh = reinterpret_cast<const _Float16*>(ring);
-                    h2 = *reinterpret_cast<const uint2*>(rh + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-                } else {
-                    const float* rf = reinterpret_cast<const float*>(ring);
-                    const float4 v = *reinterpret_cast<const float4*>(rf + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-                    _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
-                    h2 = *reinterpret_cast<const uint2*>(h4);
-                }
+                const _Float16* rh = reinterpret_cast<const _Float16*>(ring);
+                h2 = *reinterpret_cast<const uint2*>(rh + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
             } else if (k < nkeys) {
                 const float4 v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
                 _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
@@ -454,20 +463,31 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             reg[u] = h2;
         }
     };
-    uint2 kreg[8], vreg[8];
-    fetch_h(k_begin, kreg, kring, kblk);
+    using KvReg = typename Df2KvReg<KV_F16>::T;
+    KvReg kreg[8], vreg[8];
+    const float* __restrict__ kring_f = reinterpret_cast<const float*>(kring);   // (upstream's kernel took these as const float* __restrict__)
+    const float* __restrict__ vring_f = reinterpret_cast<const float*>(vring);
+    if constexpr (KV_F16) fetch_h(k_begin, kreg, kring, kblk);
+    else fetch(k_begin, kreg, kring_f, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
         __syncthreads();
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = kreg[u];
+            if constexpr (KV_F16) {
+                *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = kreg[u];
+            } else {
+            const float4 v = kreg[u];
+            _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
+            *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
+            }
         }
         if (tid < 32) {
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
-        fetch_h(k0, vreg, vring, vblk);
+        if constexpr (KV_F16) fetch_h(k0, vreg, vring, vblk);
+        else fetch(k0, vreg, vring_f, vblk);
         __syncthreads();
 
         // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
@@ -521,13 +541,22 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            const _Float16* h4 = reinterpret_cast<const _Float16*>(&vreg[u]);
-            KV.Vt[(d4 * 4 + 0) * VS_H + t] = h4[0];
-            KV.Vt[(d4 * 4 + 1) * VS_H + t] = h4[1];
-            KV.Vt[(d4 * 4 + 2) * VS_H + t] = h4[2];
-            KV.Vt[(d4 * 4 + 3) * VS_H + t] = h4[3];
+            if constexpr (KV_F16) {
+                const _Float16* h4 = reinterpret_cast<const _Float16*>(&vreg[u]);
+                KV.Vt[(d4 * 4 + 0) * VS_H + t] = h4[0];
+                KV.Vt[(d4 * 4 + 1) * VS_H + t] = h4[1];
+                KV.Vt[(d4 * 4 + 2) * VS_H + t] = h4[2];
+                KV.Vt[(d4 * 4 + 3) * VS_H + t] = h4[3];
+            } else {
+            const float4 v = vreg[u];
+            KV.Vt[(d4 * 4 + 0) * VS_H + t] = (_Float16) v.x;
+            KV.Vt[(d4 * 4 + 1) * VS_H + t] = (_Float16) v.y;
+            KV.Vt[(d4 * 4 + 2) * VS_H + t] = (_Float16) v.z;
+            KV.Vt[(d4 * 4 + 3) * VS_H + t] = (_Float16) v.w;
+            }
         }
-        if (k0 + 32 < k_end) fetch_h(k0 + 32, kreg, kring, kblk);
+        if constexpr (KV_F16) { if (k0 + 32 < k_end) fetch_h(k0 + 32, kreg, kring, kblk); }
+        else if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring_f, kblk);
         __syncthreads();
 
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)

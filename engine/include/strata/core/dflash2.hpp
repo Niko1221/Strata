@@ -224,7 +224,9 @@ private:
     bool bound_ = false;
 
     // device buffers
-    static constexpr int kMetaInts = 40;
+    static constexpr int kMetaInts = 32;           ///< upstream's meta size
+    static constexpr int kMetaIntsCoupled = 40;    ///< with STRATA_DF2_COUPLED=1: [32..38] the coupled sampling meta
+    int meta_ints_ = kMetaInts;                    ///< d_meta_ / h_meta_ size in ints (set in alloc)
     int32_t* d_meta_ = nullptr;     ///< [0..7] context pos, [8..15] block pos, [16] anchor tok, [17] anchor pos, [18] epoch, [24..31] block tok, [32..38] coupled sampling meta
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;

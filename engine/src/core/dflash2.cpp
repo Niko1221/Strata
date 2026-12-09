@@ -49,6 +49,19 @@ bool mapped(size_t bytes, void** h, void** d) {
 constexpr int GGML_Q8_0 = 8;
 constexpr int DF2_TYPE_Q4_0 = 2;
 
+// opt-in STRATA_DF2_COUPLED=1: Gumbel-max coupled sampling in the selector walk (8 more meta ints [32..39], the pair walk off).
+// Off (the default): upstream's 32 meta ints and select call.
+bool df2_coupled_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_DF2_COUPLED");
+        const bool f = v != nullptr && v[0] != '\0' && v[0] != '0';
+        if (f) std::fprintf(stderr, "[strata] STRATA_DF2_COUPLED=1: dflash2 selector walk with Gumbel-max coupled sampling "
+                                    "(LOSSY: sampled drafts and probabilities differ from the greedy walk when sampling is set)\n");
+        return f;
+    }();
+    return on;
+}
+
 #ifdef STRATA_DF2_Q4_HEAD
 bool df2_to_float(int type, const void* src, float* dst, int64_t n) {
 #if defined(STRATA_OWN_CPU_QUANT)
@@ -451,7 +464,8 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const size_t block_width = std::max({N_, NH_ * HD_, I_});
     ring_bf16_ = kernels::df2_bf16_ring_supported();
     kv_f16_ = !ring_bf16_ && kernels::df2_kv_f16_enabled();
-    bool ok = dev(&d_meta_, kMetaInts) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
+    meta_ints_ = df2_coupled_on() ? kMetaIntsCoupled : kMetaInts;
+    bool ok = dev(&d_meta_, meta_ints_) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
               dev(&xqp_, B * block_width + 4096) && dev(&xdp_, B * block_width / 32 + 64) &&
               dev(&xqc_, B * context_width + 4096) && dev(&xdc_, B * context_width / 32 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
@@ -468,7 +482,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
-    if (!mapped((size_t) kMetaInts * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
+    if (!mapped((size_t) meta_ints_ * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
     if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
@@ -626,6 +640,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
     int bind_head_type = head->type();
     int64_t bind_row_bytes = row_bytes;
+    bool head_requant_q4 = false;   // STRATA_DF2_HEAD_Q4=1 requantized the head: the log line says ", Q4_0" only then (upstream printed "")
     const char* head_q4_env = std::getenv("STRATA_DF2_HEAD_Q4");
     const bool want_head_q4 = head_q4_env != nullptr && head_q4_env[0] == '1';
     if (want_head_q4 && !vocab.empty() && !dhead_shared_ && dhead_ != nullptr && bind_head_type != DF2_TYPE_Q4_0) {
@@ -652,6 +667,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                     hw = dhead_;
                     bind_head_type = DF2_TYPE_Q4_0;
                     bind_row_bytes = (int64_t) out_row;
+                    head_requant_q4 = true;
                     std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_Q4=1: draft head requantized to Q4_0 (%.1f MiB, was %.1f MiB)\n",
                                  (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
                 } else if (q4_buf) {
@@ -669,7 +685,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (!bind_raw(embed, hw, bind_head_type, head_rows, vocab, err)) return false;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * bind_row_bytes) / 1048576.0,
-                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : (bind_head_type == DF2_TYPE_Q4_0 ? ", Q4_0" : ""),
+                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : (head_requant_q4 ? ", Q4_0" : ""),
                  (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
@@ -836,16 +852,18 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
         }
-        static const bool df2_coupled_env = [] {
-            const char* v = std::getenv("STRATA_DF2_COUPLED");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        if (!df2_coupled_on())
         df2_select(hsel_, topval_, toptok_,
                    reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
-                   df2_coupled_env ? nullptr : reinterpret_cast<float*>(topscratch_),
-                   d_meta_ + 17, df2_coupled_env ? (d_meta_ + 32) : nullptr);
+                   reinterpret_cast<float*>(topscratch_));
+        else   // STRATA_DF2_COUPLED=1
+            df2_select(hsel_, topval_, toptok_,
+                       reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                       reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                       rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+                       nullptr, d_meta_ + 17, d_meta_ + 32);
         if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;
             float* d_lzt = nullptr;
@@ -884,7 +902,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         ~Df2PdlScope() { kernels::pdl_scope() = prev; }
     };
     const Df2PdlScope pdl_guard(kernels::pdl_supported());
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, kMetaInts, cs_);
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, meta_ints_, cs_);
     bool ok = true;
     if (n == 0) {
         // block-only draft graph used after wide (> kRows) verify commits whose context rows were flushed via context()
@@ -1553,14 +1571,16 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-    auto fbits = [](float f) -> int32_t { int32_t u = 0; std::memcpy(&u, &f, 4); return u; };
-    h_meta_[32] = (int32_t) (samp_seed_ & 0xffffffffull);
-    h_meta_[33] = (int32_t) (samp_seed_ >> 32);
-    h_meta_[34] = fbits(samp_temp_);
-    h_meta_[35] = fbits(samp_top_p_);
-    h_meta_[36] = fbits(samp_min_p_);
-    h_meta_[37] = (int32_t) samp_top_k_;
-    h_meta_[38] = samp_coupled_ ? 1 : 0;
+    if (meta_ints_ == kMetaIntsCoupled) {   // STRATA_DF2_COUPLED=1 (the staging holds 40 ints only then)
+        auto fbits = [](float f) -> int32_t { int32_t u = 0; std::memcpy(&u, &f, 4); return u; };
+        h_meta_[32] = (int32_t) (samp_seed_ & 0xffffffffull);
+        h_meta_[33] = (int32_t) (samp_seed_ >> 32);
+        h_meta_[34] = fbits(samp_temp_);
+        h_meta_[35] = fbits(samp_top_p_);
+        h_meta_[36] = fbits(samp_min_p_);
+        h_meta_[37] = (int32_t) samp_top_k_;
+        h_meta_[38] = samp_coupled_ ? 1 : 0;
+    }
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
@@ -1570,7 +1590,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
         prof_->ev.clear();
         prof_->name.clear();
-        kernels::copy_i32_from_mapped(d_meta_, m_meta_, kMetaInts, cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, meta_ints_, cs_);
         stamp("start");
         if ((!wide && !record_context(taps, n_new, cs_, err)) || !record_block(cs_, err)) return false;
         prof_collect();
