@@ -43,7 +43,7 @@ class MainCardOnly(unittest.TestCase):
             self.assertIsNone(self.card({"args": args}, [0, 1]), args)
 
     def test_a_gpu_of_the_person_s_own_arguments_keeps_the_list(self):
-        with mock.patch.object(server.user_args, "capture", return_value={"args": ["--gpu", "1"]}):
+        with mock.patch.object(server.user_args, "capture", return_value=["--gpu", "1"]):
             self.assertIsNone(self.card({"args": ["--model", "m"]}, [0, 1]))
 
     def test_a_layer_placement_of_the_person_s_keeps_the_list(self):
