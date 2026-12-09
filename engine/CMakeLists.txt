@@ -763,6 +763,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
   target_include_directories(vram_guard_test PRIVATE include)
   add_test(NAME vram_guard_test COMMAND vram_guard_test)
+  # #9060: adaptive NVML power/thermal ECU policy, phase switching, VBIOS clamping, and RAII restore (fake driver, no GPU)
+  add_executable(power_ecu_test tests/platform/power_ecu_test.cpp src/platform/power_ecu.cpp)
+  target_include_directories(power_ecu_test PRIVATE include)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(power_ecu_test PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  add_test(NAME power_ecu_test COMMAND power_ecu_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------

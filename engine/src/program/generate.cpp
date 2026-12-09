@@ -20,6 +20,7 @@
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
+#include "strata/platform/power_ecu.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
@@ -1067,6 +1068,7 @@ struct Options {
     bool pcie_frac_auto = false;     ///< single-GPU serve (CUDA + HIP/gfx1100), no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
+    std::string power_mode;            ///< --power-mode full|auto|eco (opt-in adaptive NVML ECU, #9060)
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 4;
@@ -1257,6 +1259,9 @@ void usage() {
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+                 "  --power-mode MODE    adaptive NVIDIA power/thermal ECU (#9060, opt-in; or STRATA_POWER_ECU):\n"
+                 "                       full (default, off), eco (cap decode SM clock/power for peak tok/s/W),\n"
+                 "                       auto (cap BW-bound decode B=1..8; lift for prefill >=512 tok and batch >=16)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
                  "                       so a caller never has to export environment variables\n"
@@ -4272,6 +4277,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
+        else if (a == "--power-mode") o.power_mode = next("--power-mode");
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
@@ -4521,6 +4527,43 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    struct PowerEcuShutdownGuard {
+        ~PowerEcuShutdownGuard() { strata::platform::PowerEcu::global().restore_and_shutdown(stderr); }
+    } power_ecu_guard;
+    {
+        bool power_mode_ok = true;
+        const strata::platform::PowerMode pm = strata::platform::PowerEcu::resolve_mode(
+            o.power_mode.empty() ? nullptr : o.power_mode.c_str(),
+            std::getenv("STRATA_POWER_ECU"),
+            &power_mode_ok);
+        if (!power_mode_ok) {
+            std::fprintf(stderr, "strata generate: unknown --power-mode / STRATA_POWER_ECU value (expected full, auto, or eco)\n");
+            return 2;
+        }
+        if (pm != strata::platform::PowerMode::Full) {
+            strata::platform::PowerEcuConfig ecfg;
+            ecfg.mode = pm;
+            strata::platform::PowerEcu::apply_env_overrides(ecfg);
+            const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+            if (cvd && *cvd) {
+                const char* p = cvd;
+                while (*p) {
+                    while (*p == ' ' || *p == ',') ++p;
+                    if (!*p) break;
+                    char* end = nullptr;
+                    long idx = std::strtol(p, &end, 10);
+                    if (end != p && (*end == '\0' || *end == ',' || *end == ' ') && idx >= 0 && idx < 64) {
+                        ecfg.gpu_indices.push_back(static_cast<int>(idx));
+                    } else {
+                        ecfg.gpu_indices.clear();
+                        break;
+                    }
+                    p = end;
+                }
+            }
+            (void) strata::platform::PowerEcu::global().start(ecfg, stderr);
+        }
     }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
@@ -18429,6 +18472,7 @@ int main(int argc, char** argv) {
                 }
                 bt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             }
+            strata::platform::PowerEcu::global().on_decode_step(A);
             if (bt_windows == 0) {
                 bt_start = Clock::now();
                 bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
@@ -19641,6 +19685,7 @@ int main(int argc, char** argv) {
                         idle_prev[(size_t) t] = {p[0], p[1]};
                     }
                 }
+                if (k == 0) strata::platform::PowerEcu::global().on_decode_step(G.S);
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
@@ -24574,6 +24619,7 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                strata::platform::PowerEcu::global().on_decode_step(1);
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
@@ -26940,6 +26986,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            strata::platform::PowerEcu::global().on_decode_step(1);
             const bool run_ok = round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
                 : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
