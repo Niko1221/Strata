@@ -1,6 +1,6 @@
 # Strata's MCP server: let your AI assistant install and run Strata
 
-This page is for people who use an AI assistant and want it to install, start, stop and check Strata. `tools/strata_mcp.py`
+This page is for people who use an AI assistant and want it to install, start, stop and check Strata. `terminal/tools/strata_mcp.py`
 is an [MCP](https://modelcontextprotocol.io) server for the assistant you already use (Claude Code, Claude Desktop,
 Cursor, VS Code, Codex ...). Add it once ([Quick start](#add-it)), then ask in plain words:
 
@@ -17,7 +17,7 @@ scripts do. It is one Python file that uses only the standard library, so it wor
 `.venv`. It needs Python 3.10 or newer, 64-bit on Windows.
 
 It is not the same thing as [Tools from MCP servers](DETAILS.md#tools-from-mcp-servers). That feature
-(`serve/mcp.py`) lets the *Strata model* call tools from your MCP servers in its chat page. This page is the other
+(`terminal/serve/mcp.py`) lets the *Strata model* call tools from your MCP servers in its chat page. This page is the other
 direction: *your assistant* manages Strata.
 
 ## Add it
@@ -32,8 +32,8 @@ Windows, use `py` if `python` is not on your PATH.
 ### Claude Code
 
 ```bash
-claude mcp add strata -- python C:\Users\you\Strata\tools\strata_mcp.py         # Windows
-claude mcp add strata -- python3 /home/you/Strata/tools/strata_mcp.py           # Linux
+claude mcp add strata -- python C:\Users\you\Strata\terminal\tools\strata_mcp.py         # Windows
+claude mcp add strata -- python3 /home/you/Strata/terminal/tools/strata_mcp.py           # Linux
 ```
 
 Add `--scope user` to have it in every project. `/mcp` in Claude Code shows that it is connected.
@@ -47,13 +47,13 @@ Open Settings > Developer > Edit Config (`claude_desktop_config.json`) and add:
   "mcpServers": {
     "strata": {
       "command": "python",
-      "args": ["C:\\Users\\you\\Strata\\tools\\strata_mcp.py"]
+      "args": ["C:\\Users\\you\\Strata\\terminal\\tools\\strata_mcp.py"]
     }
   }
 }
 ```
 
-On Linux, use `"command": "python3"` and `"args": ["/home/you/Strata/tools/strata_mcp.py"]`. Restart Claude
+On Linux, use `"command": "python3"` and `"args": ["/home/you/Strata/terminal/tools/strata_mcp.py"]`. Restart Claude
 Desktop after the change.
 
 ### Cursor
@@ -66,7 +66,7 @@ Claude Desktop's:
   "mcpServers": {
     "strata": {
       "command": "python",
-      "args": ["C:\\Users\\you\\Strata\\tools\\strata_mcp.py"]
+      "args": ["C:\\Users\\you\\Strata\\terminal\\tools\\strata_mcp.py"]
     }
   }
 }
@@ -82,13 +82,13 @@ Use `.vscode/mcp.json` in a workspace, or run "MCP: Open User Configuration" fro
     "strata": {
       "type": "stdio",
       "command": "python",
-      "args": ["C:\\Users\\you\\Strata\\tools\\strata_mcp.py"]
+      "args": ["C:\\Users\\you\\Strata\\terminal\\tools\\strata_mcp.py"]
     }
   }
 }
 ```
 
-On Linux, use `"command": "python3"` and `"args": ["/home/you/Strata/tools/strata_mcp.py"]`.
+On Linux, use `"command": "python3"` and `"args": ["/home/you/Strata/terminal/tools/strata_mcp.py"]`.
 
 ### Codex CLI
 
@@ -97,7 +97,7 @@ In `~/.codex/config.toml`:
 ```toml
 [mcp_servers.strata]
 command = "python"
-args = ['C:\Users\you\Strata\tools\strata_mcp.py']    # Linux: command = "python3", args = ["/home/you/Strata/tools/strata_mcp.py"]
+args = ['C:\Users\you\Strata\terminal\tools\strata_mcp.py']    # Linux: command = "python3", args = ["/home/you/Strata/terminal/tools/strata_mcp.py"]
 tool_timeout_sec = 180                                # strata_stop / strata_benchmark can take longer than 60 s
 ```
 
@@ -115,7 +115,9 @@ The command is `python <Strata folder>/tools/strata_mcp.py`. The transport is st
 | --- | --- | --- |
 | `strata_status` | Whether a model is running: the model, engine version, context, busy or idle, VRAM and RAM in use. What is installed: models, start scripts, engine version, data folder, downloads. An install in progress. This PC's hardware: OS, CPU, RAM, GPUs, page file, free disk. The model and context setup recommends for this PC. | `port`, `hardware` (true/false) |
 | `strata_models` | Every family and size setup offers (qwen, swift, coder, unsloth, gyro, nvfp4, and Qwen3.6-35B-A3B), with download size, RAM needed, whether it fits this PC, and whether it is installed. Also the context lengths and the recommendation. | - |
+| `strata_scan` | Says what the model files in a folder or one file the user already has are (by content, not by name): the build, each file's role, whether it is the published file, what is missing with its size and source, and where a download of the missing files would go. Read-only: no file is moved, renamed, written or repaired. | `path` (required), `verify` (`none`, `size`, `sha`), `dest`, `pictures`, `draft`, `loop` |
 | `strata_remove` | Deletes an installed model's own files (GGUFs, pack folder, run config) and nothing another installed model still uses. Without `confirm: true` it only returns the plan. Stop the model first. | `model` (required), `confirm` |
+| `strata_reset_model` | Puts one installed model back to Strata's current defaults: its run config (with every option an older version or the person added), its tuning presets and its saved tuning go, a copy of the run config is kept; model files, packs, draft layers and engines stay. Prepare the model again afterwards (`strata_install`). Without `confirm: true` it only returns what would go. Same as `strata models reset ID [--yes]` in the Terminal. | `model` (required), `confirm` |
 | `strata_install` | Runs setup without questions, in the background (see below). Without `confirm: true` it only returns the plan. A second call shows the progress. `cancel: true` stops the install. | `family` and `model` (the ones `strata_models` lists), `context` (1024 ... 2097152; usual sizes 8192 ... 524288), `vision` (no, yes, gpu, cpu), `kv` (int8, q4_0, k8v4), `gpu` (a number) or `gpus` ("0,2", "all"), `backend` (auto, cuda, hip), `low_ram` (auto, on, off, resident, mmap), `port`, `data_dir`, `gguf_dir` (a folder with the model's GGUF files, checked and not downloaded again), `confirm`, `cancel` |
 | `strata_start` | Starts an installed model in the background and waits until it answers. If it is not ready after `wait_seconds` (default 50), it returns "loading". | `model` (an id from `strata_status`, e.g. `q2_0`, `coder-iq1_m`, `swift-iq3_xxs`; default: the most recently used), `port`, `gpu`, `wait_seconds` (0-600) |
 | `strata_stop` | Unloads the model through the server's own API, then ends the server it started. | `port`, `force` |
@@ -199,12 +201,12 @@ If a config of the folder sets an `api_key`, the tool sends that key with its ow
 ## Troubleshooting
 
 - **The assistant does not see the tools.** Run the command by hand:
-  `python C:\Users\you\Strata\tools\strata_mcp.py`. It should print `[strata-mcp] ready (Strata folder ...)` to
+  `python C:\Users\you\Strata\terminal\tools\strata_mcp.py`. It should print `[strata-mcp] ready (Strata folder ...)` to
   stderr and wait for input (Ctrl+C ends it). If it reports `not a Strata folder`, the path is wrong or `--root` is
   needed. Python older than 3.10 is refused.
 - **The install failed.** Ask the assistant for the setup log (`strata_logs` with `source: setup`), or open
   `.strata-mcp/setup.log`. Setup's `[X]` line says what to fix. Then install again: every finished step is skipped.
 - **The model does not start.** Get the server log with `strata_logs`, and the engine log with `source: engine`.
   [Troubleshooting](DETAILS.md#troubleshooting) has the usual causes.
-- **Tests.** `python -m unittest tools/test_strata_mcp.py` runs the tests with a fake setup and server. They do not
+- **Tests.** `python -m unittest terminal/tools/test_strata_mcp.py` runs the tests with a fake setup and server. They do not
   download anything or use the GPU.

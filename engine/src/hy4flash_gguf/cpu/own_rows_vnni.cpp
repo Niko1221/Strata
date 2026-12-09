@@ -1,0 +1,15 @@
+// AVX-512 VNNI tier of Strata's own CPU row kernels: the AVX2 code with 256-bit VNNI byte dot products (see
+// own_rows_x86.inc).  Compiled with -mavx2 -mf16c -mavx512f -mavx512vl -mavx512bw -mavx512dq -mavx512vnni (MSVC:
+// /arch:AVX512), contraction off.  Only called after the cpuid probe says the CPU and the OS support it.
+#if defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+#define OWN_VNNI 1
+#include "own_rows_x86.inc"
+
+namespace strata::hy4_flash::cpu::own_rows {
+const Kernels& vnni_kernels() {
+    static const Kernels k = {Tier::Vnni, "vnni", quant_x86, q4k_rows, q6k_rows, q8_0_rows};
+    return k;
+}
+}  // namespace strata::hy4_flash::cpu::own_rows

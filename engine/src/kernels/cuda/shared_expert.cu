@@ -1,0 +1,1051 @@
+// src/kernels/cuda/shared_expert.cu - P2.S2: the shared expert.
+//
+// `ref/moe.py::shared_expert`, transcribed:
+//
+//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU GOES ON GATE, not on up
+//     h = h @ down_shexp.T                                (nt, n_embd)
+//     g = sigmoid(x @ gate_inp_shexp)                     (nt,) ONE SCALAR PER TOKEN
+//     return h * g[:, None]
+//
+// TWO THINGS HERE WERE BELIEVED WRONG FOR MANY ROUNDS and `docs/semantics.md` records both.  SILU GOES ON THE
+// GATE TENSOR: the opposite reading is plausible, produces the right shapes, and is wrong.  And
+// `ffn_gate_inp_shexp` is `(n_embd,)` whose output is "one value per token" - a SCALAR gate obtained by dotting
+// that vector with the hidden state, NOT a per-expert gate and NOT a per-dimension elementwise one.  Both were
+// live readings of the same shapes until the source comment settled them.
+//
+// The result is ADDED to the routed output - not router-weighted, not renormalised against it.
+//
+// The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
+// BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
+// an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
+#include "strata/kernels/shared_expert.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
+#include "strata/kernels/fuse_decode.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/s2_gemv_q8.hpp"
+#include "strata/kernels/s_gemv.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/pdl.hpp"
+#include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
+#include <atomic>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <climits>
+#include <cstdio>
+#include <string>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace strata::kernels {
+namespace {
+
+constexpr int THREADS = 128;
+bool native_bf16 = false;
+
+// `f32_to_f16` used to live here as a private copy.  Round 198 found it - and the identical one in
+// `quantize_act.cu` - returning a NaN for every FINITE value that overflows fp16 (1e30, 65536, 1e45) instead
+// of saturating to inf, because `exp >= 31` conflates an f32 inf/NaN with an out-of-range finite exponent.
+// This file's fixture is all O(1), so it could not see it.  The conversion now lives in one place, with the
+// regimes spelled out.
+
+// silu(x) = x / (1 + exp(-x)), written as `ref/moe.py` writes it, in DOUBLE then cast - the reference works in
+// float64 and a float32 exp differs in the last bits.  The multiplication by `up` is the reference's order.
+__global__ void swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                              float* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double x = (double) gate[i];
+    out[i] = (float) (x / (1.0 + exp(-x))) * up[i];
+}
+
+__global__ void native_swiglu_kernel(const float* gate, const float* up, float* out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // Pinned CUDA unary.cuh op_silu, then unary_gated_op_kernel's multiply.
+    // Explicit intrinsics reproduce its --use_fast_math operations without
+    // changing compilation of the default legacy arithmetic in this file.
+    out[i] = __fdividef(gate[i], 1.0f + __expf(-gate[i])) * up[i];
+}
+
+
+__global__ void to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f16_from_f32(in[i]);
+}
+
+// The per-token scalar gate: sigmoid(dot(x, w)) with w = `ffn_gate_inp_shexp` (n_embd,).
+//
+// **ONE THREAD WAS THE LARGEST SINGLE KERNEL IN THE MODEL, AND THE COMMENT DEFENDING IT SAID WHY IT SHOULD
+// NOT BE.**  It read: "n_embd is 2560, so this is a short serial loop and the parallelism is elsewhere."
+// 2560 iterations is not short when each one is a DOUBLE multiply-add.  This card's double rate is **1/64** of
+// its float rate, so the loop is a 2560-long dependency chain through a 1/64-rate unit - tens of microseconds
+// from the chain alone, before counting 2560 sequential global loads issued by one thread with no coalescing.
+//
+// MEASURED, and this is what the number looks like from outside: `shared_expert` is **0.2374 ms of a
+// 0.8883 ms block - 26.7% of the whole block, 11.4 ms per token** - for three projections that read 5.5 MB and
+// whose memory floor is 0.009 ms.  It is seven kernels, and six of them are GEMVs or elementwise passes over
+// 640-2560 elements.  This is the one that cannot be explained by bandwidth.
+//
+// THE DOUBLE ACCUMULATOR IS KEPT.  `ref/gr.py` reduces in float64 and `block_sum` in `gr.cu` exists for the
+// same reason - the summation order of a tree is not the reference's, so the defence is enough precision that
+// the order stops mattering.  What changes is the CHAIN: ten terms per thread instead of 2560, then a
+// tree-reduce.  Through a sigmoid, a 1e-16 relative difference in the dot is not a difference.
+//
+// **BOTH OPERANDS ARE BF16, AND THAT IS THE REFERENCE'S CONTRACT, NOT A STORAGE DETAIL.**  `gate_inp_shexp` is a
+// BF16 weight, so ggml converts the activation to its `vec_dot_type` - BF16 - exactly as it does for the router
+// (`docs/activation-contract.md`).  This kernel used to take `const float* w` while the LOADER had already
+// re-rounded the tensor to 2 B/elem, so it read 2560 floats out of a 5120-byte buffer: 5120 B past the end of
+// the tensor, inside the 4.5 GiB arena, where nothing faults.  The dot came out astronomically large, sigmoid
+// saturated to 1.0, and `scale_kernel` multiplied the shared expert's output by it - which is why the FIRST
+// symptom was 2560 non-finite outputs rather than a wrong scalar.
+//
+// A wrong scalar here is the quiet failure mode: sigmoid bounds the damage to [0,1], so a gate that should be
+// 0.5 and reads 1.0 scales the shared expert by 2x and produces perfectly finite, perfectly plausible logits.
+__device__ __forceinline__ double warp_sum_d(double v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+}
+
+__global__ void scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
+                                   float* __restrict__ out, int n_embd) {
+    __shared__ double scratch[8];   // 8 warps: the launch is <<<1, 256>>>
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
+        acc += (double) f32_from_bf16(x_bf16[i]) * (double) f32_from_bf16(w_bf16[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    acc = warp_sum_d(acc);
+    if (lane == 0) scratch[warp] = acc;
+    __syncthreads();
+    const int nw = ((int) blockDim.x + 31) >> 5;
+    if (warp == 0) {
+        acc = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
+        acc = warp_sum_d(acc);
+        if (threadIdx.x == 0) out[0] = (float) (1.0 / (1.0 + exp(-acc)));
+    }
+}
+
+__global__ void scale_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] *= g[0];
+}
+
+__global__ void native_scalar_sigmoid_kernel(float* gate) {
+    // Match the single-token CUDA sigmoid's FP32 fast-math operations without changing legacy kernels'
+    // compilation flags. The dot product was already reduced by the pinned native MMVF implementation.
+    gate[0] = __fdividef(1.0f, 1.0f + __expf(-gate[0]));
+}
+__global__ void native_scalar_sigmoid_multi_kernel(float* gate) {   // thread t = token t, same expression
+    gate[threadIdx.x] = __fdividef(1.0f, 1.0f + __expf(-gate[threadIdx.x]));
+}
+
+/// The MoE block's final combination.  See the header for the two readings it exists to pin.
+__global__ void moe_combine_kernel(const float* __restrict__ parts, const float* __restrict__ weights,
+                                   const float* __restrict__ shared, float* __restrict__ y, int n_embd,
+                                   int k, int has_shared) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_embd) return;
+    // Accumulate in DOUBLE, in the reference's own order (`for i in range(k): out[t] += w[t,i] * g[0]`).
+    // f32 would be defensible for ten terms, but the reference is float64 and this is one line.
+    double acc = 0.0;
+    for (int e = 0; e < k; ++e) acc += (double) weights[e] * (double) parts[(size_t) e * n_embd + j];
+    // The SHARED output is added PLAIN - not router-weighted, not renormalised against the routed sum.
+    if (has_shared) acc += (double) shared[j];
+    y[j] = (float) acc;
+}
+
+}  // namespace
+
+void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
+bool shared_expert_native_bf16_enabled() { return native_bf16; }
+
+namespace {
+__global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[(size_t) t * n + i] *= g[t];
+}
+
+__global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float gt = __fdividef(1.0f, 1.0f + __expf(-g[t]));
+        out[(size_t) t * n + i] *= gt;
+    }
+}
+
+__global__ void sigmoid_scale_rows_vec4_kernel(float4* __restrict__ out4, const float* __restrict__ g, int n4) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float gt = __fdividef(1.0f, 1.0f + __expf(-__ldg(g + t)));
+        float4 v = out4[(size_t) t * n4 + i];
+        v.x *= gt;
+        v.y *= gt;
+        v.z *= gt;
+        v.w *= gt;
+        out4[(size_t) t * n4 + i] = v;
+    }
+}
+
+void launch_sigmoid_scale_rows(float* out, const float* g, int n_embd, int n_tok, cudaStream_t cs) {
+    if ((n_embd & 3) == 0 && ((uintptr_t) out & 15u) == 0) {
+        const int n4 = n_embd >> 2;
+        sigmoid_scale_rows_vec4_kernel<<<dim3((unsigned) ((n4 + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+            reinterpret_cast<float4*>(out), g, n4);
+    } else {
+        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+            out, g, n_embd);
+    }
+}
+
+bool fused_swiglu_q81_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FUSED_SWIGLU_Q81");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+}  // namespace
+
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+namespace sh_w64_tc {
+
+constexpr int kBN = 8;
+[[maybe_unused]] constexpr int kQ8B = 34;          // sizeof(block_q8_0) = 2B half scale + 32B int8 qs
+[[maybe_unused]] constexpr int kRowChunkB = 272;   // 8 Q8_0 blocks (256 K-elems) = 272 B = 17 x 16 B (16B aligned, 4-bank stagger!)
+[[maybe_unused]] constexpr int kXRowStride = 272;  // 256 B + 16 B pad -> 4-bank stagger across tokens g=0..7 (0-way bank conflicts!)
+
+struct alignas(4) ShQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(ShQ81Block) == 36, "ShQ81Block must match ggml block_q8_1");
+
+__device__ __forceinline__ float sh_q8_half(uint32_t bits) {
+    return __half2float(__ushort_as_half((uint16_t) bits));
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void sh_mma_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Per-warp Swap-AB INT8 TC accumulate for 1 K-chunk (256 elems = 8 Q8_0 blocks) across 16 rows x <=8 tokens.
+// Both w0/w1 (stride 272 B) and s_xq (stride 272 B) stagger by 4 banks across g=0..7 -> 0-way SMEM bank conflicts.
+__device__ __forceinline__ void sh_mma_q8_256(
+    const uint8_t* w0, const uint8_t* w1,
+    const int8_t* s_xq, const float* s_dx,
+    int g, int tig, float (&acc)[4]) {
+    const int t0 = 2 * tig, t1 = t0 + 1;
+    const int8_t* const x_tok = s_xq + g * kXRowStride + tig * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        // b_even = 2*j: (b_even * 34) % 4 == 0
+        {
+            const int b = 2 * j;
+            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w0 + b * kQ8B);
+            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w1 + b * kQ8B);
+            const float dw0 = sh_q8_half(p0[0] & 0xffffu);
+            const float dw1 = sh_q8_half(p1[0] & 0xffffu);
+            const uint32_t a0 = __funnelshift_r(p0[tig], p0[tig + 1], 16);
+            const uint32_t a2 = __funnelshift_r(p0[4 + tig], p0[5 + tig], 16);
+            const uint32_t a1 = __funnelshift_r(p1[tig], p1[tig + 1], 16);
+            const uint32_t a3 = __funnelshift_r(p1[4 + tig], p1[5 + tig], 16);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32 + 16);
+            int32_t d[4] = {0, 0, 0, 0};
+            sh_mma_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+            const float dx0 = s_dx[t0 * 8 + b];
+            const float dx1 = s_dx[t1 * 8 + b];
+            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+        }
+        // b_odd = 2*j + 1: (b_odd * 34 - 2) % 4 == 0 -> qs are 32-bit aligned (zero funnelshift!)
+        {
+            const int b = 2 * j + 1;
+            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w0 + b * kQ8B - 2);
+            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w1 + b * kQ8B - 2);
+            const float dw0 = sh_q8_half(p0[0] >> 16);
+            const float dw1 = sh_q8_half(p1[0] >> 16);
+            const uint32_t a0 = p0[1 + tig];
+            const uint32_t a2 = p0[5 + tig];
+            const uint32_t a1 = p1[1 + tig];
+            const uint32_t a3 = p1[5 + tig];
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(x_tok + b * 32 + 16);
+            int32_t d[4] = {0, 0, 0, 0};
+            sh_mma_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+            const float dx0 = s_dx[t0 * 8 + b];
+            const float dx1 = s_dx[t1 * 8 + b];
+            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+        }
+    }
+}
+#endif
+
+// Stage 1: Fused Q8_0 Gate+Up + SwiGLU + Q8_1 quantize (+ optional fused BF16 scalar gate dot in blockIdx.x == n_ff/32).
+// Eliminates separate gate, up, swiglu_quant, and 1..4 sequential 1-CTA bf16_gemv_fp32_mmvf_multi launches,
+// eliminates sh_gate/sh_up DRAM traffic, and scales 8 CTAs -> 136 CTAs at T=64 (17x SM fill on RTX 5090!).
+__global__ void __launch_bounds__(128, 4) sh_gu_swiglu_q8_tc_w64_kernel(
+    const uint8_t* w_gate_,
+    const uint8_t* w_up_,
+    const ShQ81Block* x_,
+    ShQ81Block* hq_,
+    const float* x_f32_,
+    const uint16_t* gate_inp_bf16_,
+    float* g_out_,
+    int n_embd,
+    int n_ff,
+    int n_tok) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    pdl_wait();
+    const uint8_t* STRATA_PDL_RESTRICT w_gate = w_gate_;
+    const uint8_t* STRATA_PDL_RESTRICT w_up = w_up_;
+    const ShQ81Block* STRATA_PDL_RESTRICT X = x_;
+    ShQ81Block* STRATA_PDL_RESTRICT hq = hq_;
+    const float* STRATA_PDL_RESTRICT x_f32 = x_f32_;
+    const uint16_t* STRATA_PDL_RESTRICT gate_inp_bf16 = gate_inp_bf16_;
+    float* STRATA_PDL_RESTRICT g_out = g_out_;
+
+    __shared__ union {
+        alignas(16) uint8_t sw[64 * kRowChunkB];      // 17,408 B
+        struct {
+            float gate[kBN][32];                      //  1,024 B
+            float up[kBN][32];                        //  1,024 B
+        } epi;
+    } u;
+    __shared__ alignas(16) int8_t s_xq[kBN * kXRowStride]; // 2,176 B
+    __shared__ alignas(16) float s_dx[kBN * 8];            //   256 B
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..1 gate [0..31], 2..3 up [0..31]
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int m_tile = (int) blockIdx.x;              // 0..n_ff/32-1 (GU), or n_ff/32 (optional scalar gate)
+    const int m_tiles = n_ff >> 5;
+    const int t_base = (int) blockIdx.y * kBN;        // 0, 8, 16, ...
+    const int r_cnt = min(kBN, n_tok - t_base);
+    if (r_cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+
+    // CTA-uniform branch: optional fused BF16 scalar gate (x @ gate_inp_bf16) for <=8 tokens in this T-tile.
+    if (m_tile == m_tiles) {
+        const int tk0 = warp;
+        const int tk1 = warp + 4;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        const int n_vec4 = n_embd >> 2;
+        const uint2* const w4 = reinterpret_cast<const uint2*>(gate_inp_bf16);
+        const float4* const x0 =
+            (tk0 < r_cnt) ? reinterpret_cast<const float4*>(x_f32 + (size_t) (t_base + tk0) * (size_t) n_embd) : nullptr;
+        const float4* const x1 =
+            (tk1 < r_cnt) ? reinterpret_cast<const float4*>(x_f32 + (size_t) (t_base + tk1) * (size_t) n_embd) : nullptr;
+        for (int k4 = lane; k4 < n_vec4; k4 += 32) {
+            const uint2 wb = w4[k4];
+            const float w0 = f32_from_bf16((uint16_t) (wb.x & 0xffffu));
+            const float w1 = f32_from_bf16((uint16_t) (wb.x >> 16));
+            const float w2 = f32_from_bf16((uint16_t) (wb.y & 0xffffu));
+            const float w3 = f32_from_bf16((uint16_t) (wb.y >> 16));
+            if (x0 != nullptr) {
+                const float4 vx = x0[k4];
+                sum0 = fmaf(vx.x, w0, sum0);
+                sum0 = fmaf(vx.y, w1, sum0);
+                sum0 = fmaf(vx.z, w2, sum0);
+                sum0 = fmaf(vx.w, w3, sum0);
+            }
+            if (x1 != nullptr) {
+                const float4 vx = x1[k4];
+                sum1 = fmaf(vx.x, w0, sum1);
+                sum1 = fmaf(vx.y, w1, sum1);
+                sum1 = fmaf(vx.z, w2, sum1);
+                sum1 = fmaf(vx.w, w3, sum1);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum0 += __shfl_xor_sync(0xffffffffu, sum0, o);
+            sum1 += __shfl_xor_sync(0xffffffffu, sum1, o);
+        }
+        pdl_trigger();
+        if (lane == 0) {
+            if (tk0 < r_cnt) g_out[t_base + tk0] = sum0;
+            if (tk1 < r_cnt) g_out[t_base + tk1] = sum1;
+        }
+        return;
+    }
+
+    const int n_chunks = n_embd >> 8;                 // n_embd / 256
+    const int nb_x = n_embd >> 5;                     // n_embd / 32
+    const size_t row_bytes = (size_t) nb_x * (size_t) kQ8B;
+    const int m0 = m_tile * 32;
+    const uint8_t* const wg_base = w_gate + (size_t) m0 * row_bytes;
+    const uint8_t* const wu_base = w_up + (size_t) m0 * row_bytes;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kc = 0; kc < n_chunks; ++kc) {
+        // Load <=8 tokens x 8 Q8_1 blocks (64 blocks total; qs is 4-byte aligned in 36B struct)
+        if (tid < 64) {
+            const int tk = tid >> 3;
+            const int b8 = tid & 7;
+            uint32_t* dq = reinterpret_cast<uint32_t*>(s_xq + tk * kXRowStride + b8 * 32);
+            if (tk < r_cnt) {
+                const ShQ81Block* xb = X + (size_t) (t_base + tk) * (size_t) nb_x + kc * 8 + b8;
+                s_dx[tid] = __low2float(xb->ds);
+                const uint32_t* sq = reinterpret_cast<const uint32_t*>(xb->qs);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) dq[q] = sq[q];
+            } else {
+                s_dx[tid] = 0.0f;
+                uint4* dq4 = reinterpret_cast<uint4*>(dq);
+                dq4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dq4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        // Coalesced 16-byte load of 32 gate rows (warps 0..1) + 32 up rows (warps 2..3), 17 uint4/row
+        if (lane < 17) {
+            const uint8_t* const base = (warp < 2) ? wg_base : wu_base;
+            const int r0 = (warp & 1) * 16;
+            const size_t k_off = (size_t) kc * (size_t) kRowChunkB + (size_t) lane * 16u;
+#pragma unroll 4
+            for (int i = 0; i < 16; ++i) {
+                const int sr = warp * 16 + i;
+                *reinterpret_cast<uint4*>(u.sw + (size_t) sr * kRowChunkB + (size_t) lane * 16u) =
+                    *reinterpret_cast<const uint4*>(base + (size_t) (r0 + i) * row_bytes + k_off);
+            }
+        }
+        __syncthreads();
+
+        const int wr0 = warp * 16 + g;
+        const int wr1 = wr0 + 8;
+        sh_mma_q8_256(u.sw + (size_t) wr0 * kRowChunkB, u.sw + (size_t) wr1 * kRowChunkB,
+                      s_xq, s_dx, g, tig, acc);
+        __syncthreads();
+    }
+
+    pdl_trigger();
+
+    // Union-SMEM epilogue -> exact native_swiglu_quantize_q8_1 formula + #606 finite guard
+    const bool is_up = (warp >= 2);
+    const int lr0 = (warp & 1) * 16 + g;
+    const int lr1 = lr0 + 8;
+    const int t0 = 2 * tig, t1 = t0 + 1;
+    float (*dst_mat)[32] = is_up ? u.epi.up : u.epi.gate;
+    if (t0 < r_cnt) { dst_mat[t0][lr0] = acc[0]; dst_mat[t0][lr1] = acc[2]; }
+    if (t1 < r_cnt) { dst_mat[t1][lr0] = acc[1]; dst_mat[t1][lr1] = acc[3]; }
+    __syncthreads();
+
+    for (int t = warp; t < r_cnt; t += 4) {
+        const float gi = u.epi.gate[t][lane];
+        const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), u.epi.up[t][lane]);
+        float amax = fabsf(xi), sum = xi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(__fdividef(amax, 127.0f));
+        const int8_t q = q8_1_quant(xi, d, amax);
+        ShQ81Block* out_b = hq + (size_t) (t_base + t) * (size_t) m_tiles + m_tile;
+        out_b->qs[lane] = q;
+        if (lane == 0) out_b->ds = q8_1_ds(d, sum);
+    }
+#else
+    (void) w_gate_; (void) w_up_; (void) x_; (void) hq_;
+    (void) x_f32_; (void) gate_inp_bf16_; (void) g_out_;
+    (void) n_embd; (void) n_ff; (void) n_tok;
+    __trap();
+#endif
+}
+
+// Stage 2: Lock-free Q8_0 Swap-AB INT8 TC Down projection (64 output rows x <=8 tokens, 128 threads, 19.8 KiB SMEM),
+// with optional inline sigmoid(g_in[t]) epilogue scaling (eliminates launch_sigmoid_scale_rows + out DRAM RMW!).
+__global__ void __launch_bounds__(128, 4) sh_down_q8_tc_w64_kernel(
+    const uint8_t* w_down_,
+    const ShQ81Block* hq_,
+    const float* g_in_,
+    float* out_,
+    int n_ff,
+    int n_embd,
+    int n_tok) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    pdl_wait();
+    const uint8_t* STRATA_PDL_RESTRICT w_down = w_down_;
+    const ShQ81Block* STRATA_PDL_RESTRICT hq = hq_;
+    const float* STRATA_PDL_RESTRICT g_in = g_in_;
+    float* STRATA_PDL_RESTRICT out = out_;
+
+    __shared__ union {
+        alignas(16) uint8_t sw[64 * kRowChunkB];           // 17,408 B
+        alignas(16) float sout[kBN][64];                   //  2,048 B
+    } u;
+    __shared__ alignas(16) int8_t s_xq[kBN * kXRowStride]; //  2,176 B
+    __shared__ alignas(16) float s_dx[kBN * 8];            //    256 B
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..3 -> 64 output rows
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int m_tile = (int) blockIdx.x;                   // 0 .. n_embd/64 - 1
+    const int t_base = (int) blockIdx.y * kBN;
+    const int r_cnt = min(kBN, n_tok - t_base);
+    if (r_cnt <= 0) {
+        pdl_trigger();
+        return;
+    }
+
+    const int n_chunks = n_ff >> 8;                        // n_ff / 256
+    const int nb_h = n_ff >> 5;                            // n_ff / 32
+    const size_t row_bytes = (size_t) nb_h * (size_t) kQ8B;
+    const int m0 = m_tile * 64;
+    const uint8_t* const wd_base = w_down + (size_t) m0 * row_bytes;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kc = 0; kc < n_chunks; ++kc) {
+        if (tid < 64) {
+            const int tk = tid >> 3;
+            const int b8 = tid & 7;
+            uint32_t* dq = reinterpret_cast<uint32_t*>(s_xq + tk * kXRowStride + b8 * 32);
+            if (tk < r_cnt) {
+                const ShQ81Block* hb = hq + (size_t) (t_base + tk) * (size_t) nb_h + kc * 8 + b8;
+                s_dx[tid] = __low2float(hb->ds);
+                const uint32_t* sq = reinterpret_cast<const uint32_t*>(hb->qs);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) dq[q] = sq[q];
+            } else {
+                s_dx[tid] = 0.0f;
+                uint4* dq4 = reinterpret_cast<uint4*>(dq);
+                dq4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dq4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (lane < 17) {
+            const int r0 = warp * 16;
+            const size_t k_off = (size_t) kc * (size_t) kRowChunkB + (size_t) lane * 16u;
+#pragma unroll 4
+            for (int i = 0; i < 16; ++i) {
+                const int sr = r0 + i;
+                *reinterpret_cast<uint4*>(u.sw + (size_t) sr * kRowChunkB + (size_t) lane * 16u) =
+                    *reinterpret_cast<const uint4*>(wd_base + (size_t) sr * row_bytes + k_off);
+            }
+        }
+        __syncthreads();
+
+        const int wr0 = warp * 16 + g;
+        const int wr1 = wr0 + 8;
+        sh_mma_q8_256(u.sw + (size_t) wr0 * kRowChunkB, u.sw + (size_t) wr1 * kRowChunkB,
+                      s_xq, s_dx, g, tig, acc);
+        __syncthreads();
+    }
+
+    pdl_trigger();
+
+    const int lr0 = warp * 16 + g;
+    const int lr1 = lr0 + 8;
+    const int t0 = 2 * tig, t1 = t0 + 1;
+    if (t0 < r_cnt) { u.sout[t0][lr0] = acc[0]; u.sout[t0][lr1] = acc[2]; }
+    if (t1 < r_cnt) { u.sout[t1][lr0] = acc[1]; u.sout[t1][lr1] = acc[3]; }
+    __syncthreads();
+
+    // Coalesced float4 stores (+ inline sigmoid(g_in[t]) scaling when scalar gate was fused in Stage 1).
+    const int r = tid >> 4;
+    const int c = (tid & 15) << 2;
+    if (r < r_cnt) {
+        float4 v = *reinterpret_cast<const float4*>(&u.sout[r][c]);
+        if (g_in != nullptr) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-g_in[t_base + r]));
+            v.x *= gt;
+            v.y *= gt;
+            v.z *= gt;
+            v.w *= gt;
+        }
+        *reinterpret_cast<float4*>(out + (size_t) (t_base + r) * (size_t) n_embd + m0 + c) = v;
+    }
+#else
+    (void) w_down_; (void) hq_; (void) g_in_; (void) out_; (void) n_ff; (void) n_embd; (void) n_tok;
+    __trap();
+#endif
+}
+
+static int mode() {
+    const char* e = std::getenv("STRATA_SH_W64_TC");
+    int want = -1;
+    if (e != nullptr && e[0] != '\0') {
+        want = std::atoi(e);
+        if (want <= 0) return 0;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    static std::atomic<int> cap[64]{};   // 0=unknown, -1=unsupported, 1=sm80+ opt-in, 2=desktop sm_120 default ON
+    int c = cap[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        int maj = 0, mnr = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::cc_major_of(maj) >= 8 &&
+                        cudaFuncGetAttributes(&fa, sh_gu_swiglu_q8_tc_w64_kernel) == cudaSuccess &&
+                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+        if (!ok) {
+            (void) cudaGetLastError();
+            c = -1;
+        } else {
+            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ? 2 : 1;   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); sm_121 Spark opt-in only
+        }
+        cap[dev].store(c, std::memory_order_release);
+    }
+    if (c <= 0) return 0;
+    return want > 0 ? want : (c == 2 ? 1 : 0);
+}
+
+static bool enabled() { return mode() > 0; }
+
+static bool launch(int n_tok, const float* x_f32, const NativeSharedWeights& nw, const void* x_q8_1,
+                   const uint16_t* gate_inp_bf16, float* gate_scratch, float* g_out, float* out,
+                   int64_t n_embd, int64_t n_ff, bool want_fuse_gate, bool& fused_gate_done, cudaStream_t cs) {
+    fused_gate_done = false;
+    const int m = mode();
+    if (m <= 0) return false;
+    const int min_tok = (m >= 2) ? 9 : 24;   // Default mode 1: T>=24 (wins T=32/64, 0 overhead on T=12/16); mode 2: T>=9
+    if (n_tok < min_tok || nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
+    if ((n_embd % 256) != 0 || (n_ff % 256) != 0 || n_embd <= 0 || n_ff <= 0) return false;
+    if ((reinterpret_cast<uintptr_t>(nw.gate_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(nw.up_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(nw.down_data) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
+    // Prevent in-place multi-CTA read/write byte-range aliasing when caller passed x_q8_1_ready == nullptr
+    // (x_q8_1 == nw.q8_1) or mtp.cpp passes x_q8_1_ready == nw.q8_1: redirect hq into unused `gate` buffer
+    // (4*n_ff >= 1.125*n_ff B/tok) and verify zero byte-range overlap + 4B alignment on both x_q8_1 and hq_dst.
+    const auto ranges_overlap = [](const void* a, size_t na, const void* b, size_t nb) -> bool {
+        const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+        return (ua < ub + nb) && (ub < ua + na);
+    };
+    const size_t x_bytes = (size_t) n_tok * (size_t) (n_embd >> 5) * sizeof(ShQ81Block);
+    const size_t h_bytes = (size_t) n_tok * (size_t) (n_ff >> 5) * sizeof(ShQ81Block);
+    const size_t o_bytes = (size_t) n_tok * (size_t) n_embd * sizeof(float);
+    if (x_q8_1 == nullptr || (reinterpret_cast<uintptr_t>(x_q8_1) & 3u) != 0) return false;
+    void* hq_dst = (nw.q8_1 != nullptr && !ranges_overlap(x_q8_1, x_bytes, nw.q8_1, h_bytes))
+                       ? nw.q8_1
+                       : static_cast<void*>(gate_scratch);
+    if (hq_dst == nullptr || (reinterpret_cast<uintptr_t>(hq_dst) & 3u) != 0 ||
+        ranges_overlap(x_q8_1, x_bytes, hq_dst, h_bytes) ||
+        ranges_overlap(out, o_bytes, hq_dst, h_bytes)) return false;
+
+    const bool do_gate = want_fuse_gate && x_f32 != nullptr && gate_inp_bf16 != nullptr && g_out != nullptr &&
+                         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(gate_inp_bf16) & 7u) == 0);
+    const unsigned nt_tiles = (unsigned) ((n_tok + kBN - 1) / kBN);
+    const dim3 g_gu((unsigned) (n_ff >> 5) + (do_gate ? 1u : 0u), nt_tiles);
+    const dim3 g_dn((unsigned) (n_embd >> 6), nt_tiles);
+    launch_pdl(sh_gu_swiglu_q8_tc_w64_kernel, g_gu, dim3(128), 0, cs,
+               static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+               static_cast<const ShQ81Block*>(x_q8_1), static_cast<ShQ81Block*>(hq_dst),
+               do_gate ? x_f32 : nullptr, do_gate ? gate_inp_bf16 : nullptr, do_gate ? g_out : nullptr,
+               (int) n_embd, (int) n_ff, n_tok);
+    launch_pdl(sh_down_q8_tc_w64_kernel, g_dn, dim3(128), 0, cs,
+               static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(hq_dst),
+               do_gate ? g_out : nullptr, out, (int) n_ff, (int) n_embd, n_tok);
+    fused_gate_done = do_gate;
+    return true;
+}
+
+}  // namespace sh_w64_tc
+#endif
+
+bool shared_expert_w64_tc_enabled() {
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    return sh_w64_tc::enabled();
+#else
+    return false;
+#endif
+}
+
+void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
+                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
+#ifdef STRATA_WITH_LOOP
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
+                         int64_t loop_layer) {
+#else
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+#endif
+    const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+#ifdef STRATA_WITH_LOOP
+    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+#endif
+    if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
+        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
+    cudaStream_t cs = (cudaStream_t) stream;
+    // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
+    const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
+    if (!x_q8_1) {
+        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        x_q8_1 = nw.q8_1;
+    }
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    bool w64_tc_gate_done = false;
+    const bool want_w64_gate = !gate_deferred && native_bf16 && batch && n_tok > 1;
+#ifdef STRATA_WITH_LOOP
+    const bool w64_tc_ran = !has_sh_lora &&
+                            sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                              want_w64_gate, w64_tc_gate_done, cs);
+#else
+    const bool w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
+                                              want_w64_gate, w64_tc_gate_done, cs);
+#endif
+    if (w64_tc_ran && w64_tc_gate_done) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+        return;
+    }
+    if (!w64_tc_ran) {
+#endif
+    // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
+    // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
+    // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
+    const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
+                           (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
+                            native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
+    if (use_gu_il) {
+        native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
+        native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (!(pair && nw.gate_type == nw.up_type &&
+                 native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
+                                  n_tok, stream))) {
+        native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    }
+#ifdef STRATA_WITH_LOOP
+    if (has_sh_lora) {
+        loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
+        loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
+    }
+    const bool has_down_lora =
+        has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+#endif
+    const int n = (int) (n_ff * n_tok);
+#ifdef STRATA_WITH_LOOP
+    if (fused_swiglu_q81_enabled() && !has_down_lora) {
+#else
+    if (fused_swiglu_q81_enabled()) {
+#endif
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+    } else {
+        native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+    }
+    if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
+        native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
+        native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    } else {
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
+#ifdef STRATA_WITH_LOOP
+    if (has_down_lora) {
+        loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+#endif
+#if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    }
+#endif
+    if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+        return;
+    }
+    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+    } else if (native_bf16 && n_tok == 1) {
+        bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
+    } else {
+        for (int t = 0; t < n_tok; ++t) {
+            if (native_bf16) {
+                bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
+                native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
+            } else {
+                scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
+            }
+        }
+        scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+            out, g, (int) n_embd);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+}
+
+uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
+    // gate (n_ff f32) | up (n_ff f32) | q8_0 (n_ff/32*34) | q8k (n_ff/256*292) | g (1 f32), 16-byte aligned
+    const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
+    const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
+    return a * 2 + q0 + qk + 32;
+}
+
+void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* x_bf16, const SForm& gate_form,
+                   const uint8_t* gate_codes, const float* gate_scales, const float* gate_off,
+                   const SForm& up_form, const uint8_t* up_codes, const float* up_scales, const float* up_off,
+                   const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
+                   const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
+                   int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
+                   const NativeSharedWeights* native) {
+    if (n_embd <= 0 || n_ff <= 0) return;
+    const bool use_native = native_bf16;
+    const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
+    const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
+    const bool native_down = native && native->down_data && native_mmvq_supported(native->down_type);
+    const bool native_projection = native_gate || native_up || native_down;
+    if ((use_native || native_gate || native_up) && !x_f32)
+        throw std::invalid_argument("shared_expert native input projection requires unrounded x_f32");
+    if (native_projection) {
+        if (!native->q8_1 || !stream || n_embd > INT_MAX || n_ff > INT_MAX)
+            throw std::invalid_argument("shared_expert native projections require scratch, stream and int32 dimensions");
+        // Validate every active shape before any kernel is enqueued.
+        if (native_gate) native_mmvq_weight_bytes(native->gate_type, (int) n_embd, (int) n_ff);
+        if (native_up) native_mmvq_weight_bytes(native->up_type, (int) n_embd, (int) n_ff);
+        if (native_down) native_mmvq_weight_bytes(native->down_type, (int) n_ff, (int) n_embd);
+    }
+    if (scratch == nullptr) {
+        std::fprintf(stderr, "shared_expert: scratch is null; the caller owns it "
+                             "(see shared_expert_scratch_bytes)\n");
+        std::exit(1);
+    }
+    // CARVED FROM THE CALLER'S SCRATCH.  This used to be four `cudaMalloc`s and four `cudaFree`s per call, which
+    // is illegal during stream capture AND a token-path allocation - P2.T10 forbids both.
+    uint8_t* p = (uint8_t*) scratch;
+    const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
+    const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
+    float* gate = (float*) p;
+    float* up = (float*) (p + a);
+    uint8_t* h_q8_0 = (uint8_t*) (p + a * 2);
+    uint8_t* h_q8k = (uint8_t*) (p + a * 2 + q0);
+    float* g = (float*) (p + a * 2 + q0 + qk);
+
+    // WHICH ACTIVATION THIS PROJECTION WANTS, READ FROM ITS OWN FORM.  See `SForm::act_kind`: the three
+    // families cannot be told apart by the other fields, so the kind is carried rather than derived.
+    auto gemv = [&](const SForm& f, const uint8_t* codes, const float* scales, const float* off,
+                    const uint8_t* act80, const uint8_t* actq8k, float* y, int64_t nin, int64_t nout) {
+        if (f.code_bits == 2) {
+            s2_gemv_q8(act80, codes, scales, y, nin, nout, tpr, stream);
+        } else if (f.act_kind == 1) {
+            s_gemv_q8k_split(actq8k, codes, scales, off, y, nin, nout, f, stream);
+        } else {
+            s_gemv_q8_0_split(act80, codes, scales, off, y, nin, nout, f, stream);
+        }
+    };
+
+    const unsigned g_ff = (unsigned) ((n_ff + THREADS - 1) / THREADS);
+    const unsigned g_embd = (unsigned) ((n_embd + THREADS - 1) / THREADS);
+
+#if defined(STRATA_EXPERIMENTAL_SM60)
+        if (strata::kernels::fuse_decode()) {
+    // V100 (experimental sm_70 build): gate and up projections, then silu(gate) * up - ONE kernel when both
+    // projections are S-family (`s_gemv_pair_silu`: one read of x, SwiGLU in the epilogue, `up` never
+    // materialised).  The pair kernel is bit-exact vs the three-kernel sequence (shared row math, shared
+    // SwiGLU expression).  The ready-made engine's path below is untouched.
+    bool paired = false;
+    if (!native_gate && !native_up) {
+        paired = s_gemv_pair_silu(x_q8_0, x_q8k, gate_form, gate_codes, gate_scales, gate_off,
+                                  up_form, up_codes, up_scales, up_off, gate, n_embd, n_ff, 32,
+                                  native_projection ? 2 : 0, stream);
+    }
+    if (paired) {
+        // `gate` already holds the products
+    } else {
+        const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
+        if ((native_gate || native_up) && !x_q8_1) {
+            native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
+            x_q8_1 = native->q8_1;
+        }
+        if (native_gate)
+            native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+        if (native_up)
+            native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    }
+
+    // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
+    // what `ggml_mul_mat` does for every matmul in the model.  It used to be rounded to fp16 with no
+    // justification beyond "the kernel takes fp16".
+    //
+    // When the pair kernel ran, `gate` already holds the products and only the quantizer is left.  Otherwise
+    // silu(gate) * up AND the quantization are ONE kernel (was: swiglu pass, then quantize); the products
+    // land in `gate` exactly as `swiglu_kernel` left them and the blocks are the same bytes the standalone
+    // quantizers produced.  The legacy silu is the double-precision `ref/moe.py` form (`swilu_kind` 0).
+    if (paired) {
+        if (native_down) {
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+        } else if (down_form.act_kind == 1) {
+            if (n_ff % 256 != 0) {
+                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                                     "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
+                std::exit(1);
+            }
+            quantize_q8_K(gate, h_q8k, n_ff, stream);
+        } else {
+            quantize_q8_0(gate, h_q8_0, n_ff, stream);
+        }
+    } else if (native_projection) {
+        native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        if (native_down) {
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+        } else if (down_form.act_kind == 1) {
+            if (n_ff % 256 != 0) {
+                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                                     "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
+                std::exit(1);
+            }
+            quantize_q8_K(gate, h_q8k, n_ff, stream);
+        } else {
+            quantize_q8_0(gate, h_q8_0, n_ff, stream);
+        }
+    } else if (native_down) {
+        // no fused entry for the Q8_1 contract; the swilu pass and the q8_1 quantizer stay separate
+        swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+    } else if (down_form.act_kind == 1) {
+        if (n_ff % 256 != 0) {
+            std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                                 "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
+            std::exit(1);
+        }
+        swilu_quantize_q8_K(gate, up, gate, n_ff, 0, h_q8k, stream);
+    } else {
+        swilu_quantize_q8_0(gate, up, gate, n_ff, 0, h_q8_0, stream);
+    }
+    if (native_down) {
+        native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+    } else {
+        gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+    }
+        } else
+#endif
+        {
+    // gate and up projections, then silu(gate) * up in place in `gate`
+    const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
+    if ((native_gate || native_up) && !x_q8_1) {
+        native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
+        x_q8_1 = native->q8_1;
+    }
+    if (native_gate)
+        native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+    else
+        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+    if (native_up)
+        native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+    else
+        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+        native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
+        native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+    } else {
+        if (native_projection)
+            native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        else
+            swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+
+        // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
+        // what `ggml_mul_mat` does for every matmul in the model.  It used to be rounded to fp16 with no
+        // justification beyond "the kernel takes fp16".
+        if (native_down) {
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+        } else if (down_form.act_kind == 1) {
+            if (n_ff % 256 != 0) {
+                std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                                     "of 256; Q8_K is structurally impossible here\n", (long long) n_ff);
+                std::exit(1);
+            }
+            quantize_q8_K(gate, h_q8k, n_ff, stream);
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        } else if (down_form.code_bits == 2) {
+            quantize_q8_0(gate, h_q8_0, n_ff, stream);
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        } else {
+            quantize_q8_0(gate, h_q8_0, n_ff, stream);
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        }
+    }
+        }
+
+    // the per-token scalar gate, then the multiply.  Note the gate is computed from `x`, the ORIGINAL hidden
+    // state, not from anything the expert produced. The historical branch uses BF16-rounded inputs; the
+    // native branch uses the pinned CUDA FP32 activation contract.
+    // `<<<1, 256>>>`: one block, because the output is ONE scalar and a second block would only add a global
+    // round trip.  256 threads is the reduction's width, not the problem's size.
+    if (use_native) {
+        bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, (cudaStream_t) stream);
+    } else {
+        scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+        scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    }
+
+    if (stream == nullptr) {
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "shared_expert: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+    }
+}
+
+void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd,
+                 int64_t k, void* stream) {
+    if (n_embd <= 0 || k <= 0) return;
+    // k > 64 is refused rather than truncated: silently summing the first 64 of a longer list would be a
+    // wrong answer that looks like a right one, and no geometry in this artifact comes close to it.
+    if (k > 64) {
+        std::fprintf(stderr, "moe_combine: k = %lld exceeds 64\n", (long long) k);
+        std::exit(1);
+    }
+    const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
+    moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
+                                                                   (int) k, shared != nullptr);
+    if (stream == nullptr) {
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "moe_combine: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+    }
+}
+
+}  // namespace strata::kernels

@@ -1,6 +1,6 @@
 # Fused int8 DPAS expert products on Battlemage (branch f-151-b70)
 
-Behaviour note, written before the kernel (2026-10-18) and kept in step with `sycl/src/prefill/esimd_moe.dp.cpp`. The measured numbers
+Behaviour note, written before the kernel (2026-10-18) and kept in step with `engine/sycl/src/prefill/esimd_moe.dp.cpp`. The measured numbers
 are at the end.
 
 ## What it replaces
@@ -19,12 +19,25 @@ never exists and the weights are read once, compressed (2.1 MB per expert instea
   At the first layer of each expert format the engine times both chains on synthetic experts (random blobs of the layer's format and
   shape, uneven row counts like a real group) at 16, 32, 64, 128 and 256 mean rows per expert, interpolates where the FP16 chain
   becomes the faster one, flags the result "clear" when the cost ratio falls steadily and the bracketing samples are 5% away from
-  1, and keeps it in `~/.cache/strata/i8-crossover.txt` (`STRATA_CACHE_DIR` moves it) keyed by device name, driver version, the two
+  1, and keeps it in `~/.cache/strata/i8-crossover.txt` (`STRATA_CACHE_DIR` moves it; `engine/sycl/serve/strata-sycl.sh` sets it to `.strata-cache` in the data root it mounts, since the
+  container's home is gone after each run) keyed by device name, driver version, the two
   ggml types and the shape. A matching key is read back instead of measured. The measurement costs ~1.2 s once, during the first
   prompt. A measurement that fails (no VRAM) falls back to 64 rows.
 * `STRATA_I8_FORCE=0` hides the device from the kernels, `STRATA_I8_MT=2|4|8` forces the tile height, `STRATA_I8_WG=0` the
   non-work-group kernels, `STRATA_I8_GRF=128` the 128-register mode, `STRATA_I8_DBG` bring-up switches (skip decode / loads / stores).
 * Default (unset): `auto` on a Battlemage GPU (bmg-g21 or bmg-g31 by the SYCL architecture id, not by name; the kernels must be in the binary and pass `available()`), the FP16 path on every other GPU. The engine prints one line at load ("int8 prompt experts are on ... STRATA_PREFILL_MMQ=0 turns them off"). If the kernels are not in the binary for the device (an AOT build for other devices) or a launch throws, the group and the rest of the process take the FP16 chain with one log line. The activations are quantized, so the bits differ from the FP16 path (see "Quality").
+
+## Experimental IQ2_XXS gate/up support
+
+`STRATA_SYCL_IQ2_XXS_I8=1` adds IQ2_XXS (type 16) gate/up to the supported
+formats. It is off when unset or set to any other value. Set it before starting
+the engine; restart after changing it. IQ2_XS (type 17) is not included.
+
+The flag keeps the existing device, shape and automatic crossover checks.
+`STRATA_PREFILL_MMQ=0` still selects FP16 everywhere. The new path uses the
+existing int8 activation grid, so it can change rounding and answer wording;
+it is not bitwise equivalent to the FP16 chain. No expanded FP16 weight buffer
+is created. Other formats and the default format set are unchanged.
 
 ## Tiles and thresholds
 
