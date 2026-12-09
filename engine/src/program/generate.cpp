@@ -15158,6 +15158,8 @@ int main(int argc, char** argv) {
             if (o.short_read_set && o.short_read > 0)
                 std::fprintf(stderr, "strata serve: STRATA_EP2=1 routes short prompts through batched prefill (--short-read 0)\n");
             o.short_read = 0;
+        } else if (ep2.active() && !o.short_read_set) {
+            o.short_read = 0;
         }
 #endif
         std::vector<ConvCheckpoint> checks;
@@ -18088,6 +18090,9 @@ int main(int argc, char** argv) {
         { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active()) policy.set_sizes(strata::core::ep2_clamp_size_mask(policy.sizes(), ep2.max_t()), 0);
+#endif
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
         constexpr int64_t kDraftCostRounds = 1000;   // a learning stretch: about 3,000 generated tokens (DFlash2: 24 requests of 256 tokens = 1,215 rounds)
         constexpr int kDraftCostMinN = 20;           // a window size needs this many rounds to be measured (fewer: filled in)
@@ -18176,7 +18181,8 @@ int main(int argc, char** argv) {
         // -1: a capture failed for another reason (err says why).
         auto graph_fits = [&](int t) -> int {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (ep2.active() && o.short_read == 0) return std::min(t, ep2.max_t());
+            if (ep2.active() && (ep2_skip_ver || o.short_read == 0)) return std::min(t, ep2.max_t());
+            if (ep2.active() && t > ep2.max_t()) t = policy.fit(ep2.max_t());
 #endif
             while (t > 1) {
                 bool no_vram = false;
@@ -22621,6 +22627,9 @@ int main(int argc, char** argv) {
                     if (stop_req.load()) { e = "cancelled"; return false; }
                     pp_exact = false;   // until this window and the drafter's rows are in
                     int T = (int) std::min<int64_t>(S, b - q);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    if (ep2.active() && T > ep2.max_t()) T = ep2.max_t();
+#endif
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {

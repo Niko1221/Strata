@@ -32,6 +32,12 @@ inline bool ep2_should_skip_verifier(bool ep2_active, int check_mode, bool dropp
     return ep2_active && (dropped_native || check_mode == 0);
 }
 
+inline uint64_t ep2_clamp_size_mask(uint64_t mask, int max_t) {
+    if (max_t <= 0) return 0u;
+    if (max_t >= 63) return mask;
+    return mask & ((uint64_t{2} << max_t) - 1u);
+}
+
 inline int ep2_check_mode_of(const char* v) {
     if (v == nullptr || v[0] == '\0') return 0;
     const int n = std::atoi(v);
