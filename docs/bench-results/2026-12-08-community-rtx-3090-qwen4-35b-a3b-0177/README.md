@@ -7,7 +7,7 @@ Same-day measurements on one NVIDIA RTX 3090 (`sm_86`, 24 GiB, 350 W power limit
 - **GPU:** NVIDIA GeForce RTX 3090 (24 GiB, `sm_86`, 350 W PL; measured `841.6 GB/s` D2D, `81.3 TFLOPS` BF16 FP32-accum)
 - **CPU / RAM / OS:** AMD Ryzen 5 5600 (6C/12T), 78 GiB DDR4 RAM, Linux x86_64
 - **Driver / CUDA:** NVIDIA `620.85.02`, CUDA `13.5`
-- **Engines:** Official release binaries `strata-q4-lite 0.1.75.1-linux-x86_64-cuda-cuda13` and `0.1.77-linux-x86_64-cuda-cuda13` (`Control 0.1.77`)
+- **Engines:** Official GGUF host `strata` release binaries from the `q4_lite` engine component (`components/shapes/q4_lite/engine/0.1.75.1-linux-x86_64-cuda-cuda13/strata` and `0.1.77-linux-x86_64-cuda-cuda13/strata`, invoked via `Control 0.1.77` as `component:strata-q4-lite`)
 - **Models & drafters:**
   - `unsloth/Qwen4-35B-A3B-GGUF` rev `85a51187` `UD-Q6_K_XL` (`sha256: 078773c0...`) and `UD-IQ4_XS` (`sha256: 513d029c...`), split with `tools/qwen4_split_gguf.py` and packed with `tools/iq_pack.py --compat-bf16`
   - `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (20.3 GiB, `mlock`ed in RAM) + `mmproj-BF16.gguf` (`--vision` on GPU)
