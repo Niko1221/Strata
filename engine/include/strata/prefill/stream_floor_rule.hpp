@@ -49,4 +49,15 @@ constexpr int64_t stream_floor_default(bool class_measured, bool all_layers_fuse
                                                                                                               : kStreamFloorDefault;
 }
 
+
+/// C1-21 (#7642, #8429, #8546): the floor stream_all_min() answers when the CPU share is armed.  The share's limit (prefill.cpp cpu_share_max(), 3,072 by default) only decides
+/// where the share applies: a set whose own floor is kTrellisCudaFloor keeps that floor, because a chunk below the limit takes the staged walk, which runs such a layer's routed
+/// experts on the dequantize + FP16 path (RTX A6000, Gyro-S, par/RESULTS-MMQ-TAIL.md: 128 / 512 / 1,000 tokens 550 / 1,026 / 1,322 ms against 204 / 456 / 674 ms on the
+/// streamed walk).  That is the 2-3x of #7642 and what --prefill 8192 read around (1.6-2.5x, #8429); the sm_86 0.1.75.1 report measured it as a 30-43% regression against
+/// 0.1.74 (#8546).  `trellis_cuda_fused`: prefill.cpp trellis_cuda_all_fused(); `pack_floor`: the floor without the share (prefill.cpp default_stream_floor());
+/// `share_limit`: the share's limit when it is armed, else 0.  Pure: no GPU, no environment read here.
+inline int64_t stream_floor_with_share(bool trellis_cuda_fused, int64_t pack_floor, int64_t share_limit) {
+    if (trellis_cuda_fused && pack_floor > 0) return pack_floor;
+    return share_limit > 0 ? share_limit : pack_floor;
+}
 }  // namespace strata::prefill
