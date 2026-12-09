@@ -1647,7 +1647,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (s_n % 64 == 0) fprintf(stderr, "[ink_serve PROF] %ld steps, %.1f logit rows avg: forward_batch %.2f ms, sampling+protocol %.2f ms per step\n",
                                            s_n, (double)s_rows / s_n, s_fwd / s_n, s_smp / s_n);
             }
-        } smp_prof{std::getenv("STRATA_INK_PROF") != nullptr, now_s(), step_ms, n_want};
+        } smp_prof{[] { const char* e = std::getenv("STRATA_INK_PROF"); return e != nullptr && (e[0] == '1' || e[0] == '2'); }(), now_s(), step_ms, n_want};
 
         // Sample next token for every slot that produced logits in this batch!
         for (int wi = 0; wi < n_want; ++wi) {

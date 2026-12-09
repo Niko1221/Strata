@@ -681,6 +681,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(nv8211_rule_test PRIVATE include)
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
 
+  # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
