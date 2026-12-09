@@ -20,7 +20,7 @@ shared float sh_o[4 * INK_HD];
 #define LD4H(b, off) vec4(float(b[off]), float(b[(off)+1]), float(b[(off)+2]), float(b[(off)+3]))
 
 void main() {
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int b = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
     const int kh = h / 3;
     const float scale = 0.08838834764831845;

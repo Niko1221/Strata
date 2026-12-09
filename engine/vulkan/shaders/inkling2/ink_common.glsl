@@ -12,6 +12,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_EXT_nonuniform_qualifier : require
 
 #define INK_D 2304
@@ -22,9 +23,42 @@
 #define INK_RMS_EPS 1e-6
 
 // ---- subgroup idioms (Metal simd* -> GL_KHR_shader_subgroup_*) ----
-#define simd_sum(v) subgroupAdd(v)
+// 32-lane group ops: correct under BOTH wave32 and wave64 codegen (RADV/GFX12
+// defaults compute shaders to wave64). xor masks <=16 never cross an aligned
+// 32-lane block, so each software subgroup reduces independently.
+#define simd_sum(v) sg32_sum(v)
 #define simd_shuffle_xor(v, m) subgroupShuffleXor(v, uint(m))
-#define simd_prefix_exclusive_sum(v) subgroupExclusiveAdd(v)
+#define simd_prefix_exclusive_sum(v) sg32_excl(v)
+float sg32_sum(float v) {
+    v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u); v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 16u); return v;
+}
+uint sg32_sum(uint v) {
+    v += subgroupShuffleXor(v, 1u); v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u); v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 16u); return v;
+}
+float sg32_maxf(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u)); v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u)); v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 16u)); return v;
+}
+uint sg32_minu(uint v) {
+    v = min(v, subgroupShuffleXor(v, 1u)); v = min(v, subgroupShuffleXor(v, 2u));
+    v = min(v, subgroupShuffleXor(v, 4u)); v = min(v, subgroupShuffleXor(v, 8u));
+    v = min(v, subgroupShuffleXor(v, 16u)); return v;
+}
+// bounded Hillis-Steele exclusive scan over the 32-aligned lane block
+int sg32_excl(int v) {
+    const uint l = gl_LocalInvocationIndex & 31u;
+    int s = v;
+    for (uint off = 1u; off < 32u; off <<= 1) {
+        int t = subgroupShuffleUp(s, off);
+        if (l >= off) s += t;
+    }
+    return s - v;
+}
 
 // threadgroup-wide sum over nthr threads (nthr <= 256, subgroup size 32).
 // Same algorithm as ops_tg_sum: subgroup reduce, per-sg shared slot, serial merge.

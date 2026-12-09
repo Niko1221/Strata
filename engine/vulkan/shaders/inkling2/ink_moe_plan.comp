@@ -15,15 +15,15 @@ shared int sg_t[4];
 
 void main() {
     const uint e = gl_LocalInvocationIndex;
-    const uint lane = gl_SubgroupInvocationID;
-    const uint sg = gl_SubgroupID;
+    const uint lane = (gl_LocalInvocationIndex & 31u);
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
     int c = 0;
     for (int i = 0; i < pc.P; ++i) if (tk[i] == int(e)) ++c;
     const int has = c > 0 ? 1 : 0;
     const int nt = (c + 31) >> 5;
-    const int ex_u = int(subgroupExclusiveAdd(has));
-    const int ex_p = int(subgroupExclusiveAdd(c));
-    const int ex_t = int(subgroupExclusiveAdd(nt));
+    const int ex_u = int(sg32_excl(has));
+    const int ex_p = int(sg32_excl(c));
+    const int ex_t = int(sg32_excl(nt));
     if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
     barrier();
     int base_u = 0, base_p = 0, base_t = 0;

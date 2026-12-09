@@ -23,11 +23,11 @@ uint okey(float v) {
 }
 
 uint block_sum(uint c) {
-    c = subgroupAdd(c);
-    if (subgroupElect()) sh_cnt[gl_SubgroupID] = c;
+    c = sg32_sum(c);
+    if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_cnt[(gl_LocalInvocationIndex >> 5u)] = c;
     barrier();
     uint t = 0u;
-    for (uint s = 0u; s < gl_NumSubgroups; ++s) t += sh_cnt[s];
+    for (uint s = 0u; s < ((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z) / 32u); ++s) t += sh_cnt[s];
     barrier();
     return t;
 }

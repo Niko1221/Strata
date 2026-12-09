@@ -44,8 +44,8 @@ vec4 load_v4(uint off, uint lane) {
 }
 
 void main() {
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
+    const uint lane = (gl_LocalInvocationIndex & 31u);
     const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), sp = int(gl_WorkGroupID.z);
     const int h0 = kh * 3;
     const int slot = sl[m];
@@ -78,21 +78,21 @@ void main() {
         const int dist = min(qpos - k, pc.A.rel_extent);
         const float rp = (lane < 16) ? float(rt[uint(uint(dist)) * 16 + lane]) : 0.0;
         {
-            const float sc = subgroupAdd(dot(q0, kv)) + subgroupAdd((lane < 16) ? (sh_r[0][lane] * rp) : 0.0);
+            const float sc = sg32_sum(dot(q0, kv)) + sg32_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0);
             const float mn = max(m0, sc);
             const float corr = exp(m0 - mn);
             const float p = exp(sc - mn);
             l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
         }
         {
-            const float sc = subgroupAdd(dot(q1, kv)) + subgroupAdd((lane < 16) ? (sh_r[1][lane] * rp) : 0.0);
+            const float sc = sg32_sum(dot(q1, kv)) + sg32_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0);
             const float mn = max(m1, sc);
             const float corr = exp(m1 - mn);
             const float p = exp(sc - mn);
             l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
         }
         {
-            const float sc = subgroupAdd(dot(q2, kv)) + subgroupAdd((lane < 16) ? (sh_r[2][lane] * rp) : 0.0);
+            const float sc = sg32_sum(dot(q2, kv)) + sg32_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0);
             const float mn = max(m2, sc);
             const float corr = exp(m2 - mn);
             const float p = exp(sc - mn);

@@ -44,8 +44,8 @@ vec4 load_v4(uint off, uint lane) {
 }
 
 void main() {
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
+    const uint lane = (gl_LocalInvocationIndex & 31u);
     const int m = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
     const int kh = h / 3;
     const int slot = sl[m];
@@ -68,10 +68,10 @@ void main() {
     for (int k = k_init; k < k_end; k += 4) {
         const uint kv_off = ((slot_kv_base + uint(uint(kidx))) * INK_NKV + uint(kh)) * INK_HD;
         const vec4 kv = load_k4(kv_off, lane);
-        float sc = subgroupAdd(dot(qv, kv));
+        float sc = sg32_sum(dot(qv, kv));
         const int dist = min(qpos - k, pc.A.rel_extent);
         float rbb = (lane < 16) ? (sh_r[lane] * float(rt[uint(uint(dist)) * 16 + lane])) : 0.0;
-        sc += subgroupAdd(rbb);
+        sc += sg32_sum(rbb);
         const float mn = max(m_max, sc);
         const float corr = exp(m_max - mn);
         const float p = exp(sc - mn);

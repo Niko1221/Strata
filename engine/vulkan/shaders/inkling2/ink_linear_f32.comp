@@ -6,7 +6,7 @@ layout(set=0, binding=2) writeonly buffer YB { float y[]; };
 layout(push_constant) uniform PC { int N; int K; int M; } pc;
 
 void main() {
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int row = int(gl_WorkGroupID.x) * 4 + int(sg);
     if (row >= pc.N) return;
     const int m0 = int(gl_WorkGroupID.y) * 4;

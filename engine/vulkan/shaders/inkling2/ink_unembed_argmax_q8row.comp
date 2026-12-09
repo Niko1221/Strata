@@ -15,7 +15,7 @@ vec4 q4_at(uint eidx) {
 }
 
 void main() {
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
     float bv = -1e30; int bi = 0;
     if (row0 < pc.N) {

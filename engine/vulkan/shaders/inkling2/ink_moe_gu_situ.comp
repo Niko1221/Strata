@@ -12,7 +12,7 @@ layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
 void main() {
     const int y = int(gl_WorkGroupID.y);
     if (y >= int(meta[0])) return;
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int r = int(gl_WorkGroupID.x) * 8 + int(sg);
     if (r >= 1152) return;
 

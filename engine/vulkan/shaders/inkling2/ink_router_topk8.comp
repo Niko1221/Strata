@@ -15,15 +15,15 @@ shared int sh_sel[8];
 // above -1e30, the same picks as a serial scan with `>`. Two subgroup reductions per pick
 // instead of one thread scanning all 128 scores 8 times. Writes sh_sel.
 void topk8_select(uint tid, float s) {
-    const uint sg = gl_SubgroupID, ns = gl_NumSubgroups;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), ns = ((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z) / 32u);
     for (int k = 0; k < 8; ++k) {
-        const float m = subgroupMax(s);
-        if (subgroupElect()) sh_gm[sg] = m;
+        const float m = sg32_maxf(s);
+        if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_gm[sg] = m;
         barrier();
         float gm = sh_gm[0];
         for (uint w = 1; w < ns; ++w) gm = max(gm, sh_gm[w]);
-        const uint ci = subgroupMin(s == gm ? tid : 0xffffffffu);
-        if (subgroupElect()) sh_gi[sg] = ci;
+        const uint ci = sg32_minu(s == gm ? tid : 0xffffffffu);
+        if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_gi[sg] = ci;
         barrier();
         uint bi = sh_gi[0];
         for (uint w = 1; w < ns; ++w) bi = min(bi, sh_gi[w]);

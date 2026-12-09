@@ -12,7 +12,7 @@ vec4 bf16x4_at(uint eidx) {
 }
 
 void main() {
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
     if (row0 >= pc.N) return;
     const bool h1 = (row0 + 1) < pc.N, h2 = (row0 + 2) < pc.N, h3 = (row0 + 3) < pc.N;

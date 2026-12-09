@@ -11,7 +11,7 @@ layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
 void main() {
     const int yy = int(gl_WorkGroupID.y);
     if (yy >= int(meta[0])) return;
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int rp = int(gl_WorkGroupID.x) * 8 + int(sg);
     if (rp >= 1152) return;
 

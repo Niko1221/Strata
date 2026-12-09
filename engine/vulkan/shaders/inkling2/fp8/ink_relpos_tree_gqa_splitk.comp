@@ -58,8 +58,8 @@ vec4 load_q4(uint base, uint lane) {
 }
 
 void main() {
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
+    const uint lane = (gl_LocalInvocationIndex & 31u);
     const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), sp = int(gl_WorkGroupID.z);
     const int h0 = kh * 3;
     const int qpos = pos[m];

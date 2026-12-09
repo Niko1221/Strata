@@ -42,7 +42,7 @@ vec4 x4_at(uint i, uint k) {
 #endif
 
 void main() {
-    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
     const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
     if (row0 >= pc.N) return;
     const bool has1 = (row0 + 1) < pc.N;
