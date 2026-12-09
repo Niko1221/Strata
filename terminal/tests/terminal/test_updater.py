@@ -729,6 +729,62 @@ class OtherComponents(UpdaterCase):
         again = updater.run_update(self.ctx(), engine=False, control=True)
         self.assertEqual(again["results"][0]["status"], "current")
 
+    def test_control_updates_repair_stock_shortcuts_to_pruned_versions(self):
+        import subprocess
+
+        import setup
+        from feed_tool import build_feed, pack_control
+
+        controls = self.components / 'control'
+        previous = controls / '0.1.45'
+        previous.mkdir(parents=True)
+        (controls / 'active.json').write_text(json.dumps({'version': previous.name, 'folder': previous.name}))
+        old = controls / '0.1.44'
+        old.mkdir()
+        bundle = self.root / 'control-bundle'
+        (bundle / 'serve').mkdir(parents=True)
+        (bundle / 'data').mkdir()
+        (bundle / 'strata.py').write_text("print('strata 0.1.46')\n")
+        (bundle / 'serve' / 'server.py').write_text('pass\n')
+        (bundle / 'data' / 'expert-profile.bin').write_bytes(b'current profile')
+        python = Path('python/python.exe' if WINDOWS else 'python/bin/python3')
+        (bundle / python).parent.mkdir(parents=True)
+        (bundle / python).write_bytes(b'embedded interpreter in the staged bundle')
+        install = self.root / 'install'
+        install.mkdir()
+        config = install / 'strata-qwen4.json'
+        config.write_text(json.dumps({'model_name': 'qwen4-35b-a3b', 'cwd': str(old), 'exe': 'strata', 'tokenizer': 'tok',
+                                      'args': ['--expert-profile', str(old / 'data' / 'expert-profile.bin')]}))
+        with mock.patch.object(setup, 'home', return_value=install), mock.patch.object(setup, 'ROOT', old), \
+             mock.patch.object(sys, 'executable', str(old / python)):
+            script = setup.write_run_script('qwen4', config, 8897, False)
+        stock = script.read_bytes()
+        custom = install / f'run-custom{script.suffix}'
+        custom.write_bytes(stock + b'echo custom\n')
+
+        (self.release / 'control').mkdir()
+        pack_control(bundle, self.release / 'control', version='0.1.46', platform=self.platform)
+        build_feed(self.release, key=self.key, sequence=1, control_dir=self.release / 'control')
+        ctx = self.ctx(environ={**os.environ, 'STRATA_INSTALL_DIR': str(install)})
+        probe = subprocess.CompletedProcess([], 0, stdout='strata 0.1.46')
+        with mock.patch.object(updater, '_control_version', return_value=probe):
+            out = updater.run_update(ctx, engine=False, control=True)
+        self.assertEqual(out['results'][0]['status'], 'updated', out)
+        current = controls / '0.1.46'
+        self.assertFalse(old.exists())
+        self.assertEqual(script.read_bytes(), stock.replace(os.fsencode(old), os.fsencode(current)))
+        self.assertEqual(custom.read_bytes(), stock + b'echo custom\n')
+        self.assertEqual(json.loads(config.read_text())['cwd'], str(current))
+        self.assertEqual(json.loads(config.read_text())['args'][-1], str(current / 'data' / 'expert-profile.bin'))
+        script.write_bytes(stock)
+        stale = json.loads(config.read_text())
+        stale.update(cwd=str(old), args=['--expert-profile', str(old / 'data' / 'expert-profile.bin')])
+        config.write_text(json.dumps(stale))
+        again = updater.run_update(ctx, engine=False, control=True)
+        self.assertEqual(again['results'][0]['status'], 'current')
+        self.assertEqual(script.read_bytes(), stock.replace(os.fsencode(old), os.fsencode(current)))
+        self.assertEqual(json.loads(config.read_text())['cwd'], str(current))
+
     def test_a_control_that_cannot_run_is_not_switched_to(self):
         bundle = self.root / "control-bad"
         bundle.mkdir()

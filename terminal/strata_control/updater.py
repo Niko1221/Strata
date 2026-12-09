@@ -2346,7 +2346,13 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     terminal at it (``components/control/active.json``). The running Control is never modified."""
     decision = decide_control(feed, ctx, state)
     result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    from strata_control import run_shortcuts
+    controls = control_dir(ctx.components)
     if decision["status"] != "available":
+        active = active_control(ctx.components)
+        if active and active.get("folder"):
+            for note in run_shortcuts.repair(controls, controls / active["folder"], ctx.environ):
+                ctx.say("repair", note, component="control")
         return result
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
@@ -2386,6 +2392,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
                 shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
+        for note in run_shortcuts.repair(controls, final, ctx.environ):
+            ctx.say("repair", note, component="control")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-control",
                        "from": decision["installed"], "to": pkg.version, "ok": True})
         archive.unlink(missing_ok=True)
