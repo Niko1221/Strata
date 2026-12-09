@@ -166,6 +166,13 @@ public:
                              strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
                              bool refresh_sparse_kv = false, bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
 
+    /// LoopMax multi-block helpers (opt-in):
+    /// - draft_tentative writes `n_tent` (0..kRows) tentative context rows at [pos0, pos0 + n_tent) into the KV ring's slack slots (without
+    ///   recording them in the lineage log or advancing have_ctx_/ring_hi_) and drafts a 2nd block from `anchor` at pos0 + n_tent.
+    /// - rollback_tentative invalidates the tentative ring tags [pos0, pos0 + n_tent) before the committed full-depth taps are written.
+    bool draft_tentative(const float* taps_dev, int n_tent, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    bool rollback_tentative(int64_t pos0, int n_tent, std::string& err);
+
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
