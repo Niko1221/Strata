@@ -689,9 +689,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.fmt[(size_t) l] = fl;
         }
         L.total = at;
-    } else
-#endif
-    {
+    } else {
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             if (L.offset[(size_t) l] != at) {
@@ -709,6 +707,23 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         std::ifstream probe(pack_dir + "/hadamard.txt");
         const bool have = (bool) probe;
         if (!L.sk && L.version >= 5 && !have) {
+#else
+    uint64_t at = 0;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (L.offset[(size_t) l] != at) {
+            err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
+            return false;
+        }
+        at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+    }
+    L.total = at;
+    // v5: Agention's Hadamard-folded experts (prism.hadamard, hadamard.hpp).  The pack must say which layers are
+    // rotated and with what signs; a v5 pack without hadamard.txt (or the reverse) is refused, never run unrotated.
+    {
+        std::ifstream probe(pack_dir + "/hadamard.txt");
+        const bool have = (bool) probe;
+        if (L.version >= 5 && !have) {
+#endif
             err = "native_experts.txt v5 declares Hadamard-folded experts, but " + pack_dir + "/hadamard.txt is missing";
             return false;
         }

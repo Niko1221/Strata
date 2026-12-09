@@ -9,7 +9,9 @@
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/expert_nibble.hpp"

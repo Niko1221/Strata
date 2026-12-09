@@ -1536,11 +1536,10 @@ void ExpertPool::dep_task(int i) {
             q4s_gu_rows(*nfmt, *hdr, body, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         } else
 #endif
-        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+        if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        } else {
+        else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        }
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
     }
@@ -1574,11 +1573,10 @@ void ExpertPool::dep_task(int i) {
         q4s_down_rows(*nfmt, *hdr, body, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else
 #endif
-    if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+    if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    } else {
+    else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    }
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1744,9 +1742,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
     } else
 #endif
-    {
-        multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    }
+    multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     const auto t_end = std::chrono::steady_clock::now();
     ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();

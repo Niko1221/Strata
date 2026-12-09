@@ -12,7 +12,9 @@
 #include <string>
 
 #include "strata/core/geometry.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
+#endif
 
 namespace strata::kernels::cpu {
 
@@ -98,6 +100,7 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
                               float* const* ff, int r0, int r1);
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1);
+#if defined(STRATA_HAVE_Q4S)
 
 /// Q4S (.strata Section 4) per-expert CPU row kernels (0-ULP bit-exact to q4_moe_cpu.cpp::expert_forward).
 /// `hdr` gives per-expert gu_code/dn_code/gu_off/dn_off/sxd_off/flags; `body` points to the raw Section 4 slab body.
@@ -110,5 +113,6 @@ void q4s_rotate_act(const float* x, float* dst, int64_t n);
 /// The ISA tier the Q4S rows run on this CPU: "AVX-512", "AVX2+FMA+F16C", "NEON" or "scalar" (the same choice for
 /// the whole run; STRATA_FORCE_AVX2 / STRATA_FORCE_ISA cap it as they cap the other rows).
 const char* q4s_cpu_isa_name();
+#endif
 
 }  // namespace strata::kernels::cpu

@@ -23,7 +23,9 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -224,10 +226,12 @@ public:
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
     /// (layer, expert) - take `blob_stable`.  The pointers stay valid as long as the source is open.
     virtual int blob_parts(int64_t layer, int64_t expert, BlobPart* out) { (void) layer; (void) expert; (void) out; return 0; }
+#if defined(STRATA_HAVE_Q4S)
     /// Q4S (.strata Section 4) zero-copy CPU accessors: stable 256-B header and raw mapped Section 4 slab body.
     /// Null for non-Q4S sources (which serve contiguous blobs through `blob()`).
     virtual const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
     virtual const uint8_t* q4s_body(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
+#endif
     /// The caller has queued an asynchronous copy out of `blob` (a pointer this source handed out) on `stream` (a
     /// cudaStream_t): the source must not overwrite or recycle that memory until the copy has finished.  A source whose
     /// pointers are never recycled ignores it.  (#1237: a page-locked stage buffer is read by the DMA after the copy call
@@ -1465,10 +1469,12 @@ private:
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).
+#if defined(STRATA_HAVE_Q4S)
 /// For Q4S packs (qwen4exp.strata_experts), verifies lay.sk == true and validates the .strata Section 3/4 directory.
+#endif
 bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
-
 #if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) route: the q4_lite shape of the CUDA / HIP / SYCL engines only
+
 /// Reads the `qwen4exp.strata_experts` metadata path from a GGUF file (empty if key is absent; resolves relative
 /// paths against the GGUF's parent directory). Returns false on I/O or malformed-value error.
 bool read_q4s_strata_path(const std::string& gguf, std::string& out_strata_path, std::string& err);
