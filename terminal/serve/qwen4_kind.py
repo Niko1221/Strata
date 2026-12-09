@@ -180,9 +180,13 @@ def bare_vision(args: list) -> list:
 
 
 def draft_layer_off(cfg: dict) -> bool:
-    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off`."""
+    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off` (unless `"drafting": "dflash2"` explicitly chose DFlash2 over MTP)."""
     from strata_control import draft_layer, qwen4_family
-    return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
+    if draft_layer.is_off(cfg):
+        return True
+    if str((cfg or {}).get("drafting") or "").strip().lower() == "dflash2":
+        return False
+    return str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
 def mmproj_gone(cfg: dict) -> bool:
