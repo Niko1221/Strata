@@ -488,13 +488,13 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
 
 inline double ep2_expert_rank_weight(int layer_rank) {
     const int r = layer_rank > 0 ? layer_rank : 0;
-    return std::pow((double) r + 8.0, -0.75);
+    return std::pow((double) r + 6.0, -0.65);
 }
 
 inline double ep2_load_share0_of(const char* env) {
-    if (env == nullptr || env[0] == '\0') return 0.49;
+    if (env == nullptr || env[0] == '\0') return 0.60;
     const double v = std::atof(env);
-    if (!(v > 0.0)) return 0.49;
+    if (!(v > 0.0)) return 0.60;
     return std::max(0.10, std::min(0.90, v));
 }
 
@@ -622,20 +622,31 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
                 tail_w1 += wi;
             }
         }
+        std::vector<double> pref((size_t) head_n + 1, 0.0);
+        for (int64_t i = 0; i < head_n; ++i) pref[(size_t) i + 1] = pref[(size_t) i] + ep2_expert_rank_weight((int) i);
+        const double want0 = share0 * (pref[(size_t) head_n] + tail_w0 + tail_w1);
         double load0 = 0.0, load1 = 0.0;
-        const double ramp_n = std::max(1.0, std::min(16.0, (double) head_n));
+        const double ramp_n = std::max(1.0, std::min(24.0, (double) head_n));
         for (int64_t i = 0; i < head_n; ++i) {
-            const double wi = ep2_expert_rank_weight((int) i);
+            const double wi = pref[(size_t) i + 1] - pref[(size_t) i];
             int target = 0;
             if (rem0 <= 0) {
                 target = 1;
             } else if (rem1 <= 0) {
                 target = 0;
             } else {
-                const double prog = std::min(1.0, (double) (i + 1) / ramp_n);
-                const double eff0 = (load0 + tail_w0 * prog) / share0;
-                const double eff1 = (load1 + tail_w1 * prog) / share1;
-                target = (eff0 <= eff1) ? 0 : 1;
+                const double max0_skip = pref[(size_t) (i + 1 + rem0)] - pref[(size_t) (i + 1)];
+                const double min0_take = pref[(size_t) head_n] - pref[(size_t) (head_n - (rem0 - 1))];
+                if (load0 + tail_w0 + max0_skip < want0) {
+                    target = 0;
+                } else if (load0 + tail_w0 + wi + min0_take > want0) {
+                    target = 1;
+                } else {
+                    const double prog = std::min(1.0, (double) (i + 1) / ramp_n);
+                    const double eff0 = (load0 + tail_w0 * prog) / share0;
+                    const double eff1 = (load1 + tail_w1 * prog) / share1;
+                    target = (eff0 <= eff1) ? 0 : 1;
+                }
             }
             if (target == 0) {
                 r0.push_back({u[(size_t) i].second, (int32_t) l, u[(size_t) i].first});
