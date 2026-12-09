@@ -104,6 +104,38 @@ foreach(_f IN LISTS _src_files)
   if(_rel MATCHES "^src/inkling2/")
     continue()
   endif()
+  # src/hy4flash_gguf is likewise its own engine path: the HY4-Flash GGUF CUDA engine,
+  # added behind STRATA_BUILD_HY4_FLASH, which engine/CMakeLists.txt force-OFFs unless the
+  # build is the pure CUDA lane (STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP). A hybrid
+  # build is exactly where that force-OFF applies - it leaves STRATA_ENABLE_HIP=ON - so
+  # neither lane compiles the family into strata, yet the glob mirrored all nineteen of its
+  # .cu files anyway. The hip-src copy of attention.cu reached own_decode.hpp's
+  # src-relative include "own/act_format.hpp", which the mirror cannot resolve; the units
+  # are pure CUDA on top of it (cub, cooperative_groups, src-relative own/ includes).
+  # No hybrid object names their symbols, so the family joins the dsv41/split/image/
+  # inkling2 exclusions (found by the hybrid link gate on momo at v0.2.29).
+  if(_rel MATCHES "^src/hy4flash_gguf/")
+    continue()
+  endif()
+  # src/ling32 and src/q4lite joined the tree after v0.2.22 and are standalone engines of
+  # their own: strata-ling32 behind STRATA_BUILD_LING32 (OFF by default, add_subdirectory
+  # (src/ling32)); the q4-lite Qwen4 engine standalone like ling32 by its own CMakeLists
+  # header - it compiles the src/ling32 kernels at the q4_lite geometry into its own targets
+  # ("strata-engine and strata-ling32 are not touched"). Neither hybrid lane compiles them
+  # into strata - the CUDA side of this gate built zero objects of them - yet the glob
+  # mirrored all fifty of their .cu files. hip-src q4lite/q4_model.hpp died on its
+  # cross-family include "ling32_model.hpp": the CUDA target carries
+  # target_include_directories(... ${engine_root}/src/ling32), which the mirror has no
+  # equivalent of. A hip-src copy of ling32 compiles on its own shim but has no consumer in
+  # the hybrid link - the same whole-archive link-failure class as the src/image family.
+  # Each family brings its own device lane when its own option is ON (ling32's LING32_HIP
+  # shim, q4lite's AMD wave32 block); out of the engine's reach when it is off. src/mgpu,
+  # which the glob also carries, is the opposite case: strata_mgpu() is an unconditional
+  # engine path (cmake/backends/mgpu.cmake) and its probe_kernels compile clean as HIP -
+  # it stays in the mirror.
+  if(_rel MATCHES "^src/ling32/" OR _rel MATCHES "^src/q4lite/")
+    continue()
+  endif()
   if(_rel MATCHES "\\.cu$")
     # Keep the .cu name so a sibling #include "foo.cu" still resolves, and
     # compile a .hip link of the same file. Tests, benches, and the NVFP4
