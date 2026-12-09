@@ -30,6 +30,17 @@ if ! curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>
   exit 1
 fi
 
+# Confirm the dev engine actually loaded the abliterated model.
+reported=$(curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models 2>/dev/null \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["data"][0]["id"])' 2>/dev/null || echo "")
+if [[ "$reported" != "$DEV_MODEL" ]]; then
+  echo "error: dev engine reports model '$reported' but expected '$DEV_MODEL' (abliterated Compact)"
+  echo "   Consolidation around the abliterated version requires the correct model loaded."
+  echo "   Launch with: STRATA_FAST=1 STRATA_PORT=$DEV_PORT STRATA_CONFIG=dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json dev/serve-dev.sh"
+  exit 1
+fi
+echo "   dev engine on port $DEV_PORT confirmed loaded: $DEV_MODEL"
+
 SUMMARY_FILE="$OUTDIR/bench-agent-quick-summary.txt"
 : > "$SUMMARY_FILE"
 

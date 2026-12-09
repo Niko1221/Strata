@@ -32,6 +32,9 @@ CASES="provider-resolution mcp-tooling gateway-session-routing delegation-routin
 SUMMARY_FILE="$REPO/dev/bench-agent-all-summary.txt"
 : > "$SUMMARY_FILE"
 
+# Abliterated model file (consolidated inference target for the dev engine).
+ABLITERATED_MODEL_FILE="/media/scott/SSD_4TB/strata-bench/models/qwen4-35b-a3b-abliterated-strata/Qwen4-35B-A3B-Compact-abliterated.strata"
+
 HERMES_UNIT="hermes-gateway.service"
 hermes_was_active=0
 
@@ -138,17 +141,33 @@ QUALIFIED_WAS_ACTIVE=0
 systemctl --user stop xwing-strata-qwen4.service 2>/dev/null || true
 sleep 3
 
+# Pre-flight: verify the abliterated model file exists before launching.
+if [[ ! -f "$ABLITERATED_MODEL_FILE" ]]; then
+  echo "error: abliterated model file not found: $ABLITERATED_MODEL_FILE"
+  echo "   Cannot consolidate inference around the abliterated version without it."
+  exit 1
+fi
+echo "   abliterated model file present: $(basename "$ABLITERATED_MODEL_FILE")"
+
 echo "==> launch dev engine 0.1.77 (abliterated Compact) via serve-fast.sh"
 STRATA_FAST=1 STRATA_PORT="$DEV_PORT" STRATA_CONFIG="$DEV_CONFIG" \
   nohup "$REPO/dev/serve-dev.sh" > "$REPO/dev/serve-dev-agent-all.out" 2>&1 &
 DEV_PID=$!
 sleep 20
 
-# Wait for dev engine to be ready
+# Wait for dev engine to be ready AND confirm it loaded the abliterated model.
+dev_ready=0
 for i in $(seq 1 30); do
   if curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>&1; then
-    echo "   dev engine ready on port $DEV_PORT"
-    break
+    reported=$(curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models 2>/dev/null \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["data"][0]["id"])' 2>/dev/null || echo "")
+    if [[ "$reported" == "$DEV_MODEL" ]]; then
+      echo "   dev engine ready on port $DEV_PORT with model $DEV_MODEL"
+      dev_ready=1
+      break
+    else
+      echo "   dev engine up but reports model '$reported' (expected $DEV_MODEL); waiting..."
+    fi
   fi
   if ! kill -0 "$DEV_PID" 2>/dev/null; then
     echo "   dev engine process died; see $REPO/dev/serve-dev-agent-all.out"
@@ -156,8 +175,8 @@ for i in $(seq 1 30); do
   fi
   sleep 5
 done
-if ! curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>&1; then
-  echo "   dev engine did not become ready; see $REPO/dev/serve-dev-agent-all.out"
+if [[ "$dev_ready" != 1 ]]; then
+  echo "   dev engine did not load the abliterated model on port $DEV_PORT; see $REPO/dev/serve-dev-agent-all.out"
   exit 1
 fi
 
