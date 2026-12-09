@@ -2964,10 +2964,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
                         const auto& sx = slot_ss(first).qsa_states[qi];
                         if (!ok || !sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
+                        const bool shared_pool = sx.shared_kv != nullptr && !sx.host.present();
                         for (int j = 0; j < groups.ng; ++j)
-                            if (groups.group[j].page_table == sx.page_table || groups.group[j].k_q == sx.k_q ||
-                                groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
-                                groups.group[j].v_scale == sx.v_scale ||
+                            if (groups.group[j].page_table == sx.page_table ||
+                                (!shared_pool && (groups.group[j].k_q == sx.k_q ||
+                                 groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
+                                 groups.group[j].v_scale == sx.v_scale)) ||
                                 (sx.host.k_q && groups.group[j].host.k_q == sx.host.k_q) ||
                                 (sx.host.v_q && groups.group[j].host.v_q == sx.host.v_q) ||
                                 (sx.host.k_scale && groups.group[j].host.k_scale == sx.host.k_scale) ||
@@ -4767,6 +4769,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (ss_->shared_kv && !shared_kv_prepare_write(*ss_, pos0, T, (void*) cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
@@ -4898,6 +4901,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
+    if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
@@ -6726,11 +6730,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     batch_ple_pending_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int t = 0; t < S; ++t)
-        if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
+    for (int t = 0; t < S; ++t) {
+        SessionState& sx = *slots_[(size_t) rows[t]];
+        if (pos[t] < 0 || pos[t] + 1 > sx.max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+        if (sx.shared_kv && !shared_kv_prepare_write(sx, pos[t], 1, (void*) cs_, err)) return false;
+    }
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.

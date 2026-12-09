@@ -8387,11 +8387,58 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        // S10 Shared Paged KV Pool (#9057): opt-in STRATA_SHARED_KV_POOL=1 shares one physical paged KV arena
+        // per GPU stage across main_ss and all --batch slots (0-ULP paged indirection + CoW prefix sharing).
+        const bool shared_kv_want = strata::core::shared_kv_pool_enabled() && o.serve && o.batch >= 2 &&
+                                    o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !split_same &&
+                                    g.n_qsa_layers() > 0;
+        std::vector<std::shared_ptr<strata::core::SharedKvArena>> shared_kv_arenas;
+        int64_t shared_kv_cells = 0;
+        if (shared_kv_want) {
+            const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
+            if (env_cells > 0) {
+                shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
+            } else {
+                const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
+                shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
+            }
+            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+            const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
+            const int64_t q0_n = std::max<int64_t>(hi0_eff / I, 1);
+            std::string skv_err;
+            auto a0 = strata::core::shared_kv_create_arena(g, q0_n, 0, shared_kv_cells,
+                                                           strata::core::qsa_kv_format_configured(),
+                                                           strata::core::qsa_kv_rot_configured(), 0, skv_err);
+            if (!a0) {
+                std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 disabled (%s)\n", skv_err.c_str());
+            } else {
+                shared_kv_arenas.push_back(std::move(a0));
+                for (size_t si = 0; si < stages.size(); ++si) {
+                    const int64_t q_lo = stages[si]->lb / I, q_hi = stages[si]->le / I;
+                    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, 1);
+                    auto as = strata::core::shared_kv_create_arena(g, q_n, q_lo, shared_kv_cells,
+                                                                   strata::core::qsa_kv_format_configured(),
+                                                                   strata::core::qsa_kv_rot_configured(), stages[si]->dev, skv_err);
+                    if (!as) {
+                        std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 stage %zu disabled (%s)\n", si, skv_err.c_str());
+                        shared_kv_arenas.clear();
+                        break;
+                    }
+                    shared_kv_arenas.push_back(std::move(as));
+                }
+            }
+        }
+        strata::core::SharedKvSessionConfig main_skv_cfg{};
+        const strata::core::SharedKvSessionConfig* main_skv_ptr = nullptr;
+        if (!shared_kv_arenas.empty()) {
+            main_skv_cfg.arena = shared_kv_arenas[0];
+            main_skv_ptr = &main_skv_cfg;
+        }
+        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, main_skv_ptr) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
@@ -8423,8 +8470,13 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+        strata::core::SharedKvSessionConfig stage_skv_cfg{};
+        const strata::core::SharedKvSessionConfig* stage_skv_ptr = nullptr;
+        if (ss.shared_kv && ss.shared_kv->arena && i + 1 < (size_t) (stages.size() + 1)) {
+            // multi-GPU stage arena bound below if present
+        }
+        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le, stage_skv_ptr)) != cudaSuccess ||
+            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le, stage_skv_ptr) == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
@@ -8736,12 +8788,32 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            strata::core::SessionState& main_k = k == 0 ? ss : stages[k - 1]->ss;
+            strata::core::SharedKvSessionConfig slot_skv_cfg{};
+            const strata::core::SharedKvSessionConfig* slot_skv_ptr = nullptr;
+            if (main_k.shared_kv && main_k.shared_kv->arena) {
+                slot_skv_cfg.arena = main_k.shared_kv->arena;
+                slot_skv_cfg.share_rope_from = &main_k.qsa_states[main_k.qsa_primary()];
+                slot_skv_cfg.borrow_scratch = true;
+                slot_skv_cfg.scratch_owner = &main_k;
+                slot_skv_ptr = &slot_skv_cfg;
+            }
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_skv_ptr);
             if (k == 0) bytes0 = bytes;
+            if (slot_skv_ptr != nullptr) {
+                const auto st_info = slot_skv_cfg.arena->stats();
+                const uint64_t priv_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+                std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 (STRATA_PREFIX_COW=%d): CUDA%d shared KV pool "
+                                     "%lld cells (%lld pages, %.2f MiB) across main + %d slots (per-slot %.2f GiB vs private %.2f GiB)\n",
+                             strata::core::prefix_cow_enabled() ? 1 : 0, dev,
+                             (long long) (st_info.total_pages * st_info.page_size), (long long) st_info.total_pages,
+                             (double) st_info.pool_bytes / 1048576.0, fit,
+                             (double) bytes / 1073741824.0, (double) priv_bytes / 1073741824.0);
+            }
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_skv_ptr) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -18016,7 +18088,8 @@ int main(int argc, char** argv) {
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
-            if (slot_copy_direct) {
+            const bool shared_kv_active = ss.shared_kv != nullptr;
+            if (slot_copy_direct || shared_kv_active) {
                 if (!direct_slot_copy(true, b, ids, e)) return false;
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -18083,9 +18156,10 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_SLOT_CKPT_KV_DIRECT");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            if (slot_copy_direct && at == nullptr) {
+            const bool shared_kv_active = ss.shared_kv != nullptr;
+            if ((slot_copy_direct || shared_kv_active) && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
-            } else if (slot_copy_direct && ckpt_kv_direct) {
+            } else if ((slot_copy_direct || shared_kv_active) && (ckpt_kv_direct || shared_kv_active)) {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                     strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
@@ -19865,7 +19939,20 @@ int main(int argc, char** argv) {
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
-            if (line == "QUIT") break;
+            if (line == "QUIT") {
+                if (ss.shared_kv && ss.shared_kv->arena) {
+                    const auto st_info = ss.shared_kv->arena->stats();
+                    std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared)\n",
+                                 (long long) st_info.peak_used_pages, (long long) st_info.total_pages,
+                                 st_info.total_pages > 0 ? 100.0 * (double) st_info.peak_used_pages / (double) st_info.total_pages : 0.0,
+                                 (long long) st_info.used_pages,
+                                 (unsigned long long) st_info.alloc_ops, (unsigned long long) st_info.free_ops,
+                                 (unsigned long long) st_info.cow_page_copies,
+                                 (unsigned long long) st_info.prefix_share_calls,
+                                 (unsigned long long) st_info.prefix_shared_pages);
+                }
+                break;
+            }
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             struct BusyScope {
                 BusyScope() {
@@ -21190,7 +21277,18 @@ int main(int argc, char** argv) {
             // (a batch slot that holds this conversation does not make the park unneeded: with the park skipped on two cards
             // - #5864's STRATA_SLOT_PARK_SKIP - the turn after it read the slot's K/V instead of the parked image and one
             // token differed from the park as before)
-            const bool keep_branch = pin_sibling || rewind_skip;
+            bool slot_holds_live = false;
+            if (ss.shared_kv && strata::core::prefix_cow_enabled() && live_ok && !live.empty() && !from_live &&
+                !incoming && !borrow && req_imgs.empty() && want_cvec == cvec_cached) {
+                for (const BSlot& bsl : bs) {
+                    if ((bsl.active || bsl.cached) && !bsl.tainted && bsl.cvec == cvec_cached &&
+                        bsl.ids.size() >= live.size() && std::equal(live.begin(), live.end(), bsl.ids.begin())) {
+                        slot_holds_live = true;
+                        break;
+                    }
+                }
+            }
+            const bool keep_branch = pin_sibling || rewind_skip || slot_holds_live;
             if (rewind_skip)
                 std::fprintf(stderr,
                              "strata serve: conversation cache: park not needed (the rewind keeps %lld of %lld tokens "
@@ -21622,6 +21720,10 @@ int main(int argc, char** argv) {
                            }()) {
                     std::printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
+                } else {
+                    if (ss.shared_kv) strata::core::shared_kv_truncate(ss, resume, main_cs);
+                    for (size_t i = 0; i < stages.size(); ++i)
+                        if (stages[i]->ss.shared_kv) strata::core::shared_kv_truncate(stages[i]->ss, resume, (void*) stages[i]->stream);
                 }
                 if (lent && lent_slot == admit_slot) {
                     // the slot this request continues in drops its checkpoints at the admission: this one moves back
@@ -23010,6 +23112,14 @@ int main(int argc, char** argv) {
             if (o.prompt_cache > 0 && o.turn_token >= 0)
                 for (int64_t i = n - 1; i > resume; --i)
                     if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
+            static const bool prefix_auto_ckpt = [] {
+                const char* e = std::getenv("STRATA_PREFIX_AUTO_CKPT");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
+            if (prefix_auto_ckpt && turn_at < 0 && ss.shared_kv && strata::core::prefix_cow_enabled() && o.prompt_cache > 0 && n - resume >= 4096) {
+                const int64_t auto_ck = ((n - 256) / 4096) * 4096;
+                if (auto_ck > resume && auto_ck < n - 1) turn_at = auto_ck;
+            }
             // #458 (opt-in): a short turn of --tail-role-token's role right before the new assistant turn (the
             // server's trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another
             // effort, or the next turn of the chat - finds the conversation without it
