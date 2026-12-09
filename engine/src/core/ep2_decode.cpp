@@ -805,6 +805,7 @@ bool Ep2Decode::init_mailbox(std::string& err) {
         r_[rk].d_has_miss = u + 2;
         r_[rk].d_hit_count = reinterpret_cast<unsigned long long*>(u + 4);
         r_[rk].d_miss_layers = reinterpret_cast<unsigned long long*>(u + 6);
+        r_[rk].d_group_count = reinterpret_cast<unsigned long long*>(u + 8);
     }
     return true;
 }
@@ -2441,6 +2442,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
     }
 
     const int64_t capx = (int64_t) max_t_ * K;
+    const int64_t cap_t = std::min<int64_t>(capx, (int64_t) T * K);
     ep2_route_plan_publish_256x8(R.router_logits, R.ids, R.w, T,
                                  R.d_res + l * NE, R.cache_base, R.slot_off_d, (long long) R.blob_max,
                                  R.plan, (long long) capx,
@@ -2449,7 +2451,8 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
                                  rk == 0 ? R.m_miss_layer : nullptr, rk == 0 ? R.m_miss_seq : nullptr,
                                  rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
                                  rk == 0 ? R.d_miss_layers : nullptr, cs,
-                                 (rk == 0 && adapt_enabled_) ? R.m_all_ids : nullptr);
+                                 (rk == 0 && adapt_enabled_) ? R.m_all_ids : nullptr,
+                                 R.d_group_count);
     if (prof && prof->ev) cudaEventRecord(prof->ev[4], cs);
 
     if (!q8_ffn) {
@@ -2482,7 +2485,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
     const unsigned long long* p_ptr = reinterpret_cast<const unsigned long long*>(R.plan + plan_ptr_off_);
     auto L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
     if (f.had_d) { L.had_block = f.had_block; L.d_signs = R.had_sh; }
-    native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, capx, capx,
+    native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap_t, cap_t,
                           R.nat_xq, R.hit_scratch, R.hit_out, cs);
     if (prof && prof->ev) {
         cudaEventRecord(prof->ev[6], cs);
@@ -2616,9 +2619,9 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (sh.idx_block - 1) * ID;
 
-    unsigned long long saved_h0 = 0, saved_h1 = 0, saved_ml = 0;
-    { OnDevice on0(d0); cudaMemcpy(&saved_h0, r_[0].d_hit_count, sizeof(saved_h0), cudaMemcpyDeviceToHost); cudaMemcpy(&saved_ml, r_[0].d_miss_layers, sizeof(saved_ml), cudaMemcpyDeviceToHost); }
-    { OnDevice on1(d1); cudaMemcpy(&saved_h1, r_[1].d_hit_count, sizeof(saved_h1), cudaMemcpyDeviceToHost); }
+    unsigned long long saved_h0 = 0, saved_h1 = 0, saved_g0 = 0, saved_g1 = 0, saved_ml = 0;
+    { OnDevice on0(d0); cudaMemcpy(&saved_h0, r_[0].d_hit_count, sizeof(saved_h0), cudaMemcpyDeviceToHost); cudaMemcpy(&saved_g0, r_[0].d_group_count, sizeof(saved_g0), cudaMemcpyDeviceToHost); cudaMemcpy(&saved_ml, r_[0].d_miss_layers, sizeof(saved_ml), cudaMemcpyDeviceToHost); }
+    { OnDevice on1(d1); cudaMemcpy(&saved_h1, r_[1].d_hit_count, sizeof(saved_h1), cudaMemcpyDeviceToHost); cudaMemcpy(&saved_g1, r_[1].d_group_count, sizeof(saved_g1), cudaMemcpyDeviceToHost); }
 
     std::vector<float> saved_ple_hist;
     if (ple_enabled_) {
@@ -2709,8 +2712,8 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
             { OnDevice on0(d0); cudaMemcpy(ss0_->ple.hist, saved_ple_hist.data(), (size_t) HS * sizeof(float), cudaMemcpyHostToDevice); cudaMemcpy(r_[0].ple_hist, saved_ple_hist.data(), (size_t) HS * sizeof(float), cudaMemcpyHostToDevice); }
             { OnDevice on1(d1); cudaMemcpy(r_[1].ple_hist, saved_ple_hist.data(), (size_t) HS * sizeof(float), cudaMemcpyHostToDevice); }
         }
-        { OnDevice on0(d0); cudaMemcpy(r_[0].d_hit_count, &saved_h0, sizeof(saved_h0), cudaMemcpyHostToDevice); cudaMemcpy(r_[0].d_miss_layers, &saved_ml, sizeof(saved_ml), cudaMemcpyHostToDevice); }
-        { OnDevice on1(d1); cudaMemcpy(r_[1].d_hit_count, &saved_h1, sizeof(saved_h1), cudaMemcpyHostToDevice); }
+        { OnDevice on0(d0); cudaMemcpy(r_[0].d_hit_count, &saved_h0, sizeof(saved_h0), cudaMemcpyHostToDevice); cudaMemcpy(r_[0].d_group_count, &saved_g0, sizeof(saved_g0), cudaMemcpyHostToDevice); cudaMemcpy(r_[0].d_miss_layers, &saved_ml, sizeof(saved_ml), cudaMemcpyHostToDevice); }
+        { OnDevice on1(d1); cudaMemcpy(r_[1].d_hit_count, &saved_h1, sizeof(saved_h1), cudaMemcpyHostToDevice); cudaMemcpy(r_[1].d_group_count, &saved_g1, sizeof(saved_g1), cudaMemcpyHostToDevice); }
     };
 
     // Stage inputs for both EP2 and 1-card reference.
@@ -4153,10 +4156,13 @@ bool Ep2Decode::maybe_adapt(int T, std::string& err) {
             const int32_t e = row[i];
             if (e < 0 || e >= NE) continue;
             const size_t idx = base + (size_t) e;
+            const bool first_in_win = (adapt_active_[idx] == 0);
             adapt_usage_[idx] += 1.0f;
             adapt_active_[idx] = 1;
-            if (host_res_[0][idx] >= 0) adapt_load_[0][(size_t) l] += 1.0f;
-            else if (host_res_[1][idx] >= 0) adapt_load_[1][(size_t) l] += 1.0f;
+            if (first_in_win) {
+                if (host_res_[0][idx] >= 0) adapt_load_[0][(size_t) l] += 1.0f;
+                else if (host_res_[1][idx] >= 0) adapt_load_[1][(size_t) l] += 1.0f;
+            }
         }
     }
     ++adapt_windows_;
@@ -4485,15 +4491,15 @@ void Ep2Decode::print_profile(const char* tag) const {
 
 void Ep2Decode::print_stats(const char* tag) const {
     if (!active_ || stat_windows_ == 0) return;
-    unsigned long long h0 = 0, h1 = 0, ml = 0;
-    { OnDevice on0(r_[0].dev); cudaMemcpy(&h0, r_[0].d_hit_count, sizeof(h0), cudaMemcpyDeviceToHost); cudaMemcpy(&ml, r_[0].d_miss_layers, sizeof(ml), cudaMemcpyDeviceToHost); }
-    { OnDevice on1(r_[1].dev); cudaMemcpy(&h1, r_[1].d_hit_count, sizeof(h1), cudaMemcpyDeviceToHost); }
+    unsigned long long h0 = 0, h1 = 0, g0 = 0, g1 = 0, ml = 0;
+    { OnDevice on0(r_[0].dev); cudaMemcpy(&h0, r_[0].d_hit_count, sizeof(h0), cudaMemcpyDeviceToHost); cudaMemcpy(&g0, r_[0].d_group_count, sizeof(g0), cudaMemcpyDeviceToHost); cudaMemcpy(&ml, r_[0].d_miss_layers, sizeof(ml), cudaMemcpyDeviceToHost); }
+    { OnDevice on1(r_[1].dev); cudaMemcpy(&h1, r_[1].d_hit_count, sizeof(h1), cudaMemcpyDeviceToHost); cudaMemcpy(&g1, r_[1].d_group_count, sizeof(g1), cudaMemcpyDeviceToHost); }
     const int64_t ars = stat_windows_ * g_.n_layers * 2;
     std::fprintf(stderr,
-                 "strata ep2 stats (%s): windows=%lld tokens=%lld GPU%d_expert_hits=%llu GPU%d_expert_hits=%llu "
-                 "cpu_miss_layers=%llu adapt_swaps=%lld allreduces=%lld (transport=%s)\n",
+                 "strata ep2 stats (%s): windows=%lld tokens=%lld GPU%d_expert_hits=%llu (groups=%llu) "
+                 "GPU%d_expert_hits=%llu (groups=%llu) cpu_miss_layers=%llu adapt_swaps=%lld allreduces=%lld (transport=%s)\n",
                  tag ? tag : "decode", (long long) stat_windows_, (long long) stat_tokens_,
-                 r_[0].dev, h0, r_[1].dev, h1, ml, (long long) stat_adapt_swaps_, (long long) ars,
+                 r_[0].dev, h0, g0, r_[1].dev, h1, g1, ml, (long long) stat_adapt_swaps_, (long long) ars,
                  p2p_active_ ? "P2P" : "mapped-host");
     print_profile(tag);
 }

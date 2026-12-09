@@ -246,6 +246,7 @@ private:
         uint32_t* d_miss_seq = nullptr;
         uint32_t* d_has_miss = nullptr;
         unsigned long long* d_hit_count = nullptr;
+        unsigned long long* d_group_count = nullptr;
         unsigned long long* d_miss_layers = nullptr;
         unsigned long long* d_prof_cycles = nullptr;  // [0]=mixer_ar_wait, [1]=miss_ack_spin, [2]=ffn_ar_wait, [3]=head_wait
         double clock_khz = 1.0;
@@ -386,7 +387,7 @@ private:
     bool adapt_enabled_ = false;
     bool adapt_pending_[2] = {false, false};
     int64_t adapt_windows_ = 0;
-    double load_share0_ = 0.49;
+    double load_share0_ = 0.60;
     float adapt_decay_ = 0.80f;
     float adapt_min_gain_ = 1.5f;
     int adapt_max_swaps_ = 5;

@@ -83,7 +83,8 @@ void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weig
                                   float* m_x, int32_t* m_ids, int32_t* m_miss_layer, uint32_t* m_miss_seq,
                                   uint32_t* d_miss_seq, uint32_t* d_has_miss,
                                   unsigned long long* d_miss_layers, void* stream,
-                                  int32_t* m_all_ids = nullptr);
+                                  int32_t* m_all_ids = nullptr,
+                                  unsigned long long* d_group_count = nullptr);
 
 void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const int32_t* p_count_entries,
                                const float* weights, const float* shared, const float* sh_g,

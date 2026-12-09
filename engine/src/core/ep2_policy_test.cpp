@@ -353,9 +353,22 @@ int main() {
         check(h0 > h1, "smaller-budget GPU0 holds more top-100 hot experts on layer 0");
         check(t10_0 >= 4 && t10_0 <= 7 && t10_0 + t10_1 == 10, "top-10 experts interleaved across both GPUs (low variance)");
         check(share0 > 0.48 && share0 < 0.52, "layer-0 expected hit load balanced within +/-2% of 50/50");
-        check(ep2_load_share0_of(nullptr) == 0.49, "default EP2 GPU0 load share is 0.49");
+        check(ep2_load_share0_of(nullptr) == 0.60, "default EP2 GPU0 load share is 0.60");
         check(ep2_load_share0_of("0.45") == 0.45, "custom EP2 GPU0 load share parsed");
         check(ep2_load_share0_of("2.0") == 0.90, "EP2 GPU0 load share clamped high");
+
+        // Verify cost-weighted default target_load_share0=0.60 shifts hot load onto smaller-capacity GPU0 while preserving union.
+        {
+            std::vector<std::pair<int32_t, int32_t>> cp0, cp1;
+            uint64_t cu0 = 0, cu1 = 0;
+            ep2_partition_experts_bytes(ranked, 40, 256, lsb, b0, b1, -1, -1, cp0, cp1, cu0, cu1, 0.60);
+            check(cp0.size() == bp0.size() && cp1.size() == bp1.size(), "0.60 target preserves exact per-card slot counts");
+            double cw0 = 0.0, cw1 = 0.0;
+            for (const auto& pr : cp0) if (pr.first == 0) cw0 += ep2_expert_rank_weight(pr.second);
+            for (const auto& pr : cp1) if (pr.first == 0) cw1 += ep2_expert_rank_weight(pr.second);
+            const double cshare0 = cw0 / (cw0 + cw1);
+            check(cshare0 > 0.57 && cshare0 < 0.63, "0.60 target shifts layer-0 expected load to ~60/40");
+        }
 
         // Tight remainder packing: when GPU0 has room for one 1.7 MB slot but not a 2.0 MB slot, it still packs a 1.7 MB slot.
         std::vector<std::pair<int32_t, int32_t>> small_ranked = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
