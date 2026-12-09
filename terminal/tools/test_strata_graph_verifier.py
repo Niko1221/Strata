@@ -103,9 +103,17 @@ class ProvenanceVerifierTests(unittest.TestCase):
         )
 
     def test_no_context_cardinality_claim_is_flagged(self):
-        answer = "The investigation found three distinct sessions and two independent sources."
+        answer = (
+            "The investigation found 3 distinct session_id values and 3 distinct source_identity values. "
+            "It also found 2 worktree nodes and 2 storage nodes."
+        )
         result = V.audit_answer(answer, ["docs/deployment_runbook.md"], [])
         self.assertIn("unsupported_provenance_cardinality", {f["code"] for f in result["flags"]})
+
+    def test_no_context_provenance_identifiers_are_flagged(self):
+        answer = "Observed sessions sess-0042 and sess-0043 in origin/main, backed by local-archive-vol1."
+        result = V.audit_answer(answer, ["docs/deployment_runbook.md"], [])
+        self.assertIn("unsupported_provenance_identifiers", {f["code"] for f in result["flags"]})
 
     def test_cross_path_overclaim_is_flagged_but_caution_is_not(self):
         a, b = "tools/delegate_tool.py", "hermes_cli/runtime_provider.py"
