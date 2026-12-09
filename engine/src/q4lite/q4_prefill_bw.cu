@@ -9,6 +9,7 @@
 //      S8_K weights with 11-bit mantissa -> 0 quality degradation & ~600+ TFLOPS on sm_120!)
 #include "q4_prefill_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
 
@@ -734,6 +735,7 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
         ws = &bw_pf_map()[dev];
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->part);
             ws->part = nullptr;
             ws->part_cap = 0;
@@ -795,12 +797,14 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const size_t w_elems = static_cast<size_t>(rows) * K;
     const size_t x_elems = static_cast<size_t>(N) * K;
     if (w_elems > ws.w_cap) {
+        scratch_epoch_bump();
         cudaFree(ws.w_f16);
         ws.w_f16 = nullptr; ws.w_cap = 0;
         if (cudaMalloc(&ws.w_f16, w_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
         ws.w_cap = w_elems;
     }
     if (x_elems > ws.x_cap) {
+        scratch_epoch_bump();
         cudaFree(ws.x_f16);
         ws.x_f16 = nullptr; ws.x_cap = 0;
         if (cudaMalloc(&ws.x_f16, x_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
@@ -853,11 +857,13 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
         const BwPrefillWs::Plan& pl_i8 = get_or_build_plan(true);
         if (pl_i8.valid) {
             if (static_cast<size_t>(rows) > ws.sw_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0;
                 if (cudaMalloc(&ws.sw, static_cast<size_t>(rows) * sizeof(float)) == cudaSuccess) ws.sw_cap = rows;
                 else (void)cudaGetLastError();
             }
             if (static_cast<size_t>(N) > ws.sx_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws.sx); ws.sx = nullptr; ws.sx_cap = 0;
                 if (cudaMalloc(&ws.sx, static_cast<size_t>(N) * sizeof(float)) == cudaSuccess) ws.sx_cap = N;
                 else (void)cudaGetLastError();
@@ -941,6 +947,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
 
     const size_t w_elems = static_cast<size_t>(rows) * K;
     if (w_elems > ws.w_cap) {
+        scratch_epoch_bump();
         cudaFree(ws.w_f16);
         ws.w_f16 = nullptr; ws.w_cap = 0;
         if (cudaMalloc(&ws.w_f16, w_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
@@ -1054,6 +1061,7 @@ void bw_prefill_warmup(int dev) {
 void bw_prefill_release() {
 #if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    if (!bw_pf_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_pf_map()) {
         BwPrefillWs& ws = kv.second;
         for (auto& pk : ws.plans) {
