@@ -468,7 +468,12 @@ bool mmvf_aux_multi_enabled() {
 // 0.033 -> 0.014 ms for the 512-row router at 7-8 rows (b6_mmvq_bench, RX 7900 XT, no engine A/B).  Only the multi kernel's
 // path: under STRATA_MMVF_ROWS=1 (a gfx11 default) 2..8 rows of an n_out >= 64 matrix take the rows kernels instead.
 bool mmvf_exact78() {
-    static const bool on = [] { const char* c = std::getenv("STRATA_MMVF_EXACT78"); return c != nullptr && c[0] == '1'; }();
+    static const bool on = [] {
+        const char* c = std::getenv("STRATA_MMVF_EXACT78");
+        const bool yes = c != nullptr && c[0] == '1';
+        if (yes) std::fprintf(stderr, "[strata] STRATA_MMVF_EXACT78=1: bf16 multi-row GEMV, 7 and 8 rows on exact instantiations (same bits)\n");
+        return yes;
+    }();
     return on;
 }
 
@@ -687,7 +692,10 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t ldy_aux, void* stream) {
     static const int router_hip = [] {
         const char* v = std::getenv("STRATA_ROUTER_HIP");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        const int m = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        if (m >= 1 && m <= 3)
+            std::fprintf(stderr, "[strata] STRATA_ROUTER_HIP=%d: vectorized router + aux GEMV (LOSSY: another summation order)\n", m);
+        return m;
     }();
     if (router_hip >= 1 && router_hip <= 3 && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in > 0 &&
         (n_in & 7) == 0 && (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr &&

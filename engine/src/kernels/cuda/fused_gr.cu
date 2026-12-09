@@ -1490,6 +1490,7 @@ int gr_down_pf() {
     static const int pf = [] {
         const char* v = std::getenv("STRATA_GR_DOWN_PF");
         const int n = v != nullptr ? std::atoi(v) : 1;
+        if (n == 2 || n == 3) std::fprintf(stderr, "[strata] STRATA_GR_DOWN_PF=%d: staged HC down with %d weight tiles in flight (same bits)\n", n, n);
         return n == 2 || n == 3 ? n : 1;
     }();
     return pf;
@@ -5173,8 +5174,18 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }();
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
-    static const int down_hip = [] { const char* v = std::getenv("STRATA_GR_DOWN_HIP"); return v ? std::atoi(v) : 0; }();
-    static const int up_hip = [] { const char* v = std::getenv("STRATA_GR_UP_HIP"); return v ? std::atoi(v) : 0; }();
+    static const int down_hip = [] {
+        const char* v = std::getenv("STRATA_GR_DOWN_HIP");
+        const int n = v ? std::atoi(v) : 0;
+        if (n >= 1) std::fprintf(stderr, "[strata] STRATA_GR_DOWN_HIP=%d: low-VGPR HC Q8_0 down kernel (LOSSY: not proven bitwise)\n", n);
+        return n;
+    }();
+    static const int up_hip = [] {
+        const char* v = std::getenv("STRATA_GR_UP_HIP");
+        const int n = v ? std::atoi(v) : 0;
+        if (n >= 1 && n <= 3) std::fprintf(stderr, "[strata] STRATA_GR_UP_HIP=%d: Q32 HC Q8_0 up kernel (LOSSY: not proven bitwise)\n", n);
+        return n;
+    }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (down_hip >= 1) {
         const int rpw = (down_hip == 2) ? (T <= 4 ? 1 : 2) : [] {
