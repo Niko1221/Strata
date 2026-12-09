@@ -19,8 +19,10 @@
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/core/window_jobs.hpp"
 #include "strata/core/geometry.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #include "strata/q4lite/q4_file.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -713,7 +715,11 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
+#if defined(STRATA_HAVE_Q4S)
     std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
+#else
+    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+#endif
     return true;
 }
 
@@ -2628,7 +2634,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
         }
+#if defined(STRATA_HAVE_Q4S)
         const bool pcie_ok = !lay.sk && d.pcie_num > 0 && d.src->pcie_layer(d.layers);
+#else
+        const bool pcie_ok = d.pcie_num > 0 && d.src->pcie_layer(d.layers);
+#endif
         const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
@@ -2758,8 +2768,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 miss.push_back(ids[i]);
         d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
     }
+#if defined(STRATA_HAVE_Q4S)
     const bool is_q4s = native && (size_t) d.layers < lay.fmt.size() &&
                         lay.fmt[(size_t) d.layers].gu_type == kNativeTypeQ4s;
+#endif
     int njobs = 0;
     WindowJobs wjobs(d.job_of, d.jobs_multi, njobs);   // clears job_of on every way out of the call
     const WindowFailure wf = build_window_jobs(
@@ -2776,6 +2788,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 std::memset(row, 0, (size_t) H * sizeof(float));
         },
         [&](int64_t) { ++d.cache_refused; },
+#if defined(STRATA_HAVE_Q4S)
         [&](int64_t e) -> const uint8_t* {
             if (is_q4s) {
                 if (const uint8_t* qb = d.src->q4s_body(d.layers, e);
@@ -2791,6 +2804,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const uint8_t* qb = d.src->q4s_body(d.layers, e);
                 jb.q4s = (qh != nullptr && qb != nullptr && jb.blob == qb) ? qh : nullptr;
             }
+#else
+        [&](int64_t e) { return d.src->blob(d.layers, e); },
+        [&](ExpertJobMulti& jb, int64_t t, int64_t i) {
+#endif
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
             jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
             jb.out[jb.nt] = out + (size_t) i * H;
@@ -3111,6 +3128,7 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
 }
 
+#if defined(STRATA_HAVE_Q4S)
 bool q4s_strata_path_from_gguf(const std::string& gguf, std::string& strata_path, std::string& err) {
     strata_path.clear();
     err.clear();
@@ -3390,6 +3408,10 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
             return false;
         }
     }
+#else
+bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    static const char* roles[3] = {"gate", "up", "down"};
+#endif
     if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
         err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
         return false;

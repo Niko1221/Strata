@@ -24,7 +24,9 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <atomic>
@@ -170,6 +172,7 @@ public:
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
     const std::vector<std::pair<std::string, std::string>>& model_inputs() const { return inputs_; }
+#if defined(STRATA_HAVE_Q4S)
     /// The blob's bytes into `dst` (blob_bytes(layer, expert) of them). Safe from several threads for a source whose
     /// `transient` can be true.
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
@@ -185,6 +188,11 @@ public:
     virtual const uint8_t* q4s_body(int64_t layer, int64_t expert) {
         (void) layer; (void) expert; return nullptr;
     }
+#else
+    /// The blob's bytes into `dst` (blob_bytes(layer) of them).  Safe from several threads for a source whose
+    /// `transient` can be true.
+    virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
+#endif
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
@@ -781,6 +789,7 @@ private:
     std::string gguf_;
 };
 
+#if defined(STRATA_HAVE_Q4S)
 /// Q4S (.strata v1.1/v1.2 Section 4) page-cache / mmap expert source.
 /// Maps Section 4 via OS page cache (no pinned host arena duplicate, no PCIe device_alias so misses run on the CPU pool).
 /// Exposes 2-part BlobPart {256-B Q4sBlobHeader, Section 4 body}, zero-copy q4s_header/q4s_body for ExpertPool,
@@ -844,6 +853,7 @@ private:
 /// or false with non-empty `err` if the file could not be opened or the key was malformed.
 bool q4s_strata_path_from_gguf(const std::string& gguf, std::string& strata_path, std::string& err);
 
+#endif
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).

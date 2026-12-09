@@ -11,11 +11,15 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #include "strata/core/uma.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/q4lite/q4_file.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
+#else
+#include "strata/core/uma.hpp"
+#endif
 
 #include "strata/core/native_head.hpp"
 #include "strata/workload_trace.hpp"
@@ -221,6 +225,7 @@ bool mtp_shared_branch_enabled() {
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
+#if defined(STRATA_HAVE_Q4S)
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) {
         // Q4S MTP runtime: experts live in MTP.strata referenced by experts.txt (no experts.bin)
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
@@ -244,6 +249,9 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
         }
         if (exp_bytes == 0) return base_mib;
     }
+#else
+    if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
+#endif
     uint64_t d_bytes = 0;
     file_size_bytes(rt_dir + "/dense.bin", d_bytes);
     const uint64_t s2_bytes = 512ull * strata::kernels::cpu::BLOB;
@@ -419,7 +427,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         dense_ = shared->dense_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
+#if defined(STRATA_HAVE_Q4S)
         q4s_experts_ = shared->q4s_experts_;
+#endif
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
         tensors_ = shared->tensors_;
@@ -481,6 +491,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
+#if defined(STRATA_HAVE_Q4S)
     // ---- the routed experts, one blob each (legacy S2 Q2_0, native GGUF, or Q4S MTP.strata)
     if (shared == nullptr) {
         native_experts_ = false;
@@ -488,6 +499,13 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         std::string strata_file;
+#else
+    // ---- the routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
+    if (shared == nullptr) {
+        native_experts_ = false;
+        expert_layout_ = strata::kernels::NativeExpertLayout{};
+        expert_blob_bytes_ = strata::kernels::cpu::BLOB;
+#endif
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
             std::string fmt;
             int gu_type = -1, d_type = -1;
@@ -506,6 +524,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                 else if (k == "n_embd") is >> f_embd;
                 else if (k == "n_ff") is >> f_ff;
                 else if (k == "blob_bytes") is >> f_blob;
+#if defined(STRATA_HAVE_Q4S)
                 else if (k == "strata_file") {
                     std::getline(is >> std::ws, strata_file);
                     while (!strata_file.empty() && (strata_file.back() == '\r' || strata_file.back() == ' ' || strata_file.back() == '\t'))
@@ -596,6 +615,10 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                 }
                 vram_ += bytes;
             } else if (fmt == "native") {
+#else
+            }
+            if (fmt == "native") {
+#endif
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
                     err = "mtp: experts.txt geometry does not match the model";
                     return false;
@@ -618,7 +641,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                 return false;
             }
         }
+#if defined(STRATA_HAVE_Q4S)
         if (!q4s_experts_) {
+#endif
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
         uint64_t actual_bytes = 0;
         if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
@@ -652,7 +677,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             off += n;
         }
         vram_ += bytes;
+#if defined(STRATA_HAVE_Q4S)
         }
+#endif
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -774,9 +801,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         hit_scratch_ = b.take<uint8_t>(
             native_experts_ ? (uint64_t) strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)
                             : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+#if defined(STRATA_HAVE_Q4S)
         q4s_xr_ = q4s_experts_ ? b.take<float>(T * N) : nullptr;
         q4s_gu_ = q4s_experts_ ? b.take<float>(T * K * (uint64_t) (2 * g.n_ff)) : nullptr;
         q4s_act_ = q4s_experts_ ? b.take<float>(T * K * (uint64_t) g.n_ff) : nullptr;
+#endif
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -856,11 +885,17 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                      (double) vram_ / 1048576.0);
     } else {
         const double exp_bytes_d = (double) g.n_expert * (double) expert_blob_bytes_;
+#if defined(STRATA_HAVE_Q4S)
         const std::string fmt_desc = q4s_experts_
             ? std::string("Q4S (.strata)")
             : (native_experts_
                    ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
                    : std::string("Q2_0 S2"));
+#else
+        const std::string fmt_desc = native_experts_
+            ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
+            : std::string("Q2_0 S2");
+#endif
         std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
@@ -1420,6 +1455,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         }
+#if defined(STRATA_HAVE_Q4S)
         if (q4s_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
@@ -1428,6 +1464,9 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
                                                 (int64_t) T * K, (int64_t) T * K, q4s_xr_, q4s_gu_, q4s_act_,
                                                 parts_, N, g.n_ff, cs);
         } else if (native_experts_) {
+#else
+        if (native_experts_) {
+#endif
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
