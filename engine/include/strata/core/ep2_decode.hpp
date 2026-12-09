@@ -79,6 +79,7 @@ public:
              int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
     bool wait_commit(std::string& err);
+    bool wait_adapt(std::string& err);
     bool copy_logits(int row, float* host_dst) const;
     bool profile_active() const { return profile_every_ > 0; }
     void observe_commit_ms(double ms);
@@ -156,6 +157,7 @@ private:
     struct RankState {
         int dev = -1;
         cudaStream_t cs = nullptr;
+        cudaStream_t adapt_cs = nullptr;
         void* wt_arena = nullptr;
         std::vector<void*> owned_allocs;
         std::vector<LayerShard> layers;
@@ -276,12 +278,14 @@ private:
         float* m_ymiss = nullptr;
         uint32_t* m_win_done = nullptr;
         uint32_t* m_err = nullptr;
+        int32_t* m_all_ids = nullptr;
 
         // Captured CUDA graphs (index = T in 1..kVerifyNarrowT)
         cudaGraphExec_t exec[strata::kernels::kVerifyNarrowT + 1] = {};
         size_t exec_nodes[strata::kernels::kVerifyNarrowT + 1] = {};
         cudaGraphExec_t commit_exec = nullptr;
         cudaEvent_t commit_done = nullptr;
+        cudaEvent_t adapt_done = nullptr;
 
         // VRAM budget accounting (bytes)
         uint64_t vram_total = 0;
@@ -351,6 +355,7 @@ private:
     void report_check_window_forward(const int32_t* out);
     void report_check_window_commit(int n_keep);
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    bool maybe_adapt(int T, std::string& err);
 
     struct MultiCheckState {
         bool pending = false;
@@ -377,6 +382,13 @@ private:
     int profile_every_ = 0;
     bool commit_async_ = true;
     bool commit_pending_ = false;
+    bool adapt_enabled_ = false;
+    bool adapt_pending_[2] = {false, false};
+    int64_t adapt_windows_ = 0;
+    double load_share0_ = 0.49;
+    float adapt_decay_ = 0.80f;
+    float adapt_min_gain_ = 1.5f;
+    int adapt_max_swaps_ = 5;
     bool check_done_ = false;
     bool check_multi_done_ = false;
     MultiCheckState multi_chk_;
@@ -406,12 +418,18 @@ private:
     WeightTable* wt0_ = nullptr;
     const NativeHead* head0_ = nullptr;
     SessionState* ss0_ = nullptr;
+    ExpertCache* cache0_ = nullptr;
+    ExpertSource* src_ = nullptr;
     std::vector<Ep2WeightSplit> split_specs_;
     std::vector<std::string> split_names_;
     ExpertCache cache1_;
     RankState r_[2];
     std::vector<int32_t> host_res_[2];
     std::vector<int32_t> host_res_union_;
+    std::vector<int32_t> profile_rank_;
+    std::vector<float> adapt_usage_;
+    std::vector<float> adapt_load_[2];
+    std::vector<uint8_t> adapt_active_;
 
     // Shared portable pinned host buffers (accessible from both GPUs)
     int32_t* h_tok_ = nullptr;
@@ -429,6 +447,9 @@ private:
     float* h_ymiss_ = nullptr;
     uint32_t* h_win_done_ = nullptr;
     uint32_t* h_err_ = nullptr;
+    int32_t* h_all_ids_ = nullptr;
+    int32_t* h_res_stage_[2] = {};
+    int32_t* h_res_union_stage_ = nullptr;
 
     // Fallback host mailboxes if P2P direct writes fail probe
     float* h_mbox_buf_[2] = {};
@@ -447,6 +468,7 @@ private:
     mutable int64_t stat_windows_ = 0;
     mutable int64_t stat_tokens_ = 0;
     mutable int64_t stat_cpu_miss_layers_ = 0;
+    mutable int64_t stat_adapt_swaps_ = 0;
 };
 
 }  // namespace strata::core

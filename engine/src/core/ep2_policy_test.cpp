@@ -440,6 +440,56 @@ int main() {
         const uint32_t max_steps_per_win = 40u * 2u + 81u * 2u;   // 242
         check(ep2_mbox_tag(1u, max_steps_per_win - 1u) < ep2_head_tag(1u), "all 242 step tags fit strictly below head tag");
         check(ep2_head_tag(1u) < ep2_mbox_tag(2u, 0u), "head tag fits strictly below next window step 0 tag");
+
+        // EP2 adaptive residency policy + load-balanced swap planner.
+        check(ep2_adapt_enabled_of(nullptr, 0), "adapt default on in normal EP2");
+        check(!ep2_adapt_enabled_of(nullptr, 1), "adapt default off in STRATA_EP2_CHECK=1");
+        check(!ep2_adapt_enabled_of("0", 0), "STRATA_EP2_ADAPT=0 disables adapt");
+        check(ep2_adapt_enabled_of("1", 1), "STRATA_EP2_ADAPT=1 overrides check mode");
+        check(ep2_adapt_every_of(nullptr, 0) == 2 && ep2_adapt_every_of(nullptr, 24) == 4, "adapt warmup 2 -> steady 4");
+        check(ep2_adapt_max_swaps_of(nullptr) == 5 && ep2_adapt_max_swaps_of("64") == 32, "adapt max_swaps default & clamp");
+        {
+            constexpr int64_t NL = 2, NE = 8;
+            std::vector<int32_t> r0(NL * NE, -1), r1(NL * NE, -1);
+            std::vector<int32_t> pr(NL * NE, 0);
+            for (int i = 0; i < NL * NE; ++i) pr[(size_t) i] = i;
+            // Layer 0: GPU0 holds {0, 1, 2}, GPU1 holds {3, 4, 5}, misses are {6, 7}.
+            r0[0] = 0; r0[1] = 1; r0[2] = 2;
+            r1[3] = 0; r1[4] = 1; r1[5] = 2;
+            // Layer 1: GPU0 holds {0, 1}, GPU1 holds {2, 3}, misses are {4..7}.
+            r0[NE + 0] = 3; r0[NE + 1] = 4;
+            r1[NE + 2] = 3; r1[NE + 3] = 4;
+
+            std::vector<float> usage(NL * NE, 0.0f);
+            usage[6] = 5.0f;       // hot miss on L0
+            usage[7] = 3.0f;       // warm miss on L0
+            usage[NE + 4] = 6.0f;  // hottest miss overall on L1
+            usage[0] = 4.0f;       // hot resident on L0 GPU0 (should not be evicted)
+            usage[3] = 4.0f;       // hot resident on L0 GPU1
+
+            // Mark expert 2 on L0 GPU0 as active in current window (must NOT be evicted!).
+            std::vector<uint8_t> act(NL * NE, 0);
+            act[2] = 1;
+
+            // GPU1 is heavily loaded on L0 (10 vs 2), so L0 hot miss should go to GPU0 (coldest inactive victim = 1).
+            // GPU0 is heavily loaded on L1 (10 vs 2), so L1 hot miss should go to GPU1 (coldest inactive victim = 3, higher profile rank).
+            std::vector<float> ld0 = {2.0f, 10.0f}, ld1 = {10.0f, 2.0f};
+            const auto sw = ep2_plan_adaptive_swaps(NL, NE, usage, r0, r1, pr, act, ld0, ld1, 0.50, 2.0f, 1.5f, 2);
+            check(sw.size() == 2, "capped to max_swaps=2");
+            check(sw[0].layer == 1 && sw[0].in_expert == 4 && sw[0].rank == 1 && sw[0].out_expert == 3 && sw[0].slot == 4,
+                  "hottest miss on L1 routes to less-loaded GPU1 evicting coldest profile rank 3");
+            check(sw[1].layer == 0 && sw[1].in_expert == 6 && sw[1].rank == 0 && sw[1].out_expert == 1 && sw[1].slot == 1,
+                  "L0 miss routes to less-loaded GPU0 skipping active victim 2 and evicting inactive victim 1");
+            // Verify disjointness and uniqueness.
+            std::set<std::pair<int32_t, int32_t>> ins, outs;
+            for (const auto& s : sw) {
+                check(r0[(size_t) (s.layer * NE + s.in_expert)] < 0 && r1[(size_t) (s.layer * NE + s.in_expert)] < 0,
+                      "swap in_expert was non-resident on both GPUs");
+                check(act[(size_t) (s.layer * NE + s.out_expert)] == 0, "active expert never evicted");
+                check(ins.insert({s.layer, s.in_expert}).second, "unique in_expert");
+                check(outs.insert({s.layer, s.out_expert}).second, "unique out_expert");
+            }
+        }
     }
 
     // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.
