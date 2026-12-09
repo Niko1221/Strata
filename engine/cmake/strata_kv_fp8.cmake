@@ -2,7 +2,7 @@
 # (cmake/strata_kv_fp8_test.cmake; no compiler, no GPU).
 #
 #   strata_kv_fp8_decide(<mode> <geometry> <hip> <archs> <out_on> <out_why>)
-#     mode      AUTO | ON | OFF  (-DSTRATA_KV_FP8_BUILD=)
+#     mode      ON | AUTO | OFF  (-DSTRATA_KV_FP8_BUILD=; the default is ON = the definition everywhere, as upstream; AUTO is opt-in)
 #     geometry  the STRATA_GEOMETRY name ("" for a STRATA_GEOMETRY_FILE build)
 #     hip       true when the build is a HIP build (STRATA_ENABLE_HIP, or Q4LITE_HIP of the standalone strata-q4-lite)
 #     archs     the HIP architecture list (";" or " " separated; "" = the build's own default)

@@ -97,15 +97,20 @@ inline bool arena_skip_thp_request(const char* no_arena_thp, bool thp_always, bo
     if (no_arena_thp != nullptr) return no_arena_thp[0] != '0' || thp_always;   // the user's own value: 0 = ask for them, else skip
     return thp_always || igpu_rule;
 }
-/// The slack arena_thp_blocks_short() wants beyond the arena: 2 GiB of free 2 MiB blocks.
+/// The slack arena_thp_blocks_short(..., true) wants beyond the arena: 2 GiB of free 2 MiB blocks.
 inline constexpr uint64_t kArenaThpSlackBytes = 2ull << 30;
+/// STRATA_ARENA_THP_SLACK=1 (`env`: its value, nullptr = unset): #2126's free-block check wants the arena + kArenaThpSlackBytes.
+/// Default off: half the arena, as before.
+inline bool arena_thp_slack_on(const char* env) { return env != nullptr && env[0] == '1'; }
 /// #2126's free-block check (src/core/pinned.cu): true = too few free 2 MiB blocks (`free_huge_bytes`, /proc/buddyinfo order >= 9) for
-/// MADV_HUGEPAGE on an arena of `arena_bytes`, so the request is not made (STRATA_ARENA_THP=1 still makes it).  The free blocks must
-/// hold the whole arena plus kArenaThpSlackBytes.  The threshold was half the arena: with 28-29 GiB of free blocks for a 33 GiB
-/// arena the request went out, the last GiBs of faults compacted under the lock (~5,000 compaction stalls), user memory pressure
-/// passed systemd-oomd's 50% and the engine was killed while loading, start after start (RX 7900 XT box, 60 GB RAM, fork
-/// a595222ca).  Inline: pinned.cu (strata_core) uses it without linking arch_defaults.cpp.
-inline bool arena_thp_blocks_short(uint64_t free_block_bytes, uint64_t arena_bytes) {
+/// MADV_HUGEPAGE on an arena of `arena_bytes`, so the request is not made (STRATA_ARENA_THP=1 still makes it).  Default (`slack`
+/// false): fewer than half the arena.  With STRATA_ARENA_THP_SLACK=1 (`slack` true) the free blocks must hold the whole arena plus
+/// kArenaThpSlackBytes: with half, 28-29 GiB of free blocks for a 33 GiB arena let the request go out, the last GiBs of faults
+/// compacted under the lock (~5,000 compaction stalls), user memory pressure passed systemd-oomd's 50% and the engine was killed
+/// while loading, start after start (RX 7900 XT box, 60 GB RAM, fork a595222ca).  Inline: pinned.cu (strata_core) uses it without
+/// linking arch_defaults.cpp.
+inline bool arena_thp_blocks_short(uint64_t free_block_bytes, uint64_t arena_bytes, bool slack) {
+    if (!slack) return free_block_bytes < arena_bytes / 2;
     return arena_bytes > UINT64_MAX - kArenaThpSlackBytes || free_block_bytes < arena_bytes + kArenaThpSlackBytes;
 }
 

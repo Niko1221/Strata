@@ -8639,6 +8639,9 @@ int main(int argc, char **argv) try {
         // Unlike the CUDA engine's, this write runs on the serve thread: this engine has no BackgroundWriter, so the
         // request that evicts a conversation waits for the file.  SpillCost is what keeps that from being a loss - only a
         // conversation whose prefill costs more than the disk round trip is written, so a cheap re-read never pays for it.
+        if (conversations.enabled() && strata::core::conversation_rewritten_tail_on())
+            std::fprintf(stderr, "[strata] STRATA_CONV_REWRITTEN_TAIL=1: a parked snapshot whose re-rendered tail (<= 25%% of its tokens) "
+                                 "follows a checkpoint the outgoing chain holds is dropped as superseded (RAM and SSD tier)\n");
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;

@@ -523,6 +523,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
     const bool user_no_thp = no_thp != nullptr && no_thp[0] != '0';
     const bool skip_thp_request = arena_skip_thp_request(no_thp, thp_mode == "always", arena_no_thp_flag().load(std::memory_order_relaxed));
+    // STRATA_ARENA_THP_SLACK=1: #2126's free-block check below wants the arena + 2 GiB of free 2 MiB blocks, not half the arena
+    const bool thp_slack = arena_thp_slack_on(std::getenv("STRATA_ARENA_THP_SLACK"));
+    if (thp_slack) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "[strata] STRATA_ARENA_THP_SLACK=1: the expert arena asks for transparent huge pages only when the free "
+                                 "2 MiB blocks hold the arena + 2 GiB (default: half the arena)\n");
+    }
     if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && skip_thp_request) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
@@ -533,19 +541,20 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                     ? "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested"
                     : "; huge pages not requested on this graphics chip";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && std::getenv("STRATA_ARENA_THP") == nullptr &&
-               arena_thp_blocks_short(free_huge_bytes(), bytes)) {
+               arena_thp_blocks_short(free_huge_bytes(), bytes, thp_slack)) {
         // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
         // until it finds a 2 MiB block.  When less than half of the arena could be backed by blocks that are free
         // now (a 62 GB box holding 47 GB of anonymous memory: 148K failed compactions, 100% system time, the load
         // never ended), that is minutes of kernel work per GiB for a TLB gain.  Said, and STRATA_ARENA_THP=1 asks for it anyway.
-        // Half was not enough either (arena_thp_blocks_short): with 28-29 GiB free for a 33 GiB arena the last GiBs compacted
-        // under the lock and systemd-oomd killed the engine while loading.  The free blocks must now hold the arena + 2 GiB.
+        // STRATA_ARENA_THP_SLACK=1 (arena_thp_blocks_short): the arena + 2 GiB instead of half (with 28-29 GiB free for a 33 GiB
+        // arena the last GiBs compacted under the lock and systemd-oomd killed the engine while loading).
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
         note += "; transparent huge pages NOT requested: only " + std::to_string(free_huge_bytes() >> 30) +
                 " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
-                " GiB arena (wants the arena + 2 GiB), compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
+                (thp_slack ? " GiB arena (wants the arena + 2 GiB)" : " GiB arena") +
+                ", compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
         std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
         const std::string four_k = "; using 4 KB pages";

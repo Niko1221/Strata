@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -306,6 +308,26 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
 ///  - the deepest checkpoint of `e` that `ids` extends exists and the chain holds it (or `ids` is it): every resume `e` could
 ///    give a request that follows `ids` is then given by the chain, as for a deepest checkpoint held (#342).
 /// Same pictures below that checkpoint; a pinned shared prefix is kept.  `e` is a SavedConversation or a spill Entry.
+/// Opt-in: the RAM cache (drop_superseded, supersedes_richer) and the SSD tier (superseded_by) apply it only with
+/// STRATA_CONV_REWRITTEN_TAIL=1 (conversation_rewritten_tail_on); off, both keep the prefix / deepest-checkpoint rules alone.
+inline std::atomic<int>& conversation_rewritten_tail_state() {
+    static std::atomic<int> s{-1};   // -1: the environment not read yet
+    return s;
+}
+/// STRATA_CONV_REWRITTEN_TAIL=1: the rule above is on.  The environment is read once and cached; default off.
+inline bool conversation_rewritten_tail_on() {
+    int v = conversation_rewritten_tail_state().load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* s = std::getenv("STRATA_CONV_REWRITTEN_TAIL");
+        v = (s != nullptr && s[0] == '1') ? 1 : 0;
+        conversation_rewritten_tail_state().store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+/// Tests: sets the switch as the environment would (the cached value is replaced).
+inline void conversation_rewritten_tail_set(bool on) {
+    conversation_rewritten_tail_state().store(on ? 1 : 0, std::memory_order_relaxed);
+}
 template<class E>
 bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
                                       const std::vector<ConversationImageKey>& images,
@@ -676,6 +698,7 @@ public:
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
             return false;
         };
+        const bool rewritten_tail = conversation_rewritten_tail_on();   // STRATA_CONV_REWRITTEN_TAIL=1 (default off)
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
@@ -688,7 +711,7 @@ public:
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #endif
                 ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
-                 conversation_rewritten_tail_held(e, ids, images, checkpoints))) {
+                 (rewritten_tail && conversation_rewritten_tail_held(e, ids, images, checkpoints)))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -719,19 +742,26 @@ public:
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
             return false;
         };
+        const bool rewritten_tail = conversation_rewritten_tail_on();   // STRATA_CONV_REWRITTEN_TAIL=1 (default off)
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key || (guarded_ != 0 && serials_[i] == guarded_) ||
+            if (e.cvec != cvec || e.loop_key != loop_key || !deepest || deepest->ids.empty() || !held(*deepest) ||
 #else
-            if (e.cvec != cvec || (guarded_ != 0 && serials_[i] == guarded_) ||
+            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
 #endif
-                !((deepest && !deepest->ids.empty() && held(*deepest)) ||
-                  conversation_rewritten_tail_held(e, ids, images, checkpoints)))
-                continue;
+                (guarded_ != 0 && serials_[i] == guarded_)) {
+                // STRATA_CONV_REWRITTEN_TAIL=1 only: a rewritten tail whose deepest matching checkpoint the chain holds counts as held
+                if (!rewritten_tail || e.cvec != cvec ||
+#ifdef STRATA_WITH_LOOP
+                    e.loop_key != loop_key ||
+#endif
+                    (guarded_ != 0 && serials_[i] == guarded_) || !conversation_rewritten_tail_held(e, ids, images, checkpoints))
+                    continue;
+            }
             for (const auto& c : e.checkpoints)
                 if (!held(c)) return true;
         }

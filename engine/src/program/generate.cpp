@@ -5490,17 +5490,18 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
+#if defined(STRATA_KV_FP8_OFF)   // only an opt-in -DSTRATA_KV_FP8_BUILD=AUTO|OFF build defines it
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4%s\n",
-#if defined(STRATA_KV_FP8_OFF)
-                     o.kv == "fp8" ? " (--kv fp8 is not compiled into this build: cmake -DSTRATA_KV_FP8_BUILD=ON adds it; the default leaves it out of the q4_lite build for gfx1100/1101/1102)" :
+                     o.kv == "fp8" ? " (--kv fp8 is not compiled into this build: -DSTRATA_KV_FP8_BUILD=AUTO|OFF left it out; =ON, the default, adds it)" : "");
+#else
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
 #endif
-                     "");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
 #if defined(STRATA_KV_FP8_OFF)
-    std::fprintf(stderr, "strata generate: kv fp8 route off in this build (RDNA3 has no FP8 matrix cores; cmake -DSTRATA_KV_FP8_BUILD=ON compiles it in)\n");
+    std::fprintf(stderr, "strata generate: kv fp8 route off in this build (-DSTRATA_KV_FP8_BUILD=AUTO|OFF; RDNA3 has no FP8 matrix cores; =ON, the default, compiles it in)\n");
 #endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
@@ -15124,6 +15125,9 @@ int main(int argc, char** argv) {
         // prompt it serves best reads it back.  Only on pressure: a park that fits in RAM never touches the disk.  A single-stage
         // serve only (a layer split's stage images are not written).  The file format, its identity and its read limits are the
         // session SAVE / RESTORE's.
+        if (conversations.enabled() && strata::core::conversation_rewritten_tail_on())
+            std::fprintf(stderr, "[strata] STRATA_CONV_REWRITTEN_TAIL=1: a parked snapshot whose re-rendered tail (<= 25%% of its tokens) "
+                                 "follows a checkpoint the outgoing chain holds is dropped as superseded (RAM and SSD tier)\n");
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there

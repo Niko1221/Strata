@@ -28,6 +28,7 @@ void touch(const fs::path& p) { std::ofstream(p) << "x"; }
 }  // namespace
 
 int main() {
+    conversation_rewritten_tail_set(false);   // the default (STRATA_CONV_REWRITTEN_TAIL unset), whatever the environment says
     // the budget: min(32 GiB, 25% of the free space), never into the floor
     check(spill_default_budget(400 * GiB, 4 * GiB) == 32 * GiB, "400 GiB free: 32 GiB");
     check(spill_default_budget(40 * GiB, 4 * GiB) == 10 * GiB, "40 GiB free: a quarter, 10 GiB");
@@ -269,10 +270,14 @@ int main() {
 #else
 #define SPILL_CHAIN(...) __VA_ARGS__
 #endif
+        check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})).empty() && sp.size() == 1,
+              "agent, STRATA_CONV_REWRITTEN_TAIL off (the default): upstream's prefix rule alone keeps it");
+        conversation_rewritten_tail_set(true);   // STRATA_CONV_REWRITTEN_TAIL=1 for the checks below
         check(sp.drop_superseded(next, {}, true).empty() && sp.size() == 1, "agent: without the chain nothing is known");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
               "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
+        conversation_rewritten_tail_set(false);   // back to the default for the tests below
         std::error_code ec2;
         fs::remove_all(d, ec2);
     }

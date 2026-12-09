@@ -245,6 +245,7 @@ void publication_allocation_failures() {
 }
 
 int main() {
+    conversation_rewritten_tail_set(false);   // the default (STRATA_CONV_REWRITTEN_TAIL unset), whatever the environment says
     publication_allocation_failures();
     pool_reclaim_allocation_failure();
     {
@@ -1189,6 +1190,15 @@ int main() {
         // turn 2 prompt: the same prompt, the reply re-rendered (different tokens), a tool result; its chain holds root + periodic
         const auto p2 = cat(cat(cat(root, body1), seq(600, 620)), seq(700, 730));
         const std::vector<ConversationCheckpoint> chain2{cp(root), cp(cat(root, seq(100, 140)))};
+        {   // STRATA_CONV_REWRITTEN_TAIL off (the default): upstream's rules alone - the re-rendered snapshot is kept
+            conversation_rewritten_tail_set(false);
+            SavedConversation t0 = image(cat(cat(root, body1), seq(500, 520)));
+            t0.checkpoints = {cp(root), cp(cat(root, seq(100, 140))), cp(cat(cat(root, body1), seq(500, 510)))};
+            ConversationCache z(1 << 20, 4);
+            check(z.put(std::move(t0)) && z.drop_superseded(p2, {}, chain2, true) == 0 && z.size() == 1 &&
+                  !z.supersedes_richer(p2, {}, chain2, true), "agent, switch off: the re-rendered snapshot is kept (upstream)");
+        }
+        conversation_rewritten_tail_set(true);   // STRATA_CONV_REWRITTEN_TAIL=1 for the rest of this block
         ConversationCache a(1 << 20, 4);
         check(a.put(std::move(t1)) && a.size() == 1, "agent: turn 1 parked");
         std::vector<size_t> gone;
@@ -1222,6 +1232,7 @@ int main() {
         SavedConversation t1d = image(cat(cat(root, body1), seq(500, 520)));
         t1d.checkpoints = {cp(root), cp(cat(root, seq(100, 140)))};
         check(f.put(std::move(t1d)) && f.drop_superseded(p2, {}, {cp(root)}, true) == 0, "a checkpoint the chain lacks keeps the snapshot");
+        conversation_rewritten_tail_set(false);   // back to the default for the tests below
     }
     {
         // #4420: a batch slot's chain holds one checkpoint (its admission's): parking it must not drop (#342) the main session's copy of the
