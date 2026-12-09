@@ -676,6 +676,16 @@ inline int64_t stream_all_min() {
 #if defined(STRATA_PF_OWN_ONLY)
     const bool discrete = plain_discrete_floor_now();
     // (default_stream_floor() prints its line once and caches: only asked when its answer can be the result, as before)
+    // C1-21 (#7642, #8429, #8546): a set whose own floor is kTrellisCudaFloor keeps it.  The CPU share's limit (3,072 by default) would send every prompt below it to the staged
+    // walk, which runs such a layer's routed experts on the dequantize + FP16 path (2-3x slower, par/RESULTS-MMQ-TAIL.md): that is the cost --prefill 8192 read around (#8429).
+    if (!discrete && g_stream_min_share > 0 && trellis_cuda_all_fused()) {
+        const int64_t floor_tokens = strata::prefill::stream_floor_with_share(true, default_stream_floor(), g_stream_min_share);
+        static std::atomic<int> said{0};
+        if (said.exchange(1, std::memory_order_acq_rel) == 0)
+            std::fprintf(stderr, "prefill: the CPU share's limit (%lld tokens) is not the stream floor on this layer set: below it the staged walk runs the dequantize + FP16 path, 2-3x slower. Every prompt from %lld tokens up takes the streamed walk (#7642, #8429).\n",
+                         (long long) g_stream_min_share, (long long) floor_tokens);
+        return floor_tokens;
+    }
     return strata::prefill::floor_with_share(discrete, g_stream_min_share, discrete || g_stream_min_share <= 0 ? default_stream_floor() : 0);
 #else
     // a build with MMQ keeps the old text of this function (its compiled code stays the same)
@@ -4058,6 +4068,9 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                              "takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, "
                              "mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, "
                              "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.\n", (long long) cpu_share_max());
+        // C1-21 (#7642, #8429, #8546): on a set whose own floor is kTrellisCudaFloor the limit above is not the stream floor (stream_all_min), so say which rule runs
+        if (trellis_cuda_all_fused())
+            std::fprintf(stderr, "prefill: this layer set's own stream floor (64 tokens) wins over the share's limit: the staged walk below it runs the dequantize + FP16 path, 2-3x slower (#7642, #8429).\n");
     }
 #elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // AMD-Q (owner decision 10-31): the same default on a single gfx12 card (arch_defaults.hpp: gfx12_prefill_share_default); every other AMD family stays off
