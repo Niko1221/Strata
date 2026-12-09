@@ -59,6 +59,9 @@ public:
     int64_t slots1() const { return slots1_; }
     int64_t union_resident() const { return union_resident_; }
     bool p2p_active() const { return p2p_active_; }
+    bool kv_streamed() const { return kv_streamed_; }
+    int64_t kv_resident_cells() const { return kv_resident_cells_; }
+    uint64_t host_kv_bytes() const { return r_[0].host_kv_bytes + r_[1].host_kv_bytes; }
     double probe_us() const { return probe_us_; }
     const float* final_R_all() const { return active_ ? r_[0].R : nullptr; }
     const float* final_R(int t) const {
@@ -301,6 +304,7 @@ private:
         uint64_t vram_ws = 0;
         uint64_t vram_cache = 0;
         uint64_t vram_keep = 0;
+        uint64_t host_kv_bytes = 0;
     };
 
     struct ProfileHooks {
@@ -423,8 +427,12 @@ private:
     int64_t max_blocks_ = 0;
     int64_t max_cells_ = 0;
     bool ss0_split_kv_ = false;
+    bool kv_streamed_ = false;
+    int64_t kv_resident_cells_ = 0;
     uint64_t vram_ss0_qsa_ = 0;
     const char* kv_fmt_ = "fp16";
+    uint8_t* h_kv_stage_ = nullptr;
+    size_t h_kv_stage_bytes_ = 0;
     int64_t attn_scratch_floats_ = 0;
     int64_t plan_i32_ = 0;
     int64_t plan_ptr_off_ = 0;
