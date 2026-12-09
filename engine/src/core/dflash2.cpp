@@ -1400,6 +1400,86 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
+bool Dflash2Drafter::draft_block_only(int64_t anchor_pos, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    return draft_tentative(nullptr, 0, anchor_pos, anchor, drafts, probs, err);
+}
+
+bool Dflash2Drafter::draft_tentative(const float* taps, int n_tent, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (!context_wait(err)) return false;
+    if (n_tent < 0 || n_tent > kRows) { err = "dflash2: tentative rows out of range"; return false; }
+    if (n_tent > 0 && taps == nullptr) { err = "dflash2: tentative taps pointer is null"; return false; }
+    if (n_tent > 0 && graph_taps_ != nullptr && graph_taps_ != taps) {
+        err = "dflash2: the taps buffer moved after capture";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    const float* cap_taps = n_tent > 0 ? taps : (graph_taps_ != nullptr ? graph_taps_ : landing_);
+    cudaGraphExec_t& ex = tree_mode_ ? exec_tree_[n_tent] : exec_[n_tent];
+    if (!prof_ && !ex) {
+        for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + i); h_meta_[8 + i] = (int32_t) (pos0 + n_tent + i); }
+        if (!capture(n_tent, cap_taps, err)) return false;
+        if (n_tent > 0) graph_taps_ = taps;
+    }
+    const int64_t s = pos0 + n_tent;
+    for (int i = 0; i < 8; ++i) {
+        h_meta_[i] = (int32_t) (pos0 + (n_tent > 0 ? std::min(i, n_tent - 1) : 0));
+        h_meta_[8 + i] = (int32_t) (s + i);
+    }
+    h_meta_[16] = anchor;
+    h_meta_[18] = epoch_;
+    h_meta_[17] = (int32_t) s;
+    h_meta_[24] = anchor;
+    for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (timing_) cudaEventRecord(ev_a_, cs_);
+    if (prof_) {
+        cudaStreamSynchronize(cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        if ((n_tent > 0 && !record_context(taps, n_tent, cs_, err)) || !record_block(cs_, err)) return false;
+    } else if (cudaGraphLaunch(ex, cs_) != cudaSuccess) {
+        err = std::string("dflash2 tentative draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (timing_) cudaEventRecord(ev_b_, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 tentative draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int i = 0; i < kDrafts; ++i) {
+        const bool made = i < ndraft_;
+        drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
+        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    }
+    if (timing_) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;
+    }
+    ms_draft += ms_since(t0);
+    ++rounds;
+    return true;
+}
+
+bool Dflash2Drafter::rollback_tentative(int64_t pos0, int n_tent, std::string& err) {
+    if (n_tent <= 0 || tag_ == nullptr || pos0 < 0) return true;
+    if (!context_wait(err)) return false;
+    const OnDevice on_device(device_);
+    for (int i = 0; i < n_tent; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
+    const int off0 = (int) (pos0 % kRing);
+    const int n1 = std::min(n_tent, (int) kRing - off0);
+    if (cudaMemsetAsync(tag_ + off0, 0xFF, (size_t) n1 * sizeof(int64_t), cs_) != cudaSuccess) {
+        err = std::string("dflash2 tentative rollback: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (n1 < n_tent && cudaMemsetAsync(tag_, 0xFF, (size_t) (n_tent - n1) * sizeof(int64_t), cs_) != cudaSuccess) {
+        err = std::string("dflash2 tentative rollback: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;

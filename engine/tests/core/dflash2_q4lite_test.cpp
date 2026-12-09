@@ -261,13 +261,46 @@ void graph(const std::filesystem::path& dir, Shape s) {
     check(cudaDeviceSynchronize());
     check(cudaGetLastError());
     std::vector<float> before, after;
-    std::vector<int64_t> tags;
+    std::vector<int64_t> tags, tags_after;
     require(d.debug_ring(before, tags, err), err);
+    const auto slot_matches = [&](const std::vector<float>& a, const std::vector<float>& b, int slot) {
+        const size_t per = (size_t) Dflash2Drafter::kRing * (size_t) s.kv * hd;
+        for (int l = 0; l < 5; ++l)
+            for (int kv = 0; kv < 2; ++kv)
+                for (int h = 0; h < s.kv; ++h) {
+                    const size_t off = ((size_t) l * 2 + (size_t) kv) * per + ((size_t) h * Dflash2Drafter::kRing + (size_t) slot) * hd;
+                    if (std::memcmp(&a[off], &b[off], hd * sizeof(float)) != 0) return false;
+                }
+        return true;
+    };
+    {
+        int32_t d_bo[rows - 1], d_tent[rows - 1];
+        float p_bo[rows - 1], p_tent[rows - 1];
+        require(d.draft_block_only(pos + 7, 5, d_bo, p_bo, err), err);
+        for (int i = 0; i < rows - 1; ++i)
+            require(d_bo[i] >= 0 && d_bo[i] < vocab && p_bo[i] > 0 && p_bo[i] <= 1, "invalid block-only selector result");
+        require(d.debug_ring(after, tags_after, err), err);
+        require(before == after && tags == tags_after, "draft_block_only mutated committed KV ring");
+
+        constexpr int n_tent = 4;
+        require(d.draft_tentative(taps.p, n_tent, pos, 5, d_tent, p_tent, err), err);
+        for (int i = 0; i < rows - 1; ++i)
+            require(d_tent[i] >= 0 && d_tent[i] < vocab && p_tent[i] > 0 && p_tent[i] <= 1, "invalid tentative selector result");
+        require(d.rollback_tentative(pos, n_tent, err), err);
+        require(d.debug_ring(after, tags_after, err), err);
+        for (int i = 0; i < n_tent; ++i)
+            require(tags_after[(pos + i) % d.kRing] == -1, "rollback_tentative left tentative ring tag live");
+        for (int j = 0; j < pos; ++j)
+            require(tags_after[j % d.kRing] == tags[j % d.kRing] && slot_matches(before, after, j % d.kRing),
+                    "tentative draft/rollback altered committed KV slot or tag");
+    }
     require(d.context(taps.p, 1, d.kRing, err), err); // overwrite slot zero, then rebuild it from the log
     bool cold = false;
     require(d.begin_request(tokens.data(), ctx, ctx, &cold) && !cold && d.last_rebuilt == 1, "ring log rebuild failed");
     require(d.debug_ring(after, tags, err), err);
-    require(before == after && tags[0] == 0, "rebuilt KV differs from original");
+    for (int j = 0; j < ctx; ++j)
+        require(slot_matches(before, after, j % d.kRing), "rebuilt KV differs from original");
+    require(tags[0] == 0, "rebuilt tag[0] mismatch");
     check(cudaDeviceSynchronize());
     check(cudaGetLastError());
     std::printf("graph %d:%d hidden=%d captures=8 replays=%lld rebuilt=%lld hash=%016llx cudaSuccess\n",

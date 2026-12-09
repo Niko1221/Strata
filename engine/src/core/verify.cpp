@@ -878,6 +878,7 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (lm_snap_ != nullptr) free_loopmax_snap();
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -1003,6 +1004,198 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
         if (v->le_ >= g_->n_layers) break;
     }
     return true;
+}
+
+struct Verifier::LoopMaxSnap {
+    static constexpr int64_t kMaxPoolBlocks = 8;
+    uint8_t* d_buf = nullptr;
+    size_t alloc_bytes = 0;
+    bool has_ple = false;
+    int64_t hs_floats = 0;
+    int64_t ts_floats = 0;
+    int64_t id_floats = 0;
+    int64_t qsa_ord0 = 0;
+    int64_t qsa_n = 0;
+    std::vector<int64_t> b0;
+    std::vector<int64_t> nb;
+};
+
+void Verifier::free_loopmax_snap() {
+    if (lm_snap_ == nullptr) return;
+#if !defined(STRATA_GPU_METAL)
+    if (lm_snap_->d_buf != nullptr) {
+        const OnDevice on_d(device_);
+        (void) cudaFree(lm_snap_->d_buf);
+        lm_snap_->d_buf = nullptr;
+    }
+#endif
+    delete lm_snap_;
+    lm_snap_ = nullptr;
+}
+
+bool Verifier::save_pre_window_state(int64_t pos0, int max_T, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) pos0; (void) max_T;
+    err = "verify: save_pre_window_state unsupported on Metal";
+    return false;
+#else
+    if (lb_ == 0 && !wait_commit(err)) return false;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    const int64_t ID = g.idx_key_dim;
+    const int64_t TS = (s.idx_block - 1) * ID;
+    const int64_t HS = (int64_t) strata::kernels::NG_HIST * (int64_t) strata::kernels::NG_HC_DIM;
+    const int64_t nQ = std::max<int64_t>(0, ss.qsa_alloc);
+    const bool do_ple = ss.ple.ready() && ple_stage() && ss.ple.hist != nullptr;
+
+    if (lm_snap_ == nullptr) lm_snap_ = new LoopMaxSnap();
+    const size_t ple_bytes = do_ple ? (size_t) HS * sizeof(float) : 0;
+    const size_t tail_bytes = (size_t) nQ * (size_t) TS * sizeof(float);
+    const size_t pool_bytes = (size_t) nQ * (size_t) LoopMaxSnap::kMaxPoolBlocks * (size_t) ID * sizeof(float);
+    const size_t bpos_bytes = (size_t) nQ * sizeof(int32_t);
+    const size_t need_bytes = ple_bytes + tail_bytes + pool_bytes + bpos_bytes;
+
+    if (need_bytes > lm_snap_->alloc_bytes) {
+        if (lm_snap_->d_buf != nullptr) { cudaFree(lm_snap_->d_buf); lm_snap_->d_buf = nullptr; lm_snap_->alloc_bytes = 0; }
+        if (cudaMalloc((void**) &lm_snap_->d_buf, need_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: LoopMax pre-window state scratch does not fit in VRAM";
+            return false;
+        }
+        lm_snap_->alloc_bytes = need_bytes;
+    }
+
+    lm_snap_->has_ple = do_ple;
+    lm_snap_->hs_floats = HS;
+    lm_snap_->ts_floats = TS;
+    lm_snap_->id_floats = ID;
+    lm_snap_->qsa_ord0 = ss.qsa_ord0;
+    lm_snap_->qsa_n = nQ;
+    lm_snap_->b0.assign((size_t) nQ, 0);
+    lm_snap_->nb.assign((size_t) nQ, 0);
+
+    ss.flush_gdn_deferred(cs_);
+
+    uint8_t* p = lm_snap_->d_buf;
+    if (do_ple) {
+        if (cudaMemcpyAsync(p, ss.ple.hist, ple_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+            err = "verify: LoopMax PLE snapshot copy failed";
+            return false;
+        }
+        p += ple_bytes;
+    }
+    float* p_tail = reinterpret_cast<float*>(p);
+    p += tail_bytes;
+    float* p_pool = reinterpret_cast<float*>(p);
+    p += pool_bytes;
+    int32_t* p_bpos = reinterpret_cast<int32_t*>(p);
+
+    for (int64_t j = 0; j < nQ; ++j) {
+        const QsaState& st = ss.qsa_states[(size_t) (ss.qsa_ord0 + j)];
+        if (st.idx_tail != nullptr) {
+            if (cudaMemcpyAsync(p_tail + (size_t) j * (size_t) TS, st.idx_tail, (size_t) TS * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_tail snapshot copy failed";
+                return false;
+            }
+        }
+        if (st.idx_pooled != nullptr && s.idx_block > 0) {
+            const int64_t tot_blk = st.max_cells / s.idx_block + 1;
+            const int64_t b0 = std::clamp<int64_t>(pos0 / s.idx_block, 0, tot_blk);
+            const int64_t b1 = std::clamp<int64_t>((pos0 + std::max(1, max_T)) / s.idx_block + 2, b0, tot_blk);
+            const int64_t nb = std::min<int64_t>(LoopMaxSnap::kMaxPoolBlocks, b1 - b0);
+            lm_snap_->b0[(size_t) j] = b0;
+            lm_snap_->nb[(size_t) j] = nb;
+            if (nb > 0 &&
+                cudaMemcpyAsync(p_pool + (size_t) (j * LoopMaxSnap::kMaxPoolBlocks * ID),
+                                st.idx_pooled + (size_t) (b0 * ID),
+                                (size_t) (nb * ID) * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_pooled snapshot copy failed";
+                return false;
+            }
+        }
+        if (st.idx_block_pos != nullptr) {
+            if (cudaMemcpyAsync(p_bpos + j, st.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_block_pos snapshot copy failed";
+                return false;
+            }
+        }
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: LoopMax snapshot stream sync failed";
+        return false;
+    }
+    return next_ == nullptr || next_->save_pre_window_state(pos0, max_T, err);
+#endif
+}
+
+bool Verifier::restore_pre_window_state(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    err = "verify: restore_pre_window_state unsupported on Metal";
+    return false;
+#else
+    if (lm_snap_ == nullptr || lm_snap_->d_buf == nullptr) {
+        err = "verify: LoopMax restore_pre_window_state without saved snapshot";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    SessionState& ss = *ss_;
+    const int64_t HS = lm_snap_->hs_floats;
+    const int64_t TS = lm_snap_->ts_floats;
+    const int64_t ID = lm_snap_->id_floats;
+    const int64_t nQ = lm_snap_->qsa_n;
+    const size_t ple_bytes = lm_snap_->has_ple ? (size_t) HS * sizeof(float) : 0;
+    const size_t tail_bytes = (size_t) nQ * (size_t) TS * sizeof(float);
+    const size_t pool_bytes = (size_t) nQ * (size_t) LoopMaxSnap::kMaxPoolBlocks * (size_t) ID * sizeof(float);
+
+    const uint8_t* p = lm_snap_->d_buf;
+    if (lm_snap_->has_ple && ss.ple.hist != nullptr) {
+        if (cudaMemcpyAsync(ss.ple.hist, p, ple_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+            err = "verify: LoopMax PLE restore copy failed";
+            return false;
+        }
+        p += ple_bytes;
+    }
+    const float* p_tail = reinterpret_cast<const float*>(p);
+    p += tail_bytes;
+    const float* p_pool = reinterpret_cast<const float*>(p);
+    p += pool_bytes;
+    const int32_t* p_bpos = reinterpret_cast<const int32_t*>(p);
+
+    for (int64_t j = 0; j < nQ; ++j) {
+        const QsaState& st = ss.qsa_states[(size_t) (lm_snap_->qsa_ord0 + j)];
+        if (st.idx_tail != nullptr) {
+            if (cudaMemcpyAsync(st.idx_tail, p_tail + (size_t) j * (size_t) TS, (size_t) TS * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_tail restore copy failed";
+                return false;
+            }
+        }
+        const int64_t nb = lm_snap_->nb[(size_t) j];
+        const int64_t b0 = lm_snap_->b0[(size_t) j];
+        if (st.idx_pooled != nullptr && nb > 0) {
+            if (cudaMemcpyAsync(st.idx_pooled + (size_t) (b0 * ID),
+                                p_pool + (size_t) (j * LoopMaxSnap::kMaxPoolBlocks * ID),
+                                (size_t) (nb * ID) * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_pooled restore copy failed";
+                return false;
+            }
+        }
+        if (st.idx_block_pos != nullptr) {
+            if (cudaMemcpyAsync(st.idx_block_pos, p_bpos + j, sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: LoopMax idx_block_pos restore copy failed";
+                return false;
+            }
+        }
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: LoopMax restore stream sync failed";
+        return false;
+    }
+    return next_ == nullptr || next_->restore_pre_window_state(err);
+#endif
 }
 
 // STRATA_TAP_FILE: one record per row of the window: int32 position, int32 input token, then n_taps x n_embd floats
