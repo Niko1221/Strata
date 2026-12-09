@@ -15,6 +15,11 @@
 //                      a call of up to 16 queries runs it on a cluster of 8 CTAs per query: the same ids.
 //
 // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
+//
+// Under STRATA_IDX_FP16 (qsa.hpp) every `pooled` pointer below holds fp16 bits (`dead` stays f32).  The warp, multi,
+// rows, slots, slot-group and FP32 tiled (simt, simt2) scorers read them; the HIP thread and WMMA scorers and Turing's
+// halving one have no fp16-key path and are passed over for one of those (said once).  The CUDA-only scorers (tensor
+// core, dx, two-pass) are never reached: a CUDA build keeps f32 keys.
 #pragma once
 
 #include "strata/kernels/qsa.hpp"

@@ -48,6 +48,7 @@
 //     separate so a kernel bug cannot hide inside it.
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/rope.hpp"
@@ -1627,6 +1628,244 @@ int main(int argc, char** argv) {
             }
         }
         check(cudaStreamDestroy(cs), "csd");
+    }
+
+    // ================= STRATA_IDX_FP16: the fp16-key writers and scorers against the f32 ones =================
+    // Under the fp16 layout a writer stores f16_from_f32 of the very f32 key its f32 run stores (one rounding, to
+    // nearest even) and leaves `dead`, the tail and block_pos f32; a scorer widens each key exactly (every fp16 value
+    // is an f32) and accumulates in its f32 order.  So on any input: (a) a writer's fp16 pooled word is f16_from_f32 of
+    // its f32 word, bit for bit, and its other buffers are its f32 run's; (b) a scorer's scores over fp16 keys are its
+    // scores over the same keys widened and stored as f32, bit for bit.  HIP builds only: elsewhere the setter keeps
+    // f32 and the section is skipped.  The flag is back at f32 when the section ends.
+    if (!strata::kernels::qsa_set_idx_fp16(true)) {
+        std::printf("\n-- STRATA_IDX_FP16: skipped (this build keeps f32 keys)\n");
+    } else {
+        namespace kn = strata::kernels;
+        kn::qsa_set_idx_fp16(false);
+        std::printf("\n-- STRATA_IDX_FP16: the fp16-key writers and scorers against the f32 ones\n");
+        cudaStream_t cs = nullptr;
+        check(cudaStreamCreate(&cs), "cs");
+
+        // (a) the writers.  14 cells: three complete blocks and an open one of two.
+        const int64_t MC = 1024, NB = 14, NL = 2;
+        const int32_t BASE = 100;
+        const size_t prows = (size_t) (MC / R + 1) * IDXD, trows = (size_t) (R - 1) * IDXD;
+        std::vector<float> raws((size_t) (NL * NB * IDXD)), tsrc((size_t) NL * trows);
+        for (int64_t t = 0; t < NL * NB; ++t)
+            for (int64_t d = 0; d < IDXD; ++d)
+                raws[(size_t) (t * IDXD + d)] = (float) (gauss(rng) * std::pow(4.0, (double) (t % 4)));
+        for (auto& x : tsrc) x = (float) gauss(rng);
+        Dev<float> drawAll, dtsrc;
+        drawAll.put(raws);
+        dtsrc.put(tsrc);
+        struct Out { std::vector<uint8_t> pooled; std::vector<float> dead, tail; std::vector<int32_t> bpos; };
+        // writer w: 0 native one cell at a time, 1 native batch, 2 native steps (stride 3), 3 native steps over two
+        // layers with their tails restored first (cells 2..15), 4 the rope-table writer one cell at a time
+        auto write = [&](int w, bool f16) {
+            kn::qsa_set_idx_fp16(f16);
+            const int nl = w == 3 ? (int) NL : 1;
+            const size_t pbytes = prows * kn::qsa_idx_key_bytes(f16);
+            Dev<uint8_t> pooled[NL];
+            Dev<float> dead[NL], tail[NL];
+            Dev<int32_t> bpos[NL];
+            for (int i = 0; i < nl; ++i) {
+                pooled[i].alloc(pbytes); dead[i].alloc((size_t) IDXD); tail[i].alloc(trows); bpos[i].alloc(1);
+                check(cudaMemset(pooled[i].p, 0, pbytes), "zero");
+                check(cudaMemset(dead[i].p, 0, (size_t) IDXD * 4), "zero");
+                check(cudaMemset(tail[i].p, 0, trows * 4), "zero");
+                check(cudaMemset(bpos[i].p, 0, 4), "zero");
+            }
+            const kn::QsaIndexerBuffers b{tail[0].p, dead[0].p, reinterpret_cast<float*>(pooled[0].p), bpos[0].p};
+            kn::RopeScaling sc;
+            Dev<float> draw((size_t) IDXD);
+            Dev<int32_t> dpos((size_t) NB * 3);
+            if (w == 0 || w == 4) {
+                for (int64_t t = 0; t < NB; ++t) {
+                    check(cudaMemcpy(draw.p, &raws[(size_t) (t * IDXD)], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
+                    const int32_t tp = (int32_t) t;
+                    check(cudaMemcpy(dpos.p, &tp, 4, cudaMemcpyHostToDevice), "pos");
+                    if (w == 0) kn::native_qsa_indexer_append(draw.p, dpos.p, BASE, dw_kn.p, EPS, b, S, MC, sc, cs);
+                    else kn::indexer_key_append(draw.p, dpos.p, BASE, dw_kn.p, EPS, b, S, dcos.p, dsin.p, cs);
+                    check(cudaStreamSynchronize(cs), "sync");
+                }
+            } else if (w == 1) {
+                kn::native_qsa_indexer_append_batch(drawAll.p, NB, 0, BASE, dw_kn.p, EPS, b, S, MC, sc, cs);
+            } else {
+                const int stride = w == 2 ? 3 : 1;
+                std::vector<int32_t> hp((size_t) NB * stride, -1);
+                for (int64_t t = 0; t < NB; ++t) hp[(size_t) t * stride] = (int32_t) (w == 2 ? t : 2 + t);
+                check(cudaMemcpy(dpos.p, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "pos");
+                if (w == 2) {
+                    kn::native_qsa_indexer_append_steps(drawAll.p, dpos.p, stride, (int) NB, BASE, dw_kn.p, EPS, b, S, MC,
+                                                        sc, cs);
+                } else {
+                    kn::QsaIndexerLayers il;
+                    for (int i = 0; i < nl; ++i) {
+                        il.gamma[i] = dw_kn.p; il.tail_src[i] = dtsrc.p + (size_t) i * trows; il.tail[i] = tail[i].p;
+                        il.dead[i] = dead[i].p; il.pooled[i] = reinterpret_cast<float*>(pooled[i].p);
+                        il.block_pos[i] = bpos[i].p;
+                    }
+                    kn::native_qsa_indexer_append_steps_layers(drawAll.p, NB * IDXD, dpos.p, 1, (int) NB, BASE, EPS, il, nl,
+                                                               S, MC, sc, cs);
+                }
+            }
+            check(cudaStreamSynchronize(cs), "sync");
+            kn::qsa_set_idx_fp16(false);
+            Out o;
+            for (int i = 0; i < nl; ++i) {
+                const std::vector<uint8_t> p = pooled[i].get(pbytes);
+                const std::vector<float> dd = dead[i].get((size_t) IDXD), tt = tail[i].get(trows);
+                o.pooled.insert(o.pooled.end(), p.begin(), p.end());
+                o.dead.insert(o.dead.end(), dd.begin(), dd.end());
+                o.tail.insert(o.tail.end(), tt.begin(), tt.end());
+                o.bpos.push_back(bpos[i].get(1)[0]);
+            }
+            return o;
+        };
+        const char* writers[] = {"native, one cell at a time", "native batch", "native steps (stride 3)",
+                                 "native steps over 2 layers", "rope-table writer, one cell at a time"};
+        for (int w = 0; w < 5; ++w) {
+            const Out a = write(w, false), h = write(w, true);
+            const size_t words = a.pooled.size() / 4;
+            long long bad = 0, written = 0;
+            for (size_t i = 0; i < words; ++i) {
+                float f;
+                uint16_t hb;
+                std::memcpy(&f, a.pooled.data() + i * 4, 4);
+                std::memcpy(&hb, h.pooled.data() + i * 2, 2);
+                bad += hb != f16_from_f32(f);
+                written += f != 0.0f;
+            }
+            const bool rest = h.pooled.size() == words * 2 && a.dead.size() == h.dead.size() &&
+                              std::memcmp(a.dead.data(), h.dead.data(), a.dead.size() * 4) == 0 &&
+                              std::memcmp(a.tail.data(), h.tail.data(), a.tail.size() * 4) == 0 && a.bpos == h.bpos;
+            const long long layers = w == 3 ? NL : 1;
+            require(std::string(writers[w]) + ": fp16 pooled = f16(f32 pooled)", bad == 0 && written >= 3 * IDXD * layers,
+                    std::to_string(bad) + " of " + std::to_string(words) + " words wrong, " + std::to_string(written) +
+                        " written");
+            require(std::string(writers[w]) + ": dead, tail, block_pos unchanged", rest);
+        }
+
+        // (b) the scorers.  Three key sets (rows of different sequences read different keys) in both layouts; the
+        // fp16 values span normals, subnormals and exact zeros.  32771 cells: the gfx103x community default runs the
+        // simt2 tiles in qsa_block_scores_tc from 28672 tokens.
+        const int64_t CTX = 32771, NQ = 40, MB = CTX / R + 2;
+        const size_t kn_words = (size_t) (MB * IDXD);
+        std::uniform_int_distribution<int> expo(-22, 6), coin(0, 15);
+        Dev<float> wide[3], dead[3];
+        Dev<uint16_t> half[3];
+        for (int k = 0; k < 3; ++k) {
+            std::vector<uint16_t> hb(kn_words);
+            std::vector<float> wf(kn_words), dv((size_t) IDXD);
+            for (size_t i = 0; i < kn_words; ++i) {
+                const float v = coin(rng) == 0 ? 0.0f : std::ldexp((float) gauss(rng), expo(rng));
+                hb[i] = f16_from_f32(v);
+                wf[i] = f32_from_f16(hb[i]);
+            }
+            for (auto& x : dv) x = rnd(1.0);
+            wide[k].put(wf); half[k].put(hb); dead[k].put(dv);
+        }
+        std::vector<float> qv((size_t) (NQ * IDXN * IDXD));
+        for (auto& x : qv) x = rnd(1.0);
+        std::vector<int32_t> steps((size_t) (NQ * strata::kernels::kStepCount));
+        for (int64_t i = 0; i < NQ; ++i) {
+            int32_t* st = steps.data() + i * strata::kernels::kStepCount;
+            const int64_t pos = CTX - NQ + i;
+            st[strata::kernels::kStepPos] = (int32_t) pos;
+            st[strata::kernels::kStepNKv] = (int32_t) (pos + 1);
+            st[strata::kernels::kStepNBid] = (int32_t) ((pos + 1) / R);
+            st[strata::kernels::kStepWidth] = (int32_t) kn::qsa_selection_width(pos + 1, S);
+        }
+        const int64_t active = steps[(size_t) ((NQ - 1) * strata::kernels::kStepCount + strata::kernels::kStepNBid)] + 1;
+        Dev<float> dq;
+        Dev<int32_t> dsteps;
+        dq.put(qv);
+        dsteps.put(steps);
+        // run(keys, scores) launches one scorer over the key sets `keys` (f32 or fp16 bits); false: nothing launched.
+        // Every query's blocks 0..n_bid are compared, the two outputs pre-filled differently so an unwritten score
+        // cannot match.  `cells`: the output is per cell (n_kv of them) instead of per block.
+        auto scorer = [&](const std::string& name, int64_t nq, bool cells,
+                          const std::function<bool(const float* const*, float*)>& run) {
+            const size_t n_out = (size_t) (nq * MB * (cells ? R : 1));
+            Dev<float> s32(n_out), s16(n_out);
+            check(cudaMemset(s32.p, 0x7f, n_out * 4), "fill");
+            check(cudaMemset(s16.p, 0x3e, n_out * 4), "fill");
+            const float* kw[3] = {wide[0].p, wide[1].p, wide[2].p};
+            const float* kh[3] = {reinterpret_cast<const float*>(half[0].p), reinterpret_cast<const float*>(half[1].p),
+                                  reinterpret_cast<const float*>(half[2].p)};
+            kn::qsa_set_idx_fp16(false);
+            const bool r32 = run(kw, s32.p);
+            check(cudaDeviceSynchronize(), "scores");
+            kn::qsa_set_idx_fp16(true);
+            const bool r16 = run(kh, s16.p);
+            check(cudaDeviceSynchronize(), "scores");
+            kn::qsa_set_idx_fp16(false);
+            if (!r32 && !r16) { std::printf("  %-48s not launched here\n", name.c_str()); return; }
+            if (r32 && !r16) {   // WMMA: passed over under fp16 keys, the caller scores with the warp kernel
+                std::printf("  %-48s passed over for fp16 keys\n", name.c_str());
+                return;
+            }
+            const std::vector<uint32_t> a = [&] { std::vector<uint32_t> v(n_out); check(cudaMemcpy(v.data(), s32.p, n_out * 4, cudaMemcpyDeviceToHost), "D2H"); return v; }();
+            const std::vector<uint32_t> b = [&] { std::vector<uint32_t> v(n_out); check(cudaMemcpy(v.data(), s16.p, n_out * 4, cudaMemcpyDeviceToHost), "D2H"); return v; }();
+            long long bad = 0, n = 0;
+            for (int64_t i = 0; i < (cells ? 1 : nq); ++i) {
+                const int32_t* st = steps.data() + i * strata::kernels::kStepCount;
+                const int64_t upto = cells ? st[strata::kernels::kStepNKv] : st[strata::kernels::kStepNBid] + 1;
+                for (int64_t j = 0; j < upto; ++j, ++n) bad += a[(size_t) (i * MB + j)] != b[(size_t) (i * MB + j)];
+            }
+            require(name + ": fp16 keys = widened f32 keys", r32 && r16 && bad == 0,
+                    std::to_string(bad) + " of " + std::to_string(n) + " scores differ");
+        };
+        scorer("block scores, 40 queries", NQ, false, [&](const float* const* k, float* o) {
+            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs);
+            return true;
+        });
+        scorer("block scores, 40 queries, active count", NQ, false, [&](const float* const* k, float* o) {
+            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs, active);
+            return true;
+        });
+        scorer("block scores, 5 queries (multi)", 5, false, [&](const float* const* k, float* o) {
+            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, 5, MB, S, o, cs);
+            return true;
+        });
+        scorer("block scores, 1 query", 1, false, [&](const float* const* k, float* o) {
+            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, 1, MB, S, o, cs);
+            return true;
+        });
+        scorer("rows, 6 rows over 3 key sets", 6, false, [&](const float* const* k, float* o) {
+            kn::QsaScoreRows sr;
+            for (int i = 0; i < 6; ++i) { sr.pooled[i] = k[i % 3]; sr.dead[i] = dead[i % 3].p; }
+            sr.n = 6;
+            kn::qsa_block_scores_rows(sr, dq.p, dsteps.p, 6, MB, S, o, cs);
+            return true;
+        });
+        scorer("QSAROWS, 4 queries", 4, false, [&](const float* const* k, float* o) {
+            return kn::qsa_block_scores_rows(k[0], dead[0].p, dq.p, dsteps.p, 4, MB, S, o, cs);
+        });
+        scorer("slots, 5 queries over 3 key sets", 5, false, [&](const float* const* k, float* o) {
+            const float* p[5];
+            const float* d[5];
+            for (int i = 0; i < 5; ++i) { p[i] = k[i % 3]; d[i] = dead[i % 3].p; }
+            return kn::qsa_block_scores_slots(p, d, dq.p, dsteps.p, 5, MB, S, o, cs);
+        });
+        scorer("slot groups, 3 groups of 3/1/4 rows", 8, false, [&](const float* const* k, float* o) {
+            kn::QsaScoreGroups g;
+            const int ntok[3] = {3, 1, 4};
+            for (int i = 0, first = 0; i < 3; first += ntok[i], ++i) {
+                g.pooled[i] = k[i]; g.dead[i] = dead[i].p; g.first[i] = first; g.ntok[i] = ntok[i];
+            }
+            g.ng = 3;
+            return kn::qsa_block_scores_slot_groups(g, dq.p, dsteps.p, MB, S, o, cs);
+        });
+        scorer("prompt scorer (qsa_block_scores_tc), 40 queries", NQ, false, [&](const float* const* k, float* o) {
+            return kn::qsa_block_scores_tc(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs, -1);
+        });
+        scorer("per-token cell scores (qsa_index_step)", 1, true, [&](const float* const* k, float* o) {
+            kn::qsa_index_step(k[0], dq.p, nullptr, S, dsteps.p, MB, o, cs);
+            return true;
+        });
+        check(cudaStreamDestroy(cs), "csd");
+        kn::qsa_set_idx_fp16(false);
     }
 
     std::printf("\nqsa: %d failures\n", g_bad);
