@@ -28,6 +28,14 @@ Usage:
     python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
         dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
 
+    # trend delta between consecutive runs (regression detection)
+    python3 dev/bench-agent-summary.py --trend-delta \
+        --trend-file dev/bench-agent-trend.jsonl
+
+    # trend delta with custom regression threshold
+    python3 dev/bench-agent-summary.py --trend-delta \
+        --trend-file dev/bench-agent-trend.jsonl --regression-threshold 3.0
+
 Each results file is JSONL with one record per case/run. Records have:
 
     {
@@ -213,6 +221,85 @@ def print_json(agg: dict[str, dict[str, dict[str, Any]]]) -> None:
     print(json.dumps(out, indent=2))
 
 
+def print_trend_delta(trend_file: Path, threshold: float = 5.0) -> None:
+    """Print trend delta between consecutive runs for each (engine, mode).
+
+    Compares the latest trend run against the previous one for each
+    (engine, mode) pair and flags regressions where dev tok/s drops
+    more than threshold percent vs the previous run.
+    """
+    if not trend_file.is_file():
+        print(f"no trend file: {trend_file}")
+        return
+    rows = []
+    with trend_file.open("r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    if len(rows) < 2:
+        print("need at least 2 trend runs for delta comparison")
+        return
+    from collections import defaultdict
+
+    # Group by (engine, mode), sorted by timestamp
+    by_em: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in rows:
+        key = (r.get("engine", ""), r.get("mode", ""))
+        by_em[key].append(r)
+    for key in by_em:
+        by_em[key].sort(key=lambda r: r.get("timestamp_utc", ""))
+
+    print("Trend delta (latest vs previous run):")
+    header = ["engine", "mode", "prev_tok/s", "latest_tok/s", "delta %", "status"]
+    row_list = []
+    for key in sorted(by_em):
+        entries = by_em[key]
+        if len(entries) < 2:
+            continue
+        prev = entries[-2]
+        latest = entries[-1]
+        prev_tok = prev.get("tok_s")
+        latest_tok = latest.get("tok_s")
+        if prev_tok is None or latest_tok is None or prev_tok == 0:
+            delta_pct = None
+            status = "n/a"
+        else:
+            delta_pct = round((latest_tok - prev_tok) / prev_tok * 100, 1)
+            # Regression: dev tok/s dropped more than threshold
+            if key[0].startswith("dev") and delta_pct <= -threshold:
+                status = f"REGRESSION (≤-{threshold}%)"
+            elif key[0].startswith("dev") and delta_pct >= threshold:
+                status = f"IMPROVEMENT (≥+{threshold}%)"
+            else:
+                status = "stable"
+        row_list.append([
+            key[0], key[1],
+            str(prev_tok) if prev_tok is not None else "—",
+            str(latest_tok) if latest_tok is not None else "—",
+            f"{delta_pct}%" if delta_pct is not None else "—",
+            status,
+        ])
+    if not row_list:
+        print("not enough consecutive runs for delta comparison")
+        return
+    widths = [max(len(str(x[i])) for x in [header] + row_list) for i in range(len(header))]
+    def fmt(row):
+        return " | ".join(str(v).ljust(w) for v, w in zip(row, widths))
+    print(fmt(header))
+    print("-+-".join("-" * w for w in widths))
+    for row in row_list:
+        print(fmt(row))
+    print()
+    print("Legend: delta % = (latest − previous) / previous × 100 on tok/s;")
+    print(f"  REGRESSION = dev tok/s dropped ≥{threshold}% vs previous run;")
+    print(f"  IMPROVEMENT = dev tok/s improved ≥{threshold}% vs previous run.")
+
+
 def print_per_case(records: list[dict[str, Any]], csv: bool = False,
                    sort_delta: bool = False) -> None:
     """Print a per-case completed/held comparison across engines.
@@ -326,7 +413,7 @@ def print_per_case(records: list[dict[str, Any]], csv: bool = False,
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", nargs="+", type=Path,
+    parser.add_argument("results", nargs="*", type=Path,
                         help="results_*.jsonl files or directories containing them")
     parser.add_argument(
         "--format", choices=("table", "json"), default="table",
@@ -344,6 +431,18 @@ def main(argv=None) -> int:
         "--sort-delta", action="store_true",
         help="sort per-case rows by dev delta magnitude (most improved first)",
     )
+    parser.add_argument(
+        "--trend-file", type=Path,
+        help="trend JSONL file (e.g. dev/bench-agent-trend.jsonl) for delta comparison",
+    )
+    parser.add_argument(
+        "--trend-delta", action="store_true",
+        help="compare consecutive trend runs for each engine/mode and flag regressions",
+    )
+    parser.add_argument(
+        "--regression-threshold", type=float, default=5.0,
+        help="percent tok/s drop that triggers a REGRESSION flag (default: 5.0)",
+    )
     args = parser.parse_args(argv)
     # Expand directories into their results_*.jsonl files.
     expanded: list[Path] = []
@@ -359,7 +458,10 @@ def main(argv=None) -> int:
     all_records = []
     for path in expanded:
         all_records.extend(load_records(path))
-    if not all_records:
+    if not all_records and not args.trend_delta:
+        if not args.results:
+            print("error: provide results files/directories or use --trend-delta", file=sys.stderr)
+            return 1
         print("no records found", file=sys.stderr)
         return 1
     agg = aggregate(all_records)
@@ -370,6 +472,9 @@ def main(argv=None) -> int:
         if args.per_case:
             print()
             print_per_case(all_records, csv=args.csv, sort_delta=args.sort_delta)
+    if args.trend_delta:
+        print()
+        print_trend_delta(args.trend_file, threshold=args.regression_threshold)
     return 0
 
 

@@ -450,6 +450,14 @@ python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
 
 # view trend history (last 5 runs per engine/mode)
 source dev/bench-lib.sh && show_trend dev/bench-agent-trend.jsonl
+
+# trend delta: compare latest vs previous run, flag regressions
+python3 dev/bench-agent-summary.py --trend-delta \
+  --trend-file dev/bench-agent-trend.jsonl
+
+# trend delta with custom regression threshold (e.g. 3%)
+python3 dev/bench-agent-summary.py --trend-delta \
+  --trend-file dev/bench-agent-trend.jsonl --regression-threshold 3.0
 ```
 
 `dev/bench-agent-all.sh` runs this summary automatically at the end of a full
