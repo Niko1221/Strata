@@ -9788,6 +9788,12 @@ def refresh_shared_draft_vocab(cfg: dict, done: set) -> None:
     config's."""
     args = cfg.get("args") or []
     if "--mtp" not in args[:-1]:
+        q4 = cfg.get("qwen4_mtp")                         # a Qwen4 GGUF build names its drafter runtime in the config, not in its arguments (#9005); a .strata sidecar is a file and has no subset
+        if isinstance(q4, str) and q4 and Path(q4).is_dir():
+            key = os.path.normcase(os.path.abspath(q4))
+            if key not in done:
+                done.add(key)
+                refresh_draft_vocab(Path(q4), cfg.get("draft_vocab", "cjk"))
         return
     from strata_control import drafting
     data = drafting.data_dir_of(args)
@@ -11984,17 +11990,19 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
     return [ms, hf] if pick["choice"] == "modelscope" else [hf, ms]
 
 
-def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
+def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None, vocab: str = "cjk") -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
     tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
     Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails or whose
-    tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
+    tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it).
+    The runtime gets the draft vocabulary `vocab` (refresh_draft_vocab, as every other draft layer): without it the drafter's head runs over all 248,320 rows (#9005)."""
     build = build or qwen4_family.GGUF_BUILD
     rt = folder / qwen4_family.GGUF_MTP_RT
     drafter_source.recover(rt)
     prepared_again(rt, "mtp_rt")
     have = drafter_source.state(rt, build)
     if have in ("current", "own"):
+        refresh_draft_vocab(rt, vocab)
         return rt
     older = have == "old"
     fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
@@ -12065,6 +12073,7 @@ def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
         drafter_source.clear_failed(rt)
         ok("the draft layer is now Qwen's new version")
     shutil.rmtree(work, ignore_errors=True)                                   # the fetched tensors and the packed GGUF are not needed again
+    refresh_draft_vocab(rt, vocab)
     return rt
 
 
@@ -12133,7 +12142,7 @@ def qwen4_gguf_upgrade_shard1(a, dst: Path, build: str | None, own: bool = False
     return "skip"
 
 
-def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = False) -> Path | None:
+def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = False, vocab: str = "cjk") -> Path | None:
     """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: tools/qwen4_mtp_rt.py packs it as it is (`--experts native`, 576 MiB on
     the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused when it was made from the pinned file (the new
     draft layer of 2026-12-07; strata_control/drafter_source.py): one made from the earlier file is made again once, beside the old one, and swapped in only when whole.  Any step that fails or whose tool this
@@ -12193,7 +12202,7 @@ def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = F
                 return rt
             drafter_source.clear_failed(rt)
             ok("the draft layer is now Qwen's new version")
-    refresh_draft_vocab(rt)
+    refresh_draft_vocab(rt, vocab)
     return rt
 
 
@@ -12284,9 +12293,9 @@ def refresh_stale_drafter(cfg_path: Path) -> int:
             qwen4_gguf_upgrade_shard1(None, shard1, build, rt=rt)
             if tied and prepared_files.source_state(trunk, shard1, split_args) == "changed" and _shard_is_pinned(shard1, build):
                 prepared_files.stamp(trunk, "qwen4_split_gguf", version=prepared_files.version_of(trunk), source=prepared_files.source_identity(shard1, split_args))
-            qwen4_gguf_file_mtp_rt(folder, build, shard1)
+            qwen4_gguf_file_mtp_rt(folder, build, shard1, vocab=cfg.get("draft_vocab", "cjk"))
         else:
-            qwen4_gguf_mtp_rt(folder, build)
+            qwen4_gguf_mtp_rt(folder, build, vocab=cfg.get("draft_vocab", "cjk"))
     except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
         drafter_source.recover(rt)
         drafter_source.mark_failed(rt, str(e))
@@ -12451,6 +12460,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
+    vocab = getattr(a, "draft_vocab", None) or saved_draft_vocab(home() / f"strata-{tag.lower()}.json") or "cjk"      # the draft layer's token subset (--draft-vocab, else the config's earlier choice)
     if mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
@@ -12461,9 +12471,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if mtp_mode == "off" or defer_mtp:
             mtp_rt = None
         elif qwen4_family.gguf_mtp_in_file(model):
-            mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own)
+            mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own, vocab=vocab)
         else:
-            mtp_rt = qwen4_gguf_mtp_rt(rt_home, model)
+            mtp_rt = qwen4_gguf_mtp_rt(rt_home, model, vocab=vocab)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
@@ -12482,6 +12492,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
            **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
+    if mtp_rt is not None and vocab != "cjk":
+        cfg["draft_vocab"] = vocab                                     # kept for `setup --update` (refresh_shared_draft_vocab), as for Flash-Next
     run_env = qwen4_family.gguf_run_env(model)                         # a GSQ-RCO build's own env (STRATA_SPEC_COST=1); {} for the Unsloth builds
     if run_env:
         cfg["env"] = {**(cfg.get("env") or {}), **run_env}
