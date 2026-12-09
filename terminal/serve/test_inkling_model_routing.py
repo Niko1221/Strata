@@ -132,6 +132,23 @@ class InklingModelRoutingTest(unittest.TestCase):
         finally:
             self.svc.strict_model = prev
 
+    def test_any_model_answers_other_strata_ids_with_the_loaded_model(self):
+        """any_model: another Strata model's id (rejected by default, #6621/#6778) gets the loaded model, on all
+        three routes, and the answer names the loaded model."""
+        msgs = [{"role": "user", "content": "hi"}]
+        prev = self.svc.any_model
+        self.svc.any_model = True
+        try:
+            for asked in ("inkling-2-mini-sq-10", "qwen3.8-flash-next-iq4_xs", "iq3_s"):
+                for path, body in (("/v1/chat/completions", {"messages": msgs, "max_tokens": 8}),
+                                   ("/v1/messages", {"messages": msgs, "max_tokens": 8}),
+                                   ("/v1/responses", {"input": "hi", "max_output_tokens": 8})):
+                    code, resp = self._post(path, {"model": asked, **body})
+                    self.assertEqual(code, 200, f"{asked} {path}: {resp}")
+                    self.assertEqual(resp["model"], "iq3_xxs")
+        finally:
+            self.svc.any_model = prev
+
 
 if __name__ == "__main__":
     unittest.main()
