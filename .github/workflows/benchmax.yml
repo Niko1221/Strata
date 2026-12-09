@@ -36,6 +36,10 @@ on:
         description: "Fail CI job on regression"
         required: false
         default: "1"
+      autotune:
+        description: "Auto-tune STRATA_RUNS via pilot + power analysis"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -62,6 +66,7 @@ jobs:
       STRATA_TOK_THRESHOLD: "5.0"
       STRATA_LAT_THRESHOLD: "10.0"
       STRATA_QUALITY_THRESHOLD: "10.0"
+      STRATA_AUTOTUNE: ${{ github.event.inputs.autotune || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,6 +120,16 @@ jobs:
         run: |
           cd dev
           ./bench-agent-all.sh
+
+      - name: Trend anomaly detection
+        if: steps.gpu-check.outputs.gpu == 'available'
+        continue-on-error: true
+        run: |
+          cd dev
+          ./bench-agent-anomaly.py \
+            --trend-file bench-agent-trend.jsonl \
+            --z-threshold 2.0 --min-history 3 \
+            --json > bench-agent-anomaly.json 2>/dev/null || echo "{}"
 
       - name: File issue on regression
         if: steps.benchmax-run.outcome == 'failure' && steps.gpu-check.outputs.gpu == 'available'
@@ -180,6 +195,14 @@ jobs:
         with:
           name: bench-agent-baseline-flags
           path: dev/bench-agent-baseline-flags.json
+          retention-days: 30
+
+      - name: Upload trend anomaly results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-anomaly
+          path: dev/bench-agent-anomaly.json
           retention-days: 30
 
       - name: Upload statistical significance

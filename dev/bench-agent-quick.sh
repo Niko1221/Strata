@@ -22,6 +22,7 @@ STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
 STRATA_LAUNCH="${STRATA_LAUNCH:-0}"
 STRATA_PLAN="${STRATA_PLAN:-0}"
 STRATA_POWER="${STRATA_POWER:-0}"
+STRATA_AUTOTUNE="${STRATA_AUTOTUNE:-0}"
 DEV_PORT="${STRATA_PORT:-19184}"
 DEV_MODEL="${STRATA_MODEL:-strata/qwen4-35b-a3b-compact-abliterated}"
 
@@ -94,6 +95,36 @@ if [[ "$STRATA_POWER" == 1 ]]; then
     --cases 7 --modes 3 --engines 1 2>/dev/null || \
     echo "   (power analysis needs pilot data — run once with STRATA_RUNS=1 first)"
   exit 0
+fi
+
+if [[ "$STRATA_AUTOTUNE" == 1 ]]; then
+  echo "[autotune] dev-engine-only auto-tune: pilot → power analysis → re-run with tuned STRATA_RUNS"
+  AUTOTUNE_OUTDIR="$OUTDIR/autotune"
+  mkdir -p "$AUTOTUNE_OUTDIR"
+  # Pilot run with 2 runs per case/mode for variance estimation.
+  STRATA_RUNS=2 \
+  STRATA_MAX_RETRIES=0 \
+  STRATA_OUT="$AUTOTUNE_OUTDIR/pilot" \
+    "$REPO/dev/bench-agent-quick.sh" 2>/dev/null || \
+    { echo "   autotune pilot run failed"; exit 1; }
+  # Power analysis on pilot → recommended STRATA_RUNS.
+  POWER_JSON="$AUTOTUNE_OUTDIR/pilot-power.json"
+  python3 "$REPO/dev/bench-agent-power.py" \
+    --pilot "$AUTOTUNE_OUTDIR/pilot/results_"*.jsonl \
+    --effect-size 5.0 --alpha 0.05 --power 0.80 \
+    --baseline-mean 38.0 --json > "$POWER_JSON" 2>/dev/null || \
+    { echo "   power analysis failed; using STRATA_RUNS=3"; STRATA_RUNS=3; }
+  if [[ -f "$POWER_JSON" ]]; then
+    STRATA_RUNS=$(python3 -c "import json; d=json.load(open('$POWER_JSON')); print(d.get('n_per_group', 3))")
+    echo "   recommended STRATA_RUNS=$STRATA_RUNS"
+  fi
+  if [[ "$STRATA_RUNS" -lt 1 ]]; then STRATA_RUNS=1; fi
+  if [[ "$STRATA_RUNS" -gt 10 ]]; then STRATA_RUNS=10; fi
+  echo "   re-running full dev-engine suite with STRATA_RUNS=$STRATA_RUNS"
+  STRATA_RUNS="$STRATA_RUNS" \
+  STRATA_MAX_RETRIES=0 \
+    "$REPO/dev/bench-agent-quick.sh"
+  exit $?
 fi
 
 # Auto-launch dev engine if not running and STRATA_LAUNCH=1.

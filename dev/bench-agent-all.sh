@@ -356,3 +356,11 @@ python3 "$REPO/dev/bench-agent-diff.py" \
   "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
   "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
   echo "   (answer diff could not be run — results files may not exist yet)"
+
+# --- trend anomaly detection --------------------------------------------------
+echo "==> checking trend for anomalies (drift vs recent history)"
+python3 "$REPO/dev/bench-agent-anomaly.py" \
+  --trend-file "$REPO/dev/bench-agent-trend.jsonl" \
+  --z-threshold 2.0 --min-history 3 \
+  --metric both 2>/dev/null || \
+  echo "   (trend anomaly detection could not be run — trend file may not exist yet)"
