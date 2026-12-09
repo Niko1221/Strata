@@ -3574,8 +3574,12 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
         static const int sel_f16 = [] {
             const char* v = std::getenv("STRATA_SELECT_F16");
-            if (!v || v[0] == '\0') return 2;   // 2 = default 2-part FP16 (3 WMMAs, FP32-exact); 1 = 1-part FP16 (1 WMMA); 0 = legacy 6-WMMA BF16
-            return std::atoi(v);
+            // opt-in on HIP: 2 = 2-part FP16 (3 WMMAs), 1 = 1-part FP16 (1 WMMA); unset / other = upstream's 6-WMMA BF16 kernel
+            const int m = (!v || v[0] == '\0') ? 0 : std::atoi(v);
+            if (m == 1 || m == 2)
+                std::fprintf(stderr, "[strata] STRATA_SELECT_F16=%d: HIP QSA block scorer on %s FP16 WMMA (LOSSY: scores round differently)\n",
+                             m, m == 2 ? "2-part" : "1-part");
+            return m;
         }();
         if (sel_f16 == 1) {
             block_scores_wmma_f16_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
@@ -4371,7 +4375,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
         return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
-    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 2048);
+    // STRATA_TOPK_REG_MIN_BLOCKS_FAST=1 (opt-in): the register kernel from 2,048 blocks instead of 7,168 (the same ids)
+    static const bool kRegMinFast = [] {
+        const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS_FAST");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) std::fprintf(stderr, "[strata] STRATA_TOPK_REG_MIN_BLOCKS_FAST=1: QSA register top-k from 2048 blocks (was 7168)\n");
+        return on;
+    }();
+    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (kRegMinFast ? (int64_t) 2048 : (int64_t) 7168));
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
     if (old || too_small) {

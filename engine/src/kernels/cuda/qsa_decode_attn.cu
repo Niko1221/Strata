@@ -544,7 +544,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 int attn_v3_env() {
-    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v && *v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
     return env;
 }
 bool attn_v3_on() {
@@ -1159,11 +1159,10 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
-#if !defined(STRATA_HIP_GFX906)
-    // (the parity harness names its kernel: never the environment)
-    // Explicit STRATA_ATTN_V3=1 overrides STRATA_ATTN_LANECELL=1 (e.g. STRATA_GFX11_DEFAULTS on Wave32 HIP);
-    // implicit CUDA Turing STRATA_SM75_PERF keeps yielding to explicit STRATA_ATTN_LANECELL=1.
-    if (kernel < 0 && kv_mode == 1 && (attn_v3_env() == 1 || (!lane_cell && attn_v3_on())))
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // Wave32 HIP: opt-in only, STRATA_ATTN_V3=1 (here it also overrides STRATA_ATTN_LANECELL=1, e.g. from
+    // STRATA_GFX11_DEFAULTS).  Unset: upstream's HIP path below.  (the parity harness names its kernel: never the environment)
+    if (kernel < 0 && kv_mode == 1 && attn_v3_env() == 1)
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
@@ -1205,6 +1204,12 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
     } else
+#endif
+#if !defined(__HIPCC__)
+    if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
+        launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                   (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,

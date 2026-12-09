@@ -155,7 +155,7 @@ static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Bl
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && STRATA_HIP_WAVE32_KERNELS   // opt-in DPP butterfly; else upstream's shuffles
     x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false));
@@ -172,7 +172,7 @@ __device__ __forceinline__ float warp_sum(float x) {
 }
 
 __device__ __forceinline__ float warp_max(float x) {
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && STRATA_HIP_WAVE32_KERNELS
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false)));
@@ -2864,13 +2864,20 @@ __device__ __forceinline__ int2 q8p_load2(const int* p) {
 #define STRATA_Q8P_LOAD(p) __ldcs(p)
 #endif
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-// 48 WGPs x 12 = 576 blocks: measured optimal latency-hiding grid on RX 7900 XTX across T=1/4/8.
+// STRATA_Q8P_GRID=N (opt-in): the packed Q8_0 kernel's persistent grid (default 640, upstream's; the rows' results do not
+// depend on it).  The STRATA_HIP_WAVE32_KERNELS build defaults to 576 (48 WGPs x 12: measured on RX 7900 XTX across T=1/4/8).
 inline int q8p_persist_grid(int) {
     static const int env_grid = [] {
         const char* v = std::getenv("STRATA_Q8P_GRID");
-        return (v && std::atoi(v) > 0) ? std::atoi(v) : 0;
+        const int g = (v && std::atoi(v) > 0) ? std::atoi(v) : 0;
+        if (g > 0) std::fprintf(stderr, "[strata] STRATA_Q8P_GRID=%d: packed Q8_0 decode grid %d blocks\n", g, g);
+        return g;
     }();
+#if STRATA_HIP_WAVE32_KERNELS
     return env_grid > 0 ? env_grid : 576;
+#else
+    return env_grid > 0 ? env_grid : 640;
+#endif
 }
 #else
 inline int q8p_persist_grid(int) { return 640; }
@@ -2892,7 +2899,7 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
         for (int kbx = tid / 4; kbx < nb; kbx += 2 * NW * WARP / 8) {
             const std::size_t block = std::size_t(row) * nb + kbx;
             const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && STRATA_HIP_WAVE32_KERNELS   // the 8-byte load: opt-in; else upstream's two loads
             const int2 vv = q8p_load2(p);
             const int v0 = vv.x, v1 = vv.y;
 #else
@@ -2951,7 +2958,7 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && STRATA_HIP_WAVE32_KERNELS
     if (w.n_in <= 512) {
         // n_in <= 512 (nb <= 16): 2 warps (64 threads) cover all 16 blocks with 100% active lanes and half the LDS sync!
         const int grid = persist ? (std::min)(w.n_out, q8p_persist_grid(2)) : w.n_out;
@@ -2974,7 +2981,7 @@ void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream
 }
 
 bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_kernel was measured on
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && STRATA_HIP_WAVE32_KERNELS   // the wider packed shape screen: opt-in
     return n_in >= 512 && n_in % 32 == 0 && n_in <= Q8P_PERSIST_MAX_IN && n_out >= 512;
 #else
     return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
@@ -3188,7 +3195,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (registry.empty()) return false;
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
-#if !defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906)
+#if !defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906) || !STRATA_HIP_WAVE32_KERNELS
     if (ncols > 1 && !g_multi_exact && static_cast<const void*>(found->second.qs) != weights) return false;
 #endif
     validate_shape(n_in, ncols, 32);
@@ -3239,7 +3246,7 @@ int q6p_grid() {
     static const int grid = [] {
         const char* v = std::getenv("STRATA_Q6P_GRID");
         const int g = v ? std::atoi(v) : 0;
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && STRATA_HIP_WAVE32_KERNELS
         return g > 0 ? g : 576;
 #else
         return g > 0 ? g : 640;
@@ -4077,6 +4084,8 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && STRATA_HIP_WAVE32_KERNELS
+    // opt-in build: one column too, and the packed pair kernel when both matrices are packed
     if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
@@ -4115,6 +4124,29 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     }
     launch_check();
     return true;
+#else
+    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
+    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+        n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
+        return false;
+    const auto& reg = q8_packed_registry();
+    if (reg.count(w1) || reg.count(w2)) return false;
+    const auto* a = static_cast<const Q80Block*>(w1);
+    const auto* b = static_cast<const Q80Block*>(w2);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, s); break;
+        default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
+    }
+    launch_check();
+    return true;
+#endif
 }
 
 bool native_mmvq_triple(int ggml_type,

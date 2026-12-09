@@ -250,8 +250,10 @@ __device__ __forceinline__ unsigned match_any_sync(uint32_t mask, int value) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#if STRATA_HIP_WAVE32_KERNELS   // opt-in: the default HIP compile keeps HIP's own (or no) __any_sync / __match_any_sync
 #define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
 #define __match_any_sync(mask, value) (::strata::hip_compat::match_any_sync((mask), (value)))
+#endif
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif
