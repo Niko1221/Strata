@@ -9,9 +9,15 @@ Fork: `scottjoyner/strata` (from `Niko1221/Strata`, v0.2.29 stamp), cloned to
 - AMD Ryzen AI Max / Strix Halo: Radeon 8060S iGPU (`gfx1151`, KFD GPU 0) and
   XDNA2 NPU at `c4:00.1` (`/dev/accel/accel0`). Unified memory: GPU "VRAM" is RAM.
 - Engine in use: `strata-q4-lite` 0.1.75.1 (release `linux-x86_64-hip-halo`),
-  control 0.1.75.2. Model: `Qwen4-35B-A3B-Compact.strata` + `PLE-Q4.gguf`,
-  int8 KV, 64K context, `--parallel 4`, `--expert-frac 0.8`, `--ple-io direct`.
+  control 0.1.75.2 — the qualified service on port 1234. Model:
+  `Qwen4-35B-A3B-Compact.strata` + `PLE-Q4.gguf`, int8 KV, 64K context,
+  `--parallel 4`, `--expert-frac 0.8`, `--ple-io direct`.
   Files live in `~/.local/state/xwing-strata-qwen4-20261207/` (23 GiB; not copied).
+- Dev engine (source-built from `scottjoyner/strata`): `strata-q4-lite` 0.1.77
+  (Q4LITE_HIP=ON, gfx1151, ROCm 7.14) at
+  `/media/scott/data/strata-build-halo/strata-q4-lite`. `dev/serve-fast.sh`
+  now defaults to this binary; `dev/serve-dev.sh` (no STRATA_FAST) still uses
+  the qualified 0.1.75.1 engine for A/B comparison.
 
 ## What runs at boot, and what we did
 
@@ -131,9 +137,12 @@ set's prefill gain. Keep `--kv int8`.
 
 ## Verdict
 
-Adopt the gfx1151 opt-in switch set (`STRATA_FAST=1 dev/serve-dev.sh`), keep
+Adopt the gfx1151 opt-in switch set (`STRATA_FAST=1 dev/serve-fast.sh`), keep
 `--expert-frac 0.8`, `--kv int8`, `--parallel 4`. Net: prefill +17–22%,
-TTFT −14–18%, decode flat. The other three knobs tested were neutral or worse.
+TTFT −14–18%, decode flat. `dev/serve-fast.sh` now defaults to the source-built
+dev engine 0.1.77 at `/media/scott/data/strata-build-halo/strata-q4-lite`;
+`dev/serve-dev.sh` (no STRATA_FAST) still targets the qualified 0.1.75.1
+engine for A/B comparison. The other three knobs tested were neutral or worse.
 All A/B arms left `hermes-gateway.service` and `xwing-strata-qwen4.service`
 restored and active.
 
@@ -226,8 +235,12 @@ Other knobs to A/B after stopping the qualified service:
 Build from source (only if changing engine code; system ROCm 7 is present):
 
 ```sh
-cmake -S engine -B build-halo -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1151
-cmake --build build-halo --target strata -j 8
+cmake -S engine/src/q4lite -B /media/scott/data/strata-build-halo -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx1151 \
+  -DCMAKE_HIP_COMPILER=/opt/rocm-7.0.0/core-7.14/lib/llvm/bin/clang++
+cmake --build /media/scott/data/strata-build-halo --target strata-q4-lite -j 8
 ```
+
+Build complete: `/media/scott/data/strata-build-halo/strata-q4-lite` (0.1.77,
+`Q4LITE_HIP=ON`, `Q4LITE_HIP_ARCH=gfx1151`, Release). Default backend for
+`dev/serve-fast.sh`.

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Recommended benchmax configuration: qualified model settings + the gfx1151
-# opt-in switch set (measured +17-22% prefill, TTFT -14-18%, decode flat).
-# Requires the qualified service to be stopped first (one 30 GiB memory pool).
+# Recommended benchmax configuration: the source-built dev engine 0.1.77
+# (gfx1151, ROCm 7.14) + the gfx1151 opt-in switch set.
+# Measured vs the qualified 0.1.75.1 engine on xwing: chat +11.7%, 4K prefill
+# +27.8%, 16K prefill +30.9%, 4 clients +8.4%, agent decode flat.
+# Requires the qualified service to be stopped first (one 30 GiB memory pool):
+#   systemctl --user stop xwing-strata-qwen4.service
+#   STRATA_FAST=1 dev/serve-fast.sh   # dev engine 0.1.77 on port 19184
+#   systemctl --user start xwing-strata-qwen4.service   # restore when done
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export STRATA_FAST=1
+export STRATA_CONFIG="${STRATA_CONFIG:-$REPO/dev/xwing-qwen4-compact-64k-4-dev-0177.json}"
 exec "$REPO/dev/serve-dev.sh" "$@"
