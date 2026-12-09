@@ -182,8 +182,15 @@ decision holds on 0.1.77 too. Report: `dev/bench-dev-0177-frac85/`.
 **715.2** (−2.2%), 4 clients **63.31** (−7.9%) — all worse than table OFF.
 The table-off default holds. Report: `dev/bench-dev-0177-hipblaslt/`.
 
-Remaining candidate knobs on the 0.1.77 baseline: `--parallel` sweep,
-`STRATA_SH_STREAM=1`, `STRATA_PF_F16=1`.
+`--parallel 2` re-tested on dev 0.1.77: chat **39.00** (−9.1%), 4K prefill
+**703.1** (−8.1%), 16K prefill **685.7** (−6.2%), agent decode **38.40** (−1.3%),
+4 clients **53.16** (−22.6%) — all worse than `--parallel 4` (chat 42.90,
+4K 765.2, 16K 731.4, agent 37.90, 4 clients 68.74). Fewer slots reduce batch
+utilization on this Halo card. `--parallel 4` holds. Report:
+`dev/bench-dev-0177-parallel2/`.
+
+Remaining candidate knobs on the 0.1.77 baseline: `STRATA_SH_STREAM=1`,
+`STRATA_PF_F16=1`.
 
 ## Tuning plan (gfx1151, Linux)
 
