@@ -1834,6 +1834,15 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
+_CLOSING_TAGS = ("</tool_call>", "</function>", "</parameter>", "</think>")
+_CLOSING_HOLD = _CLOSING_TAGS[:3]   # held in an answer; `</think>` only after thinking, as THINK_END itself (after_think)
+
+
+def _closing_tag_stub(text: str) -> bool:
+    """Is `text` only whitespace and the first characters of a closing tag ("</", "</tool", "</function>")?"""
+    s = text.strip()
+    return len(s) >= 2 and any(tag.startswith(s) for tag in _CLOSING_TAGS)
+
 
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
@@ -2799,6 +2808,9 @@ class OutputParser:
                     tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
                     if self.recover and self.schemas:
                         tags += (FUNCTION_CALLS_START, "<invoke ")
+                    # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
+                    # after its calls) can drop it at finish() instead of having already sent it
+                    tags += _CLOSING_HOLD
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
@@ -3087,6 +3099,11 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
+        if self.state == "content" and _closing_tag_stub(self.buf):
+            # a reply that ends on the first characters of a closing tag it never wrote out ("\n</" after its calls, seen
+            # with Qwen4-35B-A3B through OpenCode): held as a possible tag, it would come out here as the answer's last
+            # text, a lone "</" in the chat; an answer never ends on a bare closing tag's first characters
+            self.buf = ""
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
