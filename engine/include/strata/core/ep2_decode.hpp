@@ -79,6 +79,10 @@ public:
              int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
     bool copy_logits(int row, float* host_dst) const;
+    bool profile_active() const { return profile_every_ > 0; }
+    void observe_commit_ms(double ms);
+    void observe_draft_ms(double ms);
+    void print_profile(const char* tag = "decode") const;
     void print_stats(const char* tag = "decode") const;
     void print_vram_budget(const char* tag = "init") const;
 
@@ -238,6 +242,9 @@ private:
         uint32_t* d_has_miss = nullptr;
         unsigned long long* d_hit_count = nullptr;
         unsigned long long* d_miss_layers = nullptr;
+        unsigned long long* d_prof_cycles = nullptr;  // [0]=mixer_ar_wait, [1]=miss_ack_spin, [2]=ffn_ar_wait, [3]=head_wait
+        double clock_khz = 1.0;
+        std::vector<cudaEvent_t> prof_ev;
 
         float* mbox_local_buf = nullptr;
         uint32_t* mbox_local_flag = nullptr;
@@ -282,6 +289,36 @@ private:
         uint64_t vram_keep = 0;
     };
 
+    struct ProfileHooks {
+        cudaEvent_t* ev = nullptr;
+        unsigned long long* cycles = nullptr;
+    };
+
+    struct ProfileAccum {
+        int64_t windows = 0;
+        int64_t tokens_t = 0;
+        double prologue_ms[2] = {};
+        double hc_ple_ms[2] = {};
+        double mixer_gdn_ms[2] = {};
+        double mixer_qsa_ms[2] = {};
+        double mixer_ar_ms[2] = {};
+        double mixer_ar_wait_ms[2] = {};
+        double router_plan_ms[2] = {};
+        double shared_exp_ms[2] = {};
+        double moe_gpu_ms[2] = {};
+        double miss_join_ms[2] = {};
+        double miss_join_spin_ms[2] = {};
+        double ffn_comb_ar_ms[2] = {};
+        double ffn_ar_wait_ms[2] = {};
+        double head_logits_ms[2] = {};
+        double head_wait_ms[2] = {};
+        double total_gpu_ms[2] = {};
+        int64_t commit_n = 0;
+        double commit_ms = 0.0;
+        int64_t draft_n = 0;
+        double draft_ms = 0.0;
+    };
+
     bool validate_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0,
                           std::string& err) const;
     bool init_weights(WeightTable& wt0, NativeDense* native_dense0, const NativeHead& head0,
@@ -295,11 +332,14 @@ private:
     bool capture_commit_rank(int rank, std::string& err);
     void record_prologue(int rank, int T, cudaStream_t cs);
     void record_layer_mixer(int rank, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
-                            bool self_commit, cudaStream_t cs);
-    void record_layer_ffn_local(int rank, int T, int64_t l, cudaStream_t cs);
-    void record_layer_ffn_ar(int rank, int T, uint32_t& ar_step, cudaStream_t cs);
-    void record_head(int rank, int T, cudaStream_t cs);
+                            bool self_commit, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+    void record_layer_ffn_local(int rank, int T, int64_t l, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+    void record_layer_ffn_ar(int rank, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+    void record_head(int rank, int T, cudaStream_t cs, const ProfileHooks* prof = nullptr);
     bool record_rank(int rank, int T, cudaStream_t cs, std::string& err);
+    bool run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu_dispatch,
+                             const uint32_t* ple_rows, std::string& err);
+    void accumulate_profile(int T);
     bool run_check_first_token(int32_t token, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
     bool prepare_check_window(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
     void report_check_window_forward(const int32_t* out);
@@ -327,9 +367,11 @@ private:
     bool dropped_native_dense_ = false;
     uint64_t vram_native_freed_ = 0;
     int check_mode_ = 0;
+    int profile_every_ = 0;
     bool check_done_ = false;
     bool check_multi_done_ = false;
     MultiCheckState multi_chk_;
+    ProfileAccum prof_acc_{};
     double probe_us_ = 0.0;
     int max_t_ = 0;
     int last_t_ = 0;

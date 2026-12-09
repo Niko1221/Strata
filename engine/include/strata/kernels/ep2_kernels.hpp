@@ -9,7 +9,7 @@ void ep2_window_prologue(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_
 void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* local_buf, int stride_floats,
                        uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
                        const uint32_t* d_win_gen, uint32_t step, int rank, unsigned long long timeout_cycles,
-                       void* stream);
+                       void* stream, unsigned long long* spin_cycles = nullptr);
 
 void ep2_miss_publish(const float* x, const int32_t* ids, const int32_t* res_union_layer, int n_expert,
                       int n_tok, int n_embd, int k, int layer, float* m_x, int32_t* m_ids,
@@ -17,7 +17,8 @@ void ep2_miss_publish(const float* x, const int32_t* ids, const int32_t* res_uni
                       unsigned long long* d_miss_layers, void* stream);
 
 void ep2_wait_miss_ack(const uint32_t* d_has_miss, const uint32_t* m_miss_ack, uint32_t* err_flag,
-                       unsigned long long timeout_cycles, void* stream);
+                       unsigned long long timeout_cycles, void* stream,
+                       unsigned long long* spin_cycles = nullptr);
 
 void ep2_moe_combine_local(const float* hit_out, const int32_t* p_dst, const int32_t* p_count_entries,
                            const float* weights, const float* shared, float* bo_out, int n_tok, int n_embd, int k,
@@ -29,7 +30,8 @@ void ep2_head_push_argmax(const float* max_val, const int32_t* max_idx, int n_to
                           const uint32_t* d_win_gen, void* stream);
 
 void ep2_head_wait_argmax(const uint32_t* local_flag, uint32_t* err_flag, const uint32_t* d_win_gen,
-                          unsigned long long timeout_cycles, void* stream);
+                          unsigned long long timeout_cycles, void* stream,
+                          unsigned long long* spin_cycles = nullptr);
 
 void ep2_signal_done(uint32_t* m_win_done, void* stream);
 

@@ -25626,7 +25626,14 @@ int main(int argc, char** argv) {
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
-                    dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    const double cm_ms = msd(tw1, tw2), dr_ms = msd(tw2, tw3);
+                    dt_run += msd(tw0, tw1); dt_commit += cm_ms; dt_draft += dr_ms;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    if (ep2.active() && ep2.profile_active()) {
+                        ep2.observe_commit_ms(cm_ms);
+                        ep2.observe_draft_ms(dr_ms);
+                    }
+#endif
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
@@ -28094,10 +28101,14 @@ int main(int argc, char** argv) {
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
+            const Clock::time_point cli_c0 = Clock::now();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             const bool com_ok = ep2.active()
                 ? ep2.commit(a + 1, err)
                 : (round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err));
+            if (com_ok && ep2.active() && ep2.profile_active()) {
+                ep2.observe_commit_ms(std::chrono::duration<double, std::milli>(Clock::now() - cli_c0).count());
+            }
 #else
             const bool com_ok = round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err);
 #endif
@@ -28127,7 +28138,13 @@ int main(int argc, char** argv) {
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+            const Clock::time_point cli_d0 = Clock::now();
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (drafted && draft_on && ep2.active() && ep2.profile_active()) {
+                ep2.observe_draft_ms(std::chrono::duration<double, std::milli>(Clock::now() - cli_d0).count());
+            }
+#endif
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (ubtree_mode > 0 && ubtree_mode != 4 && use_df2 && initial_round && drafted && draft_on) {
                 const double e0 = strata::spec::UbTreeRegimeGate::expected_linear_al(
