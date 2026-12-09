@@ -31,6 +31,7 @@ struct Ep2PolicyInput {
     bool has_native_head = false;
     bool loop_on = false;
     bool kv_streamed = false;
+    bool has_drafter = false;
 };
 
 struct Ep2PolicyDecision {
@@ -49,6 +50,7 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};
     if (in.kv_streamed) return {false, "STRATA_EP2=1 requires VRAM-resident KV cache (no KV streaming)"};
+    if (in.has_drafter) return {false, "STRATA_EP2=1 v1 supports no-MTP / no-DFlash2 decode only (omit --mtp / --dflash2)"};
 
     const ModelGeometry& g = in.g;
     const bool shape_ok =
