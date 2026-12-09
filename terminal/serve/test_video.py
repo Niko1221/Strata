@@ -84,6 +84,26 @@ class TestVideoSampling(unittest.TestCase):
                 self.assertGreater(len(p.frame1), 0)
             self.assertLess(pairs[0].timestamp_s, pairs[1].timestamp_s)
 
+    def test_pair_times_are_the_frames_own_times(self):
+        # Qwen3-VL (transformers _calculate_timestamps): a pair's time is the mean of its frames' times, an odd
+        # count repeats the last frame.  Frames at 2 fps: 0.0 0.5 | 1.0 1.5 | 2.0 (2.0)
+        pairs = video.pairs_of([b"a", b"b", b"c", b"d", b"e"], [0.0, 0.5, 1.0, 1.5, 2.0])
+        self.assertEqual([p.timestamp_s for p in pairs], [0.25, 1.25, 2.0])
+        self.assertEqual((pairs[2].frame0, pairs[2].frame1), (b"e", b"e"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_times_follow_the_sampling_rate_not_the_duration(self):
+        # 8 s at 2 fps: 16 frames at 0.0 .. 7.5 s.  The pair of 5.0 s and 5.5 s is at 5.25 s (it was spread over
+        # the duration as 5.6 s, and a model then dated a change at 5.0 s to the 6th second).
+        with tempfile.TemporaryDirectory(prefix="strata-test-vid-") as td:
+            mp4 = Path(td) / "clip.mp4"
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "color=c=gray:s=64x64:d=8:r=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+                           check=True)
+            pairs = video.sample_video_pairs(str(mp4), fps=2.0, max_frames=32)
+            self.assertEqual(len(pairs), 8)
+            self.assertAlmostEqual(pairs[5].timestamp_s, 5.25)
+
 
 class _StubTok:
     SPECIAL = {

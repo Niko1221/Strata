@@ -155,25 +155,23 @@ def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int
         if not files:
             raise ValueError("the video contained no readable frames")
 
+        # The fps filter's output frame k is the input frame nearest to k / eff_fps: that is its time in the video.
+        idxs = list(range(len(files)))
         # Uniformly subsample if ffmpeg produced more than cap_frames (e.g. missing container duration).
         if len(files) > cap_frames:
             n = len(files)
             idxs = [round(i * (n - 1) / (cap_frames - 1)) for i in range(cap_frames)]
             files = [files[i] for i in idxs]
+        return pairs_of([p.read_bytes() for p in files], [k / eff_fps for k in idxs])
 
-        frame_bytes = [p.read_bytes() for p in files]
-        n_orig = len(frame_bytes)
-        if n_orig == 1:
-            frame_bytes.append(frame_bytes[0])
-        elif n_orig % 2 == 1:
-            frame_bytes.append(frame_bytes[-1])
 
-        total_dur = duration if (duration is not None and duration > 0) else (n_orig / max(eff_fps, 1e-3))
-        n_frames = len(frame_bytes)
-        pairs: list[VideoPair] = []
-        for i in range(0, n_frames, 2):
-            # Midpoint timestamp of temporal pair (i, i+1)
-            t0 = (i / max(n_frames - 1, 1)) * total_dur if n_frames > 1 else 0.0
-            t1 = ((i + 1) / max(n_frames - 1, 1)) * total_dur if n_frames > 1 else total_dur
-            pairs.append(VideoPair(frame0=frame_bytes[i], frame1=frame_bytes[i + 1], timestamp_s=0.5 * (t0 + t1)))
-        return pairs
+def pairs_of(frames: list[bytes], times: list[float]) -> list[VideoPair]:
+    """Frames and their times in seconds -> temporal pairs.  As Qwen3-VL's processor does (transformers
+    Qwen3VLProcessor._calculate_timestamps): an odd count repeats the last frame, and a pair's time is the mean of
+    its two frames' times."""
+    frames, times = list(frames), list(times)
+    if len(frames) % 2 == 1:
+        frames.append(frames[-1])
+        times.append(times[-1])
+    return [VideoPair(frame0=frames[i], frame1=frames[i + 1], timestamp_s=0.5 * (times[i] + times[i + 1]))
+            for i in range(0, len(frames), 2)]
