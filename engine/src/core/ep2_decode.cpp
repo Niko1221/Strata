@@ -5512,13 +5512,23 @@ void Ep2Decode::print_vram_budget(const char* tag) const {
     const uint64_t pre1 = r_[1].vram_total > r_[1].vram_free_before ? (r_[1].vram_total - r_[1].vram_free_before) : 0ull;
     const uint64_t kv0_tot = vram_ss0_qsa_ + r_[0].vram_qsa;
     const uint64_t kv1_tot = r_[1].vram_qsa;
+    char kv_mode_buf[128] = "";
+    if (kv_streamed_) {
+        std::snprintf(kv_mode_buf, sizeof(kv_mode_buf), "%s streamed(res=%lld host=%lld+%lld=%lld MiB)",
+                      ss0_split_kv_ ? " split-kv" : "",
+                      (long long) kv_resident_cells_,
+                      mib(r_[0].host_kv_bytes), mib(r_[1].host_kv_bytes),
+                      mib(r_[0].host_kv_bytes + r_[1].host_kv_bytes));
+    } else if (ss0_split_kv_) {
+        std::snprintf(kv_mode_buf, sizeof(kv_mode_buf), " split-kv");
+    }
     std::fprintf(stderr,
                  "strata ep2: VRAM (%s, ctx=%lld kv=%s%s) GPU%d: total=%lld MiB pre=%lld (ss0_qsa=%lld) ep2_wt=%lld "
                  "state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
                  "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld "
                  "cache=%lld (%lld slots) free=%lld (keep=%lld) | union=%lld/%lld dup=%lld%s\n",
                  tag ? tag : "init", (long long) max_cells_, kv_fmt_ ? kv_fmt_ : "fp16",
-                 ss0_split_kv_ ? " split-kv" : "",
+                 kv_mode_buf,
                  r_[0].dev, mib(tb[0]), mib(pre0), mib(vram_ss0_qsa_), mib(r_[0].vram_weights),
                  mib(r_[0].vram_state), mib(r_[0].vram_gdn), mib(r_[0].vram_qsa), mib(kv0_tot),
                  mib(r_[0].vram_ws), mib(r_[0].vram_cache), (long long) slots0_, mib(fb[0]), mib(r_[0].vram_keep),
