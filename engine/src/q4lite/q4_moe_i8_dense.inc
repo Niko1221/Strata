@@ -3,7 +3,10 @@
 template <int C, int NS, int TN>
 void dense8_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
-    auto kern = k_tc8_dense<C, NS, TN>;
+    auto kern = k_tc8_dense<C, NS, TN, Q4I8_NST, 0>;
+    if constexpr (C == 1 || C == 7) {
+        if (lut_mode() != 0) kern = k_tc8_dense<C, NS, TN, Q4I8_NST, 1>;
+    }
 #if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
 #endif

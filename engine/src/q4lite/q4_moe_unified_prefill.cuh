@@ -226,7 +226,7 @@ __device__ __noinline__ void tc8_dense_row0(uint8_t* smem, const uint8_t* wbase,
         xrow[q] = tk < nt ? (tok0 + tk) : -1;
     }
     const int sxrow = tid < nt ? (tok0 + tid) : -1;
-    fill_tab<C>(s_tab, e8p, tid, 128);
+    fill_tab<C, 1>(s_tab, e8p, tid, 128);   // (L = 1: the run-time table mode of q4_moe.cu; this path runs only on request, STRATA_Q4_MOE_UNIFIED)
 
     float tot[TN / 8][4];
 #pragma unroll
@@ -295,7 +295,7 @@ __device__ __noinline__ void tc8_dense_row0(uint8_t* smem, const uint8_t* wbase,
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 uint32_t w0, w1;
-                unpack8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
+                unpack8<C, 1>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
                 wd[c] = i8_decode8<C>(w0, w1);
             }
             __syncthreads();
