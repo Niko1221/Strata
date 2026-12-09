@@ -88,6 +88,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/dflash2.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/fit_out_rule.hpp"
 namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/native_dense.hpp"
@@ -7059,8 +7060,8 @@ int main(int argc, char **argv) try {
         const int64_t rounded = per > std::numeric_limits<int64_t>::max() - 255 ? per : ((per + 255) / 256) * 256;
         return std::min(max_chunk, rounded);
     };
-    // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
-    // or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
+    // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk (or the largest 256-token
+    // multiple below it that fits), or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
     // lent slot's expert is streamed during the prompt and refilled after it; measured on a 12 GB card, 32K Q2_0
     // prompt: 4096 791 tok/s, 6144 878, 8192 973 with 69% of the slots lent).  A request lends only what its own
     // prompt needs (Prefill::relayout), so a big chunk costs short prompts nothing.  0 = none fits.
@@ -7163,10 +7164,9 @@ int main(int argc, char **argv) try {
             chunk = c;
             return slots_for(c);
         }
-        for (int64_t c = chunk; c >= 256; c /= 2) {
-            const int64_t k = slots_for(c);
-            if (k + 128 <= xcache.slots()) { chunk = c; return k; }
-        }
+        const int64_t picked = strata::prefill::fit_out::fit_explicit_chunk(
+            chunk, [&](int64_t c) { return slots_for(c) + 128 <= xcache.slots(); });
+        if (picked > 0) { chunk = picked; return slots_for(picked); }
         return 0;
     };
     // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp).  Allocated for the whole --max-context up front, the K/V of a 262K
@@ -7707,9 +7707,8 @@ int main(int argc, char **argv) try {
             };
             auto scan = [&](const PfPart* only) -> int64_t {
                 if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
-                    for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
-                        if (fits(c, false, only)) return c;
-                    return 0;
+                    return strata::prefill::fit_out::fit_explicit_chunk(
+                        o.prefill_chunk, [&](int64_t c) { return fits(c, false, only); });
                 }
                 if (!strata::prefill::Prefill::ring_bytes_enabled()) return old_pick(only);   // STRATA_RING_BYTES=0
                 const int64_t small = old_pick(only);
@@ -13760,7 +13759,7 @@ int main(int argc, char **argv) try {
         uint64_t borrow_bytes = 0;
         if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
-            int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
+            int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: stepped down to fit
             const int64_t request_sized = equal_chunk(n_batched, chunk);
             if (k > 0 && request_sized < chunk) {                     // no bigger than this prompt segment needs
                 chunk = request_sized;

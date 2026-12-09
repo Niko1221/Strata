@@ -139,9 +139,9 @@
 #include "strata/program/split_walk.hpp"
 #include "strata/program/gpu_report.hpp"
 #include "strata/prefill/loan_rules.hpp"
+#include "strata/prefill/fit_out_rule.hpp"
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/equal_cut_rule.hpp"
-#include "strata/prefill/fit_out_rule.hpp"
 #endif
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
@@ -7809,7 +7809,8 @@ int main(int argc, char** argv) {
                 }
                 chunk = best;
             } else {
-                for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) if (all_fit(c, false)) { chunk = c; break; }
+                chunk = strata::prefill::fit_out::fit_explicit_chunk(
+                    o.prefill_chunk, [&](int64_t c) { return all_fit(c, false); });
             }
             auto room_mib = [&](int i) -> int64_t { return (int64_t) ((parts[i].cap - parts[i].used) >> 20); };
             static const bool gate_dbg = std::getenv("STRATA_LAYER_SPLIT_GATE") != nullptr;
@@ -12053,8 +12054,8 @@ int main(int argc, char** argv) {
         return strata::program::prefill_plan::balanced_chunk(tokens, cap, plan);
     };
 #endif
-    // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
-    // or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
+    // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk (or the largest 256-token
+    // multiple below it that fits), or with --prefill auto the largest chunk whose buffers take at most kAutoLendPct % of the slots (a
     // lent slot's expert is streamed during the prompt and refilled after it; measured on a 12 GB card, 32K Q2_0
     // prompt: 4096 791 tok/s, 6144 878, 8192 973 with 69% of the slots lent).  A request lends only what its own
     // prompt needs (Prefill::relayout), so a big chunk costs short prompts nothing.  0 = none fits.
@@ -12235,10 +12236,9 @@ int main(int argc, char** argv) {
             chunk = c;
             return slots_for(c);
         }
-        for (int64_t c = chunk; c >= 256; c /= 2) {
-            const int64_t k = slots_for(c);
-            if (k + g_lend_keep <= xcache.slots()) { chunk = c; return k; }
-        }
+        const int64_t picked = strata::prefill::fit_out::fit_explicit_chunk(
+            chunk, [&](int64_t c) { return slots_for(c) + g_lend_keep <= xcache.slots(); });
+        if (picked > 0) { chunk = picked; return slots_for(picked); }
         return 0;
     };
     // ---- #2824: THE PROMPT PLAN PRICES THE HOST.  The scans above ask whether a loan fits the GPU cache.  But a lent
@@ -13364,9 +13364,8 @@ int main(int argc, char** argv) {
             };
             auto scan = [&](const PfPart* only) -> int64_t {
                 if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
-                    for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
-                        if (fits(c, false, only)) return c;
-                    return 0;
+                    return strata::prefill::fit_out::fit_explicit_chunk(
+                        o.prefill_chunk, [&](int64_t c) { return fits(c, false, only); });
                 }
                 if (!strata::prefill::Prefill::ring_bytes_enabled()) return old_pick(only);   // STRATA_RING_BYTES=0
                 const int64_t small = old_pick(only);
@@ -25621,7 +25620,7 @@ int main(int argc, char** argv) {
         if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             const int64_t chunk_in = chunk;
-            int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: halved to fit
+            int64_t k = plan_lend(chunk);             // auto: the largest chunk that fits; fixed: stepped down to fit
             if (k > 0 && o.prefill_auto && n_batched > 1024) {   // #2824: priced against the host, for THIS prompt's length
                 const int64_t vram_chunk = chunk;
                 chunk = host_plan_chunk(
