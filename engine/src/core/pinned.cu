@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/pin_by_need_cap.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -654,7 +655,10 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     }
     (void) cudaGetLastError();
     const uint64_t ram = strata::platform::total_physical_memory();
-    if (ram == 0) return false;
+    if (ram == 0) {
+        why = err + "; total_physical_memory unavailable";
+        return false;
+    }
     limit = ram / 2 > 8 * GiB ? ram / 2 - 8 * GiB : 0;
     std::snprintf(buf, sizeof buf, "%s: RAM/2 - 8 GiB of %.1f GiB", err.c_str(), (double) ram / GiB);
     why = buf;
@@ -1239,26 +1243,30 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     if (base == nullptr) return;
     // (No slice placement here: the ByNeed arena may be padded per blob - see place_arena_numa_slices_win.)
     // Register BEFORE any page is touched (see the first constructor).  Same caps as there: the engine's
-    // `max_pinned_bytes`, else STRATA_ARENA_PIN_GIB=N (> 0); "auto" (-2) is the sliced pin's and does not apply.
+    // `max_pinned_bytes`, else STRATA_ARENA_PIN_GIB=N (> 0).  On Windows, unset defaults to 29 GiB, "auto" (-2)
+    // queries sliced_pin_limit() (falling back to 29 GiB if unavailable or 0), and 0 removes the cap.
     const int env_gib = arena_pin_cap_gib();
-    uint64_t cap = max_pinned_bytes;
-    if (cap == 0 && env_gib > 0) cap = (uint64_t) env_gib << 30;
+    const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
 #ifdef _WIN32
-    // WDDM: the pin must leave margin (the budget is ~RAM/2 and later cudaMallocs need room).  Unset: 29 GiB;
-    // "auto" (-2): the sliced pin's shared-memory-budget limit (29 GiB when it cannot be worked out);
-    // STRATA_ARENA_PIN_GIB=0 ("the whole arena"): no cap, up to the driver's refusal.
-    if (cap == 0 && env_gib != 0) {
-        uint64_t lim = 0;
-        std::string why;
-        cap = env_gib == -2 && sliced_pin_limit(lim, why) && lim > 0 ? lim : (29ull << 30);
-    }
+    constexpr bool kWinHost = true;
+#else
+    constexpr bool kWinHost = false;
 #endif
+    bool auto_lim_ok = false;
+    uint64_t auto_lim_bytes = 0;
+    std::string auto_lim_why;
+#ifdef _WIN32
+    if (by_need_needs_auto_limit(kWinHost, none, env_gib, max_pinned_bytes))
+        auto_lim_ok = sliced_pin_limit(auto_lim_bytes, auto_lim_why);
+#endif
+    const ByNeedCapDecision cap_decision = resolve_by_need_cap(
+        kWinHost, none, env_gib, max_pinned_bytes, auto_lim_ok, auto_lim_bytes, auto_lim_why);
+    const uint64_t cap = cap_decision.cap_bytes;
     constexpr uint64_t kPage = 4096;
     std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
     uint64_t total = 0;
     int refused = 0;
     bool capped = false;
-    const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
     for (const auto& rg : ranges) {
         if (none) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
@@ -1296,7 +1304,8 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
     if (cur < bytes) { locked_ranges.emplace_back(cur, bytes - cur); hole_bytes += bytes - cur; }
     note = "pin by need: " + std::to_string(pin_ranges.size()) + " ranges registered (" + std::to_string(total >> 20) +
-           " MiB)" + (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
+           " MiB; " + cap_decision.note + ")" +
+           (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
            "; " + note;
     const char* env = std::getenv("STRATA_ARENA_LOCK");
     if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
