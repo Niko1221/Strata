@@ -1369,9 +1369,10 @@ def merged_args(cfg: dict[str, Any]) -> list[str]:
     return args
 
 
-def _slot_env_value(config_env: dict | None, key: str) -> str:
-    """Read the config override as the engine child receives it, or inherit the server's value."""
-    return str(config_env[key]) if isinstance(config_env, dict) and key in config_env else os.environ.get(key, "")
+def _slot_env_initial(config_env: dict | None, key: str) -> str:
+    """The native slot options read the first character of the effective environment value."""
+    value = str(config_env[key]) if isinstance(config_env, dict) and key in config_env else os.environ.get(key, "")
+    return value[:1]
 
 
 def slots_draft_nothing(args: list[Any], slots: int | float | None = 0, *, config_env: dict | None = None) -> bool:
@@ -1381,7 +1382,7 @@ def slots_draft_nothing(args: list[Any], slots: int | float | None = 0, *, confi
     items = [str(a) for a in args or []]
     if request_count(items, slots) < 2 or "--batch-mtp" in items or "--pipeline-windows" in items:
         return False
-    return _slot_env_value(config_env, "STRATA_BATCH_MTP") in ("", "0")
+    return _slot_env_initial(config_env, "STRATA_BATCH_MTP") in ("", "0")
 
 
 def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1, *, config_env: dict | None = None) -> bool:
@@ -1391,19 +1392,19 @@ def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: in
     carry no slot drafts either. Not when the groups would be 1 (``--batch-groups 1``, or the slots do not divide), with ``STRATA_BATCH_MTP_SERIAL`` or ``--adapt-async 1`` (the
     serial windows draft), or with ``STRATA_PIPED_MTP`` (the opt-in drafts in the pipelined groups: not claimed here). The single request still drafts (NONE_IN_SLOTS)."""
     items = [str(a) for a in args or []]
-    if "--batch-mtp" not in items and _slot_env_value(config_env, "STRATA_BATCH_MTP") in ("", "0"):
+    if "--batch-mtp" not in items and _slot_env_initial(config_env, "STRATA_BATCH_MTP") in ("", "0"):
         return False
     n = request_count(items, slots)
     if stages < 2 or n < 2 or "--pipeline-windows" in items:
         return False
-    if _slot_env_value(config_env, "STRATA_PIPED_MTP") not in ("", "0"):
+    if _slot_env_initial(config_env, "STRATA_PIPED_MTP") not in ("", "0"):
         return False
     given = _flag_value(items, "--batch-groups")
     if given is not None:
         return given.strip().lower() != "1"
     if max([d for d in range(2, min(stages, n) + 1) if n % d == 0] or [1]) < 2:
         return False
-    if _slot_env_value(config_env, "STRATA_BATCH_MTP_SERIAL") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
+    if _slot_env_initial(config_env, "STRATA_BATCH_MTP_SERIAL") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
         return False
     return True
 
@@ -1414,7 +1415,7 @@ def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool 
     items = [str(a) for a in args or []]
     if split or request_count(items, slots) < 2 or "--layer-split" in items or "--pipeline-windows" in items:
         return False
-    return _slot_env_value(config_env, "STRATA_BATCH_DF2") != "0"
+    return _slot_env_initial(config_env, "STRATA_BATCH_DF2") != "0"
 
 
 def mtp_line(reason: str) -> str:

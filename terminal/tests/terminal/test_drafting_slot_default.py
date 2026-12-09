@@ -294,7 +294,7 @@ class TheStart(unittest.TestCase):
 
         args = [*self.args, "--batch-mtp"]
         gpus = [0, 1, 2, 3]
-        for configured, inherited, expected in (("1", "0", ""), ("0", "1", drafting.NONE_IN_SLOTS)):
+        for configured, inherited, expected in (("1", "0", ""), ("0", "1", drafting.NONE_IN_SLOTS), ("00", "1", drafting.NONE_IN_SLOTS)):
             with self.subTest(configured=configured), mock.patch.dict(os.environ, {"STRATA_PIPED_MTP": inherited}):
                 env = {"STRATA_PIPED_MTP": configured, "STRATA_BATCH_MTP_SERIAL": "0"}
                 cfg = self.cfg(drafting="mtp", args=list(args), env=env)
@@ -311,7 +311,7 @@ class TheStart(unittest.TestCase):
     def test_batch_mtp_and_serial_slot_notes_read_the_config(self):
         with mock.patch.dict(os.environ, {"STRATA_BATCH_MTP": "1", "STRATA_BATCH_MTP_SERIAL": "0", "STRATA_PIPED_MTP": "0"}):
             self.assertFalse(drafting.slots_draft_nothing([], 4, config_env={}))
-            for value in ("", 0):
+            for value in ("", 0, "00"):
                 with self.subTest(value=value):
                     self.assertTrue(drafting.slots_draft_nothing([], 4, config_env={"STRATA_BATCH_MTP": value}))
             self.assertTrue(drafting.batch_mtp_dropped([], 4, 2, config_env={}))
@@ -319,11 +319,12 @@ class TheStart(unittest.TestCase):
 
     def test_slot_draft_log_reads_the_config_override(self):
         self.pack()
-        cfg = self.cfg(drafting="dflash2", parallel=3, env={"STRATA_BATCH_DF2": "0"})
         with mock.patch.dict(os.environ, {"STRATA_BATCH_DF2": "1"}):
-            lines = self.lines(cfg)
-        self.assertNotIn(f"[strata] {drafting.SLOT_DRAFTS_LINE}", lines)
-        self.assertTrue(any(line.startswith("[strata] drafting: DFlash2 alone") for line in lines))
+            for value in ("0", "00"):
+                with self.subTest(value=value):
+                    lines = self.lines(self.cfg(drafting="dflash2", parallel=3, env={"STRATA_BATCH_DF2": value}))
+                    self.assertNotIn(f"[strata] {drafting.SLOT_DRAFTS_LINE}", lines)
+                    self.assertTrue(any(line.startswith("[strata] drafting: DFlash2 alone") for line in lines))
 
     def plan_by_command(self, parallel, args=None, gpus=None, *, config_env=None, mode=None, **env) -> str:
         """The plan line `strata drafting plan` shows for this config (strata_cli/drafting_cmd.py: _inputs, then decide)."""
