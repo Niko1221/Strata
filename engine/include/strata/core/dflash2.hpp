@@ -139,6 +139,15 @@ public:
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
 
+    /// LoopMax multi-block helpers (opt-in):
+    /// - draft_block_only runs the block-only graph (exec_[0]) for `anchor` at `anchor_pos` without mutating the KV ring or lineage log.
+    /// - draft_tentative writes `n_tent` (0..kRows) tentative context rows at [pos0, pos0 + n_tent) into the KV ring's slack slots (without
+    ///   recording them in the lineage log or advancing have_ctx_/ring_hi_) and drafts a 2nd block from `anchor` at pos0 + n_tent.
+    /// - rollback_tentative invalidates the tentative ring tags [pos0, pos0 + n_tent) before the committed full-depth taps are written.
+    bool draft_block_only(int64_t anchor_pos, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    bool draft_tentative(const float* taps_dev, int n_tent, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    bool rollback_tentative(int64_t pos0, int n_tent, std::string& err);
+
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
