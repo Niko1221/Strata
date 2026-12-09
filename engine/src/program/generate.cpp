@@ -10159,6 +10159,10 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        // Under STRATA_EP2=1, ep2.init sizes both GPUs' expert caches from live VRAM after dropping 1-card
+        // native_dense and allocating EP2 state; skip the 1-card spill walk so it does not inflate
+        // o.vram_reserve_mib, disable pf_borrow, or move the split output head to host RAM.
+        if (!strata::core::ep2_requested()) {
         // SHORT OF VRAM: A LOAN THAT LEAVES LESS.  The prompt path borrows cache slots for its buffers and the cache keeps 128 behind; a card whose cache stays smaller
         // than that (8 GB NVIDIA, 128K: 112-212 slots) used to be squeezed by lowering the reserve to give the cache its 326 working slots, which left 100 MiB
         // free and stopped the first long prompt ("mmq: out of memory"), or gave the prompt path its own 600 MiB of buffers on top and stopped with "do not
@@ -10308,6 +10312,7 @@ int main(int argc, char** argv) {
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
                          reserve_tip.c_str());
+        }
         }
     } else if (multi_gpu && o.expert_cache > 0) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
@@ -11319,6 +11324,16 @@ int main(int argc, char** argv) {
         }
         o.adapt_every = 0;
         o.expert_cache = (int) xcache.slots();
+        if (g_lend_keep == 128 && o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && !o.vram_reserve_given &&
+            xcache.slots() > 0) {
+            const int64_t blob_s = (int64_t) nibble_max_slot_bytes();
+            const int64_t need_s = ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob_s - 1) / blob_s + g_lend_keep;
+            if ((int64_t) xcache.slots() < need_s) {
+                std::fprintf(stderr, "strata generate: EP2: CUDA%d cache (%lld slots) is too small to lend 256-token prompt buffers and keep %lld more: keeping 16\n",
+                             ep2.dev0(), (long long) xcache.slots(), (long long) g_lend_keep);
+                g_lend_keep = 16;
+            }
+        }
     }
     const bool ep2_skip_ver = strata::core::ep2_should_skip_verifier(
         ep2.active(), strata::core::ep2_check_mode(), ep2.dropped_native_dense());
