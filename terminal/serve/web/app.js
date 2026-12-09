@@ -1408,11 +1408,14 @@ function releasePending() {
   if (!pending) return;
   const p = pending;
   pending = null;
+  returnToComposer(p);
+  setBusy(!!busy);
+}
+function returnToComposer(p) {
   if (!$("input").value.trim()) $("input").value = p.text;
   else $("input").value = `${p.text}\n\n${$("input").value}`;
   attachments = [...p.images, ...p.files, ...attachments];
   renderAttachments(); autosize();
-  setBusy(!!busy);
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
 function settlePending(cut, finished) {
@@ -1434,14 +1437,15 @@ async function send(payload) {
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
+  messages.push(user);
   if (own) {
     attachments = [];
     renderAttachments();
     $("input").value = "";
     autosize();
   }
-  return generateReply();
+  return generateReply({user});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
@@ -1490,6 +1494,21 @@ async function generateReply(opts = {}) {
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+      const user = opts.user;
+      if (r.status === 400 && user?.images.length && messages.at(-2) === user &&
+          typeof msg === "string" && msg.startsWith("the image could not be read")) {
+        // The rejected turn will block later requests if its picture stays in the history.
+        messages.splice(-2);
+        busy = null;
+        setBusy(false);
+        returnToComposer(user);
+        renderChat();
+        paintLive();
+        saveChat();
+        toast("error", tr("toast.requestFailed", "The request failed"),
+              tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
+        return;
+      }
       if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
       throw new Error(msg);
     }
