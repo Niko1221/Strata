@@ -140,6 +140,48 @@ int main() {
     for (const auto& pr : p1) if (pr.first == 0 && pr.second < 100) ++l0_on_1;
     check(l0_on_0 == 50 && l0_on_1 == 50, "top-100 hot experts on layer 0 balanced 50/50");
 
+    // Verify complete q4_lite (trunk40.gguf) EP2 weight manifest and self-check formatting.
+    {
+        const auto specs = ep2_required_weights(ok_in.g, true);
+        std::set<std::string> names;
+        for (const auto& sp : specs) {
+            check(names.insert(sp.name).second, "unique required weight name");
+        }
+        // Expected total: 40*(8 HC + 5 MoE) + 30*9 GDN + 10*10 QSA + 6 PLE + 3 output_hc = 899 tensors.
+        check(names.size() == 899, "q4_lite required weight count == 899");
+        // Verify QSA indexer names match trunk40.gguf (q_proj/k_proj, NOT attn_q_b/attn_k).
+        for (int l = 0; l < 40; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (is_qsa_layer(ok_in.g, l)) {
+                check(names.count(p + "indexer.q_proj.weight") == 1, "QSA has indexer.q_proj.weight");
+                check(names.count(p + "indexer.k_proj.weight") == 1, "QSA has indexer.k_proj.weight");
+                check(names.count(p + "indexer.q_norm.weight") == 1, "QSA has indexer.q_norm.weight");
+                check(names.count(p + "indexer.k_norm.weight") == 1, "QSA has indexer.k_norm.weight");
+                check(names.count(p + "indexer.attn_q_b.weight") == 0, "no MLA indexer.attn_q_b.weight");
+                check(names.count(p + "indexer.attn_k.weight") == 0, "no MLA indexer.attn_k.weight");
+                check(names.count(p + "attn_q.weight") == 1, "QSA has attn_q.weight");
+                check(names.count(p + "attn_k.weight") == 1, "QSA has attn_k.weight");
+                check(names.count(p + "attn_v.weight") == 1, "QSA has attn_v.weight");
+                check(names.count(p + "attn_output.weight") == 1, "QSA has attn_output.weight");
+            } else {
+                check(names.count(p + "attn_qkv.weight") == 1, "GDN has attn_qkv.weight");
+                check(names.count(p + "attn_gate.weight") == 1, "GDN has attn_gate.weight");
+                check(names.count(p + "ssm_out.weight") == 1, "GDN has ssm_out.weight");
+                check(names.count(p + "ssm_a") == 1, "GDN has ssm_a");
+                check(names.count(p + "ssm_dt.bias") == 1, "GDN has ssm_dt.bias");
+            }
+        }
+        check(names.count("blk.1.ple_key.weight") == 1, "PLE key present");
+        check(names.count("output_hc_norm.weight") == 1, "output_hc_norm present");
+        check(ep2_required_weights(ok_in.g, false).size() == 893, "without PLE == 893");
+
+        const std::string msg = ep2_format_missing_weights({"blk.3.indexer.k_proj.weight (missing)",
+                                                            "blk.3.indexer.q_proj.weight (missing)"});
+        check(msg.find("2 issues") != std::string::npos, "plural count in self-check message");
+        check(msg.find("blk.3.indexer.k_proj.weight (missing)") != std::string::npos, "first missing listed");
+        check(msg.find("blk.3.indexer.q_proj.weight (missing)") != std::string::npos, "second missing listed");
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }
