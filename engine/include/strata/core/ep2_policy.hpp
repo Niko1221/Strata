@@ -159,6 +159,50 @@ inline float ep2_adapt_min_gain() {
     return ep2_adapt_min_gain_of(std::getenv("STRATA_EP2_ADAPT_MIN_GAIN"));
 }
 
+struct Ep2AdaptWindowParams {
+    int every = 4;
+    int max_swaps = 5;
+    float min_usage = 2.0f;
+    float min_gain = 1.5f;
+};
+
+// Per-request adaptive schedule: bursts aggressively on the first 2 windows of each request (every window,
+// lower threshold, up to 8 swaps) and warms through windows 2..7 before settling to 2/4-window cadence.
+inline Ep2AdaptWindowParams ep2_adapt_window_params(int64_t req_win,
+                                                    const char* every_env,
+                                                    const char* swaps_env,
+                                                    const char* min_gain_env) {
+    Ep2AdaptWindowParams p{};
+    if (req_win < 2) {
+        p.every = 1;
+        p.max_swaps = 8;
+        p.min_usage = 1.0f;
+        p.min_gain = 0.75f;
+    } else if (req_win < 8) {
+        p.every = 1;
+        p.max_swaps = 6;
+        p.min_usage = 1.5f;
+        p.min_gain = 1.0f;
+    } else if (req_win < 24) {
+        p.every = 2;
+        p.max_swaps = 5;
+        p.min_usage = 2.0f;
+        p.min_gain = 1.5f;
+    } else {
+        p.every = 4;
+        p.max_swaps = 5;
+        p.min_usage = 2.0f;
+        p.min_gain = 1.5f;
+    }
+    if (every_env != nullptr && every_env[0] != '\0') p.every = ep2_adapt_every_of(every_env, req_win);
+    if (swaps_env != nullptr && swaps_env[0] != '\0') p.max_swaps = ep2_adapt_max_swaps_of(swaps_env);
+    if (min_gain_env != nullptr && min_gain_env[0] != '\0') {
+        p.min_gain = ep2_adapt_min_gain_of(min_gain_env);
+        p.min_usage = std::max(1.0f, p.min_gain);
+    }
+    return p;
+}
+
 struct Ep2AdaptSwap {
     float gain = 0.0f;
     int32_t layer = 0;

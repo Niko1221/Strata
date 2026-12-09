@@ -467,6 +467,22 @@ int main() {
         check(ep2_adapt_every_of(nullptr, 0) == 2 && ep2_adapt_every_of(nullptr, 24) == 4, "adapt warmup 2 -> steady 4");
         check(ep2_adapt_max_swaps_of(nullptr) == 5 && ep2_adapt_max_swaps_of("64") == 32, "adapt max_swaps default & clamp");
         {
+            const auto w0 = ep2_adapt_window_params(0, nullptr, nullptr, nullptr);
+            const auto w1 = ep2_adapt_window_params(1, nullptr, nullptr, nullptr);
+            const auto w3 = ep2_adapt_window_params(3, nullptr, nullptr, nullptr);
+            const auto w10 = ep2_adapt_window_params(10, nullptr, nullptr, nullptr);
+            const auto w30 = ep2_adapt_window_params(30, nullptr, nullptr, nullptr);
+            check(w0.every == 1 && w0.max_swaps == 8 && w0.min_usage == 1.0f && w0.min_gain == 0.75f,
+                  "first-2-window burst schedule");
+            check(w1.every == 1 && w1.max_swaps == 8 && w1.min_usage == 1.0f, "window 1 burst schedule");
+            check(w3.every == 1 && w3.max_swaps == 6 && w3.min_usage == 1.5f, "windows 2..7 warmup schedule");
+            check(w10.every == 2 && w10.max_swaps == 5 && w10.min_usage == 2.0f, "windows 8..23 mid schedule");
+            check(w30.every == 4 && w30.max_swaps == 5 && w30.min_usage == 2.0f, "steady-state schedule");
+            const auto ov = ep2_adapt_window_params(0, "3", "12", "2.5");
+            check(ov.every == 3 && ov.max_swaps == 12 && ov.min_gain == 2.5f && ov.min_usage == 2.5f,
+                  "explicit env overrides respected");
+        }
+        {
             constexpr int64_t NL = 2, NE = 8;
             std::vector<int32_t> r0(NL * NE, -1), r1(NL * NE, -1);
             std::vector<int32_t> pr(NL * NE, 0);

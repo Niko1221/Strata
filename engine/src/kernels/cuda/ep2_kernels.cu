@@ -618,6 +618,36 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     }
     __syncthreads();
 
+    // 2. Rank-0 sparse CPU miss publish fires IMMEDIATELY once union misses are known (before plan build)
+    //    so the host AVX-2 pool wakes as early as possible behind plan + shared expert + GPU hits.
+    if (m_miss_seq != nullptr) {
+        const uint32_t miss_mask = s_tok_miss_mask;
+        if (miss_mask == 0u) {
+            if (tid == 0) *d_has_miss = 0u;
+        } else {
+            const int emb4 = n_embd >> 2;
+            const float4* x4 = reinterpret_cast<const float4*>(x);
+            float4* mx4 = reinterpret_cast<float4*>(m_x);
+            for (int t = 0; t < n_tok; ++t) {
+                if ((miss_mask & (1u << t)) == 0u) continue;
+                const size_t base4 = (size_t) t * (size_t) emb4;
+                for (int i = tid; i < emb4; i += 256) mx4[base4 + i] = x4[base4 + i];
+            }
+            if (tid < n) ((volatile int32_t*) m_ids)[tid] = s_raw_ids[tid];
+            __syncthreads();
+            if (tid == 0) {
+                const uint32_t seq = (*d_miss_seq) + 1u;
+                *d_miss_seq = seq;
+                *d_has_miss = seq;
+                if (d_miss_layers != nullptr) *d_miss_layers = (*d_miss_layers) + 1ull;
+                *(volatile int32_t*) m_miss_layer = layer;
+                __threadfence_system();
+                *(volatile uint32_t*) m_miss_seq = seq;
+            }
+        }
+    }
+
+    // 3. Partial-residency device hits plan (Pascal sm_61 native, no __match_any_sync).
     int first_j = tid;
     int rank_in_group = 0;
     int count_same = 0;
@@ -679,34 +709,6 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
             counts[1] = entries;
             counts[2] = 0;
             if (d_group_count != nullptr) *d_group_count = (*d_group_count) + (unsigned long long) groups;
-        }
-    }
-
-    // 3. Rank-0 sparse CPU miss publish (overlaps CPU miss dispatch with shared expert + GPU hits).
-    if (m_miss_seq != nullptr) {
-        const uint32_t miss_mask = s_tok_miss_mask;
-        if (miss_mask == 0u) {
-            if (tid == 0) *d_has_miss = 0u;
-        } else {
-            const int emb4 = n_embd >> 2;
-            const float4* x4 = reinterpret_cast<const float4*>(x);
-            float4* mx4 = reinterpret_cast<float4*>(m_x);
-            for (int t = 0; t < n_tok; ++t) {
-                if ((miss_mask & (1u << t)) == 0u) continue;
-                const size_t base4 = (size_t) t * (size_t) emb4;
-                for (int i = tid; i < emb4; i += 256) mx4[base4 + i] = x4[base4 + i];
-            }
-            if (tid < n) ((volatile int32_t*) m_ids)[tid] = s_raw_ids[tid];
-            __syncthreads();
-            if (tid == 0) {
-                const uint32_t seq = (*d_miss_seq) + 1u;
-                *d_miss_seq = seq;
-                *d_has_miss = seq;
-                if (d_miss_layers != nullptr) *d_miss_layers = (*d_miss_layers) + 1ull;
-                *(volatile int32_t*) m_miss_layer = layer;
-                __threadfence_system();
-                *(volatile uint32_t*) m_miss_seq = seq;
-            }
         }
     }
 }
