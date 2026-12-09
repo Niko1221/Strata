@@ -258,6 +258,35 @@ class MaxTokens(unittest.TestCase):
                     self.assertEqual(text, reply)
                     self.assertEqual(result["choices"][0]["finish_reason"], "stop")
 
+    def test_legacy_completions_stream_queue_timeout_is_sse_error(self):
+        from serve.server import QueueWaitExpired
+
+        def expired(*args, **kwargs):
+            raise QueueWaitExpired("queue wait expired")
+            yield
+
+        request = urllib.request.Request(self.base + "/v1/completions", data=json.dumps({
+            "model": "m", "prompt": "raw", "max_tokens": 8, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"})
+        with mock.patch.object(self.svc, "run", side_effect=expired):
+            with urllib.request.urlopen(request, timeout=30) as response:
+                status, raw = response.status, response.read().decode()
+        self.assertEqual(status, 200)
+        self.assertNotIn("HTTP/", raw)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(chunks[-1]["error"]["code"], "queue_wait_timeout")
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+
+    def test_legacy_completions_inkling_empty_output_stays_empty(self):
+        engine = RecordingEngine(self.svc.tok, "", max_context=CTX)
+        with mock.patch.object(self.svc, "engine", engine), mock.patch.object(self.svc, "inkling", True):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    text, result = self.raw_completion_text({"model": "m", "prompt": "raw",
+                        "max_tokens": 128, "stream": stream})
+                    self.assertEqual(text, "")
+                    self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+
     def test_legacy_completions_ignores_chat_budget_defaults(self):
         engine = RecordingEngine(self.svc.tok, "xy" * 700, max_context=CTX)
         for defaults in ({"sampling_defaults": {"reasoning_budget_tokens": 64}},

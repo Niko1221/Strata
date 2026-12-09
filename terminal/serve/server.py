@@ -6496,14 +6496,13 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
-        # raw completions use only a budget the caller supplied, read before the shared settings are merged
-        raw_budget = (self.reasoning_budget(sampling)
+        raw_budget = (self.reasoning_budget(sampling, announce=True)
                       if raw and thinking and (sampling or {}).get("reasoning_budget_tokens") is not None else None)
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
         # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
@@ -6530,13 +6529,10 @@ class Service:
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
-        think_budget = thinking or self.inkling
-        if raw:
-            budget = raw_budget
-        else:
-            budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
+        think_budget = not raw and (thinking or self.inkling)
+        budget = raw_budget if raw else (self.reasoning_budget(sampling, announce=True) if think_budget else None)
         room_cap = INKLING_ROOM_MIN_CAP if self.inkling else ANSWER_ROOM_MIN_CAP     # Inkling: whatever max_tokens, the answer keeps its share
-        if think_budget and not raw and not budget and self.answer_room and max_new and max_new >= room_cap:
+        if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
             # the cut-off in the middle of the thinking and NO answer.  So thinking is closed early enough to leave
@@ -7219,7 +7215,7 @@ class Service:
             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
             yield "event", ev
         hold.armed = False
-        if (self.inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
+        if (not raw and self.inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
                 and not cancel.is_set()):
             # Never a silent empty reply: nothing visible could be produced (the thinking took the whole token limit, or the model stopped with
             # nothing to say even after the retry above).  Say so in the answer; finish_reason stays as it is.
@@ -8518,7 +8514,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     check_model = getattr(svc, "check_model", None)
                     if callable(check_model):
                         model_err = check_model(req)
@@ -8527,7 +8523,7 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
-                if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -9181,19 +9177,19 @@ def make_handler(svc: Service):
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                cancel.set()
                 stream_chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+            except EngineDied as e:
                 self._chat_failed(died_note(e))
             except QueueWaitExpired as e:
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
-            except ValueError as e:                          # the engine's ERR after the stream started
+            except ValueError as e:
                 self._chat_failed(str(e))
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
                 self._chat_failed(str(e))
             except ClientGone:
                 raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
+            except Exception:
                 self._chat_failed(self._stream_crashed())
 
         def _responses_ready(self, req, events):
