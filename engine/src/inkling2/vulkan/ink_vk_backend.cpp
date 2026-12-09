@@ -133,9 +133,13 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         cx->device_name().find("NVIDIA") != std::string::npos ? "\n#define INK_E2M1_BITS 1\n" : "\n";
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
-    // Prefill copy of the same pair with 8 tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
+    // Prefill copy of the same pair with more tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
     // shaderc load the same <stem>.spv for both libraries and so run the 4-token block everywhere.
-    lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB 8\n" + moe_src);
+    // 16 measured +7% prefill over 8 on RADV GFX1201 (RX 9070, decode-id fingerprint identical); M1 Max loses
+    // at 16, so the block stays 8 everywhere else.
+    const std::string moe_pf_tb =
+        cx->device_name().find("GFX1201") != std::string::npos ? "16" : "8";
+    lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB " + moe_pf_tb + "\n" + moe_src);
     if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
     // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
     // block; M=1 decode measured +7% on RADV GFX1201 and +4% on an RTX 5060 Ti. Without shaderc
