@@ -483,10 +483,38 @@ python3 dev/bench-agent-stats.py --alpha 0.01 \
 # machine-readable CSV output
 python3 dev/bench-agent-stats.py --csv \
   dev/agent-bench-run-a/ dev/agent-bench-run-b/
+
+# answer quality scoring against case rubrics (single group)
+python3 dev/bench-agent-quality.py dev/agent-bench-run-a/
+
+# answer quality comparison between two groups
+python3 dev/bench-agent-quality.py \
+  --label-a "baseline" --label-b "dev-abliterated" \
+  dev/agent-bench-baseline/ dev/agent-bench-fast/
+
+# use a different rubric dataset
+python3 dev/bench-agent-quality.py \
+  --dataset benchmarks/strata_graph_eval_v1.jsonl \
+  dev/agent-bench-run-a/
+
+# machine-readable CSV output
+python3 dev/bench-agent-quality.py --csv \
+  dev/agent-bench-run-a/ dev/agent-bench-run-b/
 ```
 
 `dev/bench-agent-all.sh` runs this summary automatically at the end of a full
 suite.
+
+## Answer quality scoring
+
+`dev/bench-agent-quality.py` scores each answer against the case-specific rubric
+from `benchmarks/strata_graph_eval_v1.jsonl`. Each case has 4 rubric criteria
+(e.g., "Identifies X as a session-level literal match", "Does not infer both
+paths were involved", "States archive completeness limitations"). The scorer uses
+deterministic rule-based pattern matching, not an LLM judge.
+
+Quality % = rubric criteria passed / total × 100. Use this alongside decode
+tok/s to ensure speed gains don't come at the cost of answer correctness.
 
 ## Tuning plan (gfx1151, Linux)
 

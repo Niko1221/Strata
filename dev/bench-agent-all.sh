@@ -241,3 +241,19 @@ record_trend_from_results "$TREND_FILE" \
   "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
   "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
   echo "   (trend could not be recorded — results files may not exist yet)"
+
+# --- answer quality scoring ----------------------------------------------------
+QUALITY_DATASET="$REPO/benchmarks/strata_graph_eval_v1.jsonl"
+echo "==> scoring answer quality against rubrics ($QUALITY_DATASET)"
+python3 "$REPO/dev/bench-agent-quality.py" \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+  --dataset "$QUALITY_DATASET" 2>/dev/null || \
+  echo "   (quality scoring could not be run — results files may not exist yet)"
+
+echo "==> quality comparison: live vs dev abliterated"
+python3 "$REPO/dev/bench-agent-quality.py" \
+  --label-a "live" --label-b "dev-abliterated" \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+  --dataset "$QUALITY_DATASET" 2>/dev/null || \
+  echo "   (quality comparison could not be run — results files may not exist yet)"
