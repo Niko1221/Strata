@@ -276,7 +276,7 @@ bool alloc_mapped_portable(size_t bytes, int dev0, int dev1, void** h_out, void*
 }
 
 std::string short_kernel_name(const char* raw) {
-    if (!raw) return "kernel";
+    if (!raw || raw[0] == '\0') return "kernel";
     std::string s(raw);
 #if defined(__GNUC__) && !defined(_WIN32)
     int status = 0;
@@ -284,14 +284,9 @@ std::string short_kernel_name(const char* raw) {
     if (status == 0 && dem != nullptr) {
         s = dem;
         std::free(dem);
-        const size_t paren = s.find('(');
-        if (paren != std::string::npos) s.resize(paren);
-        const size_t ns = s.rfind("::");
-        if (ns != std::string::npos) s = s.substr(ns + 2);
     }
 #endif
-    if (s.size() > 60) s.resize(60);
-    return s;
+    return ep2_format_demangled_kernel_name(s, raw);
 }
 
 void dump_graph_nodes(cudaGraph_t graph, int dev, const char* label) {
