@@ -2094,10 +2094,9 @@ void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs) {
     const int64_t N = g.n_embd, HC = g.hc;
     const int64_t NH = gh.n_head, NKV = gh.n_head_kv, IQ = gh.idx_q_heads;
 
-    ep2_window_prologue(R.d_win_gen, rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr, cs);
-    copy_i32_from_mapped(R.tok, R.m_tok, T, cs);
-    copy_i32_from_mapped(R.step, R.m_step, (int64_t) T * kStepCount, cs);
-    copy_i32_from_mapped(R.pos, R.m_pos, (int64_t) T * (NH + NKV + IQ), cs);
+    ep2_prologue_copy(R.d_win_gen, rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
+                      R.tok, R.m_tok, T, R.step, R.m_step, (int) ((int64_t) T * kStepCount),
+                      R.pos, R.m_pos, (int) ((int64_t) T * (NH + NKV + IQ)), cs);
     native_embed()->gather_dev(R.tok, T, R.emb, cs);
     broadcast_streams(R.emb, R.R, N, (int) HC, T, cs);
 }
@@ -2376,10 +2375,10 @@ void Ep2Decode::record_head(int rk, int T, cudaStream_t cs, const ProfileHooks* 
         ep2_head_push_argmax(R.max_val, R.max_idx, T, R.head_peer_val, R.head_peer_idx,
                              R.head_peer_flag, R.d_win_gen, cs);
     } else {
-        ep2_head_wait_argmax(R.head_local_flag, R.m_err, R.d_win_gen, timeout_cycles_, cs,
-                             prof ? (prof->cycles ? prof->cycles + 3 : nullptr) : nullptr);
-        argmax_merge_halves(R.max_val, R.max_idx, R.head_local_val, R.head_local_idx, T, R.m_out, cs);
-        ep2_signal_done(R.m_win_done, cs);
+        ep2_head_wait_merge_done(R.max_val, R.max_idx, R.head_local_val, R.head_local_idx,
+                                 T, R.m_out, R.m_win_done, R.head_local_flag, R.m_err,
+                                 R.d_win_gen, timeout_cycles_, cs,
+                                 prof ? (prof->cycles ? prof->cycles + 3 : nullptr) : nullptr);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 }
