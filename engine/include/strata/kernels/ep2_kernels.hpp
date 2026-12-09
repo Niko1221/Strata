@@ -47,6 +47,18 @@ void ep2_head_wait_merge_done(const float* v0, const int32_t* i0,
 
 void ep2_signal_done(uint32_t* m_win_done, void* stream);
 
+size_t ep2_logits_max_sumexp_half_scratch_bytes();
+
+void ep2_logits_max_sumexp_half(const float* logits, int n_rows, int row_offset,
+                                void* scratch, float* stat_out, void* stream);
+
+void ep2_logits_merge_select_prob(const float* stat0, const float* stat1,
+                                  const float* R_src, int64_t R_stride,
+                                  const int32_t* row_dev, float* R_dst,
+                                  int32_t* out_ids, float* out_probs,
+                                  int32_t* tok_dst, int32_t* m_out,
+                                  int j, float* m_prob, void* stream);
+
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
                             int head_idx, bool pack_to_single, void* stream);
 

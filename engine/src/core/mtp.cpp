@@ -10,6 +10,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/ep2_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
@@ -1838,6 +1839,24 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        if (!sub && head_->is_split() && T == 1 && !coupled_rec_ && !MtpDrafter::top2_env() &&
+            strata::core::ep2_mtp_split_reduce_enabled() &&
+            head_->run_greedy_prob_split(xq_, head_logits_,
+                                         select_j_ >= 0 ? R_ : nullptr,
+                                         select_j_ >= 0 ? (HC * N) : 0,
+                                         select_j_ >= 0 ? (row_ + 1) : nullptr,
+                                         select_j_ >= 0 ? Rin_ : nullptr,
+                                         out_ids_, probs_,
+                                         select_j_ >= 0 ? tok_ : nullptr,
+                                         select_j_ >= 0 ? m_out_ : nullptr,
+                                         select_j_ >= 0 ? select_j_ : 0,
+                                         select_j_ >= 0 ? m_prob_ : nullptr,
+                                         cs)) {
+            if (select_j_ >= 0) fused_select_done_ = true;
+            g_mp.stamp(14, cs);
+            g_mp.stamp(15, cs);
+            return true;
+        }
         if (!sub && head_->is_split()) {
             head_->run_logits_split(xq_, head_logits_, T, cs);
         } else {

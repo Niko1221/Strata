@@ -6,6 +6,10 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "strata/kernels/ep2_kernels.hpp"
+#define STRATA_HAS_EP2_KERNELS 1
+#endif
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -56,6 +60,8 @@ void NativeHead::unload() {
         if (peer_max_val_) cudaFree(peer_max_val_);
         if (peer_max_idx_) cudaFree(peer_max_idx_);
         if (peer_nf_) cudaFree(peer_nf_);
+        if (peer_pick_scr_) cudaFree(peer_pick_scr_);
+        if (peer_stat_) cudaFree(peer_stat_);
         (void) cudaGetLastError();
     }
     if (device_ >= 0) {
@@ -66,6 +72,9 @@ void NativeHead::unload() {
         if (max_val1_) cudaFree(max_val1_);
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
+        if (split_pick_scr0_) cudaFree(split_pick_scr0_);
+        if (split_stat0_) cudaFree(split_stat0_);
+        if (split_stat1_) cudaFree(split_stat1_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
@@ -89,6 +98,8 @@ void NativeHead::unload() {
     peer_logits_ = max_val0_ = max_val1_ = peer_max_val_ = nullptr;
     max_idx0_ = max_idx1_ = peer_max_idx_ = nullptr;
     nf1_ = peer_nf_ = nullptr;
+    split_pick_scr0_ = peer_pick_scr_ = nullptr;
+    split_stat0_ = split_stat1_ = peer_stat_ = nullptr;
     bytes_ = 0;
     n_in_ = n_out_ = 0;
     type_ = -1;
@@ -166,6 +177,15 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                           cudaMalloc((void**) &max_val1_, (size_t) max_st * sizeof(float)) == cudaSuccess &&
                           cudaMalloc((void**) &max_idx1_, (size_t) max_st * sizeof(int32_t)) == cudaSuccess &&
                           cudaMalloc((void**) &nf1_, (size_t) max_st * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t)) == cudaSuccess;
+#if defined(STRATA_HAS_EP2_KERNELS)
+                    const size_t pick_scr_bytes = strata::kernels::ep2_logits_max_sumexp_half_scratch_bytes();
+                    if (ok0) {
+                        ok0 = cudaMalloc(&split_pick_scr0_, pick_scr_bytes) == cudaSuccess &&
+                              cudaMemset(split_pick_scr0_, 0, pick_scr_bytes) == cudaSuccess &&
+                              cudaMalloc((void**) &split_stat0_, 4 * sizeof(float)) == cudaSuccess &&
+                              cudaMalloc((void**) &split_stat1_, 4 * sizeof(float)) == cudaSuccess;
+                    }
+#endif
                     ev_in_ = ein;
                     if (ok0) {
                         ScopedDev on1(peer_device);
@@ -182,6 +202,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         peer_stream_ = ps;
                         ev_done_ = edone;
                         if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
+#if defined(STRATA_HAS_EP2_KERNELS)
+                        if (ok1) {
+                            ok1 = cudaMalloc(&peer_pick_scr_, pick_scr_bytes) == cudaSuccess &&
+                                  cudaMemset(peer_pick_scr_, 0, pick_scr_bytes) == cudaSuccess &&
+                                  cudaMalloc((void**) &peer_stat_, 4 * sizeof(float)) == cudaSuccess;
+                        }
+#endif
                     }
                     if (ok0 && ok1) {
                         const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
@@ -525,6 +552,44 @@ void NativeHead::run_logits_split(const void* xq, float* head_logits_dev0, int T
         }
     }
     ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split logits join ev_done");
+}
+
+bool NativeHead::run_greedy_prob_split(const void* xq, float* head_logits_dev0,
+                                       const float* R_src, int64_t R_stride, const int32_t* row_dev, float* R_dst,
+                                       int32_t* out_ids, float* out_probs, int32_t* tok_dst, int32_t* m_out,
+                                       int j, float* m_prob, void* stream0) const {
+#if defined(STRATA_HAS_EP2_KERNELS)
+    if (!is_split() || head_logits_dev0 == nullptr || split_pick_scr0_ == nullptr || peer_pick_scr_ == nullptr ||
+        split_stat0_ == nullptr || split_stat1_ == nullptr || peer_stat_ == nullptr) {
+        return false;
+    }
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    auto ps = static_cast<cudaStream_t>(peer_stream_);
+    const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, 1);
+
+    ck_cuda(cudaEventRecord((cudaEvent_t) ev_in_, cs0), "split greedy ev_in");
+    {
+        ScopedDev on1(peer_device_);
+        ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split greedy peer wait");
+        ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split greedy peer xq");
+        strata::kernels::native_mmvq(type_, peer_weights_, peer_xq_, peer_logits_, n_in_, split_rows1_, 1, ps);
+        strata::kernels::ep2_logits_max_sumexp_half(peer_logits_, split_rows1_, split_rows0_, peer_pick_scr_, peer_stat_,
+                                                    ps);
+        ck_cuda(cudaMemcpyAsync(split_stat1_, peer_stat_, 4 * sizeof(float), cudaMemcpyDefault, ps),
+                "split greedy pull stat1");
+        ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "split greedy ev_done");
+    }
+    strata::kernels::native_mmvq(type_, weights_, xq, head_logits_dev0, n_in_, split_rows0_, 1, cs0);
+    strata::kernels::ep2_logits_max_sumexp_half(head_logits_dev0, split_rows0_, 0, split_pick_scr0_, split_stat0_, cs0);
+    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split greedy join ev_done");
+    strata::kernels::ep2_logits_merge_select_prob(split_stat0_, split_stat1_, R_src, R_stride, row_dev, R_dst, out_ids,
+                                                  out_probs, tok_dst, m_out, j, m_prob, cs0);
+    return true;
+#else
+    (void) xq; (void) head_logits_dev0; (void) R_src; (void) R_stride; (void) row_dev; (void) R_dst;
+    (void) out_ids; (void) out_probs; (void) tok_dst; (void) m_out; (void) j; (void) m_prob; (void) stream0;
+    return false;
+#endif
 }
 
 void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream0) const {
