@@ -195,6 +195,7 @@ STRATA_PROGRAMS = {
 }
 OTHER_PROGRAMS = {
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
+    "serve/video.py": 3,               # ffprobe (duration, frame size) and ffmpeg (the frames of a video a request sends)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
     "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)
     "strata_control/doctor.py": 1,
