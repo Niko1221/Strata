@@ -30,6 +30,23 @@
 Nous recommandons **d'abord ISTA-DASLab**, puis **Unsloth** et d'autres fournisseurs, lorsqu'un modèle compatible tient en mémoire.
 
 <details>
+<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+
+| Paquet | Taille | Conçu pour |
+| --- | --- | --- |
+| **Strata Compact** | 11.49 GB | Carte graphique de 12 GiB |
+| **Strata Balanced** | 22.64 GB | Carte graphique de 24 GiB |
+| **Strata Ultra** | 28.08 GB | Carte graphique de 32 GiB |
+
+**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+
+Chaque paquet démarre sur une carte graphique de 6 GiB ou un Mac avec 16 GiB, et tourne plus vite avec plus de mémoire.
+
+[Paquets Strata sur Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
 
 | Fournisseur | Choix |
@@ -44,11 +61,43 @@ Nous recommandons **d'abord ISTA-DASLab**, puis **Unsloth** et d'autres fourniss
 </details>
 
 <details>
-<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+<summary><img src="../media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+
+| Paquet | Votre RAM | Carte graphique |
+| --- | --- | --- |
+| **SQ-64** | 64 GiB | 8, 12 ou 16 GiB |
+| **SQ-96** | 96 GiB | 8 ou 12 GiB |
+| **SQ-128** | 128 GiB | 8 ou 12 GiB |
+
+Le nombre dans le nom correspond à la mémoire vive (RAM) pour laquelle le paquet est conçu.
+
+[Paquets Hy4-Flash sur Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+
+</details>
+
+<details>
+<summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. Ce sont les paquets actuellement documentés pour ce modèle.
 
-[Guide du modèle et compatibilité](../QWEN36.md).
+**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. La même architecture et le même chemin du moteur que Qwen3.6-35B-A3B. Entrée du catalogue issue du correctif d'eSPiYa.
+
+[Guide du modèle et compatibilité](../QWEN36.md) · [Ornith : tailles et installation](../MODELS.md#ornith-15-35b-a3b)
+
+</details>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="../media/models/thinking-machines-white.png"><img src="../media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
+
+| Fournisseur | Choix |
+| --- | --- |
+| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
+| **GSQ-RCO** | IQ3\_S (11.43 GB) |
+| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
+
+SQ-20 est conçu pour une carte graphique de 24 GiB, SQ-15 pour 16 GiB et SQ-10 pour 12 GiB. Une carte de 4 GiB suffit pour commencer.
+
+[Paquets Strata sur Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [Fichiers GGUF Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) · [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
 
 </details>
 
@@ -66,7 +115,7 @@ Vous ne savez pas ce qui tient ? [Choisir un modèle pour votre ordinateur](../M
 
 Installez l'application, choisissez un modèle et commencez à discuter. Il y a un seul installateur par système. Au premier lancement, l'application télécharge le moteur de votre carte graphique. [Aide pour l'installateur](../INSTALL.md#the-app).
 
-<sub>Fichiers: `Strata-0.2.17-windows-x64-setup.exe` · `Strata-0.2.17-linux-x86_64.AppImage` · `Strata-0.2.17-macos-arm64.dmg`</sub>
+<sub>Fichiers: `Strata-0.2.29-windows-x64-setup.exe` · `Strata-0.2.29-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Application de bureau Strata avec une discussion et un aperçu du code en direct côte à côte">
@@ -125,6 +174,7 @@ Suivez les invites pour télécharger et démarrer un modèle. [Guide du Termina
 | **Intel Arc · Linux** | [Installation Intel](../INTEL_ARC.md) |
 | **Apple Silicon · M1 ou plus récent** | [Installation sur Mac](../MAC.md) |
 | **AMD Ryzen AI Max · Strix Halo** | [Installation Strix Halo](../STRIX_HALO.md) |
+| **NVIDIA DGX Spark · Linux** | [Installation DGX Spark](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
@@ -144,6 +194,15 @@ Lancez **`strata connect`** pour voir la configuration de votre outil. [Guide de
 [Tous les guides](..) · [Dépannage](../TROUBLESHOOTING.md) · [Signaler un bogue](https://github.com/Niko1221/Strata/issues/new/choose) ·
 [Benchmarks](../COMMUNITY_BENCHMARKS.md) · [Comment ça marche](../HOW_IT_WORKS.md) · [Contribuer](../../.github/CONTRIBUTING.md)
 
+## Sponsors de Strata
+
+<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
+<p align="center">
+  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/linger-logo-white.svg"><img src="../media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/olares-logo-white.svg"><img src="../media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
+</p>
+
 ## Soutenir Strata
 
 **Aidez à garder l'IA locale ouverte à tous.** Un parrainage sur GitHub ou un café aide à financer le développement et les tests sur davantage de matériel.
@@ -162,17 +221,23 @@ Merci à toutes les personnes qui soutiennent Strata.
 <a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
 <a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
 <a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
+<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
+<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
 
 <a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
 <a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
 <a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
 <a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
 <a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
 <a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
+<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
+<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
 <a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
 <a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
 <a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
+<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
+<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
+<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
 <!-- supporters:end -->
 
 Tous les soutiens et comment soutenir Strata : [SUPPORTERS.md](../../SUPPORTERS.md)

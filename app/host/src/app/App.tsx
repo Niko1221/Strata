@@ -4,7 +4,8 @@ import { useNative } from '../lib/native';
 import { Component, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSurfaceFocus } from '../lib/focus';
 import { closeSettings, useLocation } from '../lib/router';
-import { bootOnce, bootstrap, getState, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../lib/update-check';
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
@@ -15,6 +16,12 @@ import { useMedia } from '../lib/responsive';
 import { Btn, Dialog, IconBtn, Toasts } from '../components/ui';
 import { Brand } from '../components/Brand';
 import { ChatScreen } from '../screens/Chat';
+import { SubagentRow } from '../components/SubagentRow';
+import { api } from '../lib/client';
+import { appVersionLabel, formatWindowTitle } from '../lib/app-version';
+import { shownEngineVersion } from '../lib/engine-version';
+import { recordOf, useHelperRecords } from '../lib/helper-records';
+import type { SessionAgent } from '../lib/types';
 import { lazyScreen, useLoadedModule } from '../lib/lazy-screen';
 // The start screen is Chat. Every other screen loads the first time it is opened (7.1), so the first start reads and runs less code.
 const loadSetup = () => import('../screens/Setup');
@@ -30,6 +37,38 @@ function AppShell() {
     const rail = useStore((s) => s.rail);
     const ready = useStore((s) => s.ready);
     const setup = useStore((s) => s.setup);
+    const nativeVerKey = useNative(n => `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${n?.installed?.engine?.version ?? ''}`);
+    const [nativeAvail, nativeVer, nativeInstalledEngineVer] = nativeVerKey.split('|');
+    const engineVersion = shownEngineVersion(
+        nativeAvail === '1' || nativeVer || nativeInstalledEngineVer
+            ? { available: nativeAvail === '1', installed: { engine: { version: nativeInstalledEngineVer || null } } }
+            : null,
+        useStore((s) => s.engine?.engine.version),
+    );
+    const appVersion = appVersionLabel(setup?.app.version, nativeVer || null);
+    const windowTitle = formatWindowTitle(appVersion, engineVersion);
+    useEffect(() => {
+        document.title = windowTitle;
+        void api.post('/api/shell/title', { title: windowTitle }).catch(() => undefined);
+    }, [windowTitle]);
+    const autoUpdateCheck = useStore((s) => s.autoUpdateCheck);
+    const lastAutoUpdateCheckAt = useStore((s) => s.lastAutoUpdateCheckAt);
+    const connection = useStore((s) => s.connection);
+    const installedVersions = useInstalledVersions();
+    const didAutoUpdateCheck = useRef(false);
+    useEffect(() => {
+        if (!autoUpdateCheck || connection !== 'live' || didAutoUpdateCheck.current)
+            return;
+        if (Date.now() - lastAutoUpdateCheckAt < 24 * 60 * 60 * 1000)
+            return;
+        didAutoUpdateCheck.current = true;
+        const controller = new AbortController();
+        void fetchUpdateCheck(controller.signal).then((result) => {
+            publishUpdateCheck(result, installedVersions);
+            markAutoUpdateChecked(Date.now());
+        }).catch(() => undefined);
+        return () => controller.abort();
+    }, [autoUpdateCheck, connection, lastAutoUpdateCheckAt, installedVersions]);
     const paletteOpen = useStore((s) => s.paletteOpen);
     const focus = useStore((s) => s.focus);
     const firstRunOpen = useStore((s) => s.setupOpen);
@@ -98,8 +137,17 @@ function ConnectionBar() {
     const connection = useStore((s) => s.connection);
     const [retrying, setRetrying] = useState(false);
     const [failedRetries, setFailedRetries] = useState(0);
+    const [connectingElapsed, setConnectingElapsed] = useState(false);
     useEffect(() => { if (connection === 'live') setFailedRetries(0); }, [connection]);
-    if (connection === 'live')
+    useEffect(() => {
+        if (connection !== 'connecting') {
+            setConnectingElapsed(false);
+            return;
+        }
+        const timer = setTimeout(() => setConnectingElapsed(true), 1800);
+        return () => clearTimeout(timer);
+    }, [connection]);
+    if (connection === 'live' || (connection === 'connecting' && !connectingElapsed))
         return null;
     const offline = connection === 'offline';
     return (<div className="connbar" data-state={connection} role="status">
@@ -216,4 +264,47 @@ class AppBoundary extends Component<{
         return <div className="app-recovery"><h1 className="h2">{tr("Strata couldn\u2019t show this screen")}</h1><p>{tr("Your saved conversations and settings are still available.")}</p><Btn variant="primary" onClick={() => { void bootstrap().then(() => this.setState({ failed: false })); }}>{tr("Retry")}</Btn></div>;
     }
 }
-export function App() { return <AppBoundary><AppShell /></AppBoundary>; }
+
+/** A native helper window is the same trusted app, but without navigation or the
+ * parent chat. Its query is written only by the desktop shell. */
+function HelperWindow() {
+    const query = new URLSearchParams(window.location.search);
+    const sessionId = query.get('sessionId') ?? '';
+    const helperId = query.get('helperId') ?? '';
+    const record = recordOf(useHelperRecords(sessionId), helperId);
+    const messageCount = record?.messages?.length ?? 0;
+    const [agent, setAgent] = useState<SessionAgent | null>();
+    const [disconnected, setDisconnected] = useState(false);
+    useEffect(() => {
+      const controller = new AbortController();
+      const search = new URLSearchParams({ sessionId, helperId });
+      let timer: ReturnType<typeof setTimeout>;
+      async function read() {
+        try {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+          const result = await api.get<{ agent: SessionAgent | null; active: boolean }>(`/api/chat/helper/state?${search}`, signal);
+          if (controller.signal.aborted) return;
+          setAgent(result.agent);
+          setDisconnected(false);
+          if (!result.active) return;
+        } catch {
+          if (controller.signal.aborted) return;
+          setDisconnected(true);
+        }
+        timer = setTimeout(() => void read(), 1000);
+      }
+      void read();
+      return () => { controller.abort(); clearTimeout(timer); };
+    }, [sessionId, helperId, messageCount]);
+    return <main className="main helper-window"><div className="main__body"><div className="wrap stack">
+      <header className="main__head"><h1>{tr(agent?.name ?? 'Subagent')}</h1></header>
+      {disconnected && <p className="muted" role="status">{tr('Reconnecting…')}</p>}
+      {agent === null
+        ? <p className="muted">{tr('This helper is no longer available in this chat.')}</p>
+        : agent ? <SubagentRow agent={agent} sessionId={sessionId} record={record} panel /> : <BootSkeleton />}
+    </div></div></main>;
+}
+export function App() {
+    const helper = new URLSearchParams(window.location.search).get('helperWindow') === '1';
+    return <AppBoundary>{helper ? <HelperWindow /> : <AppShell />}</AppBoundary>;
+}

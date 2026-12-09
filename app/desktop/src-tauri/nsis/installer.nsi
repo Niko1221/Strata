@@ -740,6 +740,8 @@ Section Install
   !insertmacro StrataMigrateOldInstall "$LOCALAPPDATA\${PRODUCTNAME}" "$INSTDIR"
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Release bundled runtime locks such as control\python\DLLs\_bz2.pyd before extraction (#7396).
+  !insertmacro StrataStopOwnProcesses "$INSTDIR"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"

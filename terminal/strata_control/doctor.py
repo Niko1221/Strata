@@ -25,11 +25,101 @@ PATH_FLAGS = {
     "--expert-profile": "file",
     "--mtp": "directory",
     "--control-vector-scaled": "file_with_scale",
+    "--loop-adapter": "file",
 }
 MONITOR_TEXTUAL_VERSION = "8.2.8"
 
 
-def _location(raw: str, cfg: dict, config_path: Path) -> Path:
+_COMPONENT_PATH_RE = (
+    re.compile(r"^(?P<root>.+?[/\\]components[/\\]shapes[/\\](?P<shape>[^/\\]+)[/\\]engine)[/\\](?P<ver>[^/\\]+)(?:[/\\](?P<rest>.*))?$", re.I),
+    re.compile(r"^(?P<root>.+?[/\\]components[/\\]engine)[/\\](?P<ver>[^/\\]+)(?:[/\\](?P<rest>.*))?$", re.I),
+    re.compile(r"^(?P<root>.+?[/\\]components[/\\]control)[/\\](?P<ver>[^/\\]+)(?:[/\\](?P<rest>.*))?$", re.I),
+)
+
+
+def _active_component_folder(root: Path) -> Path | None:
+    try:
+        data = json.loads((root / "active.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        for key in ("version", "active", "current", "primary"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                cand = root / val.strip()
+                if cand.is_dir():
+                    return cand
+    return None
+
+
+def _newest_component_folders(root: Path, *, prefer_backend: str | None = None) -> list[Path]:
+    if not root.is_dir():
+        return []
+    try:
+        from strata_control import engine_component
+        ver_key = engine_component._version_key
+    except Exception:                                    # noqa: BLE001
+        ver_key = lambda s: (s,)                         # noqa: E731
+    dirs = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    backend = (prefer_backend or "").strip().lower()
+    dirs.sort(key=lambda p: (bool(backend and backend in p.name.lower()), ver_key(p.name)), reverse=True)
+    return dirs
+
+
+def _rebase_component_path(raw: str, cfg: dict, active_engine_dir: Path | None = None) -> Path | None:
+    """Resolve a path pointing into a pruned `components/engine/<ver>`, `components/shapes/<shape>/engine/<ver>`,
+    or `components/control/<ver>` folder against the currently installed active component (#4891)."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    for idx, pattern in enumerate(_COMPONENT_PATH_RE):
+        match = pattern.match(raw)
+        if not match:
+            continue
+        root = Path(match.group("root"))
+        rest = (match.group("rest") or "").lstrip("/\\")
+        candidates: list[Path] = []
+        if idx in (0, 1):                                # engine or shape engine
+            if active_engine_dir is not None and active_engine_dir.is_dir():
+                candidates.append(active_engine_dir)
+            exe_raw = cfg.get("exe")
+            if isinstance(exe_raw, str) and exe_raw:
+                try:
+                    from strata_control import engine_component
+                    if engine_component.is_reference(exe_raw):
+                        expanded = Path(engine_component.expand(exe_raw, cfg, full=False))
+                        if expanded.parent.is_dir():
+                            candidates.append(expanded.parent)
+                except Exception:                        # noqa: BLE001
+                    pass
+            active = _active_component_folder(root)
+            if active is not None:
+                candidates.append(active)
+            candidates.extend(_newest_component_folders(root, prefer_backend=cfg.get("backend")))
+        else:                                            # control
+            active = _active_component_folder(root)
+            if active is not None:
+                candidates.append(active)
+            candidates.extend(_newest_component_folders(root))
+            env_ctl = os.environ.get("STRATA_CONTROL_DIR")
+            if env_ctl:
+                p = Path(env_ctl)
+                if p.is_dir():
+                    candidates.append(p)
+            here = Path(__file__).resolve().parents[1]
+            if here.is_dir():
+                candidates.append(here)
+        seen: set[Path] = set()
+        for base in candidates:
+            if base in seen:
+                continue
+            seen.add(base)
+            target = (base / rest) if rest else base
+            if target.exists():
+                return target
+    return None
+
+
+def _location(raw: str, cfg: dict, config_path: Path, *, active_engine_dir: Path | None = None) -> Path:
     from strata_control import engine_component
     if engine_component.is_reference(raw):
         try:
@@ -38,9 +128,26 @@ def _location(raw: str, cfg: dict, config_path: Path) -> Path:
             return engine_component.engine_dir() / "(no engine for this PC)"     # reported as missing
     value = Path(raw).expanduser()
     if value.is_absolute():
+        if not value.exists():
+            rebased = _rebase_component_path(raw, cfg, active_engine_dir)
+            if rebased is not None:
+                return rebased
         return value
     cwd = cfg.get("cwd")
-    return (Path(cwd) if isinstance(cwd, str) and cwd else config_path.parent) / value
+    if isinstance(cwd, str) and cwd:
+        base = Path(cwd)
+        if not base.exists():
+            rebased_cwd = _rebase_component_path(cwd, cfg, active_engine_dir)
+            if rebased_cwd is not None:
+                base = rebased_cwd
+    else:
+        base = config_path.parent
+    joined = base / value
+    if not joined.exists():
+        rebased = _rebase_component_path(str(joined), cfg, active_engine_dir)
+        if rebased is not None:
+            return rebased
+    return joined
 
 
 def _engine_integrity_failure(raw: str, cfg: dict) -> tuple[Path | None, str | None]:
@@ -66,7 +173,8 @@ def _drafter_is_dflash2(cfg: dict) -> bool:
     try:
         from strata_control import drafting
         backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
-        return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs) == "dflash2"
+        return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs,
+                                                                  pack=drafting.custom_pack(cfg)) == "dflash2"
     except Exception:                                    # noqa: BLE001 - unknown means the MTP, which stays required
         return False
 
@@ -208,6 +316,7 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     report["backend"] = cfg.get("backend") or "cuda_or_cpu_unverified"
     report["devices_selected"] = cfg.get("gpu")
     exe = _location(cfg["exe"], cfg, config_path)
+    active_engine_dir = exe.parent if exe.is_file() else None
     components.append(_item("engine", exe, "file"))
     if components[-1]["status"] != "ok":                 # an installed engine that failed its integrity check is not "no engine for this PC": the same sentence and reason as `strata components engine`
         folder, why = _engine_integrity_failure(cfg["exe"], cfg)
@@ -238,7 +347,7 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     else:
         components[-1]["build_metadata"] = "unavailable"
 
-    tokenizer = _location(cfg["tokenizer"], cfg, config_path)
+    tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
     for child in ("vocab.json", "merges.txt", "token_type.json"):
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
@@ -252,8 +361,8 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
                                "required": True, "reason": "missing argument value"})
             continue
         raw = args[index + 1]
-        if arg == "--mtp" and str(raw).isdigit():
-            continue                                    # Qwen3.6: --mtp 2 is the draft depth, not a folder (#3298)
+        if arg == "--mtp" and (str(raw).isdigit() or str(raw).startswith("--")):
+            continue                                    # Qwen3.6: --mtp 2 is the draft depth, not a folder (#3298); a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows)
         if kind == "file_with_scale":
             candidate, separator, scale = raw.rpartition(":")
             if separator:
@@ -265,17 +374,21 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
             kind = "file"
         # The MTP layer is one of two drafters, never both: a model whose drafter is DFlash2, or Off, has no layer on disk, and the run config keeps `--mtp <folder>`
         # for a later switch to the MTP. Its absence then does not make the model unusable (strata_control/drafting.py loads the drafter that is there).
-        components.append(_item(arg.lstrip("-"), _location(raw, cfg, config_path), kind, required=not (arg == "--mtp" and not _drafter_needs_mtp(cfg))))
+        components.append(_item(arg.lstrip("-"), _location(raw, cfg, config_path, active_engine_dir=active_engine_dir), kind, required=not (arg == "--mtp" and not _drafter_needs_mtp(cfg))))
 
     vision = cfg.get("vision")
     if isinstance(vision, dict):
         for key in ("exe", "mmproj", "model"):
             raw = vision.get(key)
             if isinstance(raw, str) and raw:
-                components.append(_item(f"vision/{key}", _location(raw, cfg, config_path), "file"))
+                components.append(_item(f"vision/{key}", _location(raw, cfg, config_path, active_engine_dir=active_engine_dir), "file"))
             else:
                 components.append({"name": f"vision/{key}", "status": "invalid", "kind": "file",
                                    "required": True, "reason": "missing path"})
+    elif str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop") and "--vision" in args:
+        vi = args.index("--vision")
+        if vi + 1 < len(args) and isinstance(args[vi + 1], str) and args[vi + 1] and not args[vi + 1].startswith("--"):
+            components.append(_item("vision/mmproj", _location(args[vi + 1], cfg, config_path, active_engine_dir=active_engine_dir), "file"))
 
     components.append(_monitor_component())
     driver_name = "rocminfo" if cfg.get("backend") == "hip" else "nvidia-smi"
@@ -289,6 +402,9 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     access = _device_access_issue(cfg.get("backend"))
     if access:
         report["issues"].append(access)
+    rebar = _intel_rebar_issue(cfg.get("backend"))
+    if rebar:
+        report["issues"].append(rebar)
     cpu_pack = _cpu_pack_issue(cfg, config_path)
     if cpu_pack:
         report["issues"].append(cpu_pack)
@@ -314,6 +430,45 @@ def _device_access_issue(backend: str | None, dev_root: str = "/dev") -> dict | 
     return {"code": "GPU_DEVICE_ACCESS", "severity": "warning",
             "message": f"this user cannot open {', '.join(str(n) for n in nodes)}; the {backend} engine will not see the card. "
                        "Add the user to the `render` group (and `video` for some distributions), then log in again"}
+
+
+def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/devices") -> dict | None:
+    """Check that discrete Linux Intel Arc cards expose a full Resizable BAR PCIe aperture (>= 512 MiB).
+    Without Above 4G Decoding + Resizable BAR enabled in BIOS, BAR2 stays at 256 MiB and large VRAM allocations or DMA streams degrade severely."""
+    if backend != "sycl" or not sys.platform.startswith("linux"):
+        return None
+    try:
+        devs = sorted(Path(pci_root).iterdir())
+    except OSError:
+        return None
+    for dev in devs:
+        try:
+            if (dev / "vendor").read_text(encoding="utf-8").strip().lower() != "0x8086":
+                continue
+            cls = (dev / "class").read_text(encoding="utf-8").strip().lower()
+            if not cls.startswith("0x03"):
+                continue
+            if not ((dev / "tile0").is_dir() or (dev / "hwmon").is_dir()):
+                continue
+            res_lines = (dev / "resource").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        max_bar = 0
+        for line in res_lines[:6]:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                start, end, flags = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
+            except ValueError:
+                continue
+            if end > start and (flags & 0x2000):             # IORESOURCE_PREFETCH (0x2000) memory BAR
+                max_bar = max(max_bar, end - start + 1)
+        if 0 < max_bar < (512 << 20):
+            return {"code": "INTEL_ARC_REBAR_DISABLED", "severity": "warning",
+                    "message": f"Intel Arc PCIe device {dev.name} has only a {max_bar >> 20} MiB prefetchable BAR aperture "
+                               "(Resizable BAR appears off in BIOS). Enable Above 4G Decoding and Resizable BAR in BIOS for full VRAM access and MoE throughput"}
+    return None
 
 
 AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses

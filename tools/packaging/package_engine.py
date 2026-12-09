@@ -40,6 +40,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import lib_notices  # noqa: E402
+import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 from strata_control.components import BACKEND_MATRIX, host_platform  # noqa: E402
 
@@ -176,20 +178,21 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         raise SystemExit(f"unknown backend {backend!r}")
     if backend != "cpu" and not archs:
         raise SystemExit(f"a {backend} package needs at least one --arch (sm_86, gfx1201, ...)")
-    if backend == "cuda" and variant == "cuda12" and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
+    if backend == "cuda" and variant == "cuda12" and shape != shape_engine.LING32_SHAPE and not any(a in ("sm_60", "sm_61", "sm_70") for a in archs):
         # #3503: the cuda12 package is what the feed and docs/DOCKER.md offer to GTX 10 / P100 / V100; one built for
         # sm_75 and up starts a restart loop on those cards ("this PC's GPU is sm_60")
+        # (not for the Ling-3.2-Air engine: it is built for Turing (sm_75) and newer, so its CUDA 12 package has no Pascal / Volta card to restart-loop on)
         raise SystemExit("refusing to package the cuda12 engine without sm_60, sm_61 or sm_70: it is the Pascal and Volta build "
                          "(CUDA 12.9, -DSTRATA_EXPERIMENTAL_SM60=ON, --arch sm_60 --arch sm_61 --arch sm_70 ...; see packaging/build_cuda_linux.sh)")
-    if backend == "hip":
+    if backend == "hip" and shape not in shape_engine.CUSTOM_SHAPES:         # custom shape runners (Hy4-Flash, Inkling-2-Mini) carry their own kernels (no hipBLASLt)
         from strata_control import hipblaslt_tuning
         problems = hipblaslt_tuning.check_stage(src, archs)
         if problems:
             raise SystemExit("refusing to package the AMD engine:\n  " + "\n  ".join(problems))
-    entrypoint = entry or ("strata.exe" if target.startswith("windows") else "strata")
+    entrypoint = entry or (shape_engine.exe_name(shape, target=target) if shape in shape_engine.CUSTOM_SHAPES else ("strata.exe" if target.startswith("windows") else "strata"))
     if not (src / entrypoint).is_file():
         raise SystemExit(f"{src / entrypoint} does not exist")
-    if check_reader:                       # the release recipes and the CLI ask for it; the library call keeps its old behaviour
+    if check_reader and shape not in shape_engine.CUSTOM_SHAPES:   # custom shape runners (Hy4-Flash, Inkling-2-Mini) read pictures inside their runner (no strata-vision)
         for note in check_picture_reader(src, backend, target, archs, variant=variant, allow_stale=allow_stale_vision,
                                          allow_none=allow_no_reader):
             print("note: " + note)
@@ -208,6 +211,13 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             shutil.copy2(src / rel, destination)
             files.append({"path": rel, "sha256": sha256(destination), "bytes": destination.stat().st_size})
         files += _bundle_missing_libraries(staging, target, [f["path"] for f in files], search or [], allow_libs or [])
+        files += _vc_runtime_notice(staging, target, files)
+        files += lib_notices.ensure(staging, files, entrypoint, backend)       # every bundled library has its licence text in licenses/ (or the packaging stops); the static-code notice goes in every package
+        if target.startswith("linux"):                                  # every ELF looks for its libraries beside itself (), never in a folder of the build machine
+            bad = _build_machine_runpaths(staging, files)
+            if bad:
+                raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
+                                 + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -225,7 +235,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             manifest["notes"] = notes
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         if os.name != "nt":
-            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip"):      # the programs setup starts: executable in the tar
+            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip", *shape_engine.extra_programs(shape)):      # the programs setup starts (a shape's second program too): executable in the tar
                 if (staging / exe_name).is_file():
                     (staging / exe_name).chmod(0o755)
         ec.verify(ec.read_manifest(staging, component_id), full=True)
@@ -280,6 +290,47 @@ def _bundle_missing_libraries(staging: Path, target: str, rels: list[str], searc
         raise SystemExit("refusing to package: these libraries are neither bundled nor part of the OS or the GPU driver, so a clean PC could not "
                          f"start the engine (0xC0000135 / 'library not found'):\n{lines}\nGive --search <folder holding them> or fix the build.")
     return added
+
+
+VC_RUNTIME_DLLS = ("vcomp140*.dll", "vcruntime140*.dll", "msvcp140*.dll", "concrt140*.dll", "vcamp140*.dll", "vccorlib140*.dll")
+
+
+def _build_machine_runpaths(staging: Path, files: list[dict]) -> list[str]:
+    """One line per RUNPATH / RPATH entry of an ELF file of the package that is not $ORIGIN based (tools/packaging/elf_check.py)."""
+    out = []
+    for f in files:
+        if f["bytes"] < 64:
+            continue
+        try:
+            data = (staging / f["path"]).read_bytes()
+        except OSError:
+            continue
+        if elf_check.is_elf(data):
+            out += [f"{f['path']}: {entry}" for entry in elf_check.bad_entries(data)]
+            if not elf_check.dynstr_mapped(data):
+                out.append(f"{f['path']}: .dynstr (DT_STRTAB) is not covered by any PT_LOAD segment (strip before patchelf, #7663)")
+    return out
+
+
+def _vc_runtime_notice(staging: Path, target: str, files: list[dict]) -> list[dict]:
+    """A Windows package that carries the Microsoft Visual C++ runtime DLLs (VCOMP140.DLL for the Inkling-2 runner, VCRUNTIME140, MSVCP140 ...)
+    gets licenses/microsoft-vc-runtime.txt naming the ones it holds, whichever way they got in (copied by the search above or staged with the
+    engine).  Returns the manifest entry, or nothing for another platform or a package without them."""
+    if not target.startswith("windows"):
+        return []
+    held = sorted(f["path"] for f in files if "/" not in f["path"] and any(fnmatch.fnmatch(f["path"].lower(), p) for p in VC_RUNTIME_DLLS))
+    if not held:
+        return []
+    source = Path(__file__).resolve().parent / "notices" / "microsoft-vc-runtime.txt"
+    if not source.is_file():
+        raise SystemExit(f"refusing to package: {', '.join(held)} are bundled but {source} (their notice) does not exist")
+    rel = "licenses/microsoft-vc-runtime.txt"
+    if any(f["path"] == rel for f in files):
+        return []
+    dest = staging / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(source.read_text(encoding="utf-8") + "".join(f"  {name}\n" for name in held), encoding="utf-8")
+    return [{"path": rel, "sha256": sha256(dest), "bytes": dest.stat().st_size}]
 
 
 def _refuse_too_new_for_mac(folder: Path) -> None:

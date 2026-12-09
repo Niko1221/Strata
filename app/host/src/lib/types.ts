@@ -10,6 +10,8 @@ export interface SoftwareUpdate {
   message: string;
   /** The technical reason behind `message`, shown only behind the Details disclosure. */
   details?: string;
+  /** Windows desktop update path / custom-launcher profile warning surfaced before updating (#6573). */
+  installPathWarning?: string;
 }
 export interface UpdateCheckResult { checkedAt: string; strata: SoftwareUpdate; engine: SoftwareUpdate }
 
@@ -127,17 +129,18 @@ export interface ImageModelLibrary {
 }
 
 export type ModelProtocol = 'openai-chat' | 'openai-responses' | 'anthropic';
+export type ModelReasoningFormat = 'auto' | 'default' | 'strata' | 'deepseek' | 'effort';
 export interface ApiModel { id: string; name: string; contextMax?: number | null; /** What the person ticked ("This model reads pictures"): true, false, or null for not set. */ vision?: boolean | null; /** The answer in use: the tick, else what the server said; null when nobody knows. */ reads?: boolean | null; /** The provider says the model can think (OpenRouter's supported_parameters): the Reasoning menu then works. */ reasoning?: boolean | null; thinks?: boolean | null }
 export interface ModelProviderPreset { id: string; name: string; baseUrl: string; protocol: ModelProtocol; baseUrlHint?: string }
 export interface ModelConnection {
   id: string; kind: 'provider' | 'custom'; provider: string | null; name: string;
-  baseUrl: string; protocol: ModelProtocol; apiKeySet: boolean; models: ApiModel[];
+  baseUrl: string; protocol: ModelProtocol; reasoningFormat?: ModelReasoningFormat; apiKeySet: boolean; models: ApiModel[];
 }
 export interface ModelProviders { catalog: ModelProviderPreset[]; connections: ModelConnection[] }
 export interface RemoteModelSelection { connectionId: string; modelId: string }
 export interface ModelConnectionDraft {
   id?: string; kind: 'provider' | 'custom'; provider: string | null; name: string;
-  baseUrl: string; protocol: ModelProtocol; apiKey: string; clearKey?: boolean; models: ApiModel[];
+  baseUrl: string; protocol: ModelProtocol; reasoningFormat?: ModelReasoningFormat; apiKey: string; clearKey?: boolean; models: ApiModel[];
 }
 
 export type Effort = 'fastest' | 'balanced' | 'quality' | 'max';
@@ -307,7 +310,7 @@ export interface MonitorState {
   };
   history: MonitorSample[];
   requests?: ServeRequest[];
-  conversationCache?: { enabled?:boolean; parked?:number; slots?:number; memoryGb?:number; budgetGb?:number; parks?:number; restores?:number; evictions?:number; lastEvent?:string; lastAt?:number; lastTokens?:number; requests?:number;requestsReused?:number;lastPrompt?:number;lastReused?:number; source:string };
+  conversationCache?: { enabled?:boolean; parked?:number; slots?:number; memoryGb?:number; budgetGb?:number; parks?:number; restores?:number; evictions?:number; lastEvent?:string; lastAt?:number; lastTokens?:number; requests?:number;requestsReused?:number;lastPrompt?:number;lastReused?:number; diskOn?:boolean; diskFiles?:number; diskMemoryGb?:number; diskWrites?:number; diskReads?:number; source:string };
   mcp?: { servers:{ name:string; state:string; transport?:string; info?:{name?:string;version?:string}; error?:string; tools:{name:string;description?:string}[] }[]; tools:number };
   totals: {
     promptMs?: number;
@@ -326,6 +329,8 @@ export interface MonitorState {
 }
 
 export interface ChatMessage {
+  /** Durable, human-readable activity records. Unlike the live status line these remain after the turn ends. */
+  activity?: { text: string; at: number }[];
   /** Tool calls the model is writing right now (a file, a command): live data for the writing card; see ToolDraft. */
   drafts?: ToolDraft[];
   /** The person's message is written with Markdown (a task handover: bold headings and lists), so the bubble draws it as such. */
@@ -425,6 +430,8 @@ export interface ToolCall {
   live?: boolean;
   /** The person approved this call. A finished card without it was never asked about. */
   approved?: boolean;
+  /** #7184: this call failed, and the same call (same tool, same arguments) worked later in the turn. The host sets it; the page does not draw the card. */
+  superseded?: boolean;
 }
 
 /** A folder the model may read, and that sessions are grouped under. */
@@ -434,6 +441,12 @@ export interface Workspace {
   path: string;
   /** Earlier folders whose chats belong here (the first workspace moved off the app's own folder). */
   aliases?: string[];
+}
+
+export interface SessionAgentReply {
+  id: string;
+  text: string;
+  at: string;
 }
 
 export interface SessionAgent {
@@ -447,9 +460,11 @@ export interface SessionAgent {
   updatedAt?: number;
   /** What the helper did, newest last (at most 20, short): a tool it used ({ verb, target }) or words it wrote ({ said }). Shown by View log (#5254). */
   steps?: { verb?: string; target?: string; said?: string }[];
+  /** Structured assistant replies from this helper, in order (#6516). */
+  replies?: SessionAgentReply[];
 }
 
-export type ChatMode = 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
+export type ChatMode = 'chat' | 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
 
 /**
  * What the board needs to know about a /loop after the window closes: loops live in memory, so the chat keeps a small record of the
@@ -478,6 +493,8 @@ export interface Session {
   timeSkips?: import('./time-skip').TimeSkipRun[];
   showcase?: boolean;
   agents?: SessionAgent[];
+  /** Finished helper rows the person removed from this chat. */
+  dismissedAgentIds?: string[];
   previewOpen?: string;
   closedPreviews?: string[];
   showcaseAgentStates?: boolean;
@@ -494,10 +511,10 @@ export interface Session {
   tokensIn: number;
   tokensOut: number;
   pinned?: boolean;
-  /** Put away without deleting. Archiving is for "done with this for now" —
-   *  deleting is for "never want to see it again", and conflating the two makes
-   *  people keep things they are finished with. */
+  /** Put away without deleting immediately; archived chats are automatically removed after 7 days. */
   archived?: boolean;
+  /** ISO timestamp when this conversation was archived, used for 7-day automatic removal. */
+  archivedAt?: string;
   /** When this conversation was last on screen. A session is unread when it has
    *  been updated since — which is the only way to tell, with more than a
    *  handful of conversations, which ones have something new in them. */

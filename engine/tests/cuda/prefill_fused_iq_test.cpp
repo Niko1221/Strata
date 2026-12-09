@@ -369,11 +369,15 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
 
 // the fused path: quantize, group on the device, then launches over expert ranges `cuts` (e.g. {0, 20, 64})
 struct FusedBufs {
-    Dev xa, ha, dm, scratch, slot, src, ids;
+    Dev xa, ha, dm, scratch, slot, src, ids, x16;
+    size_t ha_bytes = 0;
     FusedBufs(int T, int64_t rows, int E)
-        : xa(fused::act_bytes(T, N)), ha(fused::act_bytes(rows, FF)), dm((size_t) rows * N * 4),
+        : xa(fused::act_bytes(T, N)),
+          ha(std::max<size_t>(fused::act_bytes(rows, FF), (size_t) rows * FF * 2)),
+          dm((size_t) rows * N * 4),
           scratch(fused::group_bytes(rows, E)), slot((size_t) rows * 4), src((size_t) rows * 4),
-          ids((size_t) rows * 4) {}
+          ids((size_t) rows * 4), x16((size_t) T * N * 2),
+          ha_bytes(std::max<size_t>(fused::act_bytes(rows, FF), (size_t) rows * FF * 2)) {}
 };
 void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, int T, int E,
                const std::vector<int>& cuts, const std::vector<const uint8_t*>& blob, cudaStream_t s) {
@@ -382,7 +386,23 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
     fused::quantize_act_native(x_dev, T, N, b.xa.p, s);
     fused::group(b.ids.as<int32_t>(), rows, K, E, b.scratch.p, b.slot.as<int32_t>(), b.src.as<int32_t>(), s);
     fused::set_down_rotation(g_rot_on, g_rot_signs_dev);   // (--folded trellis pairs; off for every other pair)
-    struct Off { ~Off() { fused::set_down_rotation(false, nullptr); } } off_at_end;
+    const bool use_h11p = !g_rot_on && fused::h11p_takes_pair((int) p.gu, (int) p.d);
+    if (use_h11p) {
+        std::vector<float> xf((size_t) T * N);
+        std::vector<uint16_t> xh((size_t) T * N);
+        ck(cudaMemcpyAsync(xf.data(), x_dev, xf.size() * 4, cudaMemcpyDeviceToHost, s), "x_h11p_d2h");
+        ck(cudaStreamSynchronize(s), "x_h11p_sync");
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        ck(cudaMemcpyAsync(b.x16.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice, s), "x_h11p_h2d");
+        fused::p1a_input(b.x16.p, b.ha_bytes);
+    }
+    struct Off {
+        bool h11p;
+        ~Off() {
+            if (h11p) fused::p1a_input(nullptr, 0);
+            fused::set_down_rotation(false, nullptr);
+        }
+    } off_at_end{use_h11p};
     for (size_t c = 0; c + 1 < cuts.size(); ++c) {
         for (int e0 = cuts[c]; e0 < cuts[c + 1]; e0 += fused::kMaxBatch) {
             fused::Batch bt;
@@ -487,6 +507,45 @@ void own_only_check(const Pair& p, const Err& ev, const Err& ef, bool sample) {
         throw std::runtime_error(std::string(p.name) + ": the fused path is further from FP32 than the int8-rounded model (no-MMQ rule)" + where);
 }
 
+bool signed_iq_down(ggml_type t) {
+    return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S ||
+           t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+}
+
+// Isolate down from gate/up rounding. Read the actual signed int8 H and its
+// two FP32 scales per 64 values, then multiply by ggml's dequantized rows.
+void check_down(const Pair& p, const Geo& geo, const FusedBufs& fb, const std::vector<std::vector<uint8_t>>& blobs,
+                const std::vector<int32_t>& ids, const std::vector<int32_t>& slot, const std::vector<float>& y) {
+    const size_t stride = fused::act_bytes(1, FF);
+    std::vector<uint8_t> h(slot.size() * stride);
+    ck(cudaMemcpy(h.data(), fb.ha.p, h.size(), cudaMemcpyDeviceToHost), "download H");
+    std::vector<float> x(FF), weight(FF);
+    double err2 = 0, ref2 = 0, got2 = 0, dot = 0, max_abs = 0;
+    for (size_t i = 0; i < slot.size(); i += 127) {
+        const size_t row = slot[i];
+        for (int k = 0; k < FF; ++k) {
+            const uint8_t* block = h.data() + row * stride + (k / 64) * 80;
+            float scale;
+            std::memcpy(&scale, block + 64 + 4 * ((k / 32) & 1), sizeof(scale));
+            x[k] = (int8_t) block[k % 64] * scale;
+        }
+        for (int o = 0; o < N; ++o) {
+            ggml_get_type_traits(p.d)->to_float(blobs[ids[i]].data() + geo.down_off + o * geo.d_row, weight.data(), FF);
+            double ref = 0;
+            for (int k = 0; k < FF; ++k) ref += (double) x[k] * weight[k];
+            const double got = y[row * N + o], delta = got - ref;
+            err2 += delta * delta;
+            ref2 += ref * ref;
+            got2 += got * got;
+            dot += ref * got;
+            max_abs = std::max(max_abs, std::fabs(delta));
+        }
+    }
+    const double rel = std::sqrt(err2 / ref2), cosine = dot / std::sqrt(ref2 * got2);
+    std::printf("  down alone: max abs %.8g  rel L2 %.8g  cosine %.12f\n", max_abs, rel, cosine);
+    if (!(rel < 1e-5 && cosine > 0.999999)) throw std::runtime_error("down differs from ggml reference");
+}
+
 // part 1: against the double-precision reference
 void reference_part(const Pair& p, cudaStream_t s, int T = 256, int E = 64, int ZERO = 77) {
     const Geo geo(p);
@@ -533,6 +592,8 @@ void reference_part(const Pair& p, cudaStream_t s, int T = 256, int E = 64, int 
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows), fsrc = download_i(fb.src, (size_t) rows);
     for (int64_t i = 0; i < rows; ++i)
         if (fsrc[(size_t) slot[(size_t) i]] != (int32_t) (i / K)) throw std::runtime_error("group: slot/src disagree");
+
+    if (signed_iq_down(p.d)) check_down(p, geo, fb, host, ids, slot, y_f);
 
     // the reference, an expert at a time on all cores
     std::vector<float> ref((size_t) rows * N), ref2((size_t) rows * N);   // ref2: the same with the kernels' int8 rounding
@@ -591,12 +652,19 @@ void reference_part(const Pair& p, cudaStream_t s, int T = 256, int E = 64, int 
     const Err ef = compare(y_f, frow, ref, pair, (size_t) rows);
     const Err efm = mq ? compare(y_f, frow, y_mmq, mrow, (size_t) rows) : Err{};
     const Err e2 = compare(y_f, frow, ref2, pair, (size_t) rows);
-    std::printf("  fused vs the int8-rounded model (same activation / H rounding, double sums): rel RMS %.3e  worst %.3e\n",
-                e2.rms, e2.worst);
-    // STRATA_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
-    // checks below stay as they are
-    if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2)
-        throw std::runtime_error(std::string(p.name) + ": the fused path differs from its own arithmetic's model");
+    const bool h11p_pair = !g_rot_on && fused::h11p_takes_pair((int) p.gu, (int) p.d);
+    if (h11p_pair) {
+        std::printf("  native_h11p (FP16 WMMA) vs FP64 reference: rel RMS %.3e  worst row max rel %.3e\n", ef.rms, ef.worst);
+        if (ef.rms > 5e-3 || ef.worst > 5e-2)
+            throw std::runtime_error(std::string(p.name) + ": native_h11p FP16 WMMA error vs FP64 reference is too large");
+    } else {
+        std::printf("  fused vs the int8-rounded model (same activation / H rounding, double sums): rel RMS %.3e  worst %.3e\n",
+                    e2.rms, e2.worst);
+        // STRATA_PF_F16=1: H's int8 rounding meets values a few F16 ulps from the int8 model's (f16_on); the FP32 reference
+        // checks below stay as they are
+        if (e2.rms > (f16_on() ? 5e-3 : 2e-3) || e2.worst > 3e-2)
+            throw std::runtime_error(std::string(p.name) + ": the fused path differs from its own arithmetic's model");
+    }
     if (mq) std::printf("  MMQ   vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", em.rms, em.worst);
     std::printf("  fused vs FP32 reference: rel RMS %.3e  worst row max rel %.3e\n", ef.rms, ef.worst);
     if (mq) std::printf("  fused vs MMQ           : rel RMS %.3e  worst row max rel %.3e\n", efm.rms, efm.worst);
@@ -886,7 +954,11 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
         const Err em = mq ? compare(ym, id, ref, id, pick.size()) : Err{}, ef = compare(yf, id, ref, id, pick.size());
         std::printf("  sample of %zu pairs vs FP32 reference: MMQ rel RMS %.3e worst %.3e, fused rel RMS %.3e worst "
                     "%.3e\n", pick.size(), em.rms, em.worst, ef.rms, ef.worst);
-        if (own_model) {   // a build without MMQ: the rule of kOwnRel on the sample
+        const bool h11p_pair = !g_rot_on && fused::h11p_takes_pair((int) p.gu, (int) p.d);
+        if (h11p_pair) {
+            if (ef.rms > 5e-3 || ef.worst > 5e-2)
+                throw std::runtime_error(std::string(p.name) + ": native_h11p FP16 WMMA sample error vs FP64 reference is too large (timing)");
+        } else if (own_model) {   // a build without MMQ: the rule of kOwnRel on the sample
             const Err e2 = compare(yf, id, ref2, id, pick.size()), ev = compare(ref2, id, ref, id, pick.size());
             std::printf("  sample of %zu pairs, fused vs the int8-rounded model: rel RMS %.3e worst %.3e; the model vs FP32: rel RMS %.3e worst %.3e\n",
                         pick.size(), e2.rms, e2.worst, ev.rms, ev.worst);
@@ -1114,6 +1186,11 @@ int main(int argc, char** argv) {
             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, "IQ down IQ2_XXS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XS, "IQ down IQ2_XS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ down IQ2_S"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
@@ -1164,7 +1241,7 @@ int main(int argc, char** argv) {
             if (only ? std::string(p.name).find(only) == std::string::npos : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) continue;
             // the i-quant / Q8_0 and Q8_0 / Q8_0 pairs run only when --only names them (ctest prefill_fused_iq_test_q8d / _q8gu), so every
             // other entry runs what it ran
-            if (!only && ((p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
+            if (!only && (signed_iq_down(p.d) || (p.d == GGML_TYPE_Q8_0 && !kq_gu(p)) || tq_type(p.gu) || nvfp4_pair(p))) continue;   // (and the trellis pairs: _tq; the NVFP4 pair: _nvfp4)
             if (!fused::native_supported((int) p.gu, (int) p.d)) {
                 // the Q2_0 / Q2_0 pair is the Turing opt-in's (STRATA_PF_FUSED_SM75=1; the only pair set up there) or, on sm_80+,
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)

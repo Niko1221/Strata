@@ -19,6 +19,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s_gemv.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/shared_expert.hpp"
 
 #include <cuda_runtime.h>
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -84,10 +86,13 @@ float s2_weight(const std::vector<uint8_t>& codes, const std::vector<float>& sca
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: shared_expert_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") do_bench = true;
+        else { std::fprintf(stderr, "usage: shared_expert_parity [--selftest] [--bench]\n"); return 2; }
     }
+    (void) do_bench;
 
     const long long n_embd = 256, n_ff = 64;      // small, so the host reference can be a plain loop
     const int tpr = 32;
@@ -515,6 +520,219 @@ int main(int argc, char** argv) {
         if (!differs) ++bad;
         cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
     }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    // Wide-64 Q8_0 fused INT8 TC shared expert parity (both gate_deferred=true and fused native_bf16 gate+sigmoid)
+    // + 5x CUDA Graph bitwise determinism + 40L microbench across T=9..64!
+    {
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && strata::cc_major_of(maj) >= 8) {
+            constexpr int64_t n_embd = 2048, n_ff = 512, max_t = 64;
+            const size_t wg_bytes = (size_t) n_ff * (n_embd / 32) * 34;
+            const size_t wd_bytes = (size_t) n_embd * (n_ff / 32) * 34;
+            std::vector<uint8_t> h_wg(wg_bytes), h_wu(wg_bytes), h_wd(wd_bytes);
+            std::vector<float> h_x((size_t) max_t * n_embd);
+            std::vector<uint16_t> h_sgi((size_t) n_embd);
+            auto fill_q8 = [](std::vector<uint8_t>& buf, uint32_t seed) {
+                uint32_t s = seed;
+                auto rnd = [&] { s = s * 1664525u + 1013904223u; return s; };
+                for (size_t b = 0; b < buf.size(); b += 34) {
+                    const float d = 0.002f + (float) (rnd() & 255u) * (0.015f / 255.0f);
+                    const uint16_t dh = f32_to_f16(d);
+                    buf[b] = (uint8_t) (dh & 0xffu);
+                    buf[b + 1] = (uint8_t) (dh >> 8);
+                    for (int k = 0; k < 32; ++k) buf[b + 2 + k] = (uint8_t) ((int8_t) ((int) (rnd() % 255u) - 127));
+                }
+            };
+            fill_q8(h_wg, 0x1111u);
+            fill_q8(h_wu, 0x2222u);
+            fill_q8(h_wd, 0x3333u);
+            {
+                uint32_t s = 0x4444u;
+                for (size_t i = 0; i < h_x.size(); ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    h_x[i] = ((float) (int32_t) (s >> 8) / 8388608.0f) * 0.5f;
+                }
+                for (size_t i = 0; i < h_sgi.size(); ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    const float w = ((float) (int32_t) (s >> 8) / 8388608.0f) * 0.05f;
+                    uint32_t u32; std::memcpy(&u32, &w, 4);
+                    h_sgi[i] = (uint16_t) (u32 >> 16);
+                }
+            }
+            void *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr, *d_xq = nullptr, *d_hq = nullptr;
+            uint16_t* d_sgi = nullptr;
+            float *d_x = nullptr, *d_g = nullptr, *d_u = nullptr, *d_sg0 = nullptr, *d_sg1 = nullptr, *d_o0 = nullptr, *d_o1 = nullptr, *d_o2 = nullptr;
+            check(cudaMalloc(&d_wg, wg_bytes), "wg");
+            check(cudaMalloc(&d_wu, wg_bytes), "wu");
+            check(cudaMalloc(&d_wd, wd_bytes), "wd");
+            check(cudaMalloc(&d_sgi, (size_t) n_embd * 2), "sgi");
+            check(cudaMalloc(&d_x, h_x.size() * 4), "x");
+            check(cudaMalloc(&d_xq, (size_t) max_t * (n_embd / 32) * 36), "xq");
+            check(cudaMalloc(&d_hq, (size_t) max_t * (n_embd / 32) * 36), "hq");
+            check(cudaMalloc(&d_g, (size_t) max_t * n_ff * 4), "g");
+            check(cudaMalloc(&d_u, (size_t) max_t * n_ff * 4), "u");
+            check(cudaMalloc(&d_sg0, (size_t) max_t * 4), "sg0");
+            check(cudaMalloc(&d_sg1, (size_t) max_t * 4), "sg1");
+            check(cudaMalloc(&d_o0, (size_t) max_t * n_embd * 4), "o0");
+            check(cudaMalloc(&d_o1, (size_t) max_t * n_embd * 4), "o1");
+            check(cudaMalloc(&d_o2, (size_t) max_t * n_embd * 4), "o2");
+            check(cudaMemcpy(d_wg, h_wg.data(), wg_bytes, cudaMemcpyHostToDevice), "cwg");
+            check(cudaMemcpy(d_wu, h_wu.data(), wg_bytes, cudaMemcpyHostToDevice), "cwu");
+            check(cudaMemcpy(d_wd, h_wd.data(), wd_bytes, cudaMemcpyHostToDevice), "cwd");
+            check(cudaMemcpy(d_sgi, h_sgi.data(), (size_t) n_embd * 2, cudaMemcpyHostToDevice), "csgi");
+            check(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "cx");
+            cudaStream_t st = nullptr;
+            check(cudaStreamCreate(&st), "st");
+            strata::kernels::native_quantize_q8_1(d_x, d_xq, (int) n_embd, (int) max_t, st);
+            check(cudaStreamSynchronize(st), "qs");
+
+            strata::kernels::NativeSharedWeights nw;
+            nw.gate_type = 8; nw.up_type = 8; nw.down_type = 8;
+            nw.gate_data = d_wg; nw.up_data = d_wu; nw.down_data = d_wd;
+            nw.q8_1 = d_hq;
+
+            const bool prev_native_bf16 = strata::kernels::shared_expert_native_bf16_enabled();
+            strata::kernels::shared_expert_set_native_bf16(true);
+            const char* prev_env = std::getenv("STRATA_SH_W64_TC");
+            std::string saved_env = prev_env ? prev_env : "";
+            auto set_sh_tc = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_SH_W64_TC", val ? val : "");
+#else
+                if (val) setenv("STRATA_SH_W64_TC", val, 1); else unsetenv("STRATA_SH_W64_TC");
+#endif
+            };
+
+            const int ts[] = {9, 12, 16, 25, 32, 48, 64};
+            for (int lfuse_mode : {1, 0}) {
+                for (int tt : ts) {
+                    const size_t nel = (size_t) tt * n_embd;
+                    check(cudaMemsetAsync(d_o0, 0, nel * 4, st), "z0");
+                    check(cudaMemsetAsync(d_o1, 0, nel * 4, st), "z1");
+                    check(cudaMemsetAsync(d_o2, 0, nel * 4, st), "z2");
+                    check(cudaMemsetAsync(d_sg0, 0, (size_t) tt * 4, st), "zsg0");
+                    check(cudaMemsetAsync(d_sg1, 0, (size_t) tt * 4, st), "zsg1");
+
+                    set_sh_tc("0");
+                    strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw, d_sgi, d_g, d_u, d_sg0, d_o0, n_embd, n_ff, st, d_xq, lfuse_mode);
+
+                    set_sh_tc(tt >= 24 ? "1" : "2");
+                    cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                    check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "c0");
+                    strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw, d_sgi, d_g, d_u, d_sg1, d_o1, n_embd, n_ff, st, d_xq, lfuse_mode);
+                    check(cudaStreamEndCapture(st, &gr), "c1");
+                    check(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "gi");
+                    check(cudaGraphDestroy(gr), "gd");
+                    for (int r = 0; r < 5; ++r) check(cudaGraphLaunch(ge, st), "gl");
+                    check(cudaStreamSynchronize(st), "gs1");
+                    strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw, d_sgi, d_g, d_u, d_sg1, d_o2, n_embd, n_ff, st, d_xq, lfuse_mode);
+                    check(cudaStreamSynchronize(st), "gs2");
+                    check(cudaGraphExecDestroy(ge), "ged");
+
+                    std::vector<float> o0(nel), o1(nel), o2(nel), sg0((size_t) tt), sg1((size_t) tt);
+                    check(cudaMemcpy(o0.data(), d_o0, nel * 4, cudaMemcpyDeviceToHost), "r0");
+                    check(cudaMemcpy(o1.data(), d_o1, nel * 4, cudaMemcpyDeviceToHost), "r1");
+                    check(cudaMemcpy(o2.data(), d_o2, nel * 4, cudaMemcpyDeviceToHost), "r2");
+                    check(cudaMemcpy(sg0.data(), d_sg0, (size_t) tt * 4, cudaMemcpyDeviceToHost), "rsg0");
+                    check(cudaMemcpy(sg1.data(), d_sg1, (size_t) tt * 4, cudaMemcpyDeviceToHost), "rsg1");
+                    const bool det = std::memcmp(o1.data(), o2.data(), nel * 4) == 0;
+                    double sd = 0.0, sr = 0.0; float ma = 0.0f; int nan_c = 0;
+                    for (size_t i = 0; i < nel; ++i) {
+                        if (!std::isfinite(o1[i])) ++nan_c;
+                        const double d = (double) o1[i] - (double) o0[i];
+                        ma = std::max(ma, (float) std::fabs(d));
+                        sd += d * d; sr += (double) o0[i] * (double) o0[i];
+                    }
+                    float sg_ma = 0.0f;
+                    if (lfuse_mode == 0) {
+                        for (int i = 0; i < tt; ++i) sg_ma = std::max(sg_ma, std::fabs(sg1[i] - sg0[i]));
+                    }
+                    const double rel = std::sqrt(sd / std::max(sr, 1e-12));
+                    const bool ok = det && nan_c == 0 && rel <= 1e-4 && sg_ma <= 1e-4f;
+                    std::printf("  w64_sh_tc Q8_0 lfuse=%d T=%2d: %s (det=%d max_abs=%.2e rel_rms=%.2e sg_err=%.2e)\n",
+                                lfuse_mode, tt, ok ? "pass" : "*** FAIL ***", (int) det, ma, rel, sg_ma);
+                    if (!ok) ++bad;
+
+                    if (do_bench && lfuse_mode == 0 && (tt == 12 || tt == 16 || tt == 32 || tt == 64)) {
+                        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+                        auto bench_m = [&](const char* m) {
+                            set_sh_tc(m);
+                            cudaGraph_t bg = nullptr; cudaGraphExec_t bge = nullptr;
+                            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "bc0");
+                            for (int l = 0; l < 40; ++l)
+                                strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw, d_sgi, d_g, d_u, d_sg1, d_o1, n_embd, n_ff, st, d_xq, 0);
+                            check(cudaStreamEndCapture(st, &bg), "bc1");
+                            check(cudaGraphInstantiate(&bge, bg, nullptr, nullptr, 0), "bi");
+                            check(cudaGraphDestroy(bg), "bd");
+                            for (int w = 0; w < 5; ++w) check(cudaGraphLaunch(bge, st), "bw");
+                            check(cudaStreamSynchronize(st), "bws");
+                            cudaEventRecord(e0, st);
+                            for (int it = 0; it < 20; ++it) check(cudaGraphLaunch(bge, st), "bit");
+                            cudaEventRecord(e1, st);
+                            check(cudaEventSynchronize(e1), "bes");
+                            float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                            check(cudaGraphExecDestroy(bge), "bgd");
+                            return (double) ms / 20.0;
+                        };
+                        const double ms0 = bench_m("0"), ms1 = bench_m(tt >= 24 ? "1" : "2");
+                        std::printf("  BENCH 40L Q8_0 shared+gate T=%2d: base=%.3f ms  w64_sh_tc=%.3f ms (%+.1f%%, %+.3f ms)\n",
+                                    tt, ms0, ms1, 100.0 * (ms1 - ms0) / ms0, ms1 - ms0);
+                        cudaEventDestroy(e0); cudaEventDestroy(e1);
+                    }
+                }
+            }
+            // Explicit x_q8_1_ready == nullptr AND x_q8_1_ready == nw.q8_1 (mtp.cpp!) aliasing checks!
+            for (int alias_mode : {0, 1}) for (int tt : {24, 32, 64}) {
+                const size_t nel = (size_t) tt * n_embd;
+                check(cudaMemsetAsync(d_o0, 0, nel * 4, st), "nz0");
+                check(cudaMemsetAsync(d_o1, 0, nel * 4, st), "nz1");
+                check(cudaMemsetAsync(d_sg0, 0, (size_t) tt * 4, st), "nzsg0");
+                check(cudaMemsetAsync(d_sg1, 0, (size_t) tt * 4, st), "nzsg1");
+                strata::kernels::NativeSharedWeights nw_a = nw;
+                const void* xq_arg = nullptr;
+                if (alias_mode == 1) {
+                    // Mirror mtp.cpp:2601,2626: x_q8_1_ready == nw.q8_1!
+                    strata::kernels::native_quantize_q8_1(d_x, d_xq, (int) n_embd, tt, st);
+                    nw_a.q8_1 = d_xq;
+                    xq_arg = d_xq;
+                }
+                set_sh_tc("0");
+                strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw_a, d_sgi, d_g, d_u, d_sg0, d_o0, n_embd, n_ff, st, xq_arg, 0);
+                if (alias_mode == 1) {
+                    // Re-quantize d_xq since fallback overwrote nw_a.q8_1 (= d_xq) with SwiGLU hidden!
+                    strata::kernels::native_quantize_q8_1(d_x, d_xq, (int) n_embd, tt, st);
+                }
+                set_sh_tc("1");
+                strata::kernels::shared_expert_multi(tt, d_x, nullptr, nw_a, d_sgi, d_g, d_u, d_sg1, d_o1, n_embd, n_ff, st, xq_arg, 0);
+                check(cudaStreamSynchronize(st), "nsync");
+                std::vector<float> o0(nel), o1(nel), sg0((size_t) tt), sg1((size_t) tt);
+                check(cudaMemcpy(o0.data(), d_o0, nel * 4, cudaMemcpyDeviceToHost), "nr0");
+                check(cudaMemcpy(o1.data(), d_o1, nel * 4, cudaMemcpyDeviceToHost), "nr1");
+                check(cudaMemcpy(sg0.data(), d_sg0, (size_t) tt * 4, cudaMemcpyDeviceToHost), "nrsg0");
+                check(cudaMemcpy(sg1.data(), d_sg1, (size_t) tt * 4, cudaMemcpyDeviceToHost), "nrsg1");
+                double sd = 0.0, sr = 0.0; float ma = 0.0f, sg_ma = 0.0f; int nan_c = 0;
+                for (size_t i = 0; i < nel; ++i) {
+                    if (!std::isfinite(o1[i])) ++nan_c;
+                    const double d = (double) o1[i] - (double) o0[i];
+                    ma = std::max(ma, (float) std::fabs(d));
+                    sd += d * d; sr += (double) o0[i] * (double) o0[i];
+                }
+                for (int i = 0; i < tt; ++i) sg_ma = std::max(sg_ma, std::fabs(sg1[i] - sg0[i]));
+                const double rel = std::sqrt(sd / std::max(sr, 1e-12));
+                const bool ok = nan_c == 0 && rel <= 1e-4 && sg_ma <= 1e-4f;
+                std::printf("  w64_sh_tc Q8_0 alias=%d T=%2d: %s (max_abs=%.2e rel_rms=%.2e sg_err=%.2e)\n",
+                            alias_mode, tt, ok ? "pass" : "*** FAIL ***", ma, rel, sg_ma);
+                if (!ok) ++bad;
+            }
+            strata::kernels::shared_expert_set_native_bf16(prev_native_bf16);
+            set_sh_tc(prev_env ? saved_env.c_str() : nullptr);
+            cudaStreamDestroy(st);
+            cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_sgi); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_hq);
+            cudaFree(d_g); cudaFree(d_u); cudaFree(d_sg0); cudaFree(d_sg1); cudaFree(d_o0); cudaFree(d_o1); cudaFree(d_o2);
+        }
+    }
+#endif
 
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;

@@ -44,13 +44,14 @@ const LOOP_DURATION_OK = new Set([
 
 /** The only infinite animations allowed, and why. */
 const INFINITE_OK = new Set([
-  'st-slide',  // indeterminate progress
-  'st-pulse',  // busy dot
-  'st-typing', // assistant is composing
-  'st-blink',  // text caret
-  'st-scan',   // hardware probe sweep (first run only)
-  'st-spin',   // install stage spinner
-  'st-ripple', // "ready" ring, first run only
+  'st-slide',   // indeterminate progress
+  'st-pulse',   // busy dot & live thinking icon
+  'st-typing',  // assistant pre-token breathing orb
+  'st-blink',   // text caret
+  'st-scan',    // hardware probe sweep (first run only)
+  'st-spin',    // install stage spinner
+  'st-ripple',  // "ready" ring, first run only
+  'st-shimmer', // live reasoning label pulse
 ]);
 
 /** Layout properties that must never be transitioned (they thrash layout). */
@@ -58,24 +59,34 @@ const LAYOUT_PROPS = ['width', 'height', 'top', 'left', 'right', 'bottom', 'marg
 
 /**
  * Surfaces allowed to carry a material. Every one of them overlays content that
- * moves underneath; anything else would pay for a compositor pass and show
- * nothing.
+ * moves underneath or samples the shell's ambient light field.
  */
 const BLUR_ALLOWED = new Set([
   '.main__head',
+  '.chat-toolbar', // floating chat header over scrolling transcript
   '.focusbar',
   '.composer',
+  '.composer .st-composer', // floating composer capsule over scrolling transcript
+  '.folderchip', // floating workspace folder pill above composer capsule
   '.slashmenu',
+  '.composerwrap .slashmenu',
   '.select__pop',
   '.menu',
   '.telepop',
   '.scrim',
   ".scrim[data-open='true']", // the same scrim, once it is showing
   '.dialog-scrim', // the sheet's scrim: it frosts the whole working screen
+  '.dialog-surface', // modal sheet (sibling of .dialog-scrim, never nested)
+  '.modal', // command palette sheet (sibling of .scrim, never nested)
   '.config-savebar', // floating commit controls
   '.mobile-bar', // compact navigation controls
   '.st-toast--toned',
   '.nav', // the navigation layer over the ambient depth layer
+  ".app[data-nav-open='true'] > .nav", // compact/mobile slide-over navigation sheet
+  '.jumplatest', // floating scroll control over moving transcript
+  '.quote-selection', // floating quote pill over transcript
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.vb-cursor__tag', // floating virtual cursor label over live browser screencast
 ]);
 
 /**
@@ -84,15 +95,24 @@ const BLUR_ALLOWED = new Set([
  * added a second edge next to the hairline.
  */
 const ELEVATION_ALLOWED = new Set([
+  '.main', // elevated inset workspace stage beside frosted navigation rail
+  '.main__head', // floating frosted glass page header over scrolling content
+  '.chat-toolbar', // floating frosted glass chat header over scrolling transcript
   '.modal',
   '.dialog-surface', // modal content sheet
   '.message-overflow[open] > div', // floating message menu
   '.app[data-nav-open=\'true\'] > .nav', // dismissible navigation sheet
   '.st-tab[aria-checked=\'true\']', // selected segmented control
+  '.st-tab[aria-selected=\'true\']', // selected segmented tab
+  '.editor-tabs button[aria-selected=\'true\']', // selected editor tab
+  '.composer .st-composer', // floating composer input bar
+  '.composer .st-composer:focus-within', // focused floating composer input bar
+  '.folderchip', // floating workspace folder pill above composer capsule
   '.nav-new', // primary action affordance
   '.nav-new.st-btn--primary', // the same affordance, with its accent recipe
   '.st-drawer.sheet',
   '.slashmenu',
+  '.composerwrap .slashmenu',
   '.select__pop',
   '.menu',
   '.telepop',
@@ -103,12 +123,20 @@ const ELEVATION_ALLOWED = new Set([
   // The jump-to-latest pill sits above a scrolling transcript, so it genuinely
   // overlaps moving content — the same test the other entries pass.
   '.jumplatest',
+  '.rz__jump', // floating jump-to-latest pill inside open reasoning stream
   '.quote-selection', // the Quote button that floats beside selected words (#4785)
+  '.pdf-controls', // floating PDF zoom/page capsule over rendered page canvas
+  '.preview-resize-handle__grip', // tactile resize handle thumb floating on split divider
   '.st-btn--primary', // the accent fill's own lift
   '.st-slider::-webkit-slider-thumb', // a control affordance: the thumb needs to read against its track
   '.st-toggle::after', // same: the knob needs to read against its track
   '.family-switch button[aria-selected="true"]', // a selected segmented control, like .st-tab
   '.native-choice__col .native-resource-choice button[data-selected="true"]', // same
+  '.vb-viewport', // framed live browser viewport stage
+  '.vb-cursor__tag', // floating virtual cursor label pill over live browser frame
+  '.vb-vp-btn[data-active=\'true\']', // selected viewport preset pill
+  '.nav-update-btn', // elevated neutral Liquid Glass update pill in sidebar footer
+  '.artifact-card', // compact deliverable card in chat
 ]);
 
 /**
@@ -210,7 +238,8 @@ function scanStylesheet(file, css) {
     // Values must be a --st-material-* token: that is what collapses the blur
     // under reduced transparency, so gating cannot be forgotten.
     if (prop === 'backdrop-filter' || prop === '-webkit-backdrop-filter') {
-      if (!/^var\(--st-material-(thin|regular|thick)\)( !important)?$/.test(value) && !(selector === '.scrim' && value === 'none !important')) {
+      if (/^none( !important)?$/.test(value)) continue;
+      if (!/^var\(--st-material-(thin|regular|thick)\)( !important)?$/.test(value)) {
         fail(file, n, `blur must use a --st-material-* token (it carries the gating): "${value}"`);
       }
       if (!BLUR_ALLOWED.has(selectorForLine)) {

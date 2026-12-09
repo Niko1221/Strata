@@ -82,6 +82,7 @@ struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE port = nullptr;
     uint64_t size = 0;
+    uint32_t sector_align = 4096;
     std::mutex mu;                      // everything below
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
@@ -156,17 +157,43 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
+namespace {
+// The path as a wide string in code page `cp`; empty when the bytes are not valid there (strict for UTF-8, so an ANSI path is not read as UTF-8 with U+FFFD in it) or the path is empty.
+std::wstring wide_path_in(const std::string& path, UINT cp) {
+    const DWORD flags = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    const int n = MultiByteToWideChar(cp, flags, path.c_str(), -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    if (MultiByteToWideChar(cp, flags, path.c_str(), -1, w.data(), n) <= 0) return std::wstring();
+    w.resize((size_t) n - 1);
+    return w;
+}
+}  // namespace
+
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
+    // #8132: a path that came in through argv is in the system's ANSI code page (the Control starts the engine with a wide command line, Windows hands main() the narrow form, and the trunk
+    // and the other files are opened with the narrow API in that same code page), so a Chinese or other non-ASCII folder name is not UTF-8 and "D:\<mojibake>\..." was not found (error 3).
+    // The path is tried as UTF-8 first (a UTF-8 caller, and every ASCII path, open exactly as before), then, when that file is not there, in the ANSI code page.  A byte string that
+    // happens to be valid UTF-8 and also valid ANSI (rare) is found by whichever of the two names a file that exists.
+    const std::wstring as_utf8 = wide_path_in(path, CP_UTF8);
+    std::wstring as_acp = GetACP() == CP_UTF8 ? std::wstring() : wide_path_in(path, CP_ACP);
+    if (as_acp == as_utf8) as_acp.clear();
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    impl_->file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    DWORD first_error = ERROR_PATH_NOT_FOUND;
+    bool tried = false;
+    const std::wstring* const candidates[2] = {&as_utf8, &as_acp};
+    for (const std::wstring* wp : candidates) {
+        if (wp->empty()) continue;
+        impl_->file = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (impl_->file != INVALID_HANDLE_VALUE) break;
+        if (!tried) first_error = GetLastError();
+        tried = true;
+    }
     if (impl_->file == INVALID_HANDLE_VALUE) {
-        err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        err = "DirectFile: cannot open " + path + " (error " + std::to_string((unsigned long) first_error) + ")";
         return false;
     }
     LARGE_INTEGER sz;
@@ -176,6 +203,13 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         return false;
     }
     impl_->size = (uint64_t) sz.QuadPart;
+    FILE_STORAGE_INFO fsi{};
+    if (GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &fsi, sizeof(fsi))) {
+        impl_->sector_align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
+                                                        fsi.PhysicalBytesPerSectorForAtomicity);
+    } else {
+        impl_->sector_align = alignment();
+    }
     impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
@@ -196,16 +230,19 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->immediate.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -267,6 +304,7 @@ void DirectFile::wake() {
 struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
+    uint32_t sector_align = 4096;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
@@ -332,9 +370,11 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }

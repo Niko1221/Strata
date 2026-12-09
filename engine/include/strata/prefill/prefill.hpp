@@ -26,6 +26,9 @@
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
+#ifdef STRATA_WITH_LOOP
+namespace strata::kernels { struct LoopVisit; }
+#endif
 
 namespace strata::prefill {
 
@@ -223,6 +226,10 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
+    bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+                           int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
+                           int64_t short_read, bool save_tail);
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -239,10 +246,12 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
-    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err);
+    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
@@ -285,6 +294,22 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+#ifdef STRATA_WITH_LOOP
+    /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
+    /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of
+    /// kernels::build_loop_itinerary: each stage reads its visits of a chunk in order, on a thread of its own, once the
+    /// visit before has handed its rows on, and starts the next chunk after its last visit of this one.  `run` on the
+    /// first path reads the prompt; `on_chunk` stays on the last.  Call after set_stage, before `init`.
+    static void set_cyclic(const std::vector<Prefill*>& paths, const std::vector<int64_t>& stage_begin,
+                           const core::ModelGeometry& g);
+
+    /// Per-request Looped adapter configuration (propagated to every stage in a layer split):
+    /// `passes == 1` bypasses the recurrent core & LoRAs for exact stock 48-layer prefill; `passes >= 2` runs the
+    /// loaded looped depth with per-token LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from
+    /// `in_thinking` at `pos0`). No-op when `--loop-adapter` is not loaded.
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+
+#endif
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
@@ -312,6 +337,9 @@ public:
     /// BW-H: a layer split (before arm_cpu_share): arms the default share with the link rule when `floor_ms` (the stages' stream floors summed, share_rules.hpp link_rule_floor) raises the limit above 3,072;
     /// STRATA_PREFILL_CPU_SHARE_AUTO=0 or an explicit STRATA_PREFILL_CPU_SHARE leave it as it was.  `all_cc120`: every stage's card is compute capability 12.0 (the class measured; =1 asks for any).
     static bool arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120);
+    /// Disarms a default-armed CPU share when the post-complement host-memory check refuses it (an explicit
+    /// STRATA_PREFILL_CPU_SHARE set by the user is kept).
+    static void disarm_default_cpu_share();
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);
@@ -370,6 +398,7 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    bool tap_block_ = false;
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
@@ -393,6 +422,23 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
+#ifdef STRATA_WITH_LOOP
+    struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)
+    std::shared_ptr<Cyc> cyc_;
+    int cyc_stage_ = 0;
+    const kernels::LoopVisit* cyc_vis_ = nullptr;     ///< the visit run_impl reads (null: the stage's own layers)
+    float* cyc_out_ = nullptr;                        ///< ... its rows' hand-off (null on the final visit)
+    float* cyc_mprev_out_ = nullptr;                  ///< ... the m_prev it relays to the next visit
+    const float* cyc_mprev_in_ = nullptr;             ///< ... the m_prev relayed to it
+    const float* cyc_cd_omega_ = nullptr;             ///< ... per-token LoopCD omega slice for this chunk
+    bool loop_req_set_ = false;                       ///< true after set_loop_request()
+    bool loop_bypass_ = false;                        ///< per-request loop_passes == 1 stock 48-layer bypass
+    float loop_cd_omega_ = 0.0f;                      ///< per-request LoopCD-Hidden weight
+    bool loop_cd_thinking_ = false;                   ///< per-request <think>-only LoopCD-Hidden gating
+    bool loop_cd_in_thinking_ = false;                ///< thinking-span state at pos0 of this run/chunk
+    bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+#endif
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;

@@ -30,12 +30,25 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       try { usable = !!(await control.engine()).usable; } catch { /* treated as not usable */ }
       let report = null;
       try {
-        report = await control.updateCheck();
+        report = await control.updateCheck({ wantEngine: true });   // this step runs for a Qwen model: the Strata engine is wanted even on an Inkling-only PC (rc1 fix #8)
       } catch (error) {
-        if (usable) { set({ state: 'skipped', message: 'The engine for this PC is installed.' }); return { ...part }; }
+        if (usable) {   // the check failed (feed down, signature, rejected package): said so, never "installed". The engine on disk stays in use; the model is ready.
+          const plain = plainUpdateError(error, 'engine');
+          note = `Your model is ready. Strata could not check for a newer engine, so the engine you have stays in use. ${plain.next}`;
+          set({ state: 'failed', error: plain.headline, details: plain.details, retry: RETRY, message: note });
+          return { ...part };
+        }
         throw error;
       }
       const engine = report.engine ?? {};
+      /* #6830: an engine the person chose or went back to (`strata components rollback`, Settings > Engine, `components use`) is pinned. A model's install or a change
+         of its settings never switches it: the job used to run the updater for the newer engine still on disk, which dropped the pin and the skipped list and put the
+         broken release back. The newer one stays offered in Settings > Engine and by `strata update`. */
+      if (engine.status === 'available' && (engine.person_chose === true || (usable && engine.pinned))) {   // person_chose: Control's own word for it (5907fe7ff); pinned alone covers a pin whose newer engine is not on disk
+        const here = engine.installed?.version ?? null, offered = engine.offered?.version ?? null;
+        set({ state: 'current', version: here, percent: 100, message: `The engine you chose${here ? ` (${here})` : ''} stays in use.${offered ? ` A newer one (${offered}) is offered: Settings > Engine switches to it.` : ''}` });
+        return { ...part };
+      }
       const wanted = engine.status === 'install' || engine.status === 'available';
       if (!wanted) {
         if (!usable && engine.status !== 'current') throw new Error(engine.reasons?.[0] ?? 'The update feed has no engine for this PC.');
@@ -48,7 +61,7 @@ export function createEngineStep({ control, signal = null, onChange = () => {} }
       const change = before && version && before !== version ? `Updating the engine from ${before} to ${version}. The engine you have now is kept, and Settings can go back to it.` : null;
       set({ state: 'downloading', version, name: `Engine ${version ?? ''}`.trim(), total_gb: round((engine.download_bytes ?? 0) / GB), message: change ?? 'Downloading the engine for this PC…' });
       const result = await control.update({
-        engine: true, control: false, signal,
+        engine: true, control: false, wantEngine: true, signal,
         onEvent: event => {
           if (event.event === 'progress') {
             set({ state: 'downloading', percent: event.percent ?? 0, done_gb: round((event.done ?? 0) / GB), total_gb: round((event.total ?? 0) / GB), message: `${change ? `Updating the engine from ${before} to ${version}` : 'Downloading the engine for this PC'}: ${event.percent ?? 0}%` });

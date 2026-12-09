@@ -1,0 +1,3890 @@
+{
+ "Balanced|cuda|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|cuda|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Balanced|hip|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Balanced.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|cuda|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Compact|hip|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Compact.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|cuda|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|1048576|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|131072|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "131072",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|524288|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "524288",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|0": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|1": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|2": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|3": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8",
+   "--vram-reserve",
+   "2048"
+  ],
+  "setup": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|default|12gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|default|16gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|default|24gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ },
+ "Ultra|hip|8192|default|48gb": {
+  "serve": [
+   "--model",
+   "/models/Qwen4-Ultra.strata",
+   "--ple-gguf",
+   "/models/ple.gguf",
+   "--max-ctx",
+   "8192",
+   "--device",
+   "0",
+   "--kv",
+   "int8"
+  ]
+ }
+}

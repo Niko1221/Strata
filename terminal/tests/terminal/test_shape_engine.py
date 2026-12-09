@@ -363,6 +363,36 @@ class Install(Base):
         self.assertFalse((self.comp / "shapes" / SHAPE).exists())
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
 
+    def test_an_installed_engine_keeps_running_when_the_feed_has_no_entry_for_the_shape(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            installed = self.ensure()
+        self.assertIsNotNone(installed)
+        before = tree(self.comp / "shapes" / SHAPE)
+        self.server.requests.clear()                                      # (the first run fetched the package: only the second run's requests count)
+        self.publish("0.1.60", shape="q4_mid", sequence=2)               # the feed is readable, but it lists another shape only (an entry that lands later: e.g. Intel)
+        lines = []
+        with mock.patch.object(shape_engine, "_test_start", side_effect=AssertionError("nothing is installed or started")):
+            exe = self.ensure(lines)
+        self.assertEqual(exe, installed)                                  # the installed program, not None
+        self.assertEqual(len([ln for ln in lines if "the installed engine 0.1.59 is used" in ln]), 1, lines)      # with one log line
+        self.assertEqual(before, tree(self.comp / "shapes" / SHAPE))      # and nothing changed on disk
+        self.assertEqual(self.strata_before, tree(self.comp / "engine"))
+        self.assertFalse([r for r in self.server.requests if r[1].endswith(".tar.gz")], self.server.requests)
+
+    def test_an_installed_engine_that_cannot_start_here_is_not_kept_when_the_feed_has_no_entry(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())
+        self.publish("0.1.60", shape="q4_mid", sequence=2)
+        self.hw = {**self.hw, "cuda_archs": ["sm_61"]}
+        lines = []
+        with mock.patch.object(ec, "cuda_archs_present", return_value=["sm_61"]):          # the card is older than every installed build's code: no engine fits this PC
+            exe = self.ensure(lines)
+        self.assertIsNone(exe)                                            # the installed build holds sm_86 code only: not usable on an sm_61 card, so not kept
+        self.assertIn("The update feed has no engine for q4_lite for this computer.", " ".join(lines))     # the plain not-in-feed line, as before
+        self.assertNotIn("is used", " ".join(lines))
+
     def test_no_engine_for_this_pc_is_a_plain_line(self):
         self.publish("0.1.59")
         self.hw = {**self.hw, "cuda_archs": ["sm_61"]}
@@ -843,6 +873,74 @@ class EveryEngineProgramAnswersTheShapeFlags(unittest.TestCase):
         block = self._early_block("sycl/src/program/generate.cpp")
         printed = [ln for ln in block.splitlines() if "std::printf(" in ln]
         self.assertFalse([ln for ln in printed if "qwen35moe" in ln], "the Intel engine has no qwen35moe path")
+
+
+class EnsureLockWaitAndDarwinLibPath(Base):
+    def test_ensure_waits_out_concurrent_update_lock_when_not_automatic(self):
+        self.publish("0.1.64")
+        calls = [0]
+        real_lock = updater.update_lock
+
+        def flaky_lock(comp):
+            calls[0] += 1
+            if calls[0] <= 2:
+                raise updater.UpdateError("another update is already running", 7)
+            return real_lock(comp)
+
+        with mock.patch.object(shape_engine, "LOCK_POLL_S", 0.01), \
+                mock.patch.object(shape_engine, "LOCK_WAIT_S", 2.0), \
+                mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.64")), \
+                mock.patch.object(updater, "update_lock", side_effect=flaky_lock):
+            exe = self.ensure()
+        self.assertIsNotNone(exe)
+        self.assertGreaterEqual(calls[0], 3)
+
+    def test_ensure_respects_cancel_and_automatic_does_not_wait_on_lock(self):
+        self.publish("0.1.64")
+        import threading
+        ev = threading.Event()
+        calls = [0]
+
+        def always_locked(_comp):
+            calls[0] += 1
+            if calls[0] >= 2:
+                ev.set()
+            raise updater.UpdateError("another update is already running", 7)
+
+        notes = []
+        with mock.patch.object(shape_engine, "LOCK_POLL_S", 0.01), \
+                mock.patch.object(shape_engine, "LOCK_WAIT_S", 5.0), \
+                mock.patch.object(updater, "update_lock", side_effect=always_locked):
+            exe = self.ensure(lines=notes, cancel=ev)
+        self.assertIsNone(exe)
+        self.assertEqual(calls[0], 2)
+
+        calls[0] = 0
+        with mock.patch.object(shape_engine, "LOCK_POLL_S", 0.01), \
+                mock.patch.object(shape_engine, "LOCK_WAIT_S", 5.0), \
+                mock.patch.object(updater, "update_lock", side_effect=always_locked):
+            exe2 = self.ensure(automatic=True)
+        self.assertIsNone(exe2)
+        self.assertEqual(calls[0], 1)
+
+    def test_test_start_uses_dyld_library_path_on_darwin(self):
+        pkg = self.root / "mac_hy4"
+        pkg.mkdir()
+        exe = pkg / "strata-hy4"
+        exe.write_bytes(b"")
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(kw.get("env") or {})
+            return mock.Mock(returncode=0, stdout="strata-hy4 0.1.64\n", stderr="")
+
+        with mock.patch.object(shape_engine.sys, "platform", "darwin"), \
+                mock.patch.object(ec, "package_lib_dirs", return_value=[str(pkg)]), \
+                mock.patch("subprocess.run", side_effect=fake_run):
+            ok, msg = shape_engine._test_start(exe, shape="hy4")
+        self.assertTrue(ok, msg)
+        self.assertIn("DYLD_LIBRARY_PATH", seen[0])
+        self.assertIn(str(pkg), seen[0]["DYLD_LIBRARY_PATH"])
 
 
 if __name__ == "__main__":

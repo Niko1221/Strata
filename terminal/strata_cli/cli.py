@@ -159,6 +159,10 @@ def parser() -> argparse.ArgumentParser:
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
+    from strata_cli import scan_cmd
+    scan_cmd.add_parsers(sp)
+    from strata_cli import downloads_cmd
+    downloads_cmd.add_parsers(sp)
     models = sp.add_parser("models", help="inspect setup-written local model run configs")
     models_sp = models.add_subparsers(dest="models_command", required=True)
     models_list = models_sp.add_parser("list", help="list local installed-model config candidates")
@@ -185,6 +189,17 @@ def parser() -> argparse.ArgumentParser:
     models_import.add_argument("--plan", action="store_true", required=True,
                                help="inspect only; adoption requires a qualified model workflow")
     models_import.add_argument("--output", choices=("human", "json"), default="human")
+    models_remove = models_sp.add_parser("remove", help="remove one of your own builds (a custom .gguf or .strata) from Strata's list: only its run settings go, your model files stay where they are")
+    models_remove.add_argument("model_id", help="the build's id, as `strata models list` shows it")
+    models_remove.add_argument("--install-dir", help="absolute path to a Strata installation")
+    models_remove.add_argument("--yes", action="store_true", help="do it; without it nothing is removed and the command only says what would be")
+    models_remove.add_argument("--output", choices=("human", "json"), default="human")
+    models_reset = models_sp.add_parser("reset", help="put one model back to Strata's current defaults without uninstalling anything: its run config (with the options an older "
+                                                      "version or you added), tuning presets and saved tuning go; model files, packs and engines stay")
+    models_reset.add_argument("model_id", help="the model's id, as `strata models list` shows it")
+    models_reset.add_argument("--install-dir", help="absolute path to a Strata installation")
+    models_reset.add_argument("--yes", action="store_true", help="do it; without it nothing is removed and the command only says what would be")
+    models_reset.add_argument("--output", choices=("human", "json"), default="human")
     models_move = models_sp.add_parser("move", help="move the model files (models, packs, mtp) to another folder: copied, checked, then the old copies removed")
     models_move.add_argument("to", metavar="NEW_FOLDER", nargs="?", help="not needed with --resume, --leave or --status")
     models_move.add_argument("--resume", action="store_true", help="finish a move that was interrupted")
@@ -199,6 +214,8 @@ def parser() -> argparse.ArgumentParser:
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
     split_cmd.add_parser(sp)
+    from strata_cli import topo_cmd
+    topo_cmd.add_parser(sp)
     engine = sp.add_parser("engine", help="engine tuning and component actions")
     engine_sp = engine.add_subparsers(dest="engine_command", required=True)
     calibrate = engine_sp.add_parser("calibrate", help="measure, review and apply engine tuning")
@@ -599,6 +616,10 @@ def _models(a: argparse.Namespace) -> int:
         return _success({"plan": result}, machine=a.output == "json", human=_import_words(result))
     if a.models_command == "move":
         return _models_move(a)
+    if a.models_command == "remove":
+        return _models_remove(a)
+    if a.models_command == "reset":
+        return _models_reset(a)
     if a.models_command == "list":
         if a.served:
             if a.install_dir:
@@ -625,7 +646,7 @@ def _models(a: argparse.Namespace) -> int:
             return _error("connection options require --served", 2, a.output == "json")
         result = models.list_installed(a.install_dir)
         lines = [f"{item['id']}  {item['component_status']}  "
-                 f"{item.get('name', item.get('error', ''))}" for item in result["models"]]
+                 f"{item.get('name', item.get('error', ''))}" + _custom_tail(item) for item in result["models"]]
         if not lines:
             where = ", ".join(result.get("install_dirs") or [result["install_dir"]])
             lines = [f"No installed models found. Looked in: {where}. "
@@ -743,11 +764,76 @@ def _models_move_unfinished(a: argparse.Namespace, old: Path) -> int:
     return _models_move(a)
 
 
+def _custom_tail(item: dict) -> str:
+    """` [Custom] 12 GB, a build of inkling-2-mini SQ-20` after a custom build's name in `strata models list` (nothing for the official installs)."""
+    if item.get("custom") is not True:
+        return ""
+    from strata_cli.launch import custom
+    size = custom.size_words(item.get("custom_bytes"))
+    base = " ".join(x for x in (str(item.get("base_family") or ""), str(item.get("base_model") or "")) if x)
+    return f"  [{custom.BADGE}]" + (f" {size}" if size else "") + (f", a build of {base}" if base else "")
+
+
+def _models_remove(a: argparse.Namespace) -> int:
+    """`strata models remove ID`: a custom build leaves Strata's list; only its run config is deleted. The weights are never touched, and an
+    official install is refused here (it has its own removal in the app)."""
+    from strata_cli.launch import custom
+    from strata_control import models
+    from strata_control.profiles import ProfileError
+    machine = a.output == "json"
+    try:
+        found = models.inspect(a.model_id, a.install_dir)["model"]
+    except ProfileError as exc:
+        return _error(str(exc), 5, machine)
+    path = Path(found["source_config"])
+    entry = custom.read_custom(path)
+    if entry is None:
+        return _error(f"{a.model_id} is not one of your own builds, so `strata models remove` does not remove it.", 2, machine)
+    if not a.yes:
+        text = (f"This would remove '{entry['display_name']}' ({entry['id']}) from Strata's list by deleting {path.name}. {custom.KEPT_WORDS} "
+                "Run it again with --yes to do it.")
+        return _success({"removed": [], "would_remove": [path.name], "kept_files": True}, machine=machine, human=text)
+    try:
+        removed = custom.remove_reference(path)
+    except (OSError, ValueError) as exc:
+        return _error(f"Could not remove {path.name}: {exc}", 5, machine)
+    return _success({"removed": removed, "kept_files": True}, machine=machine,
+                    human=f"Removed '{entry['display_name']}' from Strata's list ({', '.join(removed)}). {custom.KEPT_WORDS}")
+
+
+def _models_reset(a: argparse.Namespace) -> int:
+    """`strata models reset ID`: the model goes back to Strata's current defaults (strata_control/model_reset.py).  Only its run settings go; the model files stay."""
+    from strata_cli import ram_budget_move
+    from strata_control import model_reset, models, presets, profiles
+    from strata_cli.launch import runner as launch_runner
+    from strata_control.profiles import ProfileError
+    machine = a.output == "json"
+    try:
+        found = models.inspect(a.model_id, a.install_dir)["model"]
+    except ProfileError as exc:
+        return _error(str(exc), 5, machine)
+    path = Path(found["source_config"])
+    try:
+        setup_module = ram_budget_move._load_setup()
+        if not a.yes:
+            result = model_reset.plan(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+            return _success({"applied": False, "plan": result}, machine=machine, human=model_reset.words(result, False))
+        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles, launch_dir=launch_runner.launch_dir(create=False))
+    except OSError as exc:
+        return _error(str(exc), 5, machine)
+    return _success({"applied": True, "result": result}, machine=machine, human=model_reset.words(result, True))
+
+
 def _import_words(plan: dict) -> str:
     """The plain-words result of `strata models import --plan`: what the files are, what is already set up, what changes (nothing)."""
     cand = plan.get("candidate_selection") or {}
-    lines = [f"{plan['file_count']} GGUF file(s): {plan['file_set_status']}"]
-    if cand.get("family"):
+    kind = ".strata" if plan.get("file_kind") == "strata" else "GGUF"
+    lines = [f"{plan['file_count']} {kind} file(s): {plan['file_set_status']}"]
+    if cand.get("custom"):
+        lines.append(f"These files are your own build of {cand.get('family_title') or cand['family']}: Strata runs them with the settings of {cand['model']} "
+                     f"and lists them as '{cand.get('suggested_label') or 'Custom build'}' (change it with --custom-label NAME in `strata launch --model-path`). "
+                     "They are used where they are, never copied; the official build is not replaced.")
+    elif cand.get("family"):
         lines.append(f"These files are Strata's {cand['family']} {cand['model']}.")
     done = plan.get("already_set_up")
     if done:
@@ -978,6 +1064,17 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
+    # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
+    from strata_control import cfg_paths
+    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    if notes and not a.quiet:
+        for note in notes:
+            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+    own = Path(plan["source_config"]).name + ":"
+    for problem in problems:
+        if problem.startswith(own):
+            return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
@@ -1096,8 +1193,17 @@ def _direct_calibration(ref: str, kind: str, report_path: Path, action) -> tuple
 
 
 def _calibration(a: argparse.Namespace) -> int:
+    from serve import hy4_kind, inkling_kind
     from strata_control import calibration
     machine = a.output == "json"
+    try:
+        _p, _s, _r, _cfg = _source(a.profile)
+    except Exception:                                        # noqa: BLE001
+        _cfg = {}
+    if hy4_kind.is_hy4(_cfg):
+        return _error("Tencent Hy4-Flash needs no calibration: its speed and memory placement are set automatically by strata-hy4.", 2, machine)
+    if inkling_kind.is_inkling(_cfg):
+        return _error("Inkling-2-Mini needs no calibration: its speed and memory placement are set automatically by strata-inkling.", 2, machine)
     if (a.out and not a.measure) or (a.exclusive and not (a.measure or a.apply_result or a.rollback_result)):
         return _error("--out is only for --measure; --exclusive is only for --measure, --apply-result "
                       "or --rollback-result", 2, machine)
@@ -2144,6 +2250,10 @@ def _install(a: argparse.Namespace) -> int:
         env["STRATA_CONTROL_INSTALL"] = "1"
         from strata_cli.launch.catalog import install_root
         env.setdefault("STRATA_INSTALL_DIR", str(install_root()))
+        try:                                             # #7012: setup writes its run configs here; a Terminal-only install has no such folder yet
+            Path(env["STRATA_INSTALL_DIR"]).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass                                         # setup says what it cannot write
     return subprocess.call([sys.executable, str(installer), "--update" if a.update else "--setup", *extra],
                            cwd=str(installer.parent), env=env)
 
@@ -2205,6 +2315,12 @@ def _run(a: argparse.Namespace) -> int:
             return _doctor(a)
         if a.command == "models":
             return _models(a)
+        if a.command == "scan":
+            from strata_cli import scan_cmd
+            return scan_cmd.run(a)
+        if a.command == "downloads":
+            from strata_cli import downloads_cmd
+            return downloads_cmd.run(a)
         if a.command == "engine":
             return _calibration(a)
         if a.command == "drafting":
@@ -2213,6 +2329,9 @@ def _run(a: argparse.Namespace) -> int:
         if a.command == "split-engine":
             from strata_cli import split_cmd as _split_cmd
             return _split_cmd.run(a)
+        if a.command == "topo":
+            from strata_cli import topo_cmd as _topo_cmd
+            return _topo_cmd.run(a)
         if a.command == "bench":
             return _bench(a)
         if a.command == "timeskip":

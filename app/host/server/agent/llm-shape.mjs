@@ -17,6 +17,7 @@ import https from 'node:https';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
 export const BUDGETS = Object.freeze([2048, 8192, 32768]);
+const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
 /** The offered budget nearest to what a chat asks for (0 stays 0). */
 export function nearestBudget(value) {
   const n = Number(value);
@@ -46,13 +47,107 @@ export function samplingFromExpert(expert) {
   return Object.keys(out).length ? out : null;
 }
 
+const HY4_EFFORT_CLAMP = Object.freeze({
+  none: 'no_think', off: 'no_think', no_think: 'no_think', disabled: 'no_think',
+  minimal: 'high', min: 'high', low: 'high', medium: 'high', med: 'high', high: 'high', auto: 'high', default: 'high',
+  xhigh: 'max', max: 'max', maximum: 'max',
+});
+
+/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | high | max) so xhigh never reaches strata-hy4 (#6680). */
+export function clampHy4Effort(value) {
+  if (typeof value !== 'string') return value;
+  const mapped = HY4_EFFORT_CLAMP[value.trim().toLowerCase()];
+  return mapped ?? 'high';
+}
+
+function isImageContentPart(part) {
+  return Boolean(part && typeof part === 'object' && /^(?:image_url|image|input_image)$/i.test(String(part.type ?? '')));
+}
+
+function hasImagePart(messages) {
+  return messages.some(m => Array.isArray(m?.content) && m.content.some(isImageContentPart));
+}
+
+function isToolResultImageContainer(messages, idx) {
+  const m = messages[idx];
+  if (!m || !Array.isArray(m.content)) return false;
+  if (m.role === 'tool') return true;
+  // Some OpenAI-completions adapters wrap tool-returned images into a synthetic `role: "user"` message right after `role: "tool"`.
+  if (m.role === 'user') {
+    for (let j = idx - 1; j >= 0; j--) {
+      const prevRole = messages[j]?.role;
+      if (prevRole === 'user') continue;
+      return prevRole === 'tool';
+    }
+  }
+  return false;
+}
+
+/**
+ * Keep only the `keepLatest` most recent tool-produced screenshots in multi-step agent history so local vision models
+ * do not re-encode 5–15 superseded browser/canvas frames on every subsequent step. Genuine user-attached chat photos are untouched.
+ */
+export function pruneSupersededToolImages(messages, keepLatest = 1) {
+  if (!Array.isArray(messages) || messages.length <= 2) return messages;
+  const coords = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (!isToolResultImageContainer(messages, i)) continue;
+    const content = messages[i].content;
+    for (let j = 0; j < content.length; j++) {
+      if (isImageContentPart(content[j])) coords.push([i, j]);
+    }
+  }
+  if (coords.length <= keepLatest) return messages;
+  const drop = new Map();
+  for (const [mi, pj] of coords.slice(0, coords.length - keepLatest)) {
+    let set = drop.get(mi);
+    if (!set) { set = new Set(); drop.set(mi, set); }
+    set.add(pj);
+  }
+  return messages.map((m, mi) => {
+    const indices = drop.get(mi);
+    if (!indices) return m;
+    return {
+      ...m,
+      content: m.content.map((part, pj) => (indices.has(pj)
+        ? { type: 'text', text: '[Earlier screenshot omitted — latest view is included below]' }
+        : part)),
+    };
+  });
+}
+
+function leadingInstructionCount(messages) {
+  let count = 0;
+  for (const m of messages) {
+    if (m?.role === 'system' || m?.role === 'developer') count++;
+    else break;
+  }
+  return count;
+}
+
 /**
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
  */
-export function shapeBody(body, { sampling = null, budget = 0 } = {}) {
+export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
+  const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
+  const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
+  const isLing = /^(ling-3\.2-air|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Ling-3.2-Air pins nothing through strata_prefix either (its own cache, serve/ling32_kind.py)
+  if (isHy4) {
+    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
+    if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
+      const ctk = { ...out.chat_template_kwargs };
+      if (ctk.enable_thinking === false) {
+        if (typeof ctk.reasoning_effort === 'string') ctk.reasoning_effort = 'no_think';
+      } else if (typeof ctk.reasoning_effort === 'string') {
+        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort);
+        if (ctk.reasoning_effort === 'no_think') ctk.enable_thinking = false;
+      }
+      out.chat_template_kwargs = ctk;
+    }
+  }
   for (const [field, value] of Object.entries(sampling ?? {})) {
     if (field === 'max_tokens' || field === 'max_completion_tokens') continue;
     if (out[field] === undefined) out[field] = value;
@@ -63,6 +158,31 @@ export function shapeBody(body, { sampling = null, budget = 0 } = {}) {
   }
   const thinkingOff = out.chat_template_kwargs?.enable_thinking === false;
   if (budget > 0 && !thinkingOff && out.reasoning_budget_tokens === undefined) out.reasoning_budget_tokens = budget;
+  // The SDK can estimate a one-token completion even when the rendered prompt fits.
+  // A native server can make the final decision with its own tokenizer. An explicit
+  // small Expert output limit still wins. Titles and tool-free calls keep their cap.
+  if (nativeAgent && Array.isArray(out.tools) && out.tools.length
+      && !(sampling?.max_tokens > 0 && sampling.max_tokens < NATIVE_AGENT_COMPLETION_FLOOR)) {
+    const field = out.max_completion_tokens > 0 ? 'max_completion_tokens' : 'max_tokens';
+    if (Number.isSafeInteger(out[field]) && out[field] > 0) {
+      out[field] = Math.max(out[field], NATIVE_AGENT_COMPLETION_FLOOR);
+      out.strata_min_completion_tokens = NATIVE_AGENT_COMPLETION_FLOOR;
+    }
+  }
+  // Prune superseded tool/browser screenshots on multi-step local agent turns so context & prefill stay fast.
+  if (nativeAgent && Array.isArray(out.messages) && out.messages.length > 2) {
+    out.messages = pruneSupersededToolImages(out.messages, 1);
+  }
+  // Pin the shared system + tool-schema prefix on Turn 1 of an agent session so every new chat and subagent reuses the ~10.8K root checkpoint.
+  // Inkling-2 handles its own chunk-aligned prefix pinning inside serve/server.py via STRATA_INKLING_SHARED_PREFIX=1.
+  if (nativeAgent && !isHy4 && !isInkling && !isLing && out.strata_prefix === undefined
+      && Array.isArray(out.tools) && out.tools.length > 0
+      && Array.isArray(out.messages) && out.messages.length >= 2
+      && !out.messages.some(m => m?.role === 'assistant' || m?.role === 'tool')
+      && !hasImagePart(out.messages)) {
+    const lead = leadingInstructionCount(out.messages);
+    if (lead > 0 && lead < out.messages.length) out.strata_prefix = { messages: lead };
+  }
   return out;
 }
 
@@ -168,9 +288,10 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
-      // Nothing to add (every setting at its default): the request goes on byte for byte as the assistant wrote it.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling)) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget }))); } catch { /* not JSON: pass it on untouched */ }
+      const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
+      // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
+      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));

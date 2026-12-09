@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
 import { findRunningConnector } from './cloudflared-find.mjs';
-import { openArtifact } from './artifacts.mjs';
+import { openArtifact, sweepIncomingEngines, sweepPreviews } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
@@ -15,14 +16,23 @@ import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
-import { mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
+import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer } from './agent/context-optimizer.mjs';
+import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
+import { skipAutoTitle } from './title-policy.mjs';
+import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
+import { createVisualBrowserManager } from './visual-browser.mjs';
+import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
+import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
+import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createWorkspaceIndexManager } from './workspace-index.mjs';
+import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
  *
@@ -47,8 +57,10 @@ import * as models from './models.mjs';
 import * as engine from './engine.mjs';
 import * as monitor from './monitor.mjs';
 import * as serving from './serving.mjs';
+import { createRequestGuard } from './request-guard.mjs';
 import * as store from './store.mjs';
-import { createChatStore, storeFailure } from './chat-store.mjs';
+import { createChatStore, drainChatStore, storeFailure, validChatId } from './chat-store.mjs';
+import { busyHelper, createHelperRecords, recordFor, validHelperId } from './chat-helper-records.mjs';
 import { makePrivateDir } from './private-file.mjs';
 import * as supervisor from './supervisor.mjs';
 import { detectBackend, currentBackend, streamChat, inferenceLine } from './inference.mjs';
@@ -60,13 +72,15 @@ import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
 import { RequestQueue } from './request-queue.mjs';
-import { selectSkills, skillInstructions } from './skill-selection.mjs';
+import { selectSkills, withSkills, historyWithSkills } from './skill-selection.mjs';
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
+import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
+import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -74,6 +88,7 @@ import { appVersionFrom, appVersionToShow } from './app-version.mjs';
 import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
+import { createDownloads } from './downloads.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -126,6 +141,15 @@ const insideApp = path => { const rel = relative(ROOT, resolve(path)); return re
 const hub = new EventHub();
 /** The chats, as files in the profile's data folder (chat-store.mjs). */
 const chatStore = createChatStore({ dir: store.DATA_DIR, privateDir: makePrivateDir });
+const inFlightChatSaves = new Set();
+const trackChatSave = fn => {
+  const p = Promise.resolve().then(fn);
+  const done = p.then(() => {}, () => {});
+  inFlightChatSaves.add(done);
+  done.finally(() => inFlightChatSaves.delete(done));
+  return p;
+};
+const helperRecords = createHelperRecords(chatStore.root);
 const modelProviders = createModelProviders({ directory: store.DATA_DIR, knownThinks: (connection, modelId) => visionProbe.knownThinks(connection, modelId), changed: value => hub.send('providers', withPictureAnswers(value)) });
 const imageModels = createImageModels({ dataDir: store.DATA_DIR, modelsDir: () => store.MODELS_DIR, real: models.REAL, changed: value => hub.send('image-models', value) });
 /* The installed app ships Strata Control (python + strata_control) next to the host; a source checkout has none and keeps its older paths. */
@@ -148,6 +172,7 @@ function shellState() {
     tray: desktop && process.platform !== 'linux',
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
+    autoStart: saved.autoStart === true,
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
   };
 }
@@ -170,7 +195,8 @@ if (control) {
     return answer && !answer.usable && bundledWrongMake ? { ...answer, notice: bundledWrongMake, wrongMake: true } : answer;
   };
 }
-const native=createNativeControl({control,ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+const fileDownloads=createDownloads({control});
+const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
 /* The agent: chats become DeepSeek Harness sessions when that component is installed. It is a separate
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
@@ -186,7 +212,7 @@ function withPictureAnswers(list) {
     const asked = visionProbe.known(c, m.id);
     if ((m.vision == null || m.reasoning == null) && asked === undefined && c.protocol === 'openai-chat' && secrets.has(c.id)) void visionProbe.check(secrets.get(c.id), m.id).catch(() => {});
     // Pictures are on unless the person or the server says no; a model that thinks says so too (OpenRouter's supported_parameters).
-    return { ...m, reads: readsPicturesByDefault(m, asked), thinks: m.reasoning ?? visionProbe.knownThinks(c, m.id) ?? null };
+    return { ...m, reads: readsPicturesByDefault(m, asked), thinks: !!connectionReasoningEfforts(c, { reasoning: m.reasoning ?? visionProbe.knownThinks(c, m.id) }) };
   }) }));
   return { ...list, connections };
 }
@@ -199,9 +225,85 @@ async function pictureRefusal(connection, model) {
   const fix = `open Settings → Models, edit "${connection.name}" and turn on "Read pictures with this model"`;
   return `"${model.name}" is set not to read pictures (or its server says it cannot: a llama-server started without --mmproj, or a text-only model). If that is wrong, ${fix}. Otherwise choose a model that reads pictures.`;
 }
+const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
+const visualBrowserToken = randomBytes(32).toString('hex');
+const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
+const visualBrowser = createVisualBrowserManager({
+  hostPort: () => PORT,
+  forbiddenPorts: () => [
+    ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
+    ...(shellBridgePort ? [shellBridgePort] : []),
+  ],
+  publish: view => hub.send('browser-view', view),
+});
+const activeVisualTurns = new Map();
+let latestVisualChatId = null;
+const cognitiveMemoryToken = randomBytes(32).toString('hex');
+const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
+
+function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
+  const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
+  if (name === 'memory_remember') {
+    const out = cognitiveMemoryStore.remember({
+      title: args.title,
+      content: args.content,
+      kind: args.kind ?? 'convention',
+      scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
+      workspacePath: wsPath,
+      citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
+      source: 'tool',
+    });
+    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+  }
+  if (name === 'memory_recall') {
+    const hits = cognitiveMemoryStore.recall({
+      query: args.query ?? '',
+      kind: args.kind ?? null,
+      workspacePath: wsPath,
+      limit: args.limit ?? 6,
+    });
+    if (!hits.length) return { text: 'No matching saved memories found.' };
+    const lines = hits.map(m => `[${m.id}] (${m.kind}, ${m.scope}${m.stale ? `, verify: ${m.staleFiles.join(', ')}` : ''}) ${m.title}\n  ${m.content}`);
+    return { text: lines.join('\n\n') };
+  }
+  if (name === 'memory_list') {
+    const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
+    if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
+    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
+  }
+  if (name === 'memory_forget') {
+    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+    return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
+  }
+  if (name === 'workspace_search') {
+    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
+    const { stats, results } = workspaceIndexManager.searchWorkspace({
+      workspacePath: wsPath,
+      query: args.query,
+      pathFilter: args.path_filter ?? null,
+      limit: args.limit ?? 6,
+      blockedFolders,
+    });
+    if (!results.length) {
+      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.` };
+    }
+    const formatted = results.map((r, idx) => `[#${idx + 1}] ${r.header} (score ${r.score})\n${r.snippet}`).join('\n\n---\n\n');
+    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files:\n\n${formatted}` };
+  }
+  throw new Error(`Unknown Strata memory tool: ${name}`);
+}
+
 const agent = createAgentBridge({
+  contextOptimizer: optimizerSettings,
   tools: () => agentTools.profileView(),
   skillsDir: () => AGENT_SKILLS,
+  visualBrowser: () => (visualBrowser.available().found
+    ? { api: `http://127.0.0.1:${PORT}/api/visual-browser`, token: visualBrowserToken }
+    : null),
+  cognitiveMemory: () => (process.env.STRATA_AGENT_MEMORY === '0'
+    ? null
+    : { api: `http://127.0.0.1:${PORT}/api/internal/memory`, token: cognitiveMemoryToken }),
   onGoal: (chatId, goal) => hub.send('goal', { chatId, goal }),
   // The person's Response settings (thinking budget, Expert sampling) reach the agent's model through this host's own forwarding endpoint.
   proxyBase: `http://127.0.0.1:${PORT}/api/internal/agent-llm`,
@@ -219,7 +321,7 @@ const agent = createAgentBridge({
   bundledDir: resolve(HERE, '..', '..', 'harness'),
   defaultLocalId: () => native.defaultInstanceId(),
   localInstances: () => native.readyInstances().map(i => ({
-    id: i.id, label: i.label, baseUrl: `http://127.0.0.1:${i.port}/v1`, modelId: i.apiModelId,
+    id: i.id, label: i.label, baseUrl: `http://127.0.0.1:${i.port}/v1`, modelId: i.apiModelId, arch: i.arch ?? null,
     context: i.metrics?.engine?.max_context ?? i.context ?? undefined, key: i.key, vision: i.vision,
     // The engine's request slots: helper agents never outnumber them.
     slots: i.metrics?.live?.slots?.length || i.parallel || 1,
@@ -278,7 +380,7 @@ const boot = await hardware.detect({ force: true });
 models.init(hub);
 engine.init(hub);
 monitor.init(hub, boot);
-monitor.setLiveProbe(() => native.hasLive());
+monitor.setLiveProbe(() => native.hasActiveWork());
 serving.init(hub, { port: PORT, host: HOST });
 runtimeModels=createRuntimeModels({hardware:()=>hardware.cachedHardware()??boot,library:()=>models.library(),requests:()=>serving.state().requests,real:models.REAL,changed:value=>{
   if(!models.REAL){const primary=value.instances.find(i=>i.id===value.defaultId);if(store.get().loaded!==(primary?.variantId??null))store.update({loaded:primary?.variantId??null});}
@@ -425,7 +527,8 @@ for the choice being made.`,
       });
     }
   }
-  return [...bundled, ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
+  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
 }
 
 let skillState = skills().map((s) => ({
@@ -440,11 +543,17 @@ let skillState = skills().map((s) => ({
 }));
 
 /**
- * Write the skills the agent may use into its folder. A skill narrowed to one workspace is left out (the agent has no such scope), a skill
- * switched off is written as hidden. Called after every change to the list.
+ * Write the skills the agent may use into its folder. Global skills and skills scoped to `activeAgentWorkspaceId`
+ * stay enabled; skills scoped to a different workspace are written as hidden (`disable-model-invocation: true`) so
+ * workspace-scoped skills work in Agent mode without leaking across projects.
  */
-function syncAgentSkills() {
-  try { materializeSkills(AGENT_SKILLS, skillState.filter(s => !s.onlyIn), skillFolders); } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
+let activeAgentWorkspaceId = 'root';
+function syncAgentSkills(workspaceId = activeAgentWorkspaceId) {
+  if (workspaceId) activeAgentWorkspaceId = workspaceId;
+  try {
+    const scoped = skillState.map(s => (s.onlyIn && s.onlyIn !== activeAgentWorkspaceId ? { ...s, enabled: false } : s));
+    materializeSkills(AGENT_SKILLS, scoped, skillFolders);
+  } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
 }
 syncAgentSkills();
 
@@ -531,7 +640,16 @@ let workspaces = loadWorkspaces();
 const chatAttachments = createAttachments();
 const nativeDrops = createNativeDrops();
 const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: chatId => chatRoot(chatId), attachments: chatAttachments });
-try { uploads.sweep(); } catch { /* best effort */ }
+const PREVIEWS_DIR = join(store.HOME, 'previews');
+const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
+function runHousekeeping() {
+  try { uploads.sweep(); } catch { /* best effort */ }
+  try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
+  try { sweepIncomingEngines(INCOMING_ENGINE_DIR); } catch { /* best effort */ }
+}
+runHousekeeping();
+const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
+housekeepingTimer.unref?.();
 const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
 /* The person's own rules for every answer (#5084): the AGENTS.md the Harness reads in agent mode, added to the plain chat paths' prompt too. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
@@ -608,7 +726,7 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const appliedSkills = selectSkills(skillState, message, workspaceId);
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
-    const result = await modelProviders.stream({ selection, message, history, images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock(), skillInstructions(appliedSkills)].filter(Boolean).join('\n\n'), onFrame: frame => {
+    const result = await modelProviders.stream({ selection, message: withSkills(skillState, message, workspaceId), history: historyWithSkills(skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
       onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
@@ -627,8 +745,21 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
 
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
 async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
-  const write = frame => { if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`); };
+  const seenTools = [];
+  let assistantText = '';
+  const write = frame => {
+    if (frame?.type === 'agent-tool' && frame.tool) {
+      const idx = seenTools.findIndex(t => t.id === frame.tool.id);
+      if (idx >= 0) seenTools[idx] = frame.tool;
+      else seenTools.push(frame.tool);
+    } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
+      assistantText += frame.text;
+    }
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
+  };
   const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
+  syncAgentSkills(workspaceId || 'root');
+  const rawUserMessage = message;
   let choice, instance = null;
   if (body.remoteModel) {
     choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
@@ -645,11 +776,30 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
   const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void agent.stop(chatId); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
-  const settle = (tokensOut, error) => { if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) }); };
+  const settle = (tokensOut, error) => {
+    if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
+    if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
+      setImmediate(() => {
+        try {
+          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
+        } catch { /* consolidation is best-effort */ }
+      });
+    }
+  };
   try {
     // "/goal ..." is the Harness's goal command (set, show, pause, resume, clear); everything else is a message.
     const attached = chatAttachments.take(chatId);
     if (attached.length && !/^\//.test(message.trim())) message = withAttachments(message, attached);
+    // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
+    if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
+      try {
+        const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
+        if (recalled.block) {
+          message = `${message}\n\n${recalled.block}`;
+          write({ type: 'memories-used', memories: recalled.memories });
+        }
+      } catch { /* recall never blocks a turn */ }
+    }
     const goalLine = /^\/goal(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const planLine = /^\/plan(?:\s+([\s\S]*))?$/i.exec(message.trim());
     const researchLine = /^\/research(?:\s+([\s\S]*))?$/i.exec(message.trim());
@@ -661,7 +811,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
       : researchLine ? await agent.researchCommand({ ...turnOptions, line: researchLine[1] ?? '' })
       : planLine ? await agent.planCommand({ ...turnOptions, line: planLine[1] ?? '' })
       : goalLine ? await agent.goalCommand({ ...turnOptions, line: goalLine[1] ?? '' }) : await agent.runTurn(turnOptions);
-    if (result?.detached) void result.ended.then(r => settle(r?.tokensOut ?? null), () => settle(null));
+    if (result?.detached) void result.ended.then(r => settle(r?.tokensOut ?? null, r?.failure ? 'The agent turn failed.' : undefined), () => settle(null));
     else settle(result?.tokensOut ?? null, result?.error ? 'The agent turn failed.' : undefined);
   } catch (err) {
     const plain = plainTurnFailure(err);
@@ -670,12 +820,20 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
 }
 
+/** The agent is not started on a local model whose window leaves it no room (agent/agent-window.mjs): the sentence for the chat, or null. */
+function agentWindowNoteFor(body) {
+  if (body?.remoteModel || !(native.hasLive() || body?.nativeModelId)) return null;
+  let window = 0;
+  try { window = Number(native.resolveInstance(body.nativeModelId ?? native.state().defaultId)?.context) || 0; } catch { return null; }
+  const verdict = agentWindowVerdict(window);
+  return verdict.ok ? null : agentWindowNote(verdict);
+}
 async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message,history,images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:({off:'none',max:'high'}[String(thinking).toLowerCase()]??String(thinking).toLowerCase())},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock(),skillInstructions(applied)].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -705,7 +863,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       // Scope is resolved again at dispatch: a disabled skill never stays active
       // merely because the request waited in the queue.
       const appliedSkills = selectSkills(skillState, message, workspaceId);
-      const systemPrompt = [SYSTEM_PROMPT, userRules.promptBlock(), skillInstructions(appliedSkills)].filter(Boolean).join('\n\n');
+      const systemPrompt = [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n');   // (the skills go with the message: skill-selection.mjs)
       serving.mark(entry.id, { state: 'generating' });
       const contextMax = instance.memory.context;
       const modelMonitor=models.REAL?monitor:{
@@ -717,8 +875,8 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       };
       try {
         result = await streamChat({
-          message,
-          history,
+          message: withSkills(skillState, message, workspaceId),
+          history: historyWithSkills(skillState, history, workspaceId),
           systemPrompt,
           modelLabel: v.label,
           candidates: readableCandidates(),
@@ -992,15 +1150,18 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
+const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
 const server = http.createServer(async (req, res) => {
   const url = requestUrl(req);
   if (!url) return badRequest(res);   // #4397: a bad Host or request target is a 400, never an unhandled rejection
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
-  res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  // #7130: who may use this listener from a browser (request-guard.mjs): this PC's own names as Host, the host's own page as Origin, the page's
+  // token on every change, and CORS for /v1 only. A preflight is answered only when its page is allowed to send the request that follows.
+  for (const [name, value] of Object.entries(guard.cors(req, path))) res.setHeader(name, value);
+  const refused = guard.refusal(req, path, method);
+  if (refused) return error(res, refused.status, refused.message, { code: refused.code });
   if (method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -1008,10 +1169,6 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    if (path.startsWith('/api/') && req.headers.origin) {
-      const origin = new URL(req.headers.origin);
-      if (!['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) return error(res, 403, 'Open the local Strata app to use host controls.');
-    }
     if (path.startsWith('/api/')) {
       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
       if (modelOperation) modelOperations++;
@@ -1030,6 +1187,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+async function savedChat(sessionId) {
+  const text = await chatStore.read(sessionId);
+  return text ? JSON.parse(text).session : null;
+}
+
+function chatHelperRow(sessionId, helperId, saved) {
+  if (Array.isArray(saved?.dismissedAgentIds) && saved.dismissedAgentIds.includes(helperId)) return null;
+  const recent = agent.helperState(sessionId, helperId);
+  const rows = Array.isArray(saved?.agents) ? saved.agents : [];
+  const row = recent ?? rows.find(row => row?.id === helperId) ?? null;
+  return busyHelper(row) && (!recent || !agent.isRunning(sessionId))
+    ? { ...row, status: 'cancelled', description: 'This helper is no longer running.' }
+    : row;
+}
+
 async function api(req, res, path, method, url) {
   if(path==='/api/fonts'&&method==='GET')return json(res,200,await systemFonts());
   // --- chats: one file each in the data folder -----------------------------
@@ -1044,8 +1216,10 @@ async function api(req, res, path, method, url) {
     try {
       if (!id && method === 'GET') return json(res, 200, chatStore.list());
       if (id === 'import' && method === 'POST') {
-        const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
-        const result = await chatStore.importMany(body.sessions);
+        const result = await trackChatSave(async () => {
+          const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
+          return chatStore.importMany(body.sessions);
+        });
         for (const imported of result.imported) hub.send('chats', { id: imported, rev: chatStore.rev(imported), from });
         return json(res, 200, result);
       }
@@ -1057,14 +1231,19 @@ async function api(req, res, path, method, url) {
         return undefined;
       }
       if (id && method === 'PUT') {
-        const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
-        const base = req.headers['x-strata-base-rev'];
-        const saved = await chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null });
+        const saved = await trackChatSave(async () => {
+          const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
+          const base = req.headers['x-strata-base-rev'];
+          const saveMode = req.headers['x-strata-save-mode'];
+          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
+        });
         hub.send('chats', { id, rev: saved.rev, from });
         return json(res, 200, saved);
       }
       if (id && method === 'DELETE') {
-        const removed = await chatStore.remove(id);
+        const removed = await trackChatSave(() => chatStore.remove(id));
+        try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
+        try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });
         return json(res, 200, removed);
       }
@@ -1077,9 +1256,153 @@ async function api(req, res, path, method, url) {
   if (storageChanging && !['GET', 'OPTIONS'].includes(method)) return error(res, 409, 'Wait for the model folder check to finish.');
   // --- events -------------------------------------------------------------
   if (path === '/api/events') return hub.add(res);
+  if (path.startsWith('/api/visual-browser')) {
+    const stageMatch = /^\/api\/visual-browser\/stage\/([a-f0-9]{16,64})$/.exec(path);
+    if (stageMatch && method === 'GET') {
+      const page = visualBrowser.getStagePage(stageMatch[1]);
+      if (!page) return error(res, 404, 'No staged preview page.');
+      const htmlBuf = Buffer.from(page.html, 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': htmlBuf.byteLength,
+        'cache-control': 'no-store',
+        'cross-origin-opener-policy': 'same-origin',
+        'referrer-policy': 'no-referrer',
+      });
+      res.end(htmlBuf);
+      return undefined;
+    }
+    if (path === '/api/visual-browser/state' && method === 'GET') {
+      const sid = url.searchParams.get('sessionId') || '';
+      return json(res, 200, { state: sid ? visualBrowser.getState(sid) : null, available: visualBrowser.available() });
+    }
+    if (path === '/api/visual-browser/viewport' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      if (!sid) return error(res, 400, 'Missing sessionId.');
+      const out = await visualBrowser.setViewport(sid, { preset: body.preset ?? 'desktop' });
+      return json(res, 200, { state: visualBrowser.getState(sid), snapshot: out.snapshot });
+    }
+    if (path === '/api/visual-browser/close' && method === 'POST') {
+      const body = await readBody(req);
+      const sid = String(body.sessionId ?? '').trim();
+      await visualBrowser.close(sid || null);
+      return json(res, 200, { closed: true });
+    }
+    if (path === '/api/visual-browser/call' && method === 'POST') {
+      const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (!sameSecret(supplied, visualBrowserToken)) return error(res, 401, 'Unauthorized visual browser call.');
+      const body = await readBody(req);
+      const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+        ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+        ?? { sessionId: body.sessionId || latestVisualChatId || 'default', workspacePath: WORKSPACE, mode: 'manual', history: [], vision: false };
+      try {
+        const out = await executeVisualBrowserTool(visualBrowser, {
+          sessionId: ctx.sessionId,
+          name: body.name,
+          args: body.args ?? {},
+          workspacePath: ctx.workspacePath,
+          mode: ctx.mode,
+          history: ctx.history,
+        });
+        return json(res, 200, {
+          text: out?.text ?? 'Done.',
+          frame: out?.llmFrame ?? out?.frame ?? null,
+          includeImage: ctx.vision === true && body.name === 'browser_inspect_design',
+        });
+      } catch (e) {
+        return error(res, 400, e.message ?? 'Visual browser tool failed.');
+      }
+    }
+  }
+  if (path === '/api/internal/memory/call' && method === 'POST') {
+    const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+    if (!sameSecret(supplied, cognitiveMemoryToken)) return error(res, 401, 'Unauthorized memory call.');
+    const body = await readBody(req);
+    const ctx = (body.sessionId && activeVisualTurns.get(body.sessionId))
+      ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
+      ?? { workspacePath: WORKSPACE };
+    try {
+      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Memory tool failed.');
+    }
+  }
+  const resolveKnownWorkspace = (wsId, wsPath) => {
+    if (wsId) return workspaces.find(w => w.id === wsId)?.path ?? WORKSPACE;
+    if (typeof wsPath === 'string' && wsPath.trim()) {
+      const target = resolve(wsPath.trim());
+      const allowed = [resolve(WORKSPACE), ...workspaces.map(w => resolve(w.path))];
+      if (allowed.some(base => target === base || target.startsWith(base + sep))) return target;
+      return null;
+    }
+    return WORKSPACE;
+  };
+  if (path === '/api/memory' && method === 'GET') {
+    const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    const query = url.searchParams.get('query') ?? '';
+    const items = query.trim()
+      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
+      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+    return json(res, 200, { memories: items });
+  }
+  if (path === '/api/memory' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = cognitiveMemoryStore.remember({
+        title: body.title,
+        content: body.content,
+        kind: body.kind ?? 'convention',
+        scope: body.scope ?? 'workspace',
+        workspacePath: wsPath,
+        tags: body.tags ?? [],
+        citedFiles: body.citedFiles ?? [],
+        source: 'user',
+      });
+      return json(res, 201, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Could not save memory.');
+    }
+  }
+  if (path.startsWith('/api/memory/') && method === 'DELETE') {
+    const memId = decodeURIComponent(path.slice('/api/memory/'.length));
+    const out = cognitiveMemoryStore.forget({ id: memId });
+    return json(res, 200, out);
+  }
+  if (path === '/api/workspace-search' && method === 'POST') {
+    const body = await readBody(req);
+    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    try {
+      const out = workspaceIndexManager.searchWorkspace({
+        workspacePath: wsPath,
+        query: body.query,
+        pathFilter: body.pathFilter ?? null,
+        limit: body.limit ?? 8,
+        blockedFolders: agentTools.profileView().blockedFolders ?? [],
+      });
+      return json(res, 200, out);
+    } catch (e) {
+      return error(res, 400, e.message ?? 'Workspace search failed.');
+    }
+  }
   if(path.startsWith('/api/native')){try{
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
+  if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
+  if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
+  if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
+  if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
+  if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
+  if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
+  if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
+  if(path==='/api/native/prompt-cache-spread'&&method==='POST')return json(res,200,native.savePromptCacheSpread((await readBody(req))?.enabled??null));
+  if(path==='/api/native/auto-load'&&method==='GET')return json(res,200,native.autoLoad());
+  if(path==='/api/native/auto-load'&&method==='POST')return json(res,200,native.saveAutoLoad((await readBody(req))?.enabled===true));
   if(path==='/api/native/directory'&&method==='POST')return json(res,200,native.setDownloadDirectory((await readBody(req)).directory));
   /* Settings > Storage > Models folder: pick (or type) a folder, say what it means, then start the choice. Copying is Control's (strata models move). */
   if(path==='/api/native/models-folder/plan'&&method==='POST'){
@@ -1093,6 +1416,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/models-folder/resume'&&method==='POST'){const body=await readBody(req);return json(res,202,await native.finishInterruptedMove({stopRunning:body.stopRunning===true}));}
   if(path==='/api/native/models-folder/leave'&&method==='POST')return json(res,200,await native.leaveInterruptedMove());
   if(path==='/api/native/plan'&&method==='POST')return json(res,200,await native.plan(await readBody(req)));
+  if(path==='/api/native/reset-plan'&&method==='POST')return json(res,200,await native.resetPlan(await readBody(req)));
   if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,native.operation(body.kind,body.args));}
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});
@@ -1109,12 +1433,28 @@ async function api(req, res, path, method, url) {
    const file=join(folder,`strata-diagnostics-${new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)}.txt`);writeFileSync(file,lines.join(NL),'utf8');
    return json(res,200,{path:file});}
   if(path==='/api/native/local/preview'&&method==='POST'){
-   /* "Use a local GGUF": pick (or type) the folder, and Control says what is in it. Nothing is copied or changed. */
-   const typed=await typedFolder((await readBody(req)).path,{isAbsolute,fileType:/\.gguf$/i});
+   /* "Use a local GGUF": pick (or type) the folder or file (.gguf / .strata), and Control says what is in it. Nothing is copied or changed. */
+   const typed=await typedFolder((await readBody(req)).path,{isAbsolute,fileType:/\.(gguf|strata)$/i});
    const picked=typed?{path:typed}:await chooseFolder('Choose the folder that holds your GGUF files');
    if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
    if(picked.cancelled)return json(res,200,{cancelled:true});
    return json(res,200,{path:picked.path,preview:await native.localPreview(picked.path)});}
+  /* "Use model files I have" (Control's `strata scan`: by content, read only) and the Downloads panel (`strata downloads`: a background queue). */
+  if(path==='/api/native/files/scan'&&method==='POST'){
+   const body=await readBody(req);
+   const typed=await typedFolder(body.path,{isAbsolute,fileType:/\.(gguf|strata)$/i});
+   const picked=typed?{path:typed}:await chooseFolder('Choose the folder that holds your model files');
+   if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});}
+   if(picked.cancelled)return json(res,200,{cancelled:true});
+   return json(res,200,{path:picked.path,scan:await fileDownloads.scan(picked.path,{dest:body.dest||null,pictures:body.pictures!==false,draft:body.draft!==false,loop:body.loop===true})});}
+  if(path==='/api/native/files/verify'&&method==='POST')return json(res,202,fileDownloads.startVerify((await readBody(req)).path));
+  if(path.startsWith('/api/native/files/verify/')&&method==='GET')return json(res,200,fileDownloads.verifyStatus(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path.startsWith('/api/native/files/verify/')&&method==='DELETE')return json(res,200,fileDownloads.cancelVerify(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
+  if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
+  if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
+  {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel)$/.exec(path);
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
   if(path==='/api/native/tune/status'&&method==='GET')return json(res,200,await native.tuneStatus({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
@@ -1131,7 +1471,7 @@ async function api(req, res, path, method, url) {
   const nativeSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings$/.exec(path);
   /* Expert mode shows what will actually run: the saved tuning's values come with the settings (null when none applies or unreadable). */
   if(nativeSettings&&method==='GET'){const settings=native.settings(nativeSettings[1]);let tuned=null;try{const t=await native.tuneEffective({model:nativeSettings[1],resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined});tuned=t.applied?t:null;}catch{tuned=null;}return json(res,200,{...settings,tuned,hints:await native.settingsHints?.(nativeSettings[1])});}
-  if(nativeSettings&&method==='PATCH')return json(res,200,native.save(nativeSettings[1],await readBody(req)));
+  if(nativeSettings&&method==='PATCH'){const saved=native.save(nativeSettings[1],await readBody(req));Promise.resolve(native.refresh?.(true)).catch(()=>{/* the next poll reads it */});return json(res,200,saved);}   /* the Models page reads the saved choices (Draft layer, Expert skip) from the installed list: read it again, or it shows the old choice until the next poll */
   const nativeSettingsFile=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings-file$/.exec(path);
   if(nativeSettingsFile&&method==='GET')return json(res,200,native.settingsFile(nativeSettingsFile[1]));
   if(nativeSettingsFile&&method==='POST')return json(res,200,await native.openSettingsFile(nativeSettingsFile[1]));
@@ -1360,6 +1700,7 @@ async function api(req, res, path, method, url) {
     if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
+      if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
       if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
@@ -1381,10 +1722,16 @@ async function api(req, res, path, method, url) {
     const engine = control ? await control.engine().catch(e => ({ usable: false, notice: e.message })) : null;
     // the first start copies the engine that came with the app (about a minute): say so instead of "no engine"
     if (engine && !engine.usable && !bundledEngineSettled) engine.notice = 'The engine that came with the app is being set up. This takes a minute the first time.';
+    const shapeEngines = Array.isArray(engine?.shapes)
+      ? engine.shapes.map(s => ({ shape: s.shape, component: s.component, usable: s.usable === true, version: s.engine?.version ?? null, backend: s.engine?.backend ?? null }))
+      : [];
+    const anyUsableEngine = Boolean(engine?.usable) || shapeEngines.some(s => s.usable);
     return json(res, 200, {
       packaged: process.env.STRATA_PACKAGED === '1',
       control: control ? { dir: control.control.dir, python: control.control.python, version: control.version, bundle: control.control.bundle } : null,   // control.control: the Control in use now (a first-run update can switch it)
       engine,
+      shapeEngines,
+      anyUsableEngine,
       engineSetup: !bundledEngineSettled,
       componentsDir: componentsDirectory(),
       acquisition: { forbidden: acquisitionForbidden(), env: process.env.STRATA_NO_ACQUIRE ?? null },
@@ -1431,7 +1778,7 @@ async function api(req, res, path, method, url) {
   if (dropGet && method === 'GET') {
     const file = nativeDrops.take(dropGet[1]);
     if (!file) return error(res, 404, 'That file is no longer available. Drop it again.');
-    res.writeHead(200, { 'content-type': file.type, 'content-length': file.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(file.bytes); return undefined;
+    res.writeHead(200, fileResponseHeaders(file.type, file.bytes.length)); res.end(file.bytes); return undefined;
   }
 
   if (path === '/api/setup' && method === 'GET') return json(res, 200, setupState());
@@ -1462,8 +1809,13 @@ async function api(req, res, path, method, url) {
     const folder = join(store.DATA_DIR, 'incoming-engine');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const target = join(folder, name);
-    await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-    return json(res, 202, native.operation('install-engine-file', { path: target }));
+    try {
+      await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+      return json(res, 202, native.operation('install-engine-file', { path: target }));
+    } catch (err) {
+      try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      throw err;
+    }
   }
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
@@ -1664,7 +2016,7 @@ async function api(req, res, path, method, url) {
     catch(e) { return error(res, 400, e.message); }
   }
   if (path === '/api/serving/share' && method === 'POST') {
-    try { const body = await readBody(req); if (body.enabled === true) await localShare.start(); else await localShare.stop(); return json(res, 200, serving.state()); }
+    try { const body = await readBody(req); if (body.enabled === true) await localShare.start(); else await localShare.stop(); serving.rememberSharing(body.enabled === true); return json(res, 200, serving.state()); }
     catch(e) { return error(res, 400, e.message); }
   }
   if (path === '/api/serving' && method === 'GET') return json(res, 200, serving.state());
@@ -1704,19 +2056,25 @@ async function api(req, res, path, method, url) {
       const instructions = String(body.body ?? '').trim();
       if (!name) throw new Error('Give the skill a name.');
       if (!instructions) throw new Error('Write the instructions the assistant should follow.');
-      // The form's own choices are kept: a skill created with "Skill enabled" off stays off (QA F04), and its trigger phrases are saved with it.
+      const onlyIn = body.onlyIn || null;
+      if (onlyIn !== null && !workspaces.some(w => w.id === onlyIn)) throw new Error('Choose an available workspace.');
+      // Keep the creation options with the skill, including its workspace scope.
       const triggers = body.triggers === undefined ? [] : skillEdit({ triggers: body.triggers }).triggers;
       const id = writeCreatedSkill(CREATED_SKILLS, { name, description: String(body.description ?? '').trim().slice(0, 400), body: instructions.slice(0, 40000) });
       const newId = `my-${id}`, off = body.enabled === false;
-      if (off || triggers.length) {
+      if (off || onlyIn !== null || triggers.length) {
         const saved = store.get();
         store.update({
-          ...(off ? { skillPreferences: { ...saved.skillPreferences, [newId]: { enabled: false, onlyIn: null } } } : {}),
+          ...(off || onlyIn !== null ? { skillPreferences: { ...saved.skillPreferences, [newId]: { enabled: !off, onlyIn } } } : {}),
           ...(triggers.length ? { skillEdits: { ...saved.skillEdits, [newId]: { ...saved.skillEdits?.[newId], triggers } } } : {}),
         });
       }
       const before = new Map(skillState.map(s => [s.id, s]));
-      skillState = skills().map(s => before.has(s.id) ? { ...s, enabled: before.get(s.id).enabled, onlyIn: before.get(s.id).onlyIn ?? null, useCount: before.get(s.id).useCount, lastUsedAt: before.get(s.id).lastUsedAt } : { ...s, enabled: s.id === newId && off ? false : s.enabled, onlyIn: null, useCount: 0, lastUsedAt: null });
+      skillState = skills().map(s => {
+        const existing = before.get(s.id);
+        if (existing) return { ...s, enabled: existing.enabled, onlyIn: existing.onlyIn ?? null, useCount: existing.useCount, lastUsedAt: existing.lastUsedAt };
+        return { ...s, enabled: s.id === newId ? !off : s.enabled, onlyIn: s.id === newId ? onlyIn : null, useCount: 0, lastUsedAt: null };
+      });
       syncAgentSkills();
       hub.send('skills', skillState);
       return json(res, 201, { id: newId, skills: skillState });
@@ -1726,8 +2084,24 @@ async function api(req, res, path, method, url) {
   if (skillDelete && method === 'DELETE') {
     const skill = skillState.find(s => s.id === decodeURIComponent(skillDelete[1]));
     if (!skill) return error(res, 404, 'Skill not found.');
-    if (skill.source !== 'created') return error(res, 400, 'Only a skill you wrote here can be removed from this page.');
-    rmSync(join(CREATED_SKILLS, skill.id.replace(/^my-/, '')), { recursive: true, force: true });
+    const saved = store.get();
+    const nextRemoved = Array.isArray(saved.removedSkills) ? [...saved.removedSkills] : [];
+    if (skill.source === 'bundled') {
+      if (!nextRemoved.includes(skill.id)) nextRemoved.push(skill.id);
+    } else {
+      const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
+      if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
+      const slug = skill.id.replace(/^(?:my|ws)-/, '');
+      const targetDir = slug ? resolve(baseDir, slug) : '';
+      const allowedRoot = resolve(baseDir);
+      if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
+      if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+    }
+    const nextPrefs = { ...(saved.skillPreferences ?? {}) };
+    delete nextPrefs[skill.id];
+    const nextEdits = { ...(saved.skillEdits ?? {}) };
+    delete nextEdits[skill.id];
+    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
     skillState = skillState.filter(s => s.id !== skill.id);
     syncAgentSkills();
     hub.send('skills', skillState);
@@ -1846,7 +2220,7 @@ async function api(req, res, path, method, url) {
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   if (path === '/api/files/raw' && method === 'GET') {
-    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); res.writeHead(200, { 'content-type': f.mime, 'content-length': f.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(f.bytes); return undefined; }
+    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); res.writeHead(200, fileResponseHeaders(f.mime, f.bytes.length)); res.end(f.bytes); return undefined; }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   /* A message too large for the model's window, made small enough to send: its text as a file in the chat's folder, or a shortened preview (oversize.mjs). */
@@ -1916,8 +2290,13 @@ async function api(req, res, path, method, url) {
     if (id === workspaces[0]?.id) {
       return error(res, 400, 'The first workspace cannot be removed.');
     }
+    const removed = workspaces.find((w) => w.id === id);
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
+    if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
+      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
+    }
     return json(res, 200, { ok: true });
   }
 
@@ -1977,6 +2356,28 @@ async function api(req, res, path, method, url) {
   }
   // When the assistant summarises an old part of a chat (Settings -> Chat). null puts a name back to automatic;
   // the running assistant picks the new number up on its next message (it is part of the profile's signature).
+  if (path === '/api/agent/context-optimizer' || path === '/api/agent/context-optimizer/test') {
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+      return error(res, 403, 'Open the local Strata app to manage Context Optimizer.');
+    }
+    if (path === '/api/agent/context-optimizer' && method === 'GET') return json(res, 200, optimizerSettings());
+    if (method !== 'POST') return error(res, 405, 'Method not allowed.');
+    const body = await readBody(req, 4096);
+    let config;
+    try { config = contextOptimizerSettings(body); }
+    catch (e) { return error(res, 400, e.message); }
+    if (path.endsWith('/test')) {
+      if (!config.baseUrl || !config.model) return error(res, 400, 'Enter a local server address and model ID to test.');
+      const start = performance.now();
+      const signal = new AbortController();
+      res.once('close', () => signal.abort());
+      const ok = await probeContextOptimizer(config, signal.signal);
+      if (res.destroyed) return;
+      return json(res, 200, { ok, durationMs: Math.round(performance.now() - start) });
+    }
+    store.update({ agentChat: { ...(store.get().agentChat ?? {}), contextOptimizer: config } });
+    return json(res, 200, config);
+  }
   if (path === '/api/agent/compaction' && method === 'GET') return json(res, 200, compactionView());
   if (path === '/api/agent/helper-limit' && method === 'GET') return json(res, 200, { helperLimitMin: helperLimitMin(store.get().agentChat?.helperLimitMin) });
   if (path === '/api/agent/helper-limit' && method === 'POST') {
@@ -2021,6 +2422,23 @@ async function api(req, res, path, method, url) {
     try { return json(res, 200, agent.planControl({ chatId: String(body.sessionId ?? body.chatId ?? ''), planId: typeof body.planId === 'string' ? body.planId : null, action: planAct[1], steps: body.steps, title: body.title })); }
     catch (e) { return error(res, e.code === 'plan-gone' || e.code === 'plan-used' ? 409 : 400, e.message); }
   }
+  if (path === '/api/chat/pause-for-update' && method === 'POST') {
+    try { return json(res, 200, await agent.prepareForUpdate()); }
+    catch (e) { return error(res, 409, e.message); }
+  }
+  // Lift a pause nobody followed with an update (#7099). While "Update Strata" runs, the job itself resumes or keeps the pause when it ends.
+  if (path === '/api/chat/resume-after-update' && method === 'POST') {
+    if (native.state().jobs.some(j => j.kind === 'update-strata' && j.state === 'running')) return error(res, 409, 'A Strata update is running. Agent work resumes when it ends, unless the app restarts.');
+    try { return json(res, 200, await agent.resumeAfterUpdate()); }
+    catch (e) { return error(res, 500, e.message); }
+  }
+  // A follow-up for the live parent on the same Harness session.
+  if (path === '/api/chat/steer' && method === 'POST') {
+    const { sessionId, message } = await readBody(req);
+    if (!validChatId(sessionId)) return error(res, 400, 'That is not a chat id.');
+    try { return json(res, 200, await agent.steerMessage({ chatId: sessionId, text: message })); }
+    catch (e) { return error(res, e.code === 'steer-idle' ? 409 : e.code === 'steer-empty' ? 400 : 502, e.message); }
+  }
   // Messages typed while a goal runs: queued (shown as queued), taken back, or listed.
   if (path === '/api/chat/queue' && method === 'GET') return json(res, 200, agent.takeQueue(url.searchParams.get('sessionId') ?? '', { release: url.searchParams.get('release') === '1' }));
   if (path === '/api/chat/queue' && method === 'POST') {
@@ -2034,11 +2452,67 @@ async function api(req, res, path, method, url) {
     try { return json(res, 200, await agent.answerQuestion({ chatId: String(body.sessionId ?? ''), callId: String(body.callId ?? ''), answers: body.answers, skip: body.skip === true })); }
     catch (e) { return error(res, e.code === 'question-gone' ? 409 : 400, e.message); }
   }
-  // A message for one helper (#4749).
+  if (path === '/api/chat/helpers' && method === 'GET') {
+    const sessionId = url.searchParams.get('sessionId');
+    if (!validChatId(sessionId)) return error(res, 400, 'That is not a chat id.');
+    return json(res, 200, helperRecords.read(sessionId));
+  }
+  if (path === '/api/chat/helpers' && method === 'POST') {
+    const { sessionId, action, helperIds } = await readBody(req);
+    if (!validChatId(sessionId) || !['archive', 'restore'].includes(action) ||
+        !Array.isArray(helperIds) || !helperIds.length || !helperIds.every(validHelperId)) {
+      return error(res, 400, 'Choose the helpers you want to update.');
+    }
+    const saved = await savedChat(sessionId);
+    const records = helperRecords.read(sessionId);
+    const ids = [...new Set(helperIds)].filter(id => {
+      if (action === 'restore') return recordFor(records, id)?.archived;
+      const row = chatHelperRow(sessionId, id, saved);
+      return row && !busyHelper(row);
+    });
+    if (!ids.length && action === 'restore') return json(res, 200, records);
+    if (!ids.length) return error(res, 409, 'No helpers could be updated. A helper that is still running must finish or be stopped first.');
+    return json(res, 200, helperRecords.archive(sessionId, ids, action === 'archive'));
+  }
+  // A message for one helper (#4749). A receipt means the Harness accepted it for delivery.
   if (path === '/api/chat/helper' && method === 'POST') {
-    const body = await readBody(req);
-    try { return json(res, 200, await agent.messageHelper({ chatId: String(body.sessionId ?? ''), helperId: body.helperId, text: body.message, delivery: body.delivery })); }
+    const { sessionId, helperId, message, delivery } = await readBody(req);
+    if (!validChatId(sessionId) || !validHelperId(helperId)) return error(res, 400, 'That helper is not known.');
+    if (recordFor(helperRecords.read(sessionId), helperId)?.archived &&
+        !(agent.isRunning(sessionId) && busyHelper(agent.helperState(sessionId, helperId)))) {
+      return error(res, 409, 'Restore this helper before sending it a message.');
+    }
+    const text = typeof message === 'string' ? message.trim().slice(0, 8000) : '';
+    let receipt;
+    try { receipt = await agent.messageHelper({ chatId: sessionId, helperId, text, delivery }); }
     catch (e) { return error(res, e.code === 'helper-idle' || e.code === 'helper-refused' ? 409 : 400, e.message); }
+    try {
+      return json(res, 200, { ...receipt, message: helperRecords.message(sessionId, helperId, receipt, text) });
+    } catch (err) {
+      // The helper already has the message. Returning a delivery error would invite a duplicate.
+      console.warn('[strata] Could not save helper message history:', err.code);
+      return json(res, 200, { ...receipt, historySaved: false });
+    }
+  }
+  if (path === '/api/chat/helper/stop' && method === 'POST') {
+    const body = await readBody(req);
+    try { return json(res, 200, await agent.stopHelper({ chatId: String(body.sessionId ?? ''), helperId: body.helperId })); }
+    catch (e) { return error(res, e.code === 'helper-gone' ? 409 : 400, e.message); }
+  }
+  if (path === '/api/chat/helper/window' && method === 'POST') {
+    const { sessionId, helperId, name } = await readBody(req);
+    if (!validChatId(sessionId) || !validHelperId(helperId)) return error(res, 400, 'That helper is not known.');
+    try { return json(res, 200, await appUi.openHelper(sessionId, helperId, String(name ?? '').slice(0, 80))); }
+    catch (e) { return error(res, 502, e.message); }
+  }
+  if (path === '/api/chat/helper/state' && method === 'GET') {
+    const sessionId = url.searchParams.get('sessionId') ?? '';
+    const helperId = url.searchParams.get('helperId') ?? '';
+    if (!validChatId(sessionId) || !validHelperId(helperId)) return error(res, 400, 'That helper is not known.');
+    const recent = agent.helperState(sessionId, helperId);
+    const active = agent.isRunning(sessionId);
+    if (recent && active) return json(res, 200, { agent: recent, active });
+    return json(res, 200, { agent: chatHelperRow(sessionId, helperId, await savedChat(sessionId)), active });
   }
   if (path === '/api/chat/queue/cancel' && method === 'POST') {
     const body = await readBody(req);
@@ -2079,6 +2553,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
     try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
+    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
     return json(res, 200, shellState());
   }
   if (path === '/api/shell/notify' && method === 'POST') {
@@ -2086,11 +2561,62 @@ async function api(req, res, path, method, url) {
     if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { shown: false });
     try { return json(res, 200, await shellNotifier.notify({ title: b.title, body: String(b.body ?? '') })); } catch { return json(res, 200, { shown: false }); }
   }
+  if (path === '/api/shell/title' && method === 'POST') {
+    const b = await readBody(req);
+    if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { updated: false });
+    try { return json(res, 200, await shellNotifier.setTitle(b.title)); } catch { return json(res, 200, { updated: false }); }
+  }
   /* The person changed the chat's mode while a turn runs: it applies to the next tool call, goal and helpers included. */
   if (path === '/api/chat/mode' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || !['manual', 'plan', 'bypass'].includes(b.mode)) return error(res, 400, 'sessionId and mode (manual, plan or bypass) are required');
     try { return json(res, 200, await agent.setMode(b.sessionId, b.mode)); } catch (e) { return error(res, e.code === 'mode-unavailable' ? 409 : 502, e.message); }
+  }
+  if (path === '/api/chat/title' && method === 'POST') {
+    const b = await readBody(req);
+    const prompt = String(b?.prompt ?? '').trim();
+    if (!prompt) return error(res, 400, 'prompt is required');
+    const answer = String(b?.answer ?? '').trim();
+    const messages = buildTitleMessages(prompt, answer);
+    let instance = null;
+    if (native.hasLive() || b?.nativeModelId) {
+      try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
+    }
+    if (instance && skipAutoTitle(instance)) return json(res, 200, { title: null });   // one slot: the request would replace the chat the agent works in (title-policy.mjs)
+    if (instance) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({ model: instance.apiModelId, messages, temperature: 0.2, reasoning_effort: 'none', max_tokens: 24, stream: false }),
+        });
+        if (!r.ok) return json(res, 200, { title: null });
+        const payload = await r.json().catch(() => null);
+        const content = payload?.choices?.[0]?.message?.content ?? '';
+        return json(res, 200, { title: cleanGeneratedTitle(content) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    if (b?.remoteModel?.connectionId && b?.remoteModel?.modelId) {
+      try {
+        let collected = '';
+        await modelProviders.stream({
+          selection: b.remoteModel,
+          message: messages[1].content,
+          history: [],
+          thinking: 'off',
+          systemPrompt: messages[0].content,
+          signal: AbortSignal.timeout(10000),
+          onFrame: frame => { if (frame.type === 'delta' && typeof frame.text === 'string') collected += frame.text; },
+        });
+        return json(res, 200, { title: cleanGeneratedTitle(collected) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    return json(res, 200, { title: null });
   }
   /* A page that has just loaded asks which chats have a turn running (a reload does not stop a turn), and takes one over again: the catch-up
      of what was said while no page was there, then the live frames, as on /api/chat/stream. A turn that ended while the page was away
@@ -2130,7 +2656,7 @@ async function api(req, res, path, method, url) {
     if (path === '/api/plan/start-goal') { body.message = '/plan start'; if (typeof body.planId !== 'string') return error(res, 400, 'planId is required'); }
     let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
     if(images.length&&body.remoteModel){const own=modelProviders.withSecrets().find(c=>c.id===body.remoteModel.connectionId);const row=own?.models.find(m=>m.id===body.remoteModel.modelId);const refused=await pictureRefusal(own,row);if(refused)return error(res,409,refused);}
-    else if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
+    else if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,selected.visionReady===false?'Picture reading for this version comes later.':'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
     // The goal bar's Resume has no words of its own: it is the same turn as "/goal resume".
     const message = body.goalAction === 'resume' ? '/goal resume' : String(body.message ?? '').trim();
     if (!message) return error(res, 400, 'message is required');
@@ -2150,22 +2676,154 @@ async function api(req, res, path, method, url) {
     /* Agent turn, when the component is there and this request can use it. A client that disappears
        detaches from the turn (it keeps running in the Harness); Stop is its own request. */
     const chatId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : null;
+    const chatOnlyMode = body.mode === 'chat';
     const agentSkip = process.env.STRATA_AGENT === 'off' ? 'The agent is turned off (STRATA_AGENT=off).'
-      : body.agent === false || body.tools === false ? 'This chat runs without the agent.'
+      : body.agent === false || body.tools === false || chatOnlyMode ? 'This chat runs without the agent.'
       : !chatId ? 'This request did not name a chat.'
       : !(body.remoteModel || native.hasLive()) ? 'The agent needs a loaded Strata model or an API model.'
-      : null;
+      : agentWindowNoteFor(body);
     if (chatId && !agentSkip) {
       const capability = agent.status();
+      const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
       if (capability.state !== 'unavailable') {
         const skipped = mcpSkippedNotices(capability.skippedServers);
         for (const notice of skipped) res.write(`${JSON.stringify({ type: 'notice', ...notice })}\n`);
-        await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        latestVisualChatId = chatId;
+        activeVisualTurns.set(chatId, {
+          sessionId: chatId,
+          workspacePath: turnCwd,
+          mode: typeof body.mode === 'string' ? body.mode : 'manual',
+          history: Array.isArray(body.history) ? body.history : [],
+          vision: !body.remoteModel && !!native.readyInstances().find(i => i.id === (body.nativeModelId ?? native.state().defaultId))?.vision,
+        });
+        try {
+          await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+        } finally {
+          activeVisualTurns.delete(chatId);
+        }
         res.end();
         return undefined;
       }
+      let priorArtifactHtml = null;
+      try {
+        const storedSession = await savedChat(chatId);
+        const arts = (storedSession?.messages ?? []).flatMap(m => m?.artifacts ?? []).filter(a => a?.kind === 'website' && typeof a.content === 'string' && a.content.trim());
+        if (arts.length) priorArtifactHtml = arts.at(-1).content;
+      } catch { priorArtifactHtml = null; }
+      const wantsVisual = visualBrowser.available().found && shouldUseVisualBrowser({
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        hasActiveBrowser: !!visualBrowser.getState(chatId)?.active || !!priorArtifactHtml,
+        explicit: body.visualBrowser === true,
+      });
+      if (wantsVisual) {
+        let endpoint = null;
+        let servingEntry = null;
+        const turnStarted = Date.now();
+        const turnCancel = new AbortController();
+        const turnSignal = AbortSignal.any([controller.signal, turnCancel.signal]);
+        if (body.remoteModel) {
+          try {
+            const resolved = modelProviders.resolve(body.remoteModel);
+            if (resolved.connection.protocol === 'openai-chat') {
+              endpoint = {
+                baseUrl: resolved.connection.baseUrl,
+                apiKey: resolved.connection.apiKey || '',
+                modelId: resolved.model.id,
+                label: resolved.model.name || resolved.model.id,
+                contextMax: resolved.model.contextMax ?? 128000,
+                vision: resolved.model.vision !== false,
+                remoteModel: true,
+              };
+              servingEntry = serving.open({
+                client: 'Strata chat',
+                endpoint: '/chat/completions',
+                model: `${resolved.connection.name} · ${resolved.model.name}`,
+                cancel: () => turnCancel.abort(),
+              });
+            }
+          } catch { endpoint = null; }
+        } else if (native.hasLive() || body.nativeModelId) {
+          try {
+            const instance = native.resolveInstance(body.nativeModelId ?? native.state().defaultId);
+            const hy4Local = instance.arch === 'hy4flash' || /^hy4-flash/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
+            const lingLocal = isLing32Instance(instance);
+            const q4Local = isQwen4Instance(instance);   // Qwen4-35B-A3B: four levels (off, low, high, xhigh), sent as they are
+            const thinkKey = String(body.thinking ?? (lingLocal ? 'off' : 'high')).toLowerCase();
+            const effortWord = q4Local
+              ? qwen4EffortWord(thinkKey)
+              : lingLocal
+              ? ling32EffortWord(thinkKey)
+              : hy4Local
+              ? (thinkKey === 'xhigh' ? 'max' : ({ off: 'none', minimal: 'high', low: 'high', medium: 'high', high: 'high', max: 'max' }[thinkKey] ?? 'high'))
+              : inklingLocal
+                ? ({ off: 'none', xhigh: 'max', minimal: 'minimal' }[thinkKey] ?? thinkKey)
+                : ({ off: 'none', max: 'high' }[thinkKey] ?? (thinkKey === 'xhigh' ? 'high' : thinkKey));
+            const tBudget = Number.isInteger(body.thinkingBudget) && body.thinkingBudget > 0 ? Math.min(body.thinkingBudget, 262144) : 0;
+            endpoint = {
+              baseUrl: `http://127.0.0.1:${instance.port}/v1`,
+              apiKey: instance.key,
+              modelId: instance.apiModelId,
+              label: instance.label,
+              contextMax: instance.metrics?.engine?.max_context ?? instance.context ?? 32768,
+              vision: !!instance.vision,
+              remoteModel: false,
+              extra: {
+                reasoning_effort: effortWord,
+                ...(tBudget > 0 && thinkKey !== 'off' ? { reasoning_budget_tokens: tBudget } : {}),
+              },
+            };
+            servingEntry = serving.open({
+              client: 'Strata chat',
+              endpoint: '/chat/completions',
+              model: instance.apiModelId,
+              instanceId: instance.id,
+              gpuIds: instance.gpus.map(String),
+              cancel: () => turnCancel.abort(),
+            });
+          } catch { endpoint = null; }
+        }
+        if (endpoint) {
+          if (servingEntry) serving.mark(servingEntry.id, { state: 'generating' });
+          const applied = selectSkills(skillState, message, workspaceId);
+          try {
+            const out = await runVisualBrowserTurn({
+              visualBrowser,
+              sessionId: chatId,
+              message: withSkills(skillState, message, workspaceId),
+              history: historyWithSkills(skillState, Array.isArray(body.history) ? body.history : [], workspaceId),
+              savedHtml: priorArtifactHtml,
+              images,
+              systemPrompt: [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n'),
+              workspacePath: turnCwd,
+              mode: typeof body.mode === 'string' ? body.mode : 'manual',
+              endpoint,
+              skills: applied.map(s => s.name),
+              signal: turnSignal,
+              onFrame: frame => {
+                if (!res.writableEnded && !res.destroyed) {
+                  res.write(`${JSON.stringify({ ...frame, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+                }
+              },
+            });
+            if (servingEntry) {
+              serving.mark(servingEntry.id, { tokensIn: out.tokensIn, tokensOut: out.tokensOut, tps: out.tps, promptTps: out.promptTps, usageSource: 'reported' });
+              serving.finish(servingEntry.id, { tokensOut: out.tokensOut, durationMs: Date.now() - turnStarted });
+            }
+          } catch (err) {
+            const msg = turnSignal.aborted ? 'Request cancelled. Partial output is preserved.' : (err?.message ?? 'Browser turn failed.');
+            if (servingEntry) serving.finish(servingEntry.id, { durationMs: Date.now() - turnStarted, error: msg });
+            if (!res.writableEnded && !res.destroyed && !turnSignal.aborted) {
+              res.write(`${JSON.stringify({ type: 'error', message: msg, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
+            }
+          }
+          res.end();
+          return undefined;
+        }
+      }
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-unavailable', message: `${capability.reason}`, ...(capability.detail ? { details: capability.detail } : {}) })}\n`);
-    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && process.env.STRATA_AGENT !== 'off') {
+    } else if (agentSkip && chatId && body.agent !== false && body.tools !== false && !chatOnlyMode && process.env.STRATA_AGENT !== 'off') {
       res.write(`${JSON.stringify({ type: 'notice', code: 'agent-skipped', message: agentSkip })}\n`);
     }
 
@@ -2402,6 +3060,14 @@ async function staticFile(req, res, path) {
     file = index;
   }
 
+  if (basename(file) === 'index.html') {
+    // #7130: the page carries this launch's token (only for the host's own page) and may not be framed by another site (a click on a framed page).
+    const html = readFileSync(file, 'utf8');
+    const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(html) : html, 'utf8');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-length': body.length, 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'" });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
   const type = MIME[extname(file)] ?? 'application/octet-stream';
   const size=statSync(file).size;
   const headers={'content-type':type,'cache-control':file.endsWith('index.html')?'no-store':'public, max-age=3600','accept-ranges':'bytes'};
@@ -2430,18 +3096,29 @@ server.listen(PORT, HOST, () => {
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // Engines a lost owner left behind (an earlier crash, an older version): ended after a PID + start time + command-line check.
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
+  // #8065: sharing the person switched on stays on after a restart (the switch is off on a fresh install and after they turned it off).
+  if (serving.sharingWasOn()) localShare.start().catch(error => console.error(`[strata] sharing was not brought back: ${error.message}`));
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (process.env.STRATA_PACKAGED !== '1' && (native.hasPendingResume?.() || (control && native.autoLoad().enabled))) Promise.resolve(native.refresh(false)).catch(() => {});
 });
 
+const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
 let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
+  clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
-  server.close();server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close()]);
+  server.close();
+  // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
+  await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
+  server.closeAllConnections?.();
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  cognitiveMemoryStore.close();
+  workspaceIndexManager.close();
+  await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.

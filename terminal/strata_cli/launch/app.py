@@ -19,7 +19,7 @@ from strata_cli.launch import access as acc
 from strata_cli.launch import params as P
 from strata_cli.launch import settings as S
 from strata_cli.launch import store
-from strata_cli.launch.catalog import Catalog
+from strata_cli.launch.catalog import Catalog, pick_row
 from strata_cli.launch.runner import Cancelled, Event, LaunchError, Result, Runner, auto_signals, read_config
 from strata_cli.launch.screens import (AccessScreen, AdvancedScreen, CardsScreen, ConfirmScreen, ContextScreen, DraftingScreen, FolderScreen,
                                        ModelScreen, ParallelScreen, PicturesScreen, RunScreen, SaveScreen, StartScreen,
@@ -146,6 +146,8 @@ class Ctx:
         cached = getattr(self, "_term", None)
         if key is not None and cached is not None and cached[0] == key:
             return cached[1]
+        if self.settings.family in ("hy4-flash", "inkling-2-mini"):
+            return ""
         try:
             from strata_cli.launch.runner import Runner as PlanRunner
             resolved = PlanRunner(self.settings, catalog=self.catalog).resolved_drafting(self.settings.family)
@@ -257,9 +259,11 @@ class Ctx:
     def warnings(self) -> list[str]:
         s = self.settings
         out = [n.line() for n in S.check_access(s)]
-        out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None)]
+        out += [n.line() for n in S.check_parallel(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor)]
+        out += [n.line() for n in S.check_ling32(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.gpus)]
+        out += [n.line() for n in S.check_qwen4(s, vram_gb=self.computer.main_vram_gb or None, ram_gb=self.computer.ram_gb, vendor=self.computer.engine_vendor, cards=self.computer.usable_gpus)]
         out += [n.line() for n in S.check_context(s)]
-        r = next((x for x in self.rows if (x.family, x.model) == (s.family, s.model)), None)
+        r = pick_row(self.rows, s)
         if r is not None and r.verdict == "disk":
             if s.model_path:                                             # N1: the files are the person's own, used where they are: no download to make room for
                 r = r.without_disk()
@@ -281,7 +285,7 @@ class Ctx:
         s = self.settings
         if not (s.family and s.model):
             return None
-        path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model))
+        path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
         if path is None:
             return None
         try:
@@ -303,7 +307,7 @@ class Ctx:
         from strata_cli.launch import modelstate
         s = self.settings
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path,
-                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp,
+                                 data_dir=data_dir if data_dir is not None else s.data_dir, rows=self.rows, mtp=s.mtp, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  drafting=modelstate.resolved_drafting(s.drafting, s.family, **auto_signals(self.catalog, s, s.family)))
 
     def default_folder(self) -> Path:
@@ -398,7 +402,7 @@ class Ctx:
             from serve.server import engine_args
             import contextlib
             import io
-            d = derive_config(apply_choices(cfg, s), s, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards_for_launch(s, self.catalog, base=cfg))
+            d = derive_config(apply_choices(cfg, s), s, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards_for_launch(s, self.catalog, base=cfg), expert_skip_ok=S.expert_skip_applies(s, self.catalog.computer()))
             if s.parallel:
                 d["parallel"] = s.parallel
             with contextlib.redirect_stdout(io.StringIO()):

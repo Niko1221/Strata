@@ -4,7 +4,8 @@ Before, serve/telemetry.py knew NVML, amdgpu and Metal only; the Intel reader li
 route through sycl/serve/server_intel.py installed it, so the container, the packaged Terminal and the app showed no GPU readings on an
 Arc. The fake trees: an xe Arc Pro B70 beside a UHD iGPU (card0, no hwmon), and an i915 Arc A750 (no tile0, hwmon "i915").
 #5988 (from PR #5994): the engine's load from its DRM clients' fdinfo (xe cycles, i915 nanoseconds) and VRAM / PCIe traffic from Level
-Zero sysman (a fake library object here), without root or the sampler."""
+Zero sysman (a fake library object here), without root or the sampler.
+#6448: an Arc Pro B390 built into the processor (xe, no hwmon) with a fake /proc/meminfo: its memory is the RAM."""
 import json
 import os
 import sys
@@ -22,6 +23,9 @@ class NoZes:
     """sysman with nothing to say (no Level Zero, or the card not found)."""
     def read(self):
         return None, None
+
+    def integrated(self):
+        return None
 
     def pci_stats(self):
         return None
@@ -145,6 +149,9 @@ class FakeZes:
 
     def read(self):
         return 2 * 2**30, 32 * 2**30
+
+    def integrated(self):
+        return False
 
     def pci_stats(self):
         self.t += 1_000_000
@@ -287,6 +294,119 @@ class RootlessLoadAndVram(unittest.TestCase):
         self.assertIsNone(z.pci_stats())
 
 
+def b390_tree(root):
+    """An Arc Pro B390 (Panther Lake), built into the processor: xe (tile0), no hwmon, no PCIe link of its own."""
+    igpu = pci(root, "0000:00:02.0", "0x8086", "0xb086", width=0)
+    (igpu / "tile0").mkdir()
+    link_card(root, 0, igpu)
+
+
+def meminfo(root, total_gib, available_gib, reclaim_gib=None):
+    lines = [f"MemTotal:       {total_gib << 20} kB", f"MemFree:        {1 << 20} kB", f"MemAvailable:   {available_gib << 20} kB",
+             f"Cached:         {12 << 20} kB"]
+    if reclaim_gib is not None:
+        lines.append(f"GPUReclaim:     {reclaim_gib << 20} kB")
+    write(root / "proc" / "meminfo", "\n".join(lines) + "\n")
+
+
+class IgpuZes(FakeZes):
+    """sysman on an integrated GPU: the INTEGRATED flag, and MemAvailable as the size with MemFree as free (19 of 20 GiB "used"),
+    both moving with every program on the computer."""
+    def integrated(self):
+        return True
+
+    def read(self):
+        return 19 * 2**30, 20 * 2**30
+
+
+#: the engine's client on the fake B390 holds 30 GiB in gtt and 2 GiB in system (drm-total-* is not what it holds)
+IGPU_CLIENT = ("drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t4\ndrm-cycles-ccs:\t0\ndrm-total-cycles-ccs:\t1000\n"
+               "drm-total-gtt:\t31457280 KiB\ndrm-resident-gtt:\t31457280 KiB\ndrm-resident-system:\t2097152 KiB\n")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "symlink"), "sysfs trees with symlinks: Linux")
+class IntegratedIntelGpu(unittest.TestCase):
+    """#6448: an Intel GPU built into the processor (Level Zero's INTEGRATED flag) has no memory of its own. Its size is the RAM
+    (MemTotal), its use what the GPU clients hold of the RAM (xe's gtt and system regions), and its free memory what the system
+    can still give it (MemAvailable + GPUReclaim), never sysman's figures. A card, and a GPU sysman cannot answer for, read as before."""
+
+    def reader(self, root, zes):
+        return telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=zes)
+
+    def free(self, reader):
+        with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: reader):
+            return telemetry.free_vram_mib(0)
+
+    def test_the_size_is_the_ram_and_the_use_the_clients_gtt_and_system_memory(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            b390_tree(root)
+            meminfo(root, 62, 20, reclaim_gib=8)
+            fdinfo(root, 111, 5, IGPU_CLIENT)
+            r = self.reader(root, IgpuZes())
+            self.assertTrue(r.ok(), "xe (tile0) without a hwmon")
+            self.assertTrue(r.integrated)
+            self.assertEqual(r.name(), "Intel Arc Pro B390")
+            out = r.read()
+            self.assertEqual(out["mem_total"], 62 * 2**30, "MemTotal, not sysman's size (MemAvailable)")
+            self.assertEqual(out["mem_used"], 32 * 2**30, "gtt + system of the client, not sysman's size less MemFree")
+            self.assertEqual(self.free(r), 28 << 10, "MemAvailable + GPUReclaim, not the size less the use")
+
+    def test_no_gpureclaim_line_no_client_and_no_meminfo(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            b390_tree(root)
+            meminfo(root, 62, 20)                                     # a kernel that does not report GPUReclaim (#2412)
+            r = self.reader(root, IgpuZes())
+            out = r.read()
+            self.assertEqual((out["mem_used"], out["mem_total"]), (None, 62 * 2**30), "no client: no use, never a 0")
+            self.assertEqual(self.free(r), 20 << 10, "MemAvailable alone")
+            (root / "proc" / "meminfo").unlink()
+            self.assertIsNone(self.free(r), "unknown, so nothing is refused for it")
+
+    def test_a_card_and_a_gpu_sysman_cannot_answer_for_read_as_before(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "card"
+            b70_tree(root)
+            meminfo(root, 62, 20, reclaim_gib=8)
+            fdinfo(root, 111, 5, IGPU_CLIENT.replace("0000:00:02.0", "0000:03:00.0"))
+            card = self.reader(root, FakeZes())
+            self.assertFalse(card.integrated)
+            out = card.read()
+            self.assertEqual((out["mem_used"], out["mem_total"]), (2 * 2**30, 32 * 2**30), "sysman's, as before")
+            self.assertIsNone(card._fd_mem, "a card's gtt and system memory is not its VRAM")
+            self.assertEqual(self.free(card), 30 << 10, "the size less the use, as before")
+            root = Path(d) / "igpu"
+            b390_tree(root)
+            meminfo(root, 62, 20, reclaim_gib=8)
+            fdinfo(root, 111, 5, IGPU_CLIENT)
+            unknown = self.reader(root, NoZes())
+            self.assertFalse(unknown.integrated, "sysman cannot say: read as a card")
+            self.assertIsNone(unknown.read()["mem_total"])
+            self.assertIsNone(self.free(unknown))
+
+    def test_the_servers_free_memory_checks_read_the_same(self):
+        """min_free_vram_mib's load gate and the GPU picture reader's room (Service.free_vram_mib), and the note when the reader found no
+        room (card_free_mib), read free_vram_mib: before, each took the size less the use, 62 - 32 = 30 GiB on this fake B390."""
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, MockEngine, Service, card_free_mib
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja"))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "igpu"
+            b390_tree(root)
+            meminfo(root, 62, 20, reclaim_gib=8)
+            fdinfo(root, 111, 5, IGPU_CLIENT)
+            igpu = self.reader(root, IgpuZes())
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: igpu):
+                self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (28 << 10, 28 << 10), "MemAvailable + GPUReclaim")
+            root = Path(d) / "card"
+            b70_tree(root)
+            card = self.reader(root, FakeZes())
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: card):
+                self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (30 << 10, 30 << 10), "a card: the size less the use, as before")
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "the Intel fallback is Linux only")
 class GpuReaderFallback(unittest.TestCase):
     def test_no_nvml_and_an_arc_card_gives_the_intel_reader(self):
@@ -306,6 +426,69 @@ class GpuReaderFallback(unittest.TestCase):
         with mock.patch.object(telemetry._Nvml, "ok", return_value=False), \
                 mock.patch.object(telemetry, "_Intel", return_value=mock.Mock(ok=mock.Mock(return_value=False))):
             self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)
+
+
+class MultiCardStatAndWindowsUmaTests(unittest.TestCase):
+    """Cross-platform checks for #3117 (per-PCI gpustat cards entry) and #4712 (Windows UMA SharedSystemMemory)."""
+
+    def test_intel_stat_indexes_per_pci_cards_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            stat = Path(d) / "gpustat.json"
+            doc = {
+                "ts": time.time(),
+                "pci": "0000:0d:00.0",
+                "vram_total_mb": 32768,
+                "vram_used_mb": 100,
+                "cards": {
+                    "0000:0d:00.0": {"pci": "0000:0d:00.0", "vram_total_mb": 32768, "vram_used_mb": 100},
+                    "0000:11:00.0": {"pci": "0000:11:00.0", "vram_total_mb": 16384, "vram_used_mb": 200},
+                },
+            }
+            stat.write_text(json.dumps(doc), encoding="utf-8")
+            r0 = telemetry._Intel.__new__(telemetry._Intel)
+            r0._stat_path = str(stat)
+            r0.pci = "0000:0d:00.0"
+            r1 = telemetry._Intel.__new__(telemetry._Intel)
+            r1._stat_path = str(stat)
+            r1.pci = "0000:11:00.0"
+            r2 = telemetry._Intel.__new__(telemetry._Intel)
+            r2._stat_path = str(stat)
+            r2.pci = "0000:99:00.0"
+            self.assertEqual(r0._stat()["vram_total_mb"], 32768)
+            self.assertEqual(r1._stat()["vram_total_mb"], 16384)
+            self.assertIsNone(r2._stat())
+
+    def test_intel_win_classifies_discrete_and_uma_shared_system_memory(self):
+        # Discrete Arc Pro B70: DedicatedVideoMemory >= 4 GiB, unified == False
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xE223, 0, "Intel(R) Arc(TM) Pro B70", 32 << 30, 16 << 30),
+            (32 << 30, False),
+        )
+        # Integrated Arc B390 / Lunar Lake 140V: DedicatedVideoMemory == 0, SharedSystemMemory >= 2 GiB, unified == True
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 0, "Intel(R) Arc(TM) B390 GPU", 0, 28 << 30),
+            (28 << 30, True),
+        )
+        self.assertEqual(
+            telemetry._IntelWin._classify_adapter(0x8086, 0x64A0, 0, "Intel(R) Arc(TM) 140V GPU", 128 << 20, 16 << 30),
+            (16 << 30, True),
+        )
+        # Software / non-Arc UHD adapter is rejected
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0x3E92, 0, "Intel(R) UHD Graphics 630", 0, 16 << 30))
+        self.assertIsNone(telemetry._IntelWin._classify_adapter(0x8086, 0xB082, 2, "Software Adapter", 0, 16 << 30))
+
+    def test_intel_win_read_reports_shared_system_memory_and_unified_flag(self):
+        fake_cards = [("Intel(R) Arc(TM) B390 GPU", 28 << 30, (101, 0), 6 << 30, True)]
+        with mock.patch.object(telemetry.os, "name", "nt"), \
+             mock.patch.object(telemetry.sys, "platform", "win32"), \
+             mock.patch.object(telemetry._IntelWin, "_query_cards", return_value=fake_cards):
+            r = telemetry._IntelWin(0)
+            self.assertTrue(r.ok())
+            self.assertTrue(r.unified)
+            out = r.read()
+        self.assertEqual(out["mem_total"], 28 << 30)
+        self.assertEqual(out["mem_used"], 6 << 30)
+        self.assertTrue(out["unified"])
 
 
 if __name__ == "__main__":

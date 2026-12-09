@@ -97,6 +97,18 @@ inline bool arena_skip_thp_request(const char* no_arena_thp, bool thp_always, bo
     return thp_always || igpu_rule;
 }
 
+/// ROCm 10.2.0 Known Issue (#10097): WSL2 is unsupported on integrated Ryzen APUs (gfx1103 / gfx1150..gfx1153) because
+/// dxgkrnl/WSL2 lacks KFD GTT userptr/aperture semantics; callers warn at startup to run the native Windows HIP build.
+inline bool wsl2_ryzen_apu_unsupported(const char* gcn_arch, bool integrated, const char* osrelease) {
+    if (!integrated || gcn_arch == nullptr || osrelease == nullptr) return false;
+    const bool is_wsl = std::strstr(osrelease, "microsoft") != nullptr || std::strstr(osrelease, "Microsoft") != nullptr ||
+                        std::strstr(osrelease, "WSL") != nullptr;
+    if (!is_wsl) return false;
+    return strata::kernels::gfx_arch_is(gcn_arch, "gfx1103") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1150") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1151") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1152") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1153");
+}
+
 /// The matrix-core prompt set an integrated GPU takes when `igpu_prompt_set_enabled()`: STRATA_HIP_WMMA, STRATA_PF_GEMM, STRATA_PA_FAST,
 /// STRATA_SELECT_WMMA, STRATA_HC_UPMIX, all "1".  Empty unless `integrated` (hipDeviceProp_t::integrated: the device
 /// shares the host's memory) AND the architecture is one of `igpu_prompt_defaults_arch`: a discrete card of the same
@@ -139,6 +151,8 @@ std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx
 /// serve the GPU's doorbells while the launch call is still running.  On the strix box the launch call of the first window sometimes never
 /// returned (host in the driver, GPU already past layer 0, "GPU rang 1, flags served 0": the Q4_K_XL start stall); the helper thread
 /// removed it (see STRIX-2Q-RESULTS.md).  The value is STRATA_VERIFY_ASYNC_LAUNCH=1 (same switch as the CUDA instrumented-launch path).
+/// A Windows gfx12 card (gfx1200 / gfx1201) gets it too: an RX 9070 XT stalled after "captured the 1-token window" in about 5 of 13
+/// starts and in 0 of 6 with the helper thread (#7915, #7967; reported, not measured here).  STRATA_GFX12_DEFAULTS=0 turns it off there.
 /// Empty for every other architecture / platform and with STRATA_GFX1151_DEFAULTS=0.  A switch the user set is kept.
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows);
 

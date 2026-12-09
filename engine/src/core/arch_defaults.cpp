@@ -2,7 +2,9 @@
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
+#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
+#include "strata/core/halo_q4.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -91,16 +93,25 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
     // IQ3_S, engine 0.1.51, 9 chat answers each, 4K prompt): decode 43.9 / 43.6 / 43.2 tok/s with it, 48.3 / 46.0 / 46.6 without
     // (+6.9% median), prompts unchanged, the token ids identical either way (docs/STRIX_HALO_WINDOWS.md).  Linux gfx1151 keeps the
     // fork on until it is measured there.  STRATA_SH_STREAM=1 turns it back on; STRATA_DEFAULTS=026 keeps v0.2.6's table.
-    if (windows && !defaults026) {
+    if ((windows || halo_q4_active()) && !defaults026) {
         for (auto it = t.begin(); it != t.end(); ++it) {
             if (it->first == "STRATA_SH_STREAM") { t.erase(it); break; }
         }
         // round 0215 (STRIX-PK): two load-ordering switches of the decode kernels, each the same arithmetic in the same order as without it
         // (the kernel hashes are equal; first-token logits and outputs identical in the engine).  UD-Q4_K_XL on a Strix Halo Windows PC, DFlash2
         // serve, 4 request rounds x 2 passes x 4 prompts, interleaved: window time -0.25% (25 of 32 pairs faster, the same window and token count in
-        // every pair), alone +0.2% / +0.3%.  Small but consistent; Linux gfx1151 is unmeasured and keeps its table.
+        // every pair), alone +0.2% / +0.3%.  Small but consistent; Linux gfx1151 keeps its old table unless STRATA_HALO_Q4=1.
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
+    }
+    if (halo_q4_fast() && !defaults026) {
+        // STRATA_HALO_Q4=1 fast mode: Wave32 DPP + INT8 WMMA read raw Q8_0 / Q6_K directly (saving +1.67 GiB duplicate VRAM)
+        // and cover Q4_K / Q5_K at T=1..3 via STRATA_RDNA_KQ_ALL=1.
+        for (auto it = t.begin(); it != t.end(); ) {
+            if (it->first == "STRATA_Q8_PACKED" || it->first == "STRATA_Q6_PACKED") it = t.erase(it);
+            else ++it;
+        }
+        t.push_back({"STRATA_RDNA_KQ_ALL", "1"});
     }
     return t;
 }
@@ -132,7 +143,7 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     // environment variables), i.e. x1.58 / x1.51; the first-token KL against the accepted HC_Q8 bar was 0.0088 mean
     // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
     // keeps its own rule below.
-    if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+    if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
 }
 
@@ -151,7 +162,8 @@ bool igpu_uma_arena_default(const char* gcn_arch, bool integrated, bool windows,
 bool igpu_arena_no_thp_default(const char* gcn_arch, bool integrated, bool windows) {
     if (!integrated || windows) return false;
     return strata::kernels::gfx_arch_is(gcn_arch, "gfx1103") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1150") ||
-           strata::kernels::gfx_arch_is(gcn_arch, "gfx1151");
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1151") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1152") ||
+           strata::kernels::gfx_arch_is(gcn_arch, "gfx1153");
 }
 
 bool igpu_kfd_settle_default(const char* gcn_arch, bool integrated, bool windows) {
@@ -163,7 +175,8 @@ bool igpu_cache_drop_default(const char* gcn_arch, bool integrated, bool windows
 }
 
 bool igpu_fused_prompt_default(const char* gcn_arch, bool integrated, bool windows) {
-    return igpu_arena_no_thp_default(gcn_arch, integrated, windows);   // the same device class
+    if (!integrated || windows) return false;
+    return igpu_prompt_defaults_arch(gcn_arch);
 }
 
 std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
@@ -187,7 +200,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
     // gfx1151 (Strix Halo) on Windows: SELECT_WMMA is in since 0.2.9 (x1.008 at 8K, x1.037 at 32K, x1.077 at 64K), and PF_FUSED (the
     // fused int8 gate/up prompt experts, #136) measured x1.12 there and joins the set.  The 780M and the 890M keep the
     // table above exactly as measured on them.
-    if (win && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
+    if ((win || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
         t = {
             {"STRATA_HIP_WMMA", "1"},
             {"STRATA_PF_GEMM", "1"},
@@ -196,20 +209,17 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
             {"STRATA_PF_FUSED", "1"},
             {"STRATA_SELECT_WMMA", "1"},   // 0.2.9: the block scorer on matrix cores; not bitwise (about 10 of 2,051 selected cells flip at the cutoff
                                            // for queries past ~5K tokens), x1.008 at 8K, x1.037 at 32K, x1.077 at 64K (STRIX-Q-RESULTS.md)
-            // 0.2.9 (owner, 10-30: a consistent Strix Halo speed gain goes on by default): the prompt experts of every covered
-            // format on the F16 matrix-core kernels (the Q8_0 down layers of the Unsloth files included).  Windows gfx1151,
-            // interleaved x3, same 16 greedy ids: IQ3_S 4K 1,187 -> 1,296 and 8K 1,285 -> 1,399 tok/s (x1.09), UD-IQ4_XS 4K 1,119 ->
-            // 1,221 and 8K 1,180 -> 1,270; decode unchanged.  The rounding differs from the int8 kernels (KL is information only).
-            {"STRATA_PF_F16", "1"},
-            // Round 0215 (STRIX-FIT): the down rows of the F16 expert kernels go to the combine as FP16 (half the bytes written and read).  Windows gfx1151,
-            // interleaved 8K pairs, same engine: IQ3_S x1.022 (4 of 4 pairs), UD-IQ4_XS x1.026 (3 of 3), UD-Q4_K_XL x1.012 (3 of 4); the first-token KL
-            // is 1e-4 at 8K and 0.02-0.04 on agent transcripts (information).  STRATA_PF_DM16=0 turns it off.
+            // 0.2.19 (RDNA3 Wave-2): upgrade gfx1151 Windows prompt experts to native_h11p_kernel (STRATA_PF_F16=2, 128-tok FP16 WMMA),
+            // cover Q5_K/Q8_0 layers with STRATA_PF_P1A_L2=1, and enable Wave32 WMMA DFlash2 (2.78x) + rdna_gr/rdna_mmvq (HIP_FAST_DEC=1).
+            // Live Strix Halo IQ3_S: +7.5% decode (62.68 -> 67.41 tps), +2.9% pp4k, +1.7% pp8k, +7.6% short pp, KL 4.2e-11..7.6e-7, top1 EXACT.
+            {"STRATA_PF_F16", "2"},
+            // Round 0215 (STRIX-FIT): the down rows of the F16 expert kernels go to the combine as FP16 (half the bytes written and read).
             {"STRATA_PF_DM16", "1"},
-            // The Q4_K gate/up + Q5_1 down layers (43 of 48 in UD-Q4_K_XL) on the F16 WMMA kernels of src/prefill/moe_p1a.cu; other layers
-            // and packs keep the kernels above.  Windows gfx1151, UD-Q4_K_XL, 5 interleaved pairs: prompt x1.046 (4K), x1.043 (8K),
-            // x1.043 (32K), decode unchanged (job strix-20261114-1347-9a28).  KL to the FP16 truth, 24 prompts a size: on 0.0112 / 0.0116
-            // against off 0.0179 / 0.0118 at 4K / 8K (job strix-20261114-1347-238b).  STRATA_PF_P1A=0 turns it off.
+            // The Q4_K / Q5_K gate/up + Q5_1 / Q8_0 down layers (48 of 48 in UD-Q4_K_XL) on the F16 WMMA kernels of src/prefill/moe_p1a.cu.
             {"STRATA_PF_P1A", "1"},
+            {"STRATA_PF_P1A_L2", "1"},
+            {"STRATA_DFLASH_WMMA", "1"},
+            {"STRATA_HIP_FAST_DEC", "1"},
         };
     }
     return t;
@@ -239,7 +249,7 @@ static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
 
 std::vector<std::pair<std::string, std::string>> parallel_default_env(const char* gcn_arch, bool windows, int batch_slots) {
     std::vector<std::pair<std::string, std::string>> t;
-    if (!windows || batch_slots < 2 || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
+    if ((!windows && !halo_q4_active()) || batch_slots < 2 || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     return parallel_stack_table();
@@ -292,8 +302,9 @@ std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx
 
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
     std::vector<std::pair<std::string, std::string>> t;
-    if (!windows || !strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+    const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);   // #7915 / #7967: the same first-window stall on a Windows RX 9060 XT / 9070 XT
+    if (!windows || !(g12 || strata::kernels::gfx_arch_is_gfx1151(gcn_arch))) return t;
+    const char* off = g12 ? std::getenv("STRATA_GFX12_DEFAULTS") : std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
     t = {{"STRATA_VERIFY_ASYNC_LAUNCH", "1"}};
     return t;
@@ -308,6 +319,54 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
         set_default(kv);
         set.push_back(kv.first);
+    }
+    {   // discrete RDNA3 (gfx1100 / gfx1101 / gfx1102, gfx11_extra.hpp); kept apart from the returned list like gfx12_extra.hpp
+#if defined(_WIN32)
+        const bool win11 = true;
+#else
+        const bool win11 = false;
+#endif
+        if (!integrated) {
+            std::vector<std::string> ex11;
+            for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, win11)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                ex11.push_back(kv.first);
+            }
+            if (!ex11.empty()) {
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): %zu exact speed switches on by default (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                             ex11.size());
+                for (size_t i = 0; i < ex11.size(); ++i) {
+                    const char* nm = std::strncmp(ex11[i].c_str(), "STRATA_", 7) == 0 ? ex11[i].c_str() + 7 : ex11[i].c_str();
+                    std::fprintf(stderr, "%s%s", i ? " " : "", nm);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::vector<std::string> wm11;
+            for (const auto& kv : gfx11_discrete_wmma_env(gcn_arch)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                wm11.push_back(kv.first);
+            }
+            if (!wm11.empty()) {
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): %zu matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
+                             wm11.size());
+                for (size_t i = 0; i < wm11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", wm11[i].c_str() + 7);
+                std::fprintf(stderr, "\n");
+            }
+            std::vector<std::string> par11;
+            for (const auto& kv : gfx11_discrete_parallel_env(gcn_arch, batch_slots)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                par11.push_back(kv.first);
+            }
+            if (!par11.empty()) {
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): exact parallel-request switches on for %d batch slots (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                             batch_slots);
+                for (size_t i = 0; i < par11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", par11[i].c_str() + 7);
+                std::fprintf(stderr, "\n");
+            }
+        }
     }
     {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
         std::vector<std::string> extra;
@@ -400,9 +459,24 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         lau.push_back(kv.first);
     }
     if (!lau.empty()) {
-        std::fprintf(stderr, "strata: gfx1151 (Strix Halo): the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; STRATA_GFX1151_DEFAULTS=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n");
+        const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
+        std::fprintf(stderr, "strata: %s: the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; %s=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n",
+                     g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         set.insert(set.end(), lau.begin(), lau.end());
     }
+#if defined(__linux__)
+    if (integrated) {
+        if (std::FILE* osf = std::fopen("/proc/sys/kernel/osrelease", "r")) {
+            char osrel[256] = {0};
+            if (std::fgets(osrel, sizeof(osrel), osf) && wsl2_ryzen_apu_unsupported(gcn_arch, integrated, osrel)) {
+                std::fprintf(stderr, "strata: WARNING: WSL2 on an integrated Ryzen APU (%s) is unsupported in ROCm 10.2 (#10097) "
+                                     "and may stall or reset KFD/dxgkrnl; run the native Windows HIP build instead\n",
+                             gcn_arch);
+            }
+            std::fclose(osf);
+        }
+    }
+#endif
     return set;
 }
 

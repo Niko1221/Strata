@@ -104,3 +104,43 @@ export function elapsedText(startedAt: number, now: number): string {
   const total = Math.max(0, Math.round((now - startedAt) / 1000));
   return total < 60 ? `${total}s` : `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`;
 }
+
+/** Formats turn duration with hours when >= 60 minutes ("1h 09m" instead of "69m 27s"). */
+export function formatTurnElapsed(startedAt: number, now: number): string {
+  const total = Math.max(0, Math.round((now - startedAt) / 1000));
+  if (total < 3600) return elapsedText(startedAt, now);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+export interface LiveStatusContext {
+  stageTitle?: string | null;
+  completedStages?: number;
+  enginePhase?: string | null;
+  tps?: number | null;
+  stalledSec?: number;
+  hasContent?: boolean;
+  hasReasoning?: boolean;
+}
+
+/**
+ * Resolves the user-facing status phrase with live engine/stage awareness so active GPU prefill
+ * or multi-step work shows concrete stage feedback instead of passive "Waiting for the model…".
+ */
+export function activeStatusWords(frame: StatusFrame, rotation = 0, ctx: LiveStatusContext = {}): string {
+  if (ctx.stalledSec && ctx.stalledSec >= 45 && frame.phase === 'waiting') {
+    return tr('No activity for {0}s', [ctx.stalledSec]);
+  }
+  if ((frame.phase === 'answering' || frame.code === 'answering') && ctx.hasContent === false && ctx.hasReasoning) {
+    return tr('Thinking…');
+  }
+  if (frame.phase === 'waiting' && frame.code === 'model-working') {
+    if (ctx.enginePhase === 'prompt' || ctx.enginePhase === 'prefill') return tr('Reading context…');
+    if (ctx.stageTitle) return `${ctx.stageTitle}…`;
+    if ((ctx.completedStages && ctx.completedStages > 0) || (ctx.enginePhase && ctx.enginePhase !== 'idle' && ctx.enginePhase !== 'unavailable')) {
+      return tr('Generating next step…');
+    }
+  }
+  return statusWords(frame, rotation);
+}

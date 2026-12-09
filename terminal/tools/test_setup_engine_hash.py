@@ -298,6 +298,7 @@ class WhatARefusalDoesToTheCaller(unittest.TestCase):
         # get_prebuilt looks for the release with a HEAD request before it downloads (0.2.0), and keeps the engine in
         # an engine folder of its own: no network, and never this checkout's engine folder.  A published release answers the probe.
         for patcher in (mock.patch.object(setup, "engine_dir", lambda toolkit=13: Path(self.tmp.name) / "engine"),
+                        mock.patch.object(setup, "is_arm64", lambda: False),         # an Arm machine fetches its engine from the feed, not this zip
                         mock.patch.object(setup, "_urlopen", lambda req, timeout=None: mock.MagicMock())):
             patcher.start()
             self.addCleanup(patcher.stop)

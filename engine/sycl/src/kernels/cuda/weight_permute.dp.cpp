@@ -185,13 +185,22 @@ void b60_release_weight_cache(const void* original,int kind,int device,void* str
 }
 
 // Independent registry: existing cache APIs, raw pointers and object ABI stay intact.
+#include <dpct/dpct.hpp>
+#include "strata/sycl_queue.hpp"
+#include <utility>
+#include <vector>
 #include "b60_mtp_q8_cache.hpp"
 namespace strata::kernels {
 namespace {
 struct B60MtpQ8Cache {void* allocation;void* packed;int rows,cols,device;unsigned token_mask;};
+struct B60DenseQ8Cand {const void* raw;int rows,cols,device;};
 std::mutex b60_mtp_q8_mutex;
 std::map<uintptr_t,B60MtpQ8Cache> b60_mtp_q8_caches;
+std::vector<B60DenseQ8Cand> b60_dense_q8_cands;
+void* b60_dense_q8_slab=nullptr;
+std::vector<uintptr_t> b60_dense_q8_keys;
 class B60MtpQ8ByteCache;
+class B60DenseQ8SlabByteCache;
 }
 bool b60_has_mtp_q8_cache(const void* raw){
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
@@ -207,8 +216,11 @@ const void* b60_cached_mtp_q8_weight(const void* raw,int rows,int cols,int token
 }
 void b60_make_mtp_q8_cache(const void* raw,int rows,int cols,unsigned mask,int device,void* stream){
  const bool shape=(cols==2560&&(rows==2560||rows==12288||rows==512||rows==640))||
-                  (rows==2560&&(cols==6144||cols==640));
- if(!raw||!stream||!shape||!mask||(mask&~((1u<<1)|(1u<<4)|(1u<<8))))throw std::invalid_argument("B60 MTP Q8 cache shape/mask");
+                  (rows==2560&&(cols==6144||cols==640))||
+                  (cols==2048&&(rows==2048||rows==4096||rows==8192||rows==512))||
+                  (rows==2048&&(cols==4096||cols==512));
+ const unsigned allowed_mask=(strata::core::kCompiledGeometry.n_embd==2560)?((1u<<1)|(1u<<4)|(1u<<8)):0x1FEu;
+ if(!raw||!stream||!shape||!mask||(mask&~allowed_mask))throw std::invalid_argument("B60 MTP Q8 cache shape/mask");
  auto& q=*static_cast<sycl::queue*>(stream);
  if(!q.is_in_order()||device<0||
     sycl::get_pointer_type(raw,q.get_context())!=sycl::usm::alloc::device||sycl::get_pointer_device(raw,q.get_context())!=q.get_device())
@@ -243,6 +255,89 @@ void b60_release_mtp_q8_cache(const void* raw,int device,void* stream){
   allocation=it->second.allocation;b60_mtp_q8_caches.erase(it);
  }
  sycl::free(allocation,*static_cast<sycl::queue*>(stream));
+}
+void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int device){
+ const bool shape=(cols==2048&&rows>=512&&(rows%16)==0)||(rows==2048&&(cols==512||cols==4096));
+ if(!raw||!shape)return;
+ std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+ b60_dense_q8_cands.push_back(B60DenseQ8Cand{raw,rows,cols,device});
+}
+void b60_build_dense_q8_caches(){
+ if(!b60_mtp_q8_cache_requested()||strata::core::kCompiledGeometry.n_embd==2560)return;
+ auto& q=dpct::get_in_order_queue();
+ if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)return;
+ std::vector<B60DenseQ8Cand> cands;
+ {
+  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+  if(!b60_dense_q8_keys.empty()||b60_dense_q8_cands.empty())return;
+  cands=b60_dense_q8_cands;
+ }
+ size_t max_bytes=0,total_bytes=0;
+ for(const auto& c:cands){
+  const size_t b=size_t(c.rows)*(c.cols/32)*34;
+  if(b>max_bytes)max_bytes=b;
+  total_bytes+=b;
+ }
+ if(max_bytes==0)return;
+ // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
+ // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
+ uint8_t* tmp=nullptr;
+ try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
+ if(!tmp){
+  std::fprintf(stderr,"strata: skipping trunk Q8_0 in-place SoA repack (need %.1f MiB temp scratch)\n",
+               max_bytes/1048576.0);
+  return;
+ }
+ std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
+ built.reserve(cands.size());
+ try{
+  for(const auto& c:cands){
+   const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
+   auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
+   const int blocks=c.cols/32;
+   q.memcpy(tmp,dst,bytes);
+   const uint8_t* src=tmp;
+   q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
+    const size_t i=it.get_global_id(0);
+    if(i<bytes){
+     const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
+     const size_t base=(row/16)*size_t(blocks)*544+kb*544;
+     const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+     dst[out_idx]=src[i];
+    }
+   });
+   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+  }
+  q.wait_and_throw();
+ }catch(...){
+  try{q.wait();}catch(...){}
+  sycl::free(tmp,q);
+  return;
+ }
+ sycl::free(tmp,q);
+ {
+  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+  for(const auto& kv:built){
+   if(b60_mtp_q8_caches.emplace(kv.first,kv.second).second)
+    b60_dense_q8_keys.push_back(kv.first);
+  }
+ }
+ std::fprintf(stderr,"B60_DENSE_Q8_CACHE matrices=%zu repacked_bytes=%zu extra_vram=0\n",built.size(),total_bytes);
+}
+void b60_release_dense_q8_caches(){
+ void* slab=nullptr;
+ {
+  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+  for(uintptr_t k:b60_dense_q8_keys)b60_mtp_q8_caches.erase(k);
+  b60_dense_q8_keys.clear();
+  b60_dense_q8_cands.clear();
+  slab=b60_dense_q8_slab;
+  b60_dense_q8_slab=nullptr;
+ }
+ if(slab){
+  strata::device_alloc_unregister(slab);
+  sycl::free(slab,dpct::get_in_order_queue());
+ }
 }
 }
 

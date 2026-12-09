@@ -1,7 +1,6 @@
 """tools/strata_gguf.py - Strata's own GGUF reader and writer for the preparation tools (replaces llama.cpp's gguf-py in them).
 
-It covers what the tools use, with gguf-py's names so a tool runs on either (see tools/_paths.py gguf_lib(); STRATA_GGUF_PY still selects
-the vendored gguf-py for two releases):
+It covers what the tools use, with gguf-py's names so a tool written for either runs on it (see tools/_paths.py gguf_lib()):
 
     GGMLQuantizationType, GGML_QUANT_SIZES, GGUFValueType, GGUF_MAGIC, GGUF_VERSION, GGUF_DEFAULT_ALIGNMENT
     quant_shape_to_byte_shape / quant_shape_from_byte_shape
@@ -20,12 +19,11 @@ import os
 import struct
 import sys
 from collections import OrderedDict
-from enum import IntEnum
 from typing import Any, NamedTuple, Sequence
 
 import numpy as np
 
-import strata_quants as quants
+import strata_quants as quants  # noqa: F401  (part of the module's public face: strata_gguf.quants)
 
 GGUF_MAGIC = 0x46554747          # "GGUF"
 GGUF_VERSION = 3
@@ -36,118 +34,17 @@ GGUF_MAX_ARRAY_ELEMENTS = 1024 * 1024 * 1024
 READER_SUPPORTED_VERSIONS = (2, GGUF_VERSION)
 
 
-class GGMLQuantizationType(IntEnum):
-    F32 = 0
-    F16 = 1
-    Q4_0 = 2
-    Q4_1 = 3
-    Q5_0 = 6
-    Q5_1 = 7
-    Q8_0 = 8
-    Q8_1 = 9
-    Q2_K = 10
-    Q3_K = 11
-    Q4_K = 12
-    Q5_K = 13
-    Q6_K = 14
-    Q8_K = 15
-    IQ2_XXS = 16
-    IQ2_XS = 17
-    IQ3_XXS = 18
-    IQ1_S = 19
-    IQ4_NL = 20
-    IQ3_S = 21
-    IQ2_S = 22
-    IQ4_XS = 23
-    I8 = 24
-    I16 = 25
-    I32 = 26
-    I64 = 27
-    F64 = 28
-    IQ1_M = 29
-    BF16 = 30
-    TQ1_0 = 34
-    TQ2_0 = 35
-    MXFP4 = 39
-    NVFP4 = 40
-    Q1_0 = 41
-    Q2_0 = 42
-    # Agention's llama.cpp fork (the APR trellis expert types; see tools/gguf_reader.py): gguf-py cannot open these, we can
-    PTQ1_0 = 143
-    TQ2_T = 144
-    TQK6 = 145
-    TQK7 = 146
-    TQP5 = 147
-    TQP6 = 148
-    TQP7 = 149
-
+# the type ids, block sizes, value types, shape helpers and the metadata value encoding live in strata_gguf_core.py
+from strata_gguf_core import (GGML_QUANT_SIZES, GGMLQuantizationType, GGUFValueAdders, GGUFValueType, pack_value,  # noqa: F401
+                              quant_shape_from_byte_shape, quant_shape_to_byte_shape)
 
 _Q = GGMLQuantizationType
-#: (elements per block, bytes per block): the GGUF block structs (include/strata/quant/strata-quant-common.h)
-GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
-    _Q.F32: (1, 4), _Q.F16: (1, 2), _Q.Q4_0: (32, 18), _Q.Q4_1: (32, 20), _Q.Q5_0: (32, 22), _Q.Q5_1: (32, 24),
-    _Q.Q8_0: (32, 34), _Q.Q8_1: (32, 36), _Q.Q2_K: (256, 84), _Q.Q3_K: (256, 110), _Q.Q4_K: (256, 144),
-    _Q.Q5_K: (256, 176), _Q.Q6_K: (256, 210), _Q.Q8_K: (256, 292), _Q.IQ2_XXS: (256, 66), _Q.IQ2_XS: (256, 74),
-    _Q.IQ3_XXS: (256, 98), _Q.IQ1_S: (256, 50), _Q.IQ4_NL: (32, 18), _Q.IQ3_S: (256, 110), _Q.IQ2_S: (256, 82),
-    _Q.IQ4_XS: (256, 136), _Q.I8: (1, 1), _Q.I16: (1, 2), _Q.I32: (1, 4), _Q.I64: (1, 8), _Q.F64: (1, 8),
-    _Q.IQ1_M: (256, 56), _Q.BF16: (1, 2), _Q.TQ1_0: (256, 54), _Q.TQ2_0: (256, 66), _Q.MXFP4: (32, 17),
-    _Q.NVFP4: (64, 36), _Q.Q1_0: (128, 18), _Q.Q2_0: (64, 18),
-    _Q.PTQ1_0: (128, 28), _Q.TQ2_T: (128, 34), _Q.TQK6: (128, 26), _Q.TQK7: (128, 30),
-    _Q.TQP5: (128, 42), _Q.TQP6: (128, 50), _Q.TQP7: (128, 58),
-}
-
-
-class GGUFValueType(IntEnum):
-    UINT8 = 0
-    INT8 = 1
-    UINT16 = 2
-    INT16 = 3
-    UINT32 = 4
-    INT32 = 5
-    FLOAT32 = 6
-    BOOL = 7
-    STRING = 8
-    ARRAY = 9
-    UINT64 = 10
-    INT64 = 11
-    FLOAT64 = 12
-
-    @staticmethod
-    def get_type(val: Any) -> "GGUFValueType":
-        if isinstance(val, (str, bytes, bytearray)):
-            return GGUFValueType.STRING
-        if isinstance(val, list):
-            return GGUFValueType.ARRAY
-        if isinstance(val, float):
-            return GGUFValueType.FLOAT32
-        if isinstance(val, bool):
-            return GGUFValueType.BOOL
-        if isinstance(val, int):
-            return GGUFValueType.INT32
-        raise ValueError(f"Unknown type: {type(val)}")
-
-
 _V = GGUFValueType
 _SCALAR = {_V.UINT8: ("B", np.uint8), _V.INT8: ("b", np.int8), _V.UINT16: ("H", np.uint16), _V.INT16: ("h", np.int16),
            _V.UINT32: ("I", np.uint32), _V.INT32: ("i", np.int32), _V.FLOAT32: ("f", np.float32), _V.UINT64: ("Q", np.uint64),
            _V.INT64: ("q", np.int64), _V.FLOAT64: ("d", np.float64), _V.BOOL: ("?", np.bool_)}
 
 
-def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
-    block_size, type_size = GGML_QUANT_SIZES[quant_type]
-    if shape[-1] % block_size != 0:
-        raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({block_size})")
-    return (*shape[:-1], shape[-1] // block_size * type_size)
-
-
-def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
-    block_size, type_size = GGML_QUANT_SIZES[quant_type]
-    if shape[-1] % type_size != 0:
-        raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
-    return (*shape[:-1], shape[-1] // type_size * block_size)
-
-
-# --------------------------------------------------------------------------------------------------------------------- reader
 class ReaderField(NamedTuple):
     offset: int
     name: str
@@ -333,7 +230,7 @@ class _KV:
         self.value, self.type, self.sub_type = value, type, sub_type
 
 
-class GGUFWriter:
+class GGUFWriter(GGUFValueAdders):
     """One output file, little-endian. The sequence is gguf-py's: add the KVs and tensors, then write_header_to_file(),
     write_kv_data_to_file(), write_tensors_to_file(), close(). The tensor data is held (not copied) until it is written."""
 
@@ -358,28 +255,6 @@ class GGUFWriter:
 
     def remove_key(self, key: str) -> None:
         self.kv_data.pop(key, None)
-
-    def add_uint8(self, key, val): self.add_key_value(key, val, _V.UINT8)
-    def add_int8(self, key, val): self.add_key_value(key, val, _V.INT8)
-    def add_uint16(self, key, val): self.add_key_value(key, val, _V.UINT16)
-    def add_int16(self, key, val): self.add_key_value(key, val, _V.INT16)
-    def add_uint32(self, key, val): self.add_key_value(key, val, _V.UINT32)
-    def add_int32(self, key, val): self.add_key_value(key, val, _V.INT32)
-    def add_float32(self, key, val): self.add_key_value(key, val, _V.FLOAT32)
-    def add_uint64(self, key, val): self.add_key_value(key, val, _V.UINT64)
-    def add_int64(self, key, val): self.add_key_value(key, val, _V.INT64)
-    def add_float64(self, key, val): self.add_key_value(key, val, _V.FLOAT64)
-    def add_bool(self, key, val): self.add_key_value(key, val, _V.BOOL)
-
-    def add_string(self, key: str, val: str) -> None:
-        if not val:
-            return
-        self.add_key_value(key, val, _V.STRING)
-
-    def add_array(self, key: str, val: Sequence[Any]) -> None:
-        if len(val) == 0:
-            return
-        self.add_key_value(key, val, _V.ARRAY)
 
     def add_custom_alignment(self, alignment: int) -> None:
         if alignment <= 0 or (alignment & (alignment - 1)) != 0:
@@ -420,37 +295,7 @@ class GGUFWriter:
 
     # -- serialisation
     def _pack_val(self, val: Any, vtype: GGUFValueType, add_vtype: bool, sub_type=None) -> bytes:
-        out = bytearray()
-        if add_vtype:
-            out += struct.pack("<I", vtype)
-        sc = _SCALAR.get(vtype)
-        if sc is not None:
-            out += struct.pack(("" if vtype == _V.BOOL else "<") + sc[0], val)
-        elif vtype == _V.STRING:
-            enc = val.encode("utf-8") if isinstance(val, str) else val
-            out += struct.pack("<Q", len(enc)) + enc
-        elif vtype == _V.ARRAY:
-            if not isinstance(val, Sequence):
-                raise ValueError("Invalid GGUF metadata array, expecting sequence")
-            if len(val) == 0:
-                raise ValueError("Invalid GGUF metadata array. Empty array")
-            if sub_type is not None:
-                ltype = sub_type
-            elif isinstance(val, bytes):
-                ltype = _V.UINT8
-            else:
-                ltype = GGUFValueType.get_type(val[0])
-                if not all(GGUFValueType.get_type(i) is ltype for i in val[1:]):
-                    raise ValueError("All items in a GGUF array should be of the same type")
-            out += struct.pack("<I", ltype) + struct.pack("<Q", len(val))
-            if ltype in _SCALAR and ltype != _V.BOOL:        # a long numeric array in one call (same bytes as one pack per item)
-                out += struct.pack("<%d%s" % (len(val), _SCALAR[ltype][0]), *val)
-            else:
-                for item in val:
-                    out += self._pack_val(item, ltype, add_vtype=False)
-        else:
-            raise ValueError("Invalid GGUF metadata value type or value")
-        return bytes(out)
+        return pack_value(val, vtype, add_vtype, sub_type)
 
     def open_output_file(self, path=None) -> None:
         if self.state == "empty" and self.fout is not None and (path is None or os.fspath(path) == self.path):
