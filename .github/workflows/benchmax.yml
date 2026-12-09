@@ -1,0 +1,134 @@
+name: Benchmax
+
+# Automated agent-level benchmaxing for the Qwen4-35B-A3B abliterated model.
+# Runs on a schedule and on demand. Requires a GPU runner (ROCm/HIP) with the
+# strata dev engine built; without a GPU the benchmark steps are skipped.
+#
+# Produces:
+#   * dev/bench-agent-trend.jsonl          (appended trend metrics)
+#   * dev/bench-agent-report.html          (shareable HTML report, uploaded as artifact)
+#   * dev/agent-bench-dev-0177-19184-final/ (dev engine results)
+#   * dev/agent-bench-live-1234-final/      (live qualified service results)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"   # daily at 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "STRATA_RUNS (runs per case)"
+        required: false
+        default: "1"
+      retries:
+        description: "STRATA_MAX_RETRIES (fleet pressure retry)"
+        required: false
+        default: "0"
+      isolate:
+        description: "STRATA_ISOLATE (pause Hermes gateway)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: benchmax-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmax:
+    name: Agent benchmaxing (abliterated Compact)
+    runs-on: [self-hosted, gpu, rocm]   # requires a GPU runner; adjust labels as needed
+    timeout-minutes: 120
+    env:
+      STRATA_RUNS: ${{ github.event.inputs.runs || '1' }}
+      STRATA_MAX_RETRIES: ${{ github.event.inputs.retries || '0' }}
+      STRATA_ISOLATE: ${{ github.event.inputs.isolate || '1' }}
+      STRATA_VALIDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check GPU / ROCm availability
+        id: gpu-check
+        run: |
+          if command -v rocm-smi >/dev/null 2>&1; then
+            echo "gpu=available" >> "$GITHUB_OUTPUT"
+            rocm-smi || true
+          elif command -v nvidia-smi >/dev/null 2>&1; then
+            echo "gpu=available" >> "$GITHUB_OUTPUT"
+            nvidia-smi || true
+          else
+            echo "gpu=none" >> "$GITHUB_OUTPUT"
+            echo "No GPU detected; benchmark steps will be skipped."
+          fi
+
+      - name: Set up Python
+        if: steps.gpu-check.outputs.gpu == 'available'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Python deps
+        if: steps.gpu-check.outputs.gpu == 'available'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt 2>/dev/null || true
+
+      - name: Validate benchmax configuration
+        if: steps.gpu-check.outputs.gpu == 'available'
+        run: |
+          cd dev
+          STRATA_VALIDATE=1 ./bench-agent-all.sh || echo "Validation warnings (non-fatal)"
+
+      - name: Run agent benchmaxing suite
+        if: steps.gpu-check.outputs.gpu == 'available'
+        run: |
+          cd dev
+          ./bench-agent-all.sh
+
+      - name: Generate HTML report
+        if: steps.gpu-check.outputs.gpu == 'available'
+        run: |
+          cd dev
+          ./bench-agent-report.py \
+            --live agent-bench-live-1234-final/ \
+            --dev agent-bench-dev-0177-19184-final/ \
+            --trend bench-agent-trend.jsonl \
+            --quality agent-bench-dev-0177-19184-final/ \
+            --out bench-agent-report.html
+
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-report
+          path: dev/bench-agent-report.html
+          retention-days: 30
+
+      - name: Upload trend data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-trend
+          path: dev/bench-agent-trend.jsonl
+          retention-days: 30
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-results
+          path: |
+            dev/agent-bench-live-1234-final/
+            dev/agent-bench-dev-0177-19184-final/
+          retention-days: 30
+
+      - name: Skip (no GPU)
+        if: steps.gpu-check.outputs.gpu != 'available'
+        run: echo "No GPU available; benchmaxing skipped."
