@@ -2955,10 +2955,10 @@ bool Prefill::carve(size_t T, void* alloc) {
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
 #ifdef STRATA_WITH_LOOP
-    if (strata::kernels::loop_adapter().loaded()) {
+    if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
-        m.R_m0 = o.take<float>(T * D, ok);
+        m.R_m0 = la.needs_separate_m0() ? o.take<float>(T * D, ok) : (la.dual_coda ? nullptr : m.R_mprev);
         m.cd_omega = o.take<float>(T, ok);
     } else {
         m.R_anchor = m.R_mprev = m.R_m0 = m.cd_omega = nullptr;
@@ -3946,14 +3946,22 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+            f(T * D); f(T * D);
+            if (la.needs_separate_m0()) f(T * D);
+            f(T);
+        }
 #endif
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
 #ifdef STRATA_WITH_LOOP
         f(T * N); f(T * D);
-        if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+            f(T * D); f(T * D);
+            if (la.needs_separate_m0()) f(T * D);
+            f(T);
+        }
         f(T * D);
 #else
         f(T * N); f(T * D); f(T * D);
@@ -8489,10 +8497,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && eff_cd_omega != 0.0f) {
+                        if (pass == 0 && eff_cd_omega != 0.0f && m.R_m0 != nullptr && m.R_m0 != m.R_mprev) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                         }
-                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
+                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f && m.R_m0 != nullptr) {
                             strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
