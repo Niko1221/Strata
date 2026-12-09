@@ -198,6 +198,42 @@ class StaleConfigPaths(UpdaterCase):
         self.assertEqual(cfg_paths.repair([path]), ([], []))
         self.assertEqual(path.read_bytes(), before)
 
+    def test_partial_control_prune_repairs_the_missing_shipped_profile(self):
+        path = self.qwen_config("partial")
+        self.update_to("0.1.45")
+        old = self.control / "0.1.44"
+        # On Windows rmtree can leave the Control directory when a Python file is still open.
+        (old / "python").mkdir()
+        (old / "strata.py").unlink()
+        shutil.rmtree(old / "data")
+        before = self.cfg_of(path)
+        before["args_written"] = before["args"]
+        path.write_text(json.dumps(before), encoding="utf-8")
+        active = self.control / "0.1.45"
+        expected = str(active / "data" / "expert-profile.bin")
+
+        loaded = profiles.read_run_config(path)
+        self.assertEqual(loaded["args"][3], expected)
+        self.assertEqual(self.cfg_of(path), before)
+        notes, problems = cfg_paths.repair([path])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(problems, [])
+        repaired = self.cfg_of(path)
+        self.assertEqual(repaired["args"][3], expected)
+        self.assertEqual(repaired["args_written"], repaired["args"])
+        self.assertEqual(repaired["args"][5], before["args"][5])  # save destination
+        self.assertEqual(repaired["cwd"], str(old))
+        self.assertEqual(cfg_paths.repair([path]), ([], []))
+
+    def test_an_intact_control_does_not_replace_a_missing_customized_profile(self):
+        path = self.qwen_config("intact")
+        self.update_to("0.1.45")
+        old = self.control / "0.1.44"
+        (old / "data" / "expert-profile.bin").unlink()
+        before = path.read_bytes()
+        self.assertEqual(cfg_paths.repair([path]), ([], []))
+        self.assertEqual(path.read_bytes(), before)
+
     # ------------------------------------------------------------------ starts
 
     def test_a_terminal_start_rewrites_the_config_once_and_says_so_in_one_line(self):
