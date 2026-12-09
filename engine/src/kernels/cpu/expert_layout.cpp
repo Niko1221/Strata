@@ -553,7 +553,9 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
-                  " B but its formats make " + std::to_string(f.bytes);
+                  " B but its formats make " + std::to_string(f.bytes) + " B for this engine's " +
+                  strata::core::kGeometryName + " geometry (model width " + std::to_string(H) +
+                  ", expert width " + std::to_string(FF) + "). Check that the engine matches the pack.";
             return false;
         }
         if (ss >> go >> uo >> dox) {   // v2 lines: the GGUF offsets

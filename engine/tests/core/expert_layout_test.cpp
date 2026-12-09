@@ -137,6 +137,12 @@ void columns() {
     ok = load(d.path, 2, 512, err);
     check(ok && L.gguf_file[3] == "A.gguf" && L.gguf_file[4] == "A.gguf" && L.gguf_file[5] == "A.gguf",
           "v3: one name covers the three roles");
+    write_text(d.path / "native_experts.txt", manifest(3, "", blob + 1));
+    ok = load(d.path, 2, 512, err);
+    check(!ok && err.find("flash_next geometry (model width 2560, expert width 640)") != std::string::npos &&
+              err.find("blob is " + std::to_string(blob + 1) + " B") != std::string::npos &&
+              err.find("formats make " + std::to_string(blob) + " B") != std::string::npos,
+          "a wrong blob size reports both byte counts and the compiled expert geometry");
     write_text(d.path / "native_experts.txt", manifest(5, "", blob));
     ok = load(d.path, 2, 512, err);
     check(!ok && err.find("v5") != std::string::npos, "v5 is refused (\"" + err.substr(0, 40) + "...\")");
