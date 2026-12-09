@@ -50,6 +50,7 @@ the same engine/mode/case. Live engine changes are reported but not gated.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -187,8 +188,20 @@ def load_dataset(path: Path | None) -> dict[str, dict[str, Any]] | None:
     return dataset or None
 
 
+def dataset_fingerprint(path: Path | None) -> str | None:
+    """sha256 (first 16 hex chars) of the rubric dataset file, for versioning."""
+    if path is None or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
 def save_baseline(metrics: dict[tuple[str, str, str], dict[str, Any]],
-                  baseline_path: Path) -> None:
+                  baseline_path: Path,
+                  dataset_path: Path | None = None) -> None:
     serializable: dict[str, Any] = {}
     for key, m in metrics.items():
         engine, mode, case_id = key
@@ -198,11 +211,13 @@ def save_baseline(metrics: dict[tuple[str, str, str], dict[str, Any]],
         "created_utc": __import__("datetime").datetime.now(
             __import__("datetime").timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "dataset_fingerprint": dataset_fingerprint(dataset_path),
         "metrics": serializable,
     }
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
     baseline_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"Baseline saved to {baseline_path} ({len(metrics)} engine/mode/case entries)",
+    fp = payload["dataset_fingerprint"]
+    print(f"Baseline saved to {baseline_path} ({len(metrics)} entries, dataset_fp={fp})",
           file=sys.stderr)
 
 
@@ -220,8 +235,10 @@ def compare(baseline: dict[str, Any],
             tok_threshold: float,
             lat_threshold: float,
             quality_threshold: float,
-    ) -> list[dict[str, Any]]:
-    """Compare current metrics against baseline. Returns list of regression flags."""
+            baseline_fingerprint: str | None = None,
+            current_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+    """Compare current metrics against baseline. Returns dict with flags + fingerprint info."""
     baseline_metrics = baseline.get("metrics", {})
     flags: list[dict[str, Any]] = []
     for key, cur in current.items():
@@ -271,7 +288,14 @@ def compare(baseline: dict[str, Any],
             "n": cur["n"],
             "gated": gate,
         })
-    return flags
+    fingerprint_match = (baseline_fingerprint is None or current_fingerprint is None or
+                         baseline_fingerprint == current_fingerprint)
+    return {
+        "flags": flags,
+        "baseline_fingerprint": baseline_fingerprint,
+        "current_fingerprint": current_fingerprint,
+        "fingerprint_match": fingerprint_match,
+    }
 
 
 def print_csv(flags: list[dict[str, Any]]) -> None:
@@ -407,13 +431,25 @@ def main(argv=None) -> int:
     flags = []
     regression_count = 0
     gated_regressions = 0
+    fingerprint_match = True
     if args.compare:
         baseline = load_baseline(args.baseline)
-        flags = compare(baseline, metrics,
-                        args.tok_threshold, args.lat_threshold, args.quality_threshold)
+        baseline_fp = baseline.get("dataset_fingerprint")
+        current_fp = dataset_fingerprint(args.dataset)
+        result = compare(baseline, metrics,
+                         args.tok_threshold, args.lat_threshold, args.quality_threshold,
+                         baseline_fingerprint=baseline_fp,
+                         current_fingerprint=current_fp)
+        flags = result["flags"]
+        fingerprint_match = result["fingerprint_match"]
 
         regression_count = sum(1 for f in flags if f["regressions"])
         gated_regressions = sum(1 for f in flags if f["regressions"] and f["gated"])
+
+        if not fingerprint_match and baseline_fp and current_fp:
+            print(f"[warn] dataset fingerprint mismatch: baseline={baseline_fp} "
+                  f"current={current_fp} — rubric dataset changed since baseline",
+                  file=sys.stderr)
 
         if args.json:
             print(json.dumps({
@@ -423,6 +459,9 @@ def main(argv=None) -> int:
                     "latency_s_percent": args.lat_threshold,
                     "quality_pct_percent": args.quality_threshold,
                 },
+                "dataset_fingerprint_match": fingerprint_match,
+                "baseline_dataset_fingerprint": baseline_fp,
+                "current_dataset_fingerprint": current_fp,
                 "comparable_entries": len(flags),
                 "regressions": regression_count,
                 "gated_regressions": gated_regressions,
@@ -435,6 +474,8 @@ def main(argv=None) -> int:
             print(f"Thresholds: tok/s drop >= {args.tok_threshold}% | "
                   f"latency increase >= {args.lat_threshold}% | "
                   f"quality drop >= {args.quality_threshold}%")
+            if not fingerprint_match and baseline_fp and current_fp:
+                print(f"[warn] dataset fingerprint changed: {baseline_fp} -> {current_fp}")
             print(f"Comparable entries: {len(flags)} | regressions: {regression_count} "
                   f"(gated on dev: {gated_regressions})")
             print()
@@ -448,7 +489,7 @@ def main(argv=None) -> int:
 
     # --save: save current metrics as the new baseline.
     if args.save:
-        save_baseline(metrics, args.baseline)
+        save_baseline(metrics, args.baseline, dataset_path=args.dataset)
 
     return 0
 

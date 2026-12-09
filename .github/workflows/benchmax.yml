@@ -60,8 +60,10 @@ jobs:
       STRATA_MAX_RETRIES: ${{ github.event.inputs.retries || '0' }}
       STRATA_ISOLATE: ${{ github.event.inputs.isolate || '1' }}
       STRATA_VALIDATE: "1"
-      STRATA_BASELINE: dev/bench-agent-baseline.json
+      STRATA_BASELINE_APPROVED: dev/bench-agent-baseline.approved.json
+      STRATA_BASELINE_CANDIDATE: dev/bench-agent-baseline.json
       STRATA_BASELINE_SAVE: "1"
+      STRATA_BASELINE_PROMOTE: "0"
       STRATA_FAIL_ON_REGRESSION: ${{ github.event.inputs.fail-on-regression || '1' }}
       STRATA_TOK_THRESHOLD: "5.0"
       STRATA_LAT_THRESHOLD: "10.0"

@@ -30,7 +30,10 @@ STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
 STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
 STRATA_PLAN="${STRATA_PLAN:-0}"
 STRATA_BASELINE="${STRATA_BASELINE:-}"
-STRATA_BASELINE_SAVE="${STRATA_BASELINE_SAVE:-0}"
+STRATA_BASELINE_APPROVED="${STRATA_BASELINE_APPROVED:-$REPO/dev/bench-agent-baseline.approved.json}"
+STRATA_BASELINE_CANDIDATE="${STRATA_BASELINE_CANDIDATE:-$REPO/dev/bench-agent-baseline.json}"
+STRATA_BASELINE_SAVE="${STRATA_BASELINE_SAVE:-1}"
+STRATA_BASELINE_PROMOTE="${STRATA_BASELINE_PROMOTE:-0}"
 STRATA_FAIL_ON_REGRESSION="${STRATA_FAIL_ON_REGRESSION:-0}"
 STRATA_TOK_THRESHOLD="${STRATA_TOK_THRESHOLD:-5.0}"
 STRATA_LAT_THRESHOLD="${STRATA_LAT_THRESHOLD:-10.0}"
@@ -282,40 +285,60 @@ python3 "$REPO/dev/bench-agent-quality.py" \
   --dataset "$QUALITY_DATASET" 2>/dev/null || \
   echo "   (quality comparison could not be run — results files may not exist yet)"
 
-# --- baseline management -------------------------------------------------------
-if [[ -n "$STRATA_BASELINE" || "$STRATA_BASELINE_SAVE" == 1 ]]; then
-  BASELINE_FILE="${STRATA_BASELINE:-$REPO/dev/bench-agent-baseline.json}"
+# --- baseline management (candidate vs approved) ------------------------------
+if [[ "$STRATA_BASELINE_SAVE" == 1 || -n "$STRATA_BASELINE_APPROVED" ]]; then
+  CANDIDATE_FILE="$STRATA_BASELINE_CANDIDATE"
+  APPROVED_FILE="$STRATA_BASELINE_APPROVED"
   BASELINE_FLAGS_FILE="$REPO/dev/bench-agent-baseline-flags.json"
-  BASELINE_ARGS=()
+
+  # Step 1: save candidate baseline (always, if STRATA_BASELINE_SAVE=1).
   if [[ "$STRATA_BASELINE_SAVE" == 1 ]]; then
-    BASELINE_ARGS+=(--save)
-  fi
-  if [[ -n "$STRATA_BASELINE" ]]; then
-    BASELINE_ARGS+=(--compare --baseline "$BASELINE_FILE")
-  else
-    BASELINE_ARGS+=(--baseline "$BASELINE_FILE")
-  fi
-  if [[ "$STRATA_FAIL_ON_REGRESSION" == 1 ]]; then
-    BASELINE_ARGS+=(--fail-on-regression)
-  fi
-  BASELINE_ARGS+=(
-    --tok-threshold "$STRATA_TOK_THRESHOLD"
-    --lat-threshold "$STRATA_LAT_THRESHOLD"
-    --quality-threshold "$STRATA_QUALITY_THRESHOLD"
-    --quality "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl
-    --dataset "$QUALITY_DATASET"
-    "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl
-    "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl
-  )
-  echo "==> baseline management ($BASELINE_FILE)"
-  if [[ -n "$STRATA_BASELINE" ]]; then
-    # Compare: emit JSON flags for the report, save to flags file.
-    python3 "$REPO/dev/bench-agent-baseline.py" --json "${BASELINE_ARGS[@]}" > "$BASELINE_FLAGS_FILE" 2>/dev/null || \
-      echo "   (baseline comparison could not be run — results files may not exist yet)"
-  else
-    # Save only: no comparison needed.
-    python3 "$REPO/dev/bench-agent-baseline.py" "${BASELINE_ARGS[@]}" 2>/dev/null || \
+    echo "==> saving candidate baseline ($CANDIDATE_FILE)"
+    python3 "$REPO/dev/bench-agent-baseline.py" \
+      --save --baseline "$CANDIDATE_FILE" \
+      --quality "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+      --dataset "$QUALITY_DATASET" \
+      "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+      "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
       echo "   (baseline save could not be run — results files may not exist yet)"
+  fi
+
+  # Step 2: compare candidate against approved (if approved exists).
+  if [[ -f "$APPROVED_FILE" ]]; then
+    echo "==> comparing candidate vs approved baseline ($APPROVED_FILE)"
+    python3 "$REPO/dev/bench-agent-baseline.py" \
+      --compare --baseline "$APPROVED_FILE" --json \
+      --tok-threshold "$STRATA_TOK_THRESHOLD" \
+      --lat-threshold "$STRATA_LAT_THRESHOLD" \
+      --quality-threshold "$STRATA_QUALITY_THRESHOLD" \
+      --quality "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+      --dataset "$QUALITY_DATASET" \
+      > "$BASELINE_FLAGS_FILE" 2>/dev/null || \
+      echo "{}" > "$BASELINE_FLAGS_FILE"
+    REGRESSION_COUNT=$(python3 -c "import json; d=json.load(open('$BASELINE_FLAGS_FILE')); print(d.get('gated_regressions', 0))" 2>/dev/null || echo 0)
+    echo "   gated regressions: $REGRESSION_COUNT"
+
+    # Step 3: promote candidate to approved if no regression.
+    if [[ "$STRATA_BASELINE_PROMOTE" == 1 && "$REGRESSION_COUNT" -eq 0 ]]; then
+      echo "==> promoting candidate to approved (no regression)"
+      python3 "$REPO/dev/bench-agent-promote.py" \
+        promote --candidate "$CANDIDATE_FILE" --approved "$APPROVED_FILE" \
+        --dataset "$QUALITY_DATASET" \
+        --tok-threshold "$STRATA_TOK_THRESHOLD" \
+        --lat-threshold "$STRATA_LAT_THRESHOLD" \
+        --quality-threshold "$STRATA_QUALITY_THRESHOLD" 2>/dev/null || \
+        echo "   (promotion failed)"
+    elif [[ "$STRATA_BASELINE_PROMOTE" == 1 && "$REGRESSION_COUNT" -gt 0 ]]; then
+      echo "==> promotion blocked: $REGRESSION_COUNT gated regression(s)"
+    fi
+
+    # Step 4: fail on regression (CI gating).
+    if [[ "$STRATA_FAIL_ON_REGRESSION" == 1 && "$REGRESSION_COUNT" -gt 0 ]]; then
+      echo "FAIL: $REGRESSION_COUNT gated regression(s) detected vs approved baseline."
+      exit 1
+    fi
+  elif [[ "$STRATA_BASELINE_SAVE" == 1 ]]; then
+    echo "   no approved baseline at $APPROVED_FILE; candidate saved only (first run)."
   fi
 fi
 

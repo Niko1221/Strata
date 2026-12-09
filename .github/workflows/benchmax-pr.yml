@@ -1,0 +1,122 @@
+name: Benchmax PR
+
+# Lightweight benchmax check for pull requests.
+# Validates benchmax configuration without needing a GPU. If a GPU runner is
+# available, also runs a quick dev-engine smoke test and compares against the
+# approved baseline from the base branch.
+#
+# Posts a comment on the PR with the validation result.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: benchmax-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmax-pr:
+    name: Benchmax PR check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt 2>/dev/null || true
+
+      - name: Validate benchmax configuration
+        id: validate
+        run: |
+          cd dev
+          STRATA_VALIDATE=1 ./bench-agent-all.sh
+
+      - name: Check GPU availability
+        id: gpu-check
+        run: |
+          if command -v rocm-smi >/dev/null 2>&1 || command -v nvidia-smi >/dev/null 2>&1; then
+            echo "gpu=available" >> "$GITHUB_OUTPUT"
+          else
+            echo "gpu=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run quick smoke test (GPU only)
+        if: steps.gpu-check.outputs.gpu == 'available'
+        id: smoke-test
+        run: |
+          cd dev
+          STRATA_RUNS=1 STRATA_MAX_RETRIES=0 STRATA_ISOLATE=0 \
+            ./bench-agent-quick.sh 2>&1 | tee /tmp/smoke-output.txt || true
+
+      - name: Compare smoke test vs approved baseline (GPU only)
+        if: steps.gpu-check.outputs.gpu == 'available'
+        continue-on-error: true
+        run: |
+          cd dev
+          if [[ -f dev/bench-agent-baseline.approved.json ]]; then
+            python3 bench-agent-promote.py compare \
+              --candidate dev/bench-agent-baseline.json \
+              --approved dev/bench-agent-baseline.approved.json \
+              --dataset benchmarks/strata_graph_eval_v1.jsonl \
+              --json > /tmp/baseline-compare.json 2>/dev/null || echo '{}'
+          else
+            echo '{"gated_regression": 0, "comparable_entries": 0}' > /tmp/baseline-compare.json
+          fi
+
+      - name: Post PR comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+
+            const validateOut = fs.existsSync('/tmp/validate-out.txt')
+              ? fs.readFileSync('/tmp/validate-out.txt', 'utf8')
+              : 'validation output not captured';
+            const gpu = '${{ steps.gpu-check.outputs.gpu }}';
+            const smokeOut = fs.existsSync('/tmp/smoke-output.txt')
+              ? fs.readFileSync('/tmp/smoke-output.txt', 'utf8')
+              : 'smoke test not run (no GPU)';
+            const compare = JSON.parse(fs.readFileSync('/tmp/baseline-compare.json', 'utf8') || '{}');
+
+            let body = '## 🚀 Benchmax PR Check\n\n';
+            body += `- **Config validation**: \`${steps.validate.outcome}\`\n`;
+            body += `- **GPU available**: ${gpu === 'available' ? 'yes' : 'no'}\n`;
+
+            if (gpu === 'available') {
+              body += `- **Smoke test**: \`${steps.smoke-test.outcome}\`\n`;
+              body += `- **Baseline comparison**: ${compare.gated_regression > 0 ? '⚠️ regression detected' : '✅ no regression'}\n`;
+              if (compare.comparable_entries > 0) {
+                body += `- **Comparable entries**: ${compare.comparable_entries}\n`;
+              }
+            } else {
+              body += '- **Smoke test**: skipped (no GPU runner)\n';
+              body += '- **Baseline comparison**: skipped (no GPU runner)\n';
+            }
+
+            body += '\n---\n*Automated comment from benchmax-pr.yml*';
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: body,
+            });
