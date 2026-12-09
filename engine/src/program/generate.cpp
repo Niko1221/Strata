@@ -20935,9 +20935,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);   // (found again when the SSD read evicts)
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            auto parked = conversations.best(ids, req_imgs, want_cvec);   // (found again when the SSD read evicts)
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -21150,15 +21150,61 @@ int main(int argc, char** argv) {
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
+                        // RAM for the read: when the reading is short, the conversations parked in RAM go first (oldest first,
+                        // to the SSD tier, as for a park; the RAM tier's best match for this prompt stays, it is the fallback)
+                        // instead of the read being refused while they hold the room.
+                        if (spill.persistent() && conversations.size() > 0) {
+                            const uint64_t need = strata::core::session_read_peak_bytes(sp_bytes);
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            auto admit = [&] {
+                                mem = strata::core::sample_host_memory();
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            if (!admit()) {
+                                if (parked.tokens > 0) conversations.guard(parked.serial);
+                                const size_t before = conversations.bytes();
+                                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                                    admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes();
+                                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                                        if (spill_writer) {   // (the victim went to the background writer: its memory is back once written)
+                                            spill_writer->wait_idle();
+                                            spill_reclaim();
+                                        }
+                                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        return b;
+                                    },
+                                    conversations.slots(), need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
+                                    (uint64_t) conversations.evictable_bytes());
+                                conversations.unguard();
+                                if (r.evicted > 0) {
+#ifdef STRATA_WITH_LOOP
+                                    parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+#else
+                                    parked = conversations.best(ids, req_imgs, want_cvec);
+#endif
+                                    taken = parked;   // (still the RAM tier's choice here: its index moved)
+                                    std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s (%zu MiB) moved "
+                                                         "from RAM to the SSD tier to read %zu tokens back (%s)\n", r.evicted,
+                                                 r.evicted == 1 ? "" : "s", (before - conversations.bytes()) >> 20, sp_tokens,
+                                                 r.fits ? "fits now" : "still short");
+                                }
+                            }
+                        }
+                        bool ram_short = false;
                         if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
                             from_ssd = true;
-                        else
+                        else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        else if (spill.persistent())
+                            why += "; kept on the SSD tier for a later request";
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
+                        if (!spill.persistent()) spill.drop_serial(sp.serial);   // (persistent: the file is intact, it stays)
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
