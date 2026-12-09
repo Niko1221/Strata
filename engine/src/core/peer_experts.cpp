@@ -690,17 +690,29 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
-        const uint64_t need_bytes = lay.blob_bytes(s.layer, s.in);
-        if (slot < 0 || cache_.slot_capacity(slot) < (size_t) need_bytes) continue;
-        BlobPart bp[4];
-        const int np = src_->blob_parts(s.layer, s.in, bp);
-        if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
-        if (np > 0) {
-            if (!cache_.fill_slot_parts(slot, bp, np, refill_, err)) return false;
-        } else {
+#if defined(STRATA_HAVE_Q4S)
+        if (lay.sk) {   // Qwen4 .strata (Q4S): a variable-size blob in pieces (header + mapped body), checked against the slot
+            const uint64_t need_bytes = lay.blob_bytes(s.layer, s.in);
+            if (slot < 0 || cache_.slot_capacity(slot) < (size_t) need_bytes) continue;
+            BlobPart bp[4];
+            const int np = src_->blob_parts(s.layer, s.in, bp);
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (np > 0) {
+                if (!cache_.fill_slot_parts(slot, bp, np, refill_, err)) return false;
+            } else {
+                const uint8_t* b = src_->blob(s.layer, s.in);
+                if (b == nullptr) continue;
+                if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) need_bytes, cudaMemcpyHostToDevice,
+                                        refill_), "refill", err))
+                    return false;
+            }
+        } else
+#endif
+        {
             const uint8_t* b = src_->blob(s.layer, s.in);
-            if (b == nullptr) continue;
-            if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) need_bytes, cudaMemcpyHostToDevice,
+            if (slot < 0 || b == nullptr) continue;
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                     refill_), "refill", err))
                 return false;
         }

@@ -1468,6 +1468,7 @@ private:
 /// For Q4S packs (qwen4exp.strata_experts), verifies lay.sk == true and validates the .strata Section 3/4 directory.
 bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
 
+#if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) route: the q4_lite shape of the CUDA / HIP / SYCL engines only
 /// Reads the `qwen4exp.strata_experts` metadata path from a GGUF file (empty if key is absent; resolves relative
 /// paths against the GGUF's parent directory). Returns false on I/O or malformed-value error.
 bool read_q4s_strata_path(const std::string& gguf, std::string& out_strata_path, std::string& err);
@@ -1535,6 +1536,7 @@ private:
     int fd_ = -1;
 #endif
 };
+#endif
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).

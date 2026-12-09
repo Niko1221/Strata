@@ -861,6 +861,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     return true;
 }
 
+#if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) experts only: a blob in pieces (expert_source.hpp BlobPart)
 bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err) {
     if (sealed_) sealed_write("fill_slot_parts", slot);
     uint8_t* dst = device_slot(slot);
@@ -897,6 +898,7 @@ bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, vo
     ++fills_;
     return true;
 }
+#endif
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);

@@ -14,7 +14,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#if defined(STRATA_HAVE_Q4S)
 #include "strata/artifact/strata_reader.hpp"
+#endif
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
@@ -1805,7 +1807,11 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
+#if defined(STRATA_HAVE_Q4S)
     std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
+#else
+    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+#endif
     return true;
 }
 
@@ -5920,10 +5926,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+#if defined(STRATA_HAVE_Q4S)
                 const strata::core::Q4sBlobHeader* q4s_h = lay.sk ? d.src->q4s_header(d.layers, e) : nullptr;
                 const uint8_t* q4s_b = (lay.sk && q4s_h != nullptr) ? d.src->q4s_body(d.layers, e) : nullptr;
                 const bool zc = !lay.sk && d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
                 const uint8_t* b = q4s_b != nullptr ? q4s_b : (zc ? zp[0] : d.src->blob(d.layers, e));
+#else
+                const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
+                const uint8_t* b = zc ? zp[0] : d.src->blob(d.layers, e);
+#endif
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
@@ -5937,7 +5948,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
                 nj.q4s = q4s_b != nullptr ? q4s_h : nullptr;
+#endif
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
@@ -5957,7 +5970,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+#if defined(STRATA_HAVE_Q4S)
                 nj.q4s = d.jobs_multi[(size_t) prev].q4s;
+#endif
                 nj.nt = 0;
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
@@ -6091,26 +6106,42 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
+#if defined(STRATA_HAVE_Q4S)
                 std::string ferr;
-                BlobPart bp[4];
-                const int np = d.src->blob_parts(d.layers, e, bp);
                 bool filled = false;
-                if (np > 0) {
-                    filled = d.cache->fill_slot_parts(cand, bp, np, cs, ferr);
-                } else {
+                if (strata::kernels::cpu::expert_layout().sk) {   // Q4S (.strata): the 256-B header and the mapped body, in pieces
+                    BlobPart bp[4];
+                    const int np = d.src->blob_parts(d.layers, e, bp);
+                    if (np > 0) {
+                        filled = d.cache->fill_slot_parts(cand, bp, np, cs, ferr);
+                    } else {
+                        const uint8_t* b = d.src->blob(d.layers, e);
+                        filled = b != nullptr &&
+                                 d.cache->fill_slot(cand, b, cs, ferr,
+                                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e));
+                        if (filled) d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+                    }
+                } else {   // every other source: the one blob, as a build without Q4S copies it
                     const uint8_t* b = d.src->blob(d.layers, e);
                     filled = b != nullptr &&
-                             d.cache->fill_slot(cand, b, cs, ferr,
-                                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e));
+                             d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers));
                     if (filled) d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
                 }
                 if (!filled) {
+#else
+                const uint8_t* b = d.src->blob(d.layers, e);
+                std::string ferr;
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+#endif
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     return;
                 }
+#if !defined(STRATA_HAVE_Q4S)
+                d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+#endif
                 ++d.cache_admitted;
                 slot = cand;
             } else {
@@ -6308,6 +6339,7 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
 }
 
+#if defined(STRATA_HAVE_Q4S)
 bool read_q4s_strata_path(const std::string& gguf, std::string& out_strata_path, std::string& err) {
     out_strata_path.clear();
     if (gguf.empty()) return true;
@@ -6395,6 +6427,10 @@ bool verify_q4s_strata_against_layout(const std::string& strata_path,
 
 bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
     static const char* roles[3] = {"gate", "up", "down"};
+    if (!lay.sk && lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {   // (first, as a build without Q4S checks it)
+        err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
+        return false;
+    }
     try {
         std::string strata_path;
         if (!read_q4s_strata_path(gguf, strata_path, err)) return false;
@@ -6415,6 +6451,18 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
             err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
             return false;
+#else
+bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    static const char* roles[3] = {"gate", "up", "down"};
+    if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
+        err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
+        return false;
+    }
+    try {
+        {   // a Qwen4 .strata model: the routed experts are in the owner's file (qwen4exp.strata_experts names it; the Metal window reads them), not in this GGUF
+            strata::GgufFile head(gguf);
+            if (head.get("qwen4exp.strata_experts") != nullptr) return true;
+#endif
         }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
@@ -7517,6 +7565,7 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
+#if defined(STRATA_HAVE_Q4S)
 // ================================ Q4sExpertSource (.strata v1.1/v1.2 Section 4 mmap) ================================
 
 Q4sExpertSource::~Q4sExpertSource() { close(); }
@@ -7745,4 +7794,5 @@ uint64_t Q4sExpertSource::release(int64_t layer, int64_t expert) {
     return 0;
 }
 
+#endif
 }  // namespace strata::core
