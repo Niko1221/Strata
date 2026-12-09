@@ -4462,6 +4462,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     if cfg.get("backend") == "hip":
         hip_env_guard(env, cfg)
+        rocblas_generic_libpath(env, cfg)
         note = sh_stream_warning(env, cfg)
         if note:
             print(note, flush=True)
@@ -4502,6 +4503,109 @@ def hip_env_guard(env: dict, cfg: dict) -> list[str]:
     for line in said:
         print(f"strata serve: AMD: {line}", file=sys.stderr, flush=True)
     return said
+
+
+def rocblas_generic_target(arch: str) -> str | None:
+    """The generic code-object target that covers a gfx target ("gfx1030" -> "gfx10-3-generic"), or None when there is none."""
+    m = re.fullmatch(r"gfx(\d+)([0-9a-f])([0-9a-f])", arch or "")
+    if not m:
+        return None
+    major, minor = int(m.group(1)), m.group(2)
+    if major == 9 and arch in ("gfx900", "gfx902", "gfx904", "gfx906", "gfx909", "gfx90c"):
+        return "gfx9-generic"
+    if major == 10 and minor in "13":
+        return f"gfx10-{minor}-generic"
+    if major in (11, 12):
+        return f"gfx{major}-generic"
+    return None
+
+
+def rocblas_library_dir(cfg: dict) -> Path | None:
+    """The rocBLAS kernel library the HIP engine loads: <the folder of the librocblas.so it links>/rocblas/library (ldd), else
+    the config's lib_dirs and the usual system folders.  None when there is no such folder."""
+    found: list[Path] = []
+    exe = cfg.get("exe")
+    if exe and Path(exe).is_file():
+        try:
+            out = subprocess.run(["ldd", str(exe)], capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                if "librocblas.so" in line and "=>" in line:
+                    lib = line.split("=>", 1)[1].split("(")[0].strip()
+                    if lib:
+                        found.append(Path(lib).resolve().parent / "rocblas" / "library")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    found += [Path(d) / "rocblas" / "library" for d in cfg.get("lib_dirs") or []]
+    found += [Path(d) for d in ("/opt/rocm/lib/rocblas/library", "/usr/lib64/rocblas/library", "/usr/lib/x86_64-linux-gnu/rocblas/library")]
+    for d in found:
+        try:
+            if d.is_dir() and any(d.glob("TensileLibrary_lazy_*.dat")):
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def rocblas_generic_libpath(env: dict, cfg: dict, archs: dict[int, str] | None = None, lib_dir: Path | None = None,
+                            cache: Path | None = None) -> str | None:
+    """A distribution's rocBLAS (Fedora 45's 10.2) may ship an RDNA2 card's kernels only for the generic target, gfx10-3-generic, and
+    look for the card's own name (*gfx1030*co): it finds none, every GEMM fails with an internal error and the HIP engine stops at its
+    first prompt (RX 6900 XT, 2026-12-07).  The generic code is valid for the card; rocBLAS only needs to find it under the names it
+    builds - TensileLibrary_lazy_gfx1030.dat, Kernels.so-000-gfx1030.hsaco and <code object>_gfx1030.hsaco.  When a visible card's
+    target has no code objects of its own but its generic target has, a folder of links to the library plus those names is made once
+    (in the user's cache) and ROCBLAS_TENSILE_LIBPATH points at it.  Linux only; a ROCBLAS_TENSILE_LIBPATH already set is left alone;
+    returns the folder, or None when nothing was needed."""
+    if not sys.platform.startswith("linux") or env.get("ROCBLAS_TENSILE_LIBPATH"):
+        return None
+    ar = archs if archs is not None else hip_gpu_archs()
+    if not ar:
+        return None
+    vis = [x.strip() for x in str(env.get("HIP_VISIBLE_DEVICES") or "").split(",") if x.strip().isdigit()]
+    wanted = sorted({ar[int(v)] for v in vis if int(v) in ar} if vis else set(ar.values()))
+    lib = lib_dir if lib_dir is not None else rocblas_library_dir(cfg)
+    if lib is None:
+        return None
+    try:
+        names = sorted(p.name for p in lib.iterdir())
+    except OSError:
+        return None
+    alias: dict[str, str] = {}
+    for a in wanted:
+        g = rocblas_generic_target(a)
+        if g is None or any(a in n and n.endswith("co") for n in names) or f"TensileLibrary_lazy_{g}.dat" not in names:
+            continue
+        alias[a] = g
+    if not alias:
+        return None
+    key = hashlib.sha1((str(lib.resolve()) + "|" + ",".join(f"{a}={g}" for a, g in sorted(alias.items())) + "|" + str(len(names))).encode()).hexdigest()[:12]
+    base = cache if cache is not None else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "strata" / "rocblas-generic"
+    out = base / key
+    if not (out / ".complete").exists():
+        tmp = base / (key + ".tmp")
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
+            for n in names:
+                (tmp / n).symlink_to(lib / n)
+            for a, g in alias.items():
+                extra = {f"TensileLibrary_lazy_{a}.dat": f"TensileLibrary_lazy_{g}.dat", f"Kernels.so-000-{a}.hsaco": f"Kernels.so-000-{g}.hsaco"}
+                for n in names:
+                    if n.endswith(f"{g}.hsaco") and not n.startswith("Kernels.so"):
+                        extra[n[: -len(".hsaco")] + f"_{a}.hsaco"] = n
+                for new, src in extra.items():
+                    if src in names and not (tmp / new).exists():
+                        (tmp / new).symlink_to(lib / src)
+            (tmp / ".complete").write_text("\n".join(f"{a} -> {g}" for a, g in sorted(alias.items())) + "\n")
+            shutil.rmtree(out, ignore_errors=True)
+            tmp.rename(out)
+        except OSError as e:
+            print(f"strata serve: AMD: rocBLAS has only generic kernels for {', '.join(alias)}, and the link folder could not be made: {e}",
+                  file=sys.stderr, flush=True)
+            return None
+    env["ROCBLAS_TENSILE_LIBPATH"] = str(out)
+    print(f"strata serve: AMD: rocBLAS ({lib}) has no {', '.join(alias)} kernels of their own; using its "
+          f"{', '.join(sorted(set(alias.values())))} kernels under those names ({out})", file=sys.stderr, flush=True)
+    return str(out)
 
 
 def igpu_split_warning(cfg: dict, archs: dict[int, str] | None = None) -> str | None:

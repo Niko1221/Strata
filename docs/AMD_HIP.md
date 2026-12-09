@@ -529,6 +529,15 @@ The shipped gfx1200 table (`gfx1200-hipblaslt-100202.txt`) against plain hipBLAS
 
 ## RDNA2 (gfx1030)
 
+**A distribution's rocBLAS with only generic RX 6000 kernels.** Fedora 45's rocBLAS 10.2 ships the gfx1030..1036 kernels
+only for the generic target `gfx10-3-generic` and looks for files named after the card (`*gfx1030*`). It finds none,
+and an engine built against it stops at its first prompt with `prefill gemm: cublasGemmEx: cuBLAS status 6` after a
+`rocBLAS warning: No paths matched ... gfx1030`. The server works around it: it makes a folder of links where the
+generic files also answer to the card's names (in `~/.cache/strata/rocblas-generic`) and points `ROCBLAS_TENSILE_LIBPATH`
+at it, and says so at start. A `ROCBLAS_TENSILE_LIBPATH` you set yourself is kept. The released packages carry their
+own rocBLAS and are not affected. Measured on an RX 6900 XT (HIP 0.1.78, 2026-12-09): a 4K prompt at 478 tok/s and
+16K at 509 through the server, with the links.
+
 The RX 6800 / 6800 XT / 6900 XT / 6950 XT run the same kernels: wave32 and 64 KiB of LDS per workgroup. RDNA2 has no
 `v_dot4_i32_iu8`, so `dp4a` uses the plain signed `v_dot4_i32_i8` (`__builtin_amdgcn_sdot4`). There is no WMMA; the QSA scorer
 takes the ordered FP32 fallback. CMake lists gfx1030 as unvalidated. The `rx6000` and `rdna2` packages are built and not tested on
