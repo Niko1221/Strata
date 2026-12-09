@@ -3012,6 +3012,18 @@ class StrataEngine:
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
                     yield t
+                    while not want_lp and isinstance(lines_q, queue.Queue):
+                        try:
+                            nxt = lines_q.get_nowait()    # speculative rounds flush all accepted tokens together
+                        except queue.Empty:
+                            break
+                        if not isinstance(nxt, str) or not nxt.startswith("T "):
+                            carry = nxt
+                            break
+                        heard = beat = time.monotonic()
+                        if cancel.is_set():
+                            return
+                        yield int(nxt[2:])
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -7655,6 +7667,7 @@ def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        disable_nagle_algorithm = True                      # TCP_NODELAY on every streamed chunk
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -8949,20 +8962,26 @@ def make_handler(svc: Service):
             # headers are out, would end the stream with an empty 200.
             stream_options = req.get("stream_options")
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+            pending = b""
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                    elif split_usage and c.get("usage") is not None:
-                        head = {k: v for k, v in c.items() if k != "usage"}
-                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
-                                "choices": [], "usage": c["usage"]}
-                        for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(pending + b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        pending = b""
+                    elif c.get("usage") is not None:
+                        parts = (({k: v for k, v in c.items() if k != "usage"},
+                                  {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                   "choices": [], "usage": c["usage"]})
+                                 if split_usage else (c,))
+                        pending += b"".join(b"data: " + json.dumps(p, ensure_ascii=False).encode() + b"\n\n"
+                                            for p in parts)
+                        continue
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(pending + b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        pending = b""
                     self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.write(pending + b"data: [DONE]\n\n")
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
