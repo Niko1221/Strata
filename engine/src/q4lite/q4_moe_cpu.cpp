@@ -22,6 +22,15 @@
 #define Q4_SPECMOEOFF_HAVE_AVX2_TARGET 0
 #endif
 
+// cl.exe / clang-cl / icx have no target attribute: there the AVX2 kernels are q4_moe_cpu_avx2.cpp's (/arch:AVX2), in builds that compile it
+#if !Q4_SPECMOEOFF_HAVE_AVX2_TARGET && defined(Q4LITE_HAVE_SPEC_AVX2_TU) && defined(_MSC_VER) && defined(_M_X64)
+#include "q4_moe_cpu_avx2_kern.hpp"
+#define Q4_SPECMOEOFF_HAVE_AVX2_TU 1
+#else
+#define Q4_SPECMOEOFF_HAVE_AVX2_TU 0
+#endif
+#define Q4_SPECMOEOFF_HAVE_AVX2 (Q4_SPECMOEOFF_HAVE_AVX2_TARGET || Q4_SPECMOEOFF_HAVE_AVX2_TU)
+
 #if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -40,7 +49,7 @@
 #define Q4_SPECMOEOFF_NEON 0
 #endif
 
-#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64)) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64))   // (rdna23_avx512_supported reads cpuid on MSVC-style compilers)
 #define Q4_SPECMOEOFF_HAVE_AVX512 1
 #else
 #define Q4_SPECMOEOFF_HAVE_AVX512 0
@@ -344,6 +353,19 @@ bool spec_avx2_supported() {
 #endif
     }();
     return ok;
+#elif Q4_SPECMOEOFF_HAVE_AVX2_TU
+    static const bool ok = []() -> bool {   // cpuid: AVX2, FMA, F16C and the OS saving the YMM state
+        int r[4];
+        __cpuidex(r, 0, 0);
+        if (r[0] < 7) return false;
+        __cpuidex(r, 1, 0);
+        const unsigned ecx1 = static_cast<unsigned>(r[2]);
+        if (!((ecx1 >> 27) & 1u) || !((ecx1 >> 12) & 1u) || !((ecx1 >> 29) & 1u)) return false;   // OSXSAVE, FMA, F16C
+        if ((_xgetbv(0) & 0x6) != 0x6) return false;
+        __cpuidex(r, 7, 0);
+        return ((static_cast<unsigned>(r[1]) >> 5) & 1u) != 0;   // AVX2
+    }();
+    return ok;
 #else
     return false;
 #endif
@@ -621,6 +643,17 @@ void spec_avx2_dot_rows(int code, const uint8_t* wbase, int r0, int r1, int nsb,
 }
 #endif  // Q4_SPECMOEOFF_HAVE_AVX2_TARGET
 
+#if Q4_SPECMOEOFF_HAVE_AVX2_TU
+void spec_avx2_transpose_vec(const float* src, int K, float* dst) { spec_avx2_tu_transpose_vec(src, K, dst); }
+void spec_avx2_fwht128_transpose(float* act, int I, float* act_t) { spec_avx2_tu_fwht128_transpose(act, I, act_t); }
+void spec_avx2_dot_rows(int code, const uint8_t* wbase, int r0, int r1, int nsb,
+                        const float* const* x_t_ptrs, int nt, const Rdna23Tables& tab,
+                        const uint8_t* e8p, float* out_base, int out_stride, int out_row_base) {
+    spec_avx2_tu_dot_rows(code, sb_bytes(code), sk_half(code), wbase, r0, r1, nsb, x_t_ptrs, nt, tab, e8p ? e8p : e8p_table(), out_base, out_stride,
+                          out_row_base);
+}
+#endif  // Q4_SPECMOEOFF_HAVE_AVX2_TU
+
 #if Q4_SPECMOEOFF_NEON
 void spec_neon_fwht128_transpose(float* act, int I, float* act_t) {
     const float32x4_t vnorm = vdupq_n_f32(kNorm128);
@@ -772,7 +805,7 @@ CpuMoeIsa detect_cpu_moe_isa() {
 #if Q4_SPECMOEOFF_HAVE_AVX512
     if (rdna23_avx512_supported()) return CpuMoeIsa::Avx512;
 #endif
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2
     if (spec_avx2_supported()) return CpuMoeIsa::Avx2;
 #endif
 #if Q4_SPECMOEOFF_NEON
@@ -882,7 +915,7 @@ struct SpecMoeCpuPool::Impl {
                     r23_avx512_dot_rows(g.slab.gu_code, g.slab.body + 2 * I_cur, r0, r1, nsb_d, xpt, g.n_pairs, tab, e8p, gu_dst, gu_rows, 0);
                 } else
 #endif
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2
                 if (isa == CpuMoeIsa::Avx2) {
                     spec_avx2_dot_rows(g.slab.gu_code, g.slab.body + 2 * I_cur, r0, r1, nsb_d, xpt, g.n_pairs, tab, e8p, gu_dst, gu_rows, 0);
                 } else
@@ -928,7 +961,7 @@ struct SpecMoeCpuPool::Impl {
                     r23_avx512_fwht128_transpose(act_tmp, I_cur, act_dst);
                 } else
 #endif
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2
                 if (isa == CpuMoeIsa::Avx2) {
                     spec_avx2_fwht128_transpose(act_tmp, I_cur, act_dst);
                 } else
@@ -973,7 +1006,7 @@ struct SpecMoeCpuPool::Impl {
                     r23_avx512_dot_rows(g.slab.dn_code, g.slab.body + g.slab.dn_off, r0, r1, nsb_i, apt, g.n_pairs, tab, e8p, chunk_ye, kRowChunk, r0);
                 } else
 #endif
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2
                 if (isa == CpuMoeIsa::Avx2) {
                     spec_avx2_dot_rows(g.slab.dn_code, g.slab.body + g.slab.dn_off, r0, r1, nsb_i, apt, g.n_pairs, tab, e8p, chunk_ye, kRowChunk, r0);
                 } else
@@ -1092,7 +1125,7 @@ struct SpecMoeCpuPool::Impl {
                 if (isa == CpuMoeIsa::Avx512) r23_avx512_transpose_vec(xr + static_cast<size_t>(t) * D_in, D_in, dst);
                 else
 #endif
-#if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
+#if Q4_SPECMOEOFF_HAVE_AVX2
                 if (isa == CpuMoeIsa::Avx2) spec_avx2_transpose_vec(xr + static_cast<size_t>(t) * D_in, D_in, dst);
                 else
 #endif

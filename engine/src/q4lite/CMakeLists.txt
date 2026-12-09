@@ -90,6 +90,27 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
       COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
     set_source_files_properties(q4_moe_cpu_rdna23.cpp q4_moe_cpu.cpp PROPERTIES COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
   endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND MSVC)
+  # cl.exe / clang-cl / icx: no target attribute, so the SpecMoEOff++ pool's AVX2 kernels are their own file (/arch:AVX2) and the AVX-512
+  # kernels the same file as above (/arch:AVX512).  The pool and the CPU checks (cpuid) stay on the baseline ISA (#795).  Contraction off
+  # on all of them (clang-cl / icx: /fp:precise alone allows it), so every tier is the scalar expert bit for bit.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+    set(_q4_fp "/fp:precise;/clang:-ffp-contract=off")
+    set(_q4_avx512_defs "Q4LITE_HAVE_RDNA23_AVX512=1")
+  else()
+    set(_q4_fp "/fp:precise")
+    set(_q4_avx512_defs "Q4LITE_HAVE_RDNA23_AVX512=1;__restrict__=__restrict")   # (cl.exe: that file spells restrict the GCC way)
+  endif()
+  target_sources(q4lite_core PRIVATE q4_moe_cpu_avx2.cpp)
+  set_source_files_properties(q4_moe_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_q4_fp}")
+  set_source_files_properties(q4_moe_cpu.cpp q4_moe_cpu_rdna23.cpp PROPERTIES COMPILE_OPTIONS "${_q4_fp}")
+  set_property(SOURCE q4_moe_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_SPEC_AVX2_TU=1)
+  if(Q4LITE_RDNA23_AVX512)
+    target_sources(q4lite_core PRIVATE q4_moe_cpu_rdna23_avx512.cpp)
+    set_source_files_properties(q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX512;${_q4_fp}" COMPILE_DEFINITIONS "${_q4_avx512_defs}")
+    set_property(SOURCE q4_moe_cpu_rdna23.cpp q4_moe_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+  endif()
 endif()
 
 # --- the GPU part ---
@@ -208,6 +229,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
     set_tests_properties(q4lite_isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
 endif()
+
+# the SpecMoEOff++ CPU expert pool: every SIMD tier of this CPU and build against its scalar tier, 0 ULP, codes 1..8 (no GPU)
+add_executable(q4_specmoeoff_cpu_test ${engine_root}/tests/q4lite/q4_specmoeoff_cpu_test.cpp)
+target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_core)
+add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
 
 # the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
 add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)

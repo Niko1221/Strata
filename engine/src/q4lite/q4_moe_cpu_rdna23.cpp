@@ -19,10 +19,10 @@
 #include <thread>
 #include <vector>
 
-#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64)) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>   // _mm_pause only (SSE2)
 #if defined(_MSC_VER)
-#include <intrin.h>      // __cpuidex, _xgetbv (rdna23_avx512_supported on clang-cl / icx)
+#include <intrin.h>      // __cpuidex, _xgetbv (rdna23_avx512_supported on cl.exe, clang-cl, icx)
 #endif
 #define Q4_RDNA23_USE_AVX512 1
 #else
