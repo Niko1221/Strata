@@ -21,6 +21,11 @@
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
 #include "strata/kernels/cpu/pool_quant.hpp"
 
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+#include "q5k_hip.hpp"
+#include "q6k_hip.hpp"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -566,6 +571,12 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if ((f.gu_type == 14 && q6k_hip::enabled(f)) || q5k_hip::enabled(f)) {
+        q6k_hip::pack(x, dst, f.n_embd);
+        return;
+    }
+#endif
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
@@ -584,6 +595,12 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if (q6k_hip::enabled(f)) {
+        q6k_hip::pack(h, dst, f.n_ff);
+        return;
+    }
+#endif
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
@@ -616,6 +633,16 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if (q5k_hip::enabled(f)) {
+        q5k_hip::run_rows(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
+    if (f.gu_type == 14 && q6k_hip::enabled(f)) {
+        q6k_hip::rows_shared<false>(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -855,6 +882,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if (q6k_hip::enabled(f)) {
+        q6k_hip::rows_shared<true>(f, blob, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
