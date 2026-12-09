@@ -728,7 +728,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const avg = [];
   if (totals && totals.requests) {
     const read = totals.prompt_tokens - totals.reused;
-    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
               "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
     avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
               "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);

@@ -73,6 +73,11 @@ class MonitorTab(unittest.TestCase):
         real = {**one, "requests": 2, "output_tokens": 202, "decode_ms": 4000.0}
         self.assertEqual(self.cards({"state": "idle"}, last, real)["speed"], ("50.5", "Decode · run average"))
 
+    def test_the_model_header_average_has_the_same_guard(self):
+        """The "Decode avg" figure of the model header (renderMonitor) is a second place that divides the totals: it must not read thousands from one-token requests either."""
+        line = next(l for l in (WEB / "app.js").read_text(encoding="utf-8").splitlines() if 'avg.push(["Decode avg"' in l)
+        self.assertIn("totals.output_tokens > Math.max(1, totals.requests || 0)", line)
+
     def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
         for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
             cards = self.cards({"state": "idle"}, self.LAST, totals)
