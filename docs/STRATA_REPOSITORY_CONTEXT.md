@@ -369,7 +369,7 @@ general conclusion about adaptive retrieval.
 
 The v2 ledger currently has four rows: three completed provider-resolution
 arms and one held MCP fixed-context attempt. The qualified endpoint on port
-1234 was stopped during a separate development-engine cutover. A different
+1234 is currently connection-refused. A different
 Qwen4 development instance on port 19184 is currently loaded and has its own
 four-client benchmark workload. Do not start the qualified engine alongside
 it or mix its 0.1.77 development configuration into the v2 comparison.
