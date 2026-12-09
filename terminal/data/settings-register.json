@@ -51766,6 +51766,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PERF_DEFAULTS",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 28,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 116,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core/nv_defaults",
+   "note": "Master escape hatch for verified CUDA Tier-1 0-ULP defaults (sm_120, sm_86, sm_89; engine/src/core/nv_defaults.cpp, engine/include/strata/core/nv8211.hpp). Default 1 (ON); set STRATA_PERF_DEFAULTS=0 to disable all new default-on switches and revert cleanly to origin/main legacy defaults for debugging or bisection. Individual =0/=1 overrides always win.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_ALLOC_TRACE",
    "backends": [
     "cuda-hip"
@@ -65719,7 +65754,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "core",
-   "note": "[auto] documented for users (docs/DETAILS.md:1114), 1 more",
+   "note": "Manual opt-in (=1) split QSA decode attention (docs/DETAILS.md:1321, docs/DETAILS.md:1759). Excluded from STRATA_TIER2_FAST=1 after @lucasezer isolated a reproducible 3/3 single-tool get_weather failure on GSQ-RCO-IQ3_XXS (RTX 3090, both MTP and DFlash2) specifically under STRATA_QSA_SPLIT_ATTN=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -76666,6 +76701,34 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] tunable with a built-in default 2000 (src/core/session.cpp:935)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TIER2_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 33,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core/nv_defaults",
+   "note": "Opt-in (=1, default 0) CUDA Tier-2 reduced-precision umbrella preset (engine/src/core/nv_defaults.cpp). On sm_120 enables MXFP8 prefill (PF_MXFP8, PF_MXFP8_MIN_N=512, PF_MXFP8_HCDOWN, PF_FUSE_INJECT, PF_SG_DOT, PF_MXFP8_MOE, PF_MXFP8_IQD, PF_MXFP8_N512, PF_OWN_CHUNK), PF_R16, PF_DM16, PROMPT_ATTN_P2=3, GDN_TC_NP=1, DENSE_I8_TC_MIN_T=5, DENSE_I8_TC_Q8_ONLY=1, and HC_Q8_Q4=1 (Q8_0 HC only). On sm_86/sm_89 enables the non-MXFP8 subset (plus GDN_TC_ANY_SMS=1 on sm_89). STRATA_QSA_SPLIT_ATTN is intentionally excluded (manual opt-in only: @lucasezer isolated a 3/3 single-tool get_weather failure on GSQ-RCO-IQ3_XXS under STRATA_QSA_SPLIT_ATTN=1 across MTP and DFlash2). Individual =0/=1 overrides always win.",
    "retire_after": "",
    "retired_in": ""
   },

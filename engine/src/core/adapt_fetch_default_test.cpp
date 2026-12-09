@@ -46,7 +46,8 @@ static bool in(const std::vector<std::string>& v, const char* k) {
 int main() {
     using namespace strata::core;
     const uint64_t GiB = 1ull << 30;
-    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
+    unset("STRATA_PERF_DEFAULTS"); unset("STRATA_TIER2_FAST"); unset("STRATA_NV8211");
+    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
     unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH"); unset("STRATA_Q4_OPT");
 
     // the card rule: compute capability 12.x, 0 < memory <= 16 GiB
@@ -75,20 +76,30 @@ int main() {
 
     auto unset_sm120 = [] {
         for (const char* k : {
+                 "STRATA_SM120_PERF", "STRATA_SM86_PERF", "STRATA_SM89_PERF",
                  "STRATA_ADAPT_FETCH", "STRATA_VERIFY_DEVICE_HITS", "STRATA_L2_PF", "STRATA_HC_UPMIX",
                  "STRATA_Q80_ROWS1", "STRATA_EXP_MODE", "STRATA_SIDE_MIXER", "STRATA_DEQUANT_SIDE",
                  "STRATA_QFUSE", "STRATA_LFUSE", "STRATA_PLE_COMPACT", "STRATA_PLE_COPY_STREAM",
                  "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4",
                  "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_QSA_STREAM_OPT",
-                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE"}) {
+                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE",
+                 "STRATA_QSA_ROWS", "STRATA_GR_DOWN_NOSPILL", "STRATA_GDN_W64_PIPE", "STRATA_GDN_BV8",
+                 "STRATA_DF2_OVERLAP_CTX", "STRATA_DF2_KV_FUSE", "STRATA_DF2_SM120_GEMM", "STRATA_DF2_ATTN_SPLIT",
+                 "STRATA_HC_Q8_UP_FAST", "STRATA_IQ3_SH9", "STRATA_ROUTER_FUSED",
+                 "STRATA_KV_STREAM_FAST", "STRATA_KV_HOST_LAZY"}) {
             unset(k);
         }
     };
 
-#ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 17;
+#if defined(__linux__)
+    constexpr size_t kSm120Tier1 = 14;
 #else
-    constexpr size_t kSm120Base = 12;
+    constexpr size_t kSm120Tier1 = 13;
+#endif
+#ifdef STRATA_Q4_OPT
+    constexpr size_t kSm120Base = 17 + kSm120Tier1;
+#else
+    constexpr size_t kSm120Base = 12 + kSm120Tier1;
 #endif
     // the table: the sm_120 entries (kSm120Base, #6431: L2_PF opt-in), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS for > 16 GiB
     {

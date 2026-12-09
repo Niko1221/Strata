@@ -36,16 +36,29 @@ static const std::string* find(const std::vector<std::pair<std::string, std::str
 
 int main() {
     using namespace strata::core;
+    unset("STRATA_PERF_DEFAULTS");
+    unset("STRATA_TIER2_FAST");
+    unset("STRATA_NV8211");
     unset("STRATA_SM121_PERF");
     unset("STRATA_SM86_PERF");
+    unset("STRATA_SM89_PERF");
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
-#ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 17;
+#if defined(__linux__)
+    constexpr size_t kLinuxLazy = 1;
 #else
-    constexpr size_t kSm120Base = 12;
+    constexpr size_t kLinuxLazy = 0;
+#endif
+    constexpr size_t kSm120Tier1 = 13 + kLinuxLazy;
+    constexpr size_t kSm89Tier1 = 7 + kLinuxLazy;
+#ifdef STRATA_Q4_OPT
+    constexpr size_t kSm120Legacy = 12;
+    constexpr size_t kSm120Base = 17 + kSm120Tier1;
+#else
+    constexpr size_t kSm120Legacy = 12;
+    constexpr size_t kSm120Base = 12 + kSm120Tier1;
 #endif
     // GB10 (12.1): the five measured own-stack switches + 0.2.19 bit-exact pipeline/PLE/quant + native sm_121a mxf4nvf4
     {
@@ -129,17 +142,20 @@ int main() {
         CHECK(find(t32, "STRATA_VERIFY_DEVICE_HITS") && *find(t32, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(!find(t32, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(12, 0, true).empty());
+        put("STRATA_PERF_DEFAULTS", "0");
+        CHECK(nv_default_env(12, 0, false).size() == kSm120Legacy);
+        unset("STRATA_PERF_DEFAULTS");
         put("STRATA_SM120_PERF", "0");
         CHECK(nv_default_env(12, 0, false).empty());
         put("STRATA_SM120_PERF", "1");
         CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         unset("STRATA_SM120_PERF");
     }
-    // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
+    // sm_89 (RTX 40 / Ada Lovelace): 17 legacy + Tier-1 0-ULP switches (#6462 + 0.2.19 + #8860; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
     {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 17 && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == 17 + kSm89Tier1 && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
@@ -149,12 +165,15 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == 18 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == 18 + kSm89Tier1 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(t24.size() == 18 && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
+        CHECK(t24.size() == 18 + kSm89Tier1 && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(8, 9, true).empty());
+        put("STRATA_PERF_DEFAULTS", "0");
+        CHECK(nv_default_env(8, 9, false).size() == 17);
+        unset("STRATA_PERF_DEFAULTS");
         put("STRATA_SM89_PERF", "0");
         CHECK(nv_default_env(8, 9, false).empty());
         unset("STRATA_SM89_PERF");
@@ -231,7 +250,11 @@ int main() {
     CHECK(nv_default_env(7, 5, false).empty());
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
-        CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table
+        put("STRATA_PERF_DEFAULTS", "0");
+        const auto a_leg = nv_default_env(8, 6, false);
+        unset("STRATA_PERF_DEFAULTS");
+        CHECK(!a.empty() && !b.empty() && a_leg == b);   // STRATA_DEFAULTS=026 and STRATA_PERF_DEFAULTS=0 keep the legacy sm_86 table
+        CHECK(a.size() == b.size() + kSm89Tier1);
         const auto p = nv_default_env(6, 0, false), q = nv_default_env(6, 0, true);
         CHECK(!p.empty() && p == q);
         CHECK(!find(a, "STRATA_PF_FUSED") && !find(p, "STRATA_PF_FUSED"));
@@ -347,11 +370,7 @@ int main() {
     unset("STRATA_DEFAULTS");
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
-#ifdef STRATA_Q4_OPT
-        constexpr size_t kSm120PleBase = 17;
-#else
-        constexpr size_t kSm120PleBase = 12;
-#endif
+        const size_t kSm120PleBase = kSm120Base;
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
         CHECK(t0.size() == kSm120PleBase + 1 && !find(t0, "STRATA_DF_PLE"));
@@ -365,6 +384,14 @@ int main() {
         CHECK(nv_default_env(12, 0, false, 32ull << 30, 13000).empty());
         unset("STRATA_SM120_PERF");
         CHECK(nv_default_env(12, 0, true, 32ull << 30, 13000).empty());
+        // STRATA_TIER2_FAST=1 expands Tier-2 bundle on sm_120/sm_86/sm_89 while leaving STRATA_QSA_SPLIT_ATTN manual opt-in
+        put("STRATA_TIER2_FAST", "1");
+        for (const auto& pair : std::vector<std::pair<int, int>>{{12, 0}, {8, 6}, {8, 9}}) {
+            const auto t2 = nv_default_env(pair.first, pair.second, false, 32ull << 30, 13000);
+            CHECK(find(t2, "STRATA_DENSE_I8_TC_Q8_ONLY") && *find(t2, "STRATA_DENSE_I8_TC_Q8_ONLY") == "1");
+            CHECK(!find(t2, "STRATA_QSA_SPLIT_ATTN"));
+        }
+        unset("STRATA_TIER2_FAST");
     }
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;

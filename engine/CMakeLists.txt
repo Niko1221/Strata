@@ -676,9 +676,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(nvfp4_device_dispatch_test tests/prefill/nvfp4_device_dispatch_test.cpp)
   target_include_directories(nvfp4_device_dispatch_test PRIVATE include)
   add_test(NAME nvfp4_device_dispatch_test COMMAND nvfp4_device_dispatch_test)
-  # REVIEW-NV: the #8211 card rule (strata/core/nv8211.hpp): opt-in on every card, the 12.0 SKU table, the switches
-  add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp)
+  # REVIEW-NV: the #8211 card rule (strata/core/nv8211.hpp) and Tier-1 / Tier-2 CUDA default tables (nv_defaults.cpp)
+  add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp src/core/nv_defaults.cpp)
   target_include_directories(nv8211_rule_test PRIVATE include)
+  target_link_libraries(nv8211_rule_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
 
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
