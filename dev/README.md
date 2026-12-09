@@ -241,23 +241,28 @@ and `dev/bench-dev-0177/`.
 
 ### Abliterated Compact model (SC117/Qwen4-35B-A3B-abliterated-Strata)
 
-Ran the same `no_context` agent suite (7 cases) against dev engine 0.1.77 with
-the abliterated Compact model (`Qwen4-35B-A3B-Compact-abliterated.strata`,
-SSD_4TB), which has refusal guardrails removed via the locked P3 recipe:
+Ran the same suite (7 cases per mode) against dev engine 0.1.77 with the
+abliterated Compact model (`Qwen4-35B-A3B-Compact-abliterated.strata`, SSD_4TB),
+which has refusal guardrails removed via the locked P3 recipe:
 
-| metric | live 0.1.75.1 Compact | dev 0.1.77 abliterated Compact | delta |
-|--------|---|---|---|
-| cases completed | 7 / 7 | 7 / 7 | — |
-| total completion tokens | 2978 | 3200 | +7.5% |
-| total model latency | 78.05 s | 81.30 s | +4.2% |
-| aggregate decode tok/s | 38.16 | 39.36 | **+3.1%** |
-| avg latency per case | 11150 ms | 11615 ms | +4.2% |
+| mode | metric | live 0.1.75.1 Compact | dev 0.1.77 abliterated Compact | delta |
+|------|--------|---|---|---|
+| no_context | cases completed | 7 / 7 | 7 / 7 | — |
+| no_context | aggregate decode tok/s | 38.16 | 39.36 | **+3.1%** |
+| no_context | total model latency | 78.05 s | 81.30 s | +4.2% |
+| fixed_context | cases completed | 7 / 7 | 7 / 7 | — |
+| fixed_context | aggregate decode tok/s | 33.30 | 33.69 | **+1.2%** |
+| fixed_context | total model latency | 147.63 s | 144.69 s | −2.0% |
+| adaptive | cases completed | 7 / 7 | 7 / 7 | — |
+| adaptive | aggregate decode tok/s | 25.21 | 29.07 | **+15.3%** |
+| adaptive | total model latency | 200.01 s | 176.58 s | −11.7% |
 
 The abliterated model generates ~7.5% more tokens (less refusal/hedging), so
 absolute latency is slightly higher despite marginally faster decode speed.
 Config: `dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json`
-(parallel 4, frac 0.8, our adopted tuning). Report:
-`dev/agent-bench-abliterated-19184/results.jsonl`.
+(parallel 4, frac 0.8, our adopted tuning). Reports:
+`dev/agent-bench-abliterated-19184/results.jsonl` (no_context) and
+`dev/agent-bench-abl-ext-19184/results_*.jsonl` (fixed_context + adaptive).
 
 
 Run the suite yourself:
