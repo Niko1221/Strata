@@ -1,6 +1,9 @@
 #include "strata/kernels/ep2_kernels.hpp"
+#define STRATA_Q81_FASTMATH_DIV 1
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -467,6 +470,48 @@ void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_
             src, dst, rows, src_stride, dst_stride, src_col_off, dst_col_off, cols);
     }
     check("ep2_scatter_cols_f16");
+}
+
+struct Ep2Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+
+__global__ void __launch_bounds__(256)
+ep2_qsa_gate_quantize_q8_1_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                  Ep2Q81Block* __restrict__ xq_out, int total_blocks, int head_dim) {
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int blk = (int) blockIdx.x * 8 + warp;
+    if (blk >= total_blocks) return;
+    const int elem = blk * 32 + lane;
+    const int head = elem / head_dim;
+    const int ch = elem - head * head_dim;
+    const float raw = q_full[(size_t) head * (size_t) (2 * head_dim) + (size_t) (head_dim + ch)];
+    const float xi = attn[elem] * (1.0f / (1.0f + expf(-raw)));
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float d = q8_1_finite(q81_div(amax, 127.0f));
+    const int8_t q = q8_1_quant(xi, d, amax);
+    xq_out[blk].qs[lane] = q;
+    if (lane == 0) xq_out[blk].ds = q8_1_ds(d, sum);
+}
+
+void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq_out,
+                                int n_tok, int n_head, int head_dim, void* stream) {
+    const int total_elems = n_tok * n_head * head_dim;
+    if (total_elems <= 0 || (head_dim & 31) != 0) {
+        std::fprintf(stderr, "ep2_qsa_gate_quantize_q8_1: invalid shape (%d, %d, %d)\n", n_tok, n_head, head_dim);
+        std::exit(1);
+    }
+    const int total_blocks = total_elems >> 5;
+    const unsigned grid = (unsigned) ((total_blocks + 7) / 8);
+    ep2_qsa_gate_quantize_q8_1_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        attn, q_full, static_cast<Ep2Q81Block*>(xq_out), total_blocks, head_dim);
+    check("ep2_qsa_gate_quantize_q8_1");
 }
 
 }  // namespace strata::kernels

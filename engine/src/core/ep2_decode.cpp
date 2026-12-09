@@ -341,6 +341,14 @@ void dump_graph_nodes(cudaGraph_t graph, int dev, const char* label) {
 
 constexpr int kProfLayerEvents = 9;
 
+inline bool ep2_mmvq_il_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 }  // namespace
 
 Ep2Decode::~Ep2Decode() { close(); }
@@ -1724,6 +1732,8 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].ple = b.take<float>(T * N);
         r_[rk].hist_snap = b.take<float>(T * HS);
         r_[rk].xq = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) max_in, (int) T));
+        r_[rk].xil = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes((int) max_in, (int) T));
+        r_[rk].qcnt = b.take<unsigned>(N / 32);
         r_[rk].nat_xq = b.take<uint8_t>(T * (N / 32) * 36);
         r_[rk].nat_xr = had_gu_any ? b.take<float>(T * N) : nullptr;
         r_[rk].had_sx = had_gu_any ? b.take<float>(N) : nullptr;
@@ -2143,6 +2153,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         pending = false;
     }
 
+    bool q8_mix = false;
     {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
@@ -2158,10 +2169,25 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
             a.rs = R.rs + (size_t) t * HC;
             a.inject_out = R.inj + (size_t) t * HC;
             a.mixed = R.mixed + (size_t) t * N;
+            a.q8_cnt = R.qcnt;
+            a.q8_mixed = R.xq + (size_t) t * (size_t) (N / 32) * 36;
         }
-        fused_gr_read_multi(fa, T, R.xn, cs);
+        q8_mix = fused_gr_read_multi(fa, T, R.xn, cs);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
+
+    bool il_ready = false;
+    auto mm = [&](const NativeSlice& w, float* out, int n_in, int n_out) {
+        if (ep2_mmvq_il_on() && native_mmvq_il_supported(w.type, T, n_out)) {
+            if (!il_ready && T >= 2) {
+                native_q8_1_interleave(R.xq, R.xil, n_in, T, cs);
+                il_ready = true;
+            }
+            native_mmvq_il(w.type, w.data, R.xq, R.xil, out, n_in, n_out, T, cs);
+        } else {
+            native_mmvq(w.type, w.data, R.xq, out, n_in, n_out, T, cs);
+        }
+    };
 
     if (!is_qsa_layer(g, l)) {
         float* state = R.gdn_state + (size_t) gi * gdn_floats;
@@ -2171,23 +2197,23 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         float* gate = R.gate_L + (size_t) gi * MT * HV;
         float* beta = R.beta_L + (size_t) gi * MT * HV;
 
-        native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
-        native_mmvq(ls.gdn_qkv.type, ls.gdn_qkv.data, R.xq, qkv, (int) N, (int) C, T, cs);
-        gdn_conv_l2_multi(conv, qkv, ls.gdn_conv, hb, (int) C, (int) (2 * HK), EPS, T, cs, 0, self_commit);
-        gdn_ab_multi(R.mixed, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a, gate, beta, (int) N, (int) HV, T, cs);
-        native_mmvq(ls.gdn_gate.type, ls.gdn_gate.data, R.xq, R.z, (int) N, (int) ZV, T, cs);
+        if (!q8_mix) native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
+        mm(ls.gdn_qkv, qkv, (int) N, (int) C);
+        gdn_conv_ab_multi(conv, qkv, ls.gdn_conv, hb, (int) C, (int) (2 * HK), EPS, T, 0, self_commit,
+                          R.mixed, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a, gate, beta, (int) N, (int) HV, cs);
+        mm(ls.gdn_gate, R.z, (int) N, (int) ZV);
         gdn_step_norm_multi(state, hb, (int) C, gate, beta, R.z, ls.gdn_norm, EPS, R.y,
-                            (int) HK, (int) HV, T, self_commit ? R.one : nullptr, cs, 0, nullptr);
-        native_quantize_q8_1(R.y, R.xq, (int) ZV, T, cs);
-        native_mmvq(ls.gdn_out.type, ls.gdn_out.data, R.xq, R.bo, (int) ZV, (int) N, T, cs);
+                            (int) HK, (int) HV, T, self_commit ? R.one : nullptr, cs, 0, R.xq);
+        il_ready = false;
+        mm(ls.gdn_out, R.bo, (int) ZV, (int) N);
     } else {
         QsaState& st = R.qsa_states[(size_t) qi];
         float* idx_raw = R.idx_raw_L + (size_t) qi * MT * ID;
-        native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
+        if (!q8_mix) native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
 
         bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.idx_k, idx_raw, ID, N, ID, T, cs);
-        native_mmvq(ls.qsa_k.type, ls.qsa_k.data, R.xq, R.kcur, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(ls.qsa_v.type, ls.qsa_v.data, R.xq, R.vcur, (int) N, (int) (NKV * HD), T, cs);
+        mm(ls.qsa_k, R.kcur, (int) N, (int) (NKV * HD));
+        mm(ls.qsa_v, R.vcur, (int) N, (int) (NKV * HD));
         native_qsa_rms_norm_rope(R.kcur, (int) HD, ls.qsa_k_norm, R.kcur, (int) (T * NKV), (int) HD,
                                  (int) sh.n_rot, EPS, rope_scaling(), pos_k, cs);
         if (st.kv_rot) {
@@ -2215,7 +2241,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         native_qsa_indexer_append_steps(idx_raw, R.step + kStepPos, kStepCount, T, 0,
                                         ls.idx_k_norm, EPS, ib, sh, st.max_cells, rope_scaling(), cs);
 
-        native_mmvq(ls.qsa_q.type, ls.qsa_q.data, R.xq, R.qfull, (int) N, (int) (NH * 2 * HD), T, cs);
+        mm(ls.qsa_q, R.qfull, (int) N, (int) (NH * 2 * HD));
         native_qsa_rms_norm_rope(R.qfull, (int) (2 * HD), ls.qsa_q_norm, R.qcur, (int) (T * NH), (int) HD,
                                  (int) sh.n_rot, EPS, rope_scaling(), R.pos, cs);
         if (st.kv_rot) fwht256_inplace_cuda(R.qcur, (int64_t) T * NH, cs);
@@ -2229,9 +2255,9 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         const QsaAttnPools pools = qsa_attn_pools(st);
         qsa_decode_attn_batch(R.qcur, pools, R.sel, R.step, cap_, sh, R.attn_scratch, R.attn, T, cs);
         if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(R.attn, (int64_t) T * NH, cs);
-        native_qsa_gate_apply(R.attn, R.qfull, R.attn32, (int) (T * NH), (int) HD, cs);
-        native_quantize_q8_1(R.attn32, R.xq, (int) (NH * HD), T, cs);
-        native_mmvq(ls.qsa_o.type, ls.qsa_o.data, R.xq, R.bo, (int) (NH * HD), (int) N, T, cs);
+        ep2_qsa_gate_quantize_q8_1(R.attn, R.qfull, R.xq, T, (int) NH, (int) HD, cs);
+        il_ready = false;
+        mm(ls.qsa_o, R.bo, (int) (NH * HD), (int) N);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 
@@ -2252,6 +2278,7 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     auto Rt = [&](int t) { return R.R + (size_t) t * HC * N; };
     const LayerShard& ls = R.layers[(size_t) l];
 
+    bool q8_ffn = false;
     {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
@@ -2267,8 +2294,10 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
             a.rs = R.rs + (size_t) t * HC;
             a.inject_out = R.inj2 + (size_t) t * HC;
             a.mixed = R.mixed + (size_t) t * N;
+            a.q8_cnt = R.qcnt;
+            a.q8_mixed = R.nat_xq + (size_t) t * (size_t) (N / 32) * 36;
         }
-        fused_gr_read_multi(fa, T, R.xn, cs);
+        q8_ffn = fused_gr_read_multi(fa, T, R.xn, cs);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[3], cs);
 
@@ -2286,15 +2315,19 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[4], cs);
 
+    if (!q8_ffn) {
+        quantize_q8_1_rows(R.mixed, T, N, R.nat_xq, cs);
+    }
     {
         NativeSharedWeights nsw;
         nsw.gate_type = ls.shexp_gate.type; nsw.gate_data = ls.shexp_gate.data;
         nsw.up_type = ls.shexp_up.type; nsw.up_data = ls.shexp_up.data;
         nsw.down_type = ls.shexp_down.type; nsw.down_data = ls.shexp_down.data;
         nsw.q8_1 = R.xq;
+        nsw.q8_1_il = ep2_mmvq_il_on() ? R.xil : nullptr;
         if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(R.mixed, R.sh_bf16, (int64_t) T * N, cs);
         shared_expert_multi(T, R.mixed, R.sh_bf16, nsw, ls.shexp_gate_inp,
-                            R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, cs);
+                            R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, cs, R.nat_xq);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[5], cs);
 
@@ -2302,8 +2335,6 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     if (f.had_gu) {
         hadamard_rows(R.mixed, R.nat_xr, T, N, f.had_block, R.had_sx, cs);
         quantize_q8_1_rows(R.nat_xr, T, N, R.nat_xq, cs);
-    } else {
-        quantize_q8_1_rows(R.mixed, T, N, R.nat_xq, cs);
     }
 
     const int64_t capx = (int64_t) max_t_ * K;
@@ -2364,11 +2395,18 @@ void Ep2Decode::record_head(int rk, int T, cudaStream_t cs, const ProfileHooks* 
         a.lo = R.lo + (size_t) t * g.hc_lr;
         a.rs = R.rs + (size_t) t * HC;
         a.mixed = R.head_mixed + (size_t) t * N;
+        a.q8_cnt = R.qcnt;
+        a.q8_mixed = R.xq + (size_t) t * (size_t) (N / 32) * 36;
     }
-    fused_gr_read_multi(fa, T, R.xn, cs);
+    const bool q8_head = fused_gr_read_multi(fa, T, R.xn, cs);
     if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
-    native_quantize_q8_1(R.head_mixed, R.xq, (int) N, T, cs);
-    native_mmvq(R.head.type, R.head.w, R.xq, R.head_logits, (int) N, R.head.rows, T, cs);
+    if (!q8_head) native_quantize_q8_1(R.head_mixed, R.xq, (int) N, T, cs);
+    if (ep2_mmvq_il_on() && native_mmvq_il_supported(R.head.type, T, R.head.rows)) {
+        if (T >= 2) native_q8_1_interleave(R.xq, R.xil, (int) N, T, cs);
+        native_mmvq_il(R.head.type, R.head.w, R.xq, R.xil, R.head_logits, (int) N, R.head.rows, T, cs);
+    } else {
+        native_mmvq(R.head.type, R.head.w, R.xq, R.head_logits, (int) N, R.head.rows, T, cs);
+    }
     argmax_rows_val_idx(R.head_logits, T, R.head.rows, R.head.row_offset, R.arg_scratch,
                         R.max_val, R.max_idx, cs);
     if (rk == 1) {

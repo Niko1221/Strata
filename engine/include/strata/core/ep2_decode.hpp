@@ -196,6 +196,8 @@ private:
         float* ple = nullptr;
         float* hist_snap = nullptr;
         uint8_t* xq = nullptr;
+        uint8_t* xil = nullptr;
+        unsigned* qcnt = nullptr;
         uint8_t* nat_xq = nullptr;
         float* nat_xr = nullptr;
         float* had_sx = nullptr;

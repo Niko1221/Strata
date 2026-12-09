@@ -56,4 +56,7 @@ void ep2_scatter_rows_f32(const float* src, float* dst, int dst_off, int slice_r
 void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_stride, int dst_stride,
                           int src_col_off, int dst_col_off, int cols, void* stream);
 
+void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq_out,
+                                int n_tok, int n_head, int head_dim, void* stream);
+
 }  // namespace strata::kernels
