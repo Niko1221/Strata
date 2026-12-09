@@ -910,3 +910,21 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 **Community gfx1150 (890M).** Prompts 3.6K tokens 124 -> 216 tok/s and 7K 130 -> 226 tok/s with the table, decode unchanged.
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
+
+### CPU fallback for Q6_K experts
+
+Set `STRATA_Q6K_HIP_PARITY=1` before starting the engine to use HIP-style
+activation quantization and accumulation for supported CPU expert rows. This
+opt-in is available in x86-64 HIP builds using GCC or Clang on AVX2/FMA CPUs.
+It covers dense 2048 × 512 experts with Q6_K down weights and Q5_K or Q6_K
+gate/up weights. Q5_K projections keep their existing arithmetic. The CPU
+shares Q6_K weight unpacking when three or more tokens reach the same expert.
+Unset the variable to use the default CPU path.
+
+### CPU fallback for Q5_K gate/up
+
+For dense 2048 × 512 experts with Q5_K gate/up and Q6_K down, set `STRATA_Q5K_HIP_PARITY=1` to use
+the HIP Q8_1 activation rounding and reduction order for the two CPU gate/up projections. This
+x86-64 GCC/Clang HIP path needs AVX2, FMA and F16C. It computes both projections together and reuses unpacked
+weights across tokens assigned to one expert. The default is off. Set `STRATA_Q6K_HIP_PARITY=1` as
+well to match the down projection. The CPU SwiGLU exponential continues to use the existing math library.

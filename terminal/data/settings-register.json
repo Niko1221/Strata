@@ -13585,6 +13585,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GFX1201_SWIGLU_TABLE",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/gfx1201_exp.cpp",
+     "line": 12,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Path to the verified gfx1201 SwiGLU exponent table for CPU experts. Requires HIP-matched Q5_K or Q6_K gate/up and gfx1201 on all visible devices.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "92dbd5eb7a",
+   "first_date": "2026-12-07",
+   "last_commit": "92dbd5eb7a",
+   "last_date": "2026-12-07"
+  },
+  {
    "name": "STRATA_GFX12_CHUNK",
    "backends": [
     "hip"
@@ -63298,6 +63330,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q5K_HIP_PARITY",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/q5k_hip.hpp",
+     "line": 13,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:926"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Enable HIP-style activation quantization and reduction for Q5_K gate/up projections on supported x86-64 CPUs.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "2da2810316",
+   "first_date": "2026-12-07",
+   "last_commit": "2da2810316",
+   "last_date": "2026-12-07"
+  },
+  {
    "name": "STRATA_Q6K_CPASYNC",
    "backends": [
     "cuda-hip"
@@ -63329,6 +63395,41 @@
    "note": "Coalesced 128-bit cp.async.cg Q6_K INT8 Tensor Core decode (T=1..64 all N) and prefill (BM=64 BN=64 XOR-swizzled) on desktop sm_120 (0 disables; 2 decode-only; 1/3 decode+prefill; sm_80+ opt-in).",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q6K_HIP_PARITY",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/q6k_hip.hpp",
+     "line": 94,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:916",
+    "docs/AMD_HIP.md:929"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Enable HIP-style activation quantization and reduction for Q6_K expert projections on supported x86-64 CPUs.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "194761f1fe",
+   "first_date": "2026-12-06",
+   "last_commit": "194761f1fe",
+   "last_date": "2026-12-06"
   },
   {
    "name": "STRATA_Q6P_GRID",
