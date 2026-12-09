@@ -152,6 +152,8 @@ struct Fixture {
             for (size_t j=0;j<data.size();++j) data[j]=(uint8_t)(salt+i*31+j*7+j/257);
             if (!data.empty()) cuda_check(cudaMemcpy(sources[i],data.data(),data.size(),cudaMemcpyDefault));
         }
+        // Pageable H2D copies can return before DMA completes. Snapshot reads use a separate nonblocking stream.
+        cuda_check(cudaStreamSynchronize(nullptr));
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
         for (size_t i=0;i<sources.size();++i) {
@@ -656,7 +658,6 @@ int main() {
             std::string err;
             f.fill(13);
             ConversationKv a,b,restored;
-            cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);
