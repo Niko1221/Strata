@@ -182,6 +182,100 @@ int main() {
         check(msg.find("blk.3.indexer.q_proj.weight (missing)") != std::string::npos, "second missing listed");
     }
 
+    // Verify STRATA_EP2_CHECK env parsing.
+    check(ep2_check_mode_of(nullptr) == 0, "null check mode == 0");
+    check(ep2_check_mode_of("") == 0, "empty check mode == 0");
+    check(ep2_check_mode_of("0") == 0, "0 check mode == 0");
+    check(ep2_check_mode_of("-1") == 0, "negative check mode == 0");
+    check(ep2_check_mode_of("1") == 1, "1 check mode == 1");
+    check(ep2_check_mode_of("2") == 2, "2 check mode == 2");
+
+    // Verify QSA sync counts (short, 4.4K long prompt, 32K max context) and single-int idx_block_pos.
+    {
+        const Ep2QsaSyncCounts s_short = ep2_qsa_sync_counts(128, 16, 64, 2048, 512);
+        check(s_short.used_pages == 9, "short prompt pages");
+        check(s_short.used_blocks == 4, "short prompt blocks");
+        check(s_short.idx_block_pos_bytes == sizeof(int32_t), "idx_block_pos is 1 int32");
+
+        const Ep2QsaSyncCounts s_4k = ep2_qsa_sync_counts(4400, 16, 64, 2048, 512);
+        check(s_4k.used_pages == 276, "4.4K prompt pages");
+        check(s_4k.used_blocks == 70, "4.4K prompt blocks");
+        check(s_4k.idx_block_pos_bytes == sizeof(int32_t), "4.4K idx_block_pos still 1 int32");
+
+        const Ep2QsaSyncCounts s_32k = ep2_qsa_sync_counts(32768, 16, 64, 2048, 512);
+        check(s_32k.used_pages == 2048, "32K pages clamped to cap");
+        check(s_32k.used_blocks == 512, "32K blocks clamped to cap");
+        check(s_32k.idx_block_pos_bytes == sizeof(int32_t), "32K idx_block_pos still 1 int32");
+    }
+
+    // Verify 2D strided GDN recurrent state split/merge round-trip for layout [S, h_v, S].
+    for (bool grouped : {false, true}) {
+        const int64_t S = 128, HV = 32, HVH = 16;
+        const size_t full_pitch = ep2_gdn_state_row_stride_bytes(HV, S);
+        const size_t half_pitch = ep2_gdn_state_row_stride_bytes(HVH, S);
+        check(full_pitch == (size_t) HV * (size_t) S * sizeof(float), "full GDN row pitch");
+        check(half_pitch == (size_t) HVH * (size_t) S * sizeof(float), "half GDN row pitch");
+
+        std::vector<float> full((size_t) (S * HV * S), 0.0f);
+        for (int64_t r = 0; r < S; ++r)
+            for (int64_t h = 0; h < HV; ++h)
+                for (int64_t c = 0; c < S; ++c)
+                    full[(size_t) ((r * HV + h) * S + c)] = (float) (r * 10000 + h * 200 + c);
+
+        std::vector<float> rank_st[2];
+        rank_st[0].assign((size_t) (S * HVH * S), -1.0f);
+        rank_st[1].assign((size_t) (S * HVH * S), -1.0f);
+
+        // Simulate sync_from_prefill cudaMemcpy2DAsync.
+        for (int rk = 0; rk < 2; ++rk) {
+            const Ep2GdnSlices sl = ep2_gdn_slices(rk, grouped);
+            int64_t dst_v = 0;
+            for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                const size_t width_f = ep2_gdn_state_slice_width_bytes(sl.v[vi].count, S) / sizeof(float);
+                const size_t src_off = ep2_gdn_state_head_offset_floats(sl.v[vi].begin, S);
+                const size_t dst_off = ep2_gdn_state_head_offset_floats(dst_v, S);
+                for (int64_t r = 0; r < S; ++r) {
+                    const float* sp = full.data() + (size_t) r * (full_pitch / sizeof(float)) + src_off;
+                    float* dp = rank_st[rk].data() + (size_t) r * (half_pitch / sizeof(float)) + dst_off;
+                    std::copy(sp, sp + width_f, dp);
+                }
+                dst_v += sl.v[vi].count;
+            }
+            // Check every (r, local_h, c) matches its expected global head.
+            int64_t lh = 0;
+            for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                for (int64_t h = sl.v[vi].begin; h < sl.v[vi].begin + sl.v[vi].count; ++h, ++lh) {
+                    for (int64_t r = 0; r < S; r += 31) {
+                        for (int64_t c = 0; c < S; c += 29) {
+                            const float got = rank_st[rk][(size_t) ((r * HVH + lh) * S + c)];
+                            const float want = (float) (r * 10000 + h * 200 + c);
+                            check(got == want, "GDN 2D split element match");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Simulate sync_to_prefill cudaMemcpy2DAsync and verify bit-exact round-trip.
+        std::vector<float> merged((size_t) (S * HV * S), -99.0f);
+        for (int rk = 0; rk < 2; ++rk) {
+            const Ep2GdnSlices sl = ep2_gdn_slices(rk, grouped);
+            int64_t sv = 0;
+            for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                const size_t width_f = ep2_gdn_state_slice_width_bytes(sl.v[vi].count, S) / sizeof(float);
+                const size_t dst_off = ep2_gdn_state_head_offset_floats(sl.v[vi].begin, S);
+                const size_t src_off = ep2_gdn_state_head_offset_floats(sv, S);
+                for (int64_t r = 0; r < S; ++r) {
+                    const float* sp = rank_st[rk].data() + (size_t) r * (half_pitch / sizeof(float)) + src_off;
+                    float* dp = merged.data() + (size_t) r * (full_pitch / sizeof(float)) + dst_off;
+                    std::copy(sp, sp + width_f, dp);
+                }
+                sv += sl.v[vi].count;
+            }
+        }
+        check(merged == full, "GDN 2D split/merge bit-exact round-trip");
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }

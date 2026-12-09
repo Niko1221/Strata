@@ -268,13 +268,23 @@ private:
     bool init_workspace(int rank, const SessionState& ss0, std::string& err);
     bool capture_rank(int rank, int T, std::string& err);
     bool capture_commit_rank(int rank, std::string& err);
+    void record_prologue(int rank, int T, cudaStream_t cs);
+    void record_layer_mixer(int rank, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
+                            bool self_commit, cudaStream_t cs);
+    void record_layer_ffn_local(int rank, int T, int64_t l, cudaStream_t cs);
+    void record_layer_ffn_ar(int rank, int T, uint32_t& ar_step, cudaStream_t cs);
+    void record_head(int rank, int T, cudaStream_t cs);
     bool record_rank(int rank, int T, cudaStream_t cs, std::string& err);
+    bool run_check_first_token(int32_t token, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
 
     bool active_ = false;
     bool p2p_active_ = false;
     bool gdn_grouped_ = false;
     bool ple_enabled_ = false;
+    bool hc_q8_active_ = false;
+    int check_mode_ = 0;
+    bool check_done_ = false;
     double probe_us_ = 0.0;
     int max_t_ = 0;
     int last_t_ = 0;
@@ -293,6 +303,8 @@ private:
 
     ModelGeometry g_{};
     ModelGeometry g_half_{};
+    const WeightTable* wt0_ = nullptr;
+    const NativeHead* head0_ = nullptr;
     SessionState* ss0_ = nullptr;
     ExpertCache cache1_;
     RankState r_[2];

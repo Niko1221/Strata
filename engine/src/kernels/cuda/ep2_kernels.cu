@@ -122,6 +122,7 @@ __global__ void ep2_wait_miss_ack_kernel(const uint32_t* __restrict__ d_has_miss
             }
         }
     }
+    __threadfence_system();
 }
 
 __global__ void __launch_bounds__(256)
@@ -197,6 +198,7 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
             }
         }
     }
+    __threadfence_system();
 }
 
 __global__ void ep2_signal_done_kernel(uint32_t* __restrict__ m_win_done) {
