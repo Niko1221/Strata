@@ -24,6 +24,12 @@
 namespace strata::q4lite::gpu {
 
 namespace {
+std::atomic<uint64_t> g_scratch_epoch{0};   // q4_prefill.hpp: scratch_epoch (#8955)
+}  // namespace
+uint64_t scratch_epoch() { return g_scratch_epoch.load(std::memory_order_acquire); }
+void scratch_epoch_bump() { g_scratch_epoch.fetch_add(1, std::memory_order_acq_rel); }
+
+namespace {
 
 namespace dk = strata::ling32::gpu::dev;
 
@@ -1503,6 +1509,7 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
     const size_t elems = n_rows * static_cast<size_t>(K);
     const bool want_mid = (mode & 1) != 0;
     if (elems > w.x_cap || (want_mid && !w.xm)) {
+        scratch_epoch_bump();
         cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
         w.xh = w.xl = w.xm = nullptr;
         w.xs = nullptr;
@@ -1726,6 +1733,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) {
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->part);
             ws->part = nullptr;
             ws->part_cap = 0;
@@ -1775,6 +1783,7 @@ void dense_release() {
     }
 #endif
     std::lock_guard<std::mutex> lk(g_dw_mu);
+    if (!dense_map().empty()) scratch_epoch_bump();
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
         cudaFree(kv.second.part);
@@ -1861,6 +1870,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         }
     } else if (split_mode == 2 || split_mode == 3) {
         if (elems > ws->g.x_cap || !ws->g.xh || !ws->g.xl || !ws->g.xs) {
+            scratch_epoch_bump();
             cudaFree(ws->g.xh); cudaFree(ws->g.xl); cudaFree(ws->g.xm); cudaFree(ws->g.xs);
             ws->g.xh = ws->g.xl = ws->g.xm = nullptr;
             ws->g.xs = nullptr;
@@ -1901,6 +1911,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         if (z > 1) {
             const size_t need = static_cast<size_t>(z) * N * rows;
             if (need > ws->part_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->part);
                 ws->part = nullptr;
                 ws->part_cap = 0;
@@ -1929,6 +1940,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
             const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
             if (nq_b > ws->dq_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->dq);
                 ws->dq = nullptr;
                 ws->dq_cap = 0;
@@ -1936,6 +1948,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
                 ws->dq_cap = nq_b;
             }
             if (ne > ws->de_cap) {
+                scratch_epoch_bump();
                 cudaFree(ws->de);
                 ws->de = nullptr;
                 ws->de_cap = 0;
@@ -1981,6 +1994,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if (nz > 1) {
         const size_t need = static_cast<size_t>(nz) * N * rows;
         if (need > ws->part_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->part);
             ws->part = nullptr;
             ws->part_cap = 0;
@@ -2015,6 +2029,7 @@ bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint
 void dense_release() {
     halo_q8_release();
     std::lock_guard<std::mutex> lk(g_dw_mu);
+    if (!dense_map().empty()) scratch_epoch_bump();
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
         cudaFree(kv.second.part);

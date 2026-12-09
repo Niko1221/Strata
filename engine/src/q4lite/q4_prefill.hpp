@@ -27,5 +27,10 @@ bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint
 // out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)
 void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s);
 void dense_release();          // frees the per-stream workspaces (before the CUDA context goes away)
+// The grow-on-demand scratch of the tensor-core paths (dense_gemm / tc_split / tc8_split here, bw_dense_gemm_* in q4_prefill_bw.cu, the QSA envelopes in q4_qsa_bw.cu)
+// is freed and reallocated when a larger batch comes.  A captured CUDA graph keeps the old addresses, so every reallocation bumps this counter and the engine
+// re-captures its multi-row graphs (verify windows, batch steps, trees) when it moved (#8955).
+uint64_t scratch_epoch();
+void scratch_epoch_bump();
 
 }  // namespace strata::q4lite::gpu
