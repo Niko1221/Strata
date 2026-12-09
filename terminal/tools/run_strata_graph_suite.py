@@ -193,6 +193,7 @@ def run_suite(
     poll_interval: float = 3,
     max_attempts: int = 3,
     status_call=None,
+    process_probe=None,
     process_run=subprocess.run,
     sleep=time.sleep,
 ) -> dict:
@@ -208,7 +209,8 @@ def run_suite(
         for attempt in range(1, max_attempts + 1):
             wait_for_idle(
                 base_url, model, max_wait=max_wait,
-                poll_interval=poll_interval, status_call=status_call, sleep=sleep,
+                poll_interval=poll_interval, status_call=status_call,
+                process_probe=process_probe, sleep=sleep,
             )
             command = [
                 sys.executable, str(script),

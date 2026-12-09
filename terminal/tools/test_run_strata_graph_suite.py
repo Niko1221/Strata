@@ -51,6 +51,7 @@ class SuiteRunnerTests(unittest.TestCase):
                 dataset=dataset, output=root / "results.jsonl",
                 base_url="http://127.0.0.1:19184", model="strata/test",
                 modes=("no_context",), status_call=lambda url, timeout=5: replies.pop(0),
+                process_probe=lambda target_port: [],
                 process_run=process_run, sleep=lambda _: None,
             )
             self.assertIn("--runs", commands[0])
