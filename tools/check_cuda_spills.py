@@ -67,7 +67,9 @@ ALLOWED = {
     # spill 12 / 12 at 80 registers under __launch_bounds__(256)
     "strata::kernels::native_gu_amd_kernel": {"sm_120": (16, 0)},
     # spill 12 / 24 (sm_86), 16 / 32 (sm_120) at 64 registers under __launch_bounds__(256), no local array
-    "strata::kernels::native_gu_fused_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
+    # STRATA_IQ_SUB64 (NV64_SUB16, mode 7 / 8), CUDA 13.2: sm_120 / sm_121 allowance raised from STACK 8 to 24 (measured): the
+    # IQ2_S 16-lane instance spills 28 / 80 at 64 registers, as main's <22, 256, false, false, true> already does (24 bytes)
+    "strata::kernels::native_gu_fused_kernel": {"sm_120": (24, 0), "sm_121": (24, 0), "sm_86": (8, 0)},
     # spill 8 / 4 at 48 registers (sm_86), 8 / 8 at 80 (sm_120) under __launch_bounds__(256), no local array
     "strata::kernels::native_gu_lds_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
     # int32_t my[10]: the lane's selected expert ids (no spill)
@@ -142,7 +144,10 @@ ALLOWED = {
     "strata::kernels::{anonymous}::native_down_kernel": {"sm_86": (8, 0)},
     # int off[GRP_NC] / float s[GRP_NC] (GRP_NC = 4): per-entry token offsets and partial sums, plus spill 16 / 16
     # (sm_86), 12 / 12 (sm_120)
-    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (48, 0), "sm_86": (64, 0)},
+    # STRATA_IQ_SUB64 (NV16_SUB8), CUDA 13.2: sm_86 allowance raised from STACK 64 to 96, sm_120 / sm_121 from 48 to 64
+    # (measured): the 8-lane IQ down instances keep 64 bytes of arrays, and on sm_86 IQ2_XS spills up to 20 / 40 and IQ3_S 40 / 64 at
+    # 64 registers
+    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_120": (64, 0), "sm_121": (64, 0), "sm_86": (96, 0)},
     # spill 4 / 4 at 80 (sm_86) / 48 (sm_120) registers under __launch_bounds__(256), no local array
     "strata::kernels::{anonymous}::native_gu_kernel": {"sm_120": (8, 0), "sm_86": (8, 0)},
     # const int off[1..4] / float s[1..4] per entry group; since v0.2.2 the 8-lane trellis rows (TG 144 / 145, STAGE_GRID)
