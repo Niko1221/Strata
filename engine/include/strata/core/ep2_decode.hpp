@@ -296,6 +296,8 @@ private:
         uint64_t vram_free_before = 0;
         uint64_t vram_weights = 0;
         uint64_t vram_state = 0;
+        uint64_t vram_gdn = 0;
+        uint64_t vram_qsa = 0;
         uint64_t vram_ws = 0;
         uint64_t vram_cache = 0;
         uint64_t vram_keep = 0;
@@ -419,6 +421,9 @@ private:
     int64_t n_vocab_ = 0;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
+    int64_t max_cells_ = 0;
+    uint64_t vram_ss0_qsa_ = 0;
+    const char* kv_fmt_ = "fp16";
     int64_t attn_scratch_floats_ = 0;
     int64_t plan_i32_ = 0;
     int64_t plan_ptr_off_ = 0;

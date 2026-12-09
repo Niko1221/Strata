@@ -871,6 +871,12 @@ int main() {
         check(ep2_kv_sync_chunk_pages(32) == 131072, "int8 scale non-P2P chunk is 131072 pages");
         check(ep2_kv_sync_chunk_pages(8 << 20) == 1, "oversized page clamps to 1 page");
         check(ep2_kv_sync_chunk_pages(0) == 0, "zero stride returns 0");
+
+        check(std::string(ep2_kv_format_name(true, false, false, false)) == "k8v4", "kv fmt k8v4");
+        check(std::string(ep2_kv_format_name(false, true, false, false)) == "q4_0", "kv fmt q4_0");
+        check(std::string(ep2_kv_format_name(false, false, true, false)) == "int8", "kv fmt int8");
+        check(std::string(ep2_kv_format_name(false, false, true, true)) == "fp8", "kv fmt fp8");
+        check(std::string(ep2_kv_format_name(false, false, false, false)) == "fp16", "kv fmt fp16");
     }
 
     std::printf("ep2_policy_test: ok\n");

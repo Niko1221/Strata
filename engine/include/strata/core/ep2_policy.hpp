@@ -622,6 +622,13 @@ inline int64_t ep2_kv_sync_chunk_pages(int64_t head_stride_bytes, size_t max_chu
     return pages > 0 ? pages : 1;
 }
 
+inline const char* ep2_kv_format_name(bool kv_hybrid, bool kv_q4, bool kv_int8, bool kv_fp8) {
+    if (kv_hybrid) return "k8v4";
+    if (kv_q4) return "q4_0";
+    if (kv_int8) return kv_fp8 ? "fp8" : "int8";
+    return "fp16";
+}
+
 // GDN recurrent state has layout [S, h_v, S]: element (row, head, col) = (row * h_v + head) * S + col.
 inline size_t ep2_gdn_state_row_stride_bytes(int64_t h_v, int64_t s) {
     return (size_t) h_v * (size_t) s * sizeof(float);

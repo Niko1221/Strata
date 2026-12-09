@@ -13,6 +13,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -451,6 +452,9 @@ void Ep2Decode::close() {
     adapt_swaps_env_ = nullptr;
     adapt_min_gain_env_ = nullptr;
     vram_native_freed_ = 0;
+    max_cells_ = 0;
+    vram_ss0_qsa_ = 0;
+    kv_fmt_ = "fp16";
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
@@ -1992,6 +1996,19 @@ bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string&
 bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
     const int64_t nG = g_half_.n_gdn_layers();
     const int64_t nQ = g_half_.n_qsa_layers();
+    max_cells_ = ss0.max_cells;
+    if (ss0.qsa_states != nullptr && nQ > 0) {
+        const QsaState& st0 = ss0.qsa_states[ss0.qsa_primary()];
+        kv_fmt_ = ep2_kv_format_name(st0.kv_hybrid, st0.kv_q4, st0.kv_int8, strata::kernels::kv_fp8_enabled());
+    } else {
+        kv_fmt_ = "none";
+    }
+    uint64_t ss0_qsa = 0;
+    for (int64_t qi = 0; qi < g_.n_qsa_layers(); ++qi) {
+        ss0_qsa = (ss0_qsa + kAlign - 1) & ~(kAlign - 1);
+        ss0_qsa += qsa_state_bytes(g_, ss0.max_cells, qi == 0);
+    }
+    vram_ss0_qsa_ = ss0_qsa;
     const uint64_t gdn_floats =
         (uint64_t) g_half_.ssm_state_size * g_half_.ssm_v_heads * g_half_.ssm_state_size +
         (uint64_t) g_half_.ssm_conv_channels * (g_half_.ssm_d_conv - 1);
@@ -2046,6 +2063,8 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
             qsa_state_zero(r_[rk].qsa_states[(size_t) qi], g_half_, r_[rk].cs);
         }
         if (!ck(cudaStreamSynchronize(r_[rk].cs), "sync init state", err)) return false;
+        r_[rk].vram_gdn = sz.off;
+        r_[rk].vram_qsa = qsa_total;
         r_[rk].vram_state = sz.off + qsa_total;
     }
     return true;
@@ -4991,14 +5010,19 @@ void Ep2Decode::print_vram_budget(const char* tag) const {
     auto mib = [](uint64_t b) -> long long { return (long long) (b >> 20); };
     const uint64_t pre0 = r_[0].vram_total > r_[0].vram_free_before ? (r_[0].vram_total - r_[0].vram_free_before) : 0ull;
     const uint64_t pre1 = r_[1].vram_total > r_[1].vram_free_before ? (r_[1].vram_total - r_[1].vram_free_before) : 0ull;
+    const uint64_t kv0_tot = vram_ss0_qsa_ + r_[0].vram_qsa;
+    const uint64_t kv1_tot = r_[1].vram_qsa;
     std::fprintf(stderr,
-                 "strata ep2: VRAM (%s) GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
-                 "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
-                 "union=%lld/%lld dup=%lld%s\n",
-                 tag ? tag : "init",
-                 r_[0].dev, mib(tb[0]), mib(pre0), mib(r_[0].vram_weights), mib(r_[0].vram_state),
+                 "strata ep2: VRAM (%s, ctx=%lld kv=%s) GPU%d: total=%lld MiB pre=%lld (ss0_kv=%lld) ep2_wt=%lld "
+                 "state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
+                 "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld "
+                 "cache=%lld (%lld slots) free=%lld (keep=%lld) | union=%lld/%lld dup=%lld%s\n",
+                 tag ? tag : "init", (long long) max_cells_, kv_fmt_ ? kv_fmt_ : "fp16",
+                 r_[0].dev, mib(tb[0]), mib(pre0), mib(vram_ss0_qsa_), mib(r_[0].vram_weights),
+                 mib(r_[0].vram_state), mib(r_[0].vram_gdn), mib(r_[0].vram_qsa), mib(kv0_tot),
                  mib(r_[0].vram_ws), mib(r_[0].vram_cache), (long long) slots0_, mib(fb[0]), mib(r_[0].vram_keep),
-                 r_[1].dev, mib(tb[1]), mib(pre1), mib(r_[1].vram_weights), mib(r_[1].vram_state),
+                 r_[1].dev, mib(tb[1]), mib(pre1), mib(r_[1].vram_weights),
+                 mib(r_[1].vram_state), mib(r_[1].vram_gdn), mib(r_[1].vram_qsa), mib(kv1_tot),
                  mib(r_[1].vram_ws), mib(r_[1].vram_cache), (long long) slots1_, mib(fb[1]), mib(r_[1].vram_keep),
                  (long long) union_resident_, (long long) (g_.n_layers * g_.n_expert), (long long) dup_resident_,
                  dropped_native_dense_ ? " [1-card dense dropped]" : "");
