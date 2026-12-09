@@ -19,6 +19,48 @@ inline bool ep2_requested() {
     return ep2_env_on(std::getenv("STRATA_EP2"));
 }
 
+inline int ep2_check_mode_of(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 0;
+    const int n = std::atoi(v);
+    return n > 0 ? n : 0;
+}
+
+inline int ep2_check_mode() {
+    return ep2_check_mode_of(std::getenv("STRATA_EP2_CHECK"));
+}
+
+struct Ep2QsaSyncCounts {
+    int64_t used_pages = 0;
+    int64_t used_blocks = 0;
+    size_t idx_block_pos_bytes = sizeof(int32_t);
+};
+
+// QsaState::idx_block_pos is a single int32_t (layer.cpp: qsa_state_init), not per-block.
+inline Ep2QsaSyncCounts ep2_qsa_sync_counts(int64_t n_ctx, int64_t page_size, int64_t idx_block,
+                                            int64_t cap_pages, int64_t cap_blocks) {
+    Ep2QsaSyncCounts c{};
+    const int64_t ctx = std::max<int64_t>(n_ctx, 1);
+    const int64_t ps = std::max<int64_t>(page_size, 1);
+    const int64_t ib = std::max<int64_t>(idx_block, 1);
+    c.used_pages = std::min<int64_t>(std::max<int64_t>(cap_pages, 0), (ctx + ps - 1) / ps + 1);
+    c.used_blocks = std::min<int64_t>(std::max<int64_t>(cap_blocks, 0), std::max<int64_t>(n_ctx, 0) / ib + 2);
+    c.idx_block_pos_bytes = sizeof(int32_t);
+    return c;
+}
+
+// GDN recurrent state has layout [S, h_v, S]: element (row, head, col) = (row * h_v + head) * S + col.
+inline size_t ep2_gdn_state_row_stride_bytes(int64_t h_v, int64_t s) {
+    return (size_t) h_v * (size_t) s * sizeof(float);
+}
+
+inline size_t ep2_gdn_state_head_offset_floats(int64_t head_begin, int64_t s) {
+    return (size_t) head_begin * (size_t) s;
+}
+
+inline size_t ep2_gdn_state_slice_width_bytes(int64_t head_count, int64_t s) {
+    return (size_t) head_count * (size_t) s * sizeof(float);
+}
+
 struct Ep2PolicyInput {
     bool enabled = false;
     int device_count = 0;
