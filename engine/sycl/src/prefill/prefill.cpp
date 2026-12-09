@@ -110,6 +110,18 @@ void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const in
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__cpp_lib_atomic_wait)
+#define STRATA_ATOMIC_WAIT 1
+#endif
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #ifndef STRATA_PREFILL_MMQ
 // A build without the llama.cpp sources (no STRATA_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.
@@ -484,6 +496,26 @@ struct Alloc {
 // left the GPU without queued work while each ~2 MB memcpy ran (~15 s of a 32K prompt on IQ3_S).  Job j - a layer's
 // j-th unpinned expert, in launch order - lands in host buffer j % kRing, which is free again once the DMA of job
 // j - kRing (recorded by the launching thread, `issued`) is done.
+static inline bool cpu_governor_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_CPU_GOVERNOR");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+static inline bool stager_sleep() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_STAGER_SLEEP");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        if (cpu_governor_on()) return true;
+#if defined(_WIN32)
+        return false;
+#else
+        return true;
+#endif
+    }();
+    return v;
+}
 struct Stager {
     // D-5: the pinned ring's depth (STRATA_STAGER_RING, default 16) - how far the host copies can run ahead of the
     // DMAs of the unpinned experts' blobs
@@ -567,8 +599,16 @@ struct Stager {
                 0) return false;
         }
         device = dpct::get_current_device_id();
-        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] {
+        const bool gov = cpu_governor_on();
+        if (gov) {
+            std::fprintf(stderr, "strata prefill: CPU governor enabled on stager (%d threads, BelowNormal, %s)\n",
+                         nthreads, stager_sleep() ? "sleeping waits" : "spin waits");
+        }
+        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this, gov] {
             strata::platform::name_this_thread("strata-stage");
+#if defined(_WIN32)
+            if (gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             static const bool keep = [] {
                 const char* value = std::getenv("STRATA_AUX_STAGER");
                 return value && std::atoi(value) == 0;
@@ -610,13 +650,33 @@ struct Stager {
             for (;;) {
                 active.fetch_add(1, std::memory_order_acq_rel);
                 const int j = claim(seen);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
+                if (j < 0) {
+                    if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if defined(STRATA_ATOMIC_WAIT)
+                        if (stager_sleep()) active.notify_all();
+#endif
+                    }
+                    break;
+                }
                 const int b = j % kRing;
-                if (j >= kRing)   // job j - kRing's DMA from this buffer is queued
-                    while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
+                if (j >= kRing) {   // job j - kRing's DMA from this buffer is queued
+#if defined(STRATA_ATOMIC_WAIT)
+                    if (stager_sleep())
+                        for (int x; (x = issued.load(std::memory_order_acquire)) <= j - kRing;) issued.wait(x);
+                    else
+#endif
+                        while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
+                }
                 // and done (#385) - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP)
-                while (!buffer_free(b)) std::this_thread::yield();
+                if (stager_sleep()) {
+                    for (uint32_t spins = 0; !buffer_free(b); ++spins) {
+                        if (spins < 64) std::this_thread::yield();
+                        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                } else {
+                    while (!buffer_free(b)) std::this_thread::yield();
+                }
                 const Job& jb = jobs[(size_t) j];
                 if (jb.gsrc != nullptr) {
                     if (!jb.gsrc->read_into(jb.l, jb.e, buf[b], jb.bytes)) {
@@ -630,7 +690,14 @@ struct Stager {
                     std::abort();
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
+#if defined(STRATA_ATOMIC_WAIT)
+                if (stager_sleep()) ready[(size_t) j].notify_all();
+#endif
+                if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if defined(STRATA_ATOMIC_WAIT)
+                    if (stager_sleep()) active.notify_all();
+#endif
+                }
             }
         }
     }
@@ -660,7 +727,12 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep())
+            while (!ready[(size_t) j].load(std::memory_order_acquire)) ready[(size_t) j].wait(0);
+        else
+#endif
+            while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -681,12 +753,18 @@ struct Stager {
             copy->fill<uint64_t>(done_seq + j % kRing, s, 1);
         }
         issued.store(j + 1, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep()) issued.notify_all();
+#endif
     }
     void completed_direct(int j) {
         const uint64_t s = ++issue_seq;
         want[(size_t) (j % kRing)] = s;
         *(volatile uint64_t*) (done_seq + j % kRing) = s;
         issued.store(j + 1, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep()) issued.notify_all();
+#endif
     }
     bool buffer_free(int b) const {
         return *(volatile const uint64_t*) (done_seq + b) >= want[(size_t) b];
@@ -695,6 +773,13 @@ struct Stager {
     void finish() {
         head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
         issued.store(1 << 30, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep()) {
+            issued.notify_all();
+            for (int a; (a = active.load(std::memory_order_acquire)) != 0;) active.wait(a);
+            return;
+        }
+#endif
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }
 };
@@ -1607,7 +1692,11 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
         for (int64_t l = 0; src != nullptr && !files && l < g.n_layers; ++l)
             for (int64_t e = 0; !files && e < g.n_expert; ++e) files = src->transient(l, e);
         const bool all_res = (g_nonres_share == 0.0);
-        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : all_res ? 1 : files ? 32 : std::max(2, std::min(4, hw / 4));
+        const int gov_ssd_threads = std::clamp(hw / 2, 4, 16);
+        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32)
+                                : all_res ? 1
+                                          : files ? (cpu_governor_on() ? gov_ssd_threads : 32)
+                                                  : std::max(2, std::min(4, hw / 4));
         if (all_res && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 2;
         else if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
