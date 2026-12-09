@@ -86,6 +86,14 @@ inline bool ep2_hc_split_enabled() {
     return ep2_hc_split_of(std::getenv("STRATA_EP2_HC_SPLIT"));
 }
 
+inline bool ep2_hc_fast_of(const char* v) {
+    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+}
+
+inline bool ep2_hc_fast_enabled() {
+    return ep2_hc_fast_of(std::getenv("STRATA_EP2_HC_FAST"));
+}
+
 inline uint32_t ep2_mbox_tag(uint32_t win_gen, uint32_t step) {
     return win_gen * 1024u + step + 1u;
 }

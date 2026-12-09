@@ -437,6 +437,7 @@ void Ep2Decode::close() {
     active_ = false;
     p2p_active_ = false;
     hc_q8_active_ = false;
+    hc_fast_active_ = false;
     hc_split_active_ = false;
     dropped_native_dense_ = false;
     commit_pending_ = false;
@@ -754,7 +755,7 @@ bool Ep2Decode::init(const Config& cfg,
                  "shexp 256, hc=%s, head %d+%d rows%s, wt_arena %lld+%lld MiB%s, transport=%s %.1f us/AR, "
                  "experts GPU%d=%lld GPU%d=%lld union=%lld/%lld adapt=%s in %.1f s)\n",
                  r_[0].dev, r_[1].dev, gdn_grouped_ ? "grouped" : "tiled",
-                 hc_split_active_ ? "Q8_0-split" : (hc_q8_active_ ? "Q8_0" : "BF16"),
+                 hc_split_active_ ? "Q8_0-split" : (hc_fast_active_ ? "Q8_0-fast" : (hc_q8_active_ ? "Q8_0" : "BF16")),
                  r_[0].head.rows, r_[1].head.rows,
                  head0.is_split() ? " (split)" : "",
                  (long long) (r_[0].vram_weights >> 20), (long long) (r_[1].vram_weights >> 20),
@@ -1175,6 +1176,7 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
     }
     hc_q8_active_ = all_hc_q8;
     hc_split_active_ = all_hc_q8 && ep2_hc_split_enabled() && g_.n_embd == 2048 && g_.hc == 4 && g_.hc_lr == 256;
+    hc_fast_active_ = all_hc_q8 && !hc_split_active_ && ep2_hc_fast_enabled() && g_.n_embd == 2048 && g_.hc == 4 && g_.hc_lr == 256;
     const size_t hc_down_row_b = (size_t) ((g_.hc * g_.n_embd) / 32) * 34u;
     const size_t hc_up_row_b = (size_t) (g_.hc_lr / 32) * 34u;
     const std::vector<std::pair<int64_t, int64_t>> hc_down_r1{{g_.hc_lr / 2, g_.hc_lr / 2}};
@@ -2264,6 +2266,10 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
         q8_mix = true;
+    } else if (hc_fast_active_) {
+        ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj2, pending, ls.hc_norm[0], ls.hc_q8_down[0], ls.hc_q8_up[0],
+                               ls.hc_q8_inj[0], ls.hc_inj[0], EPS, T, R.xn, R.rs, R.inj, R.mixed, R.xq, cs);
+        q8_mix = true;
     } else {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
@@ -2399,6 +2405,10 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
         q8_ffn = true;
+    } else if (hc_fast_active_) {
+        ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj, true, ls.hc_norm[1], ls.hc_q8_down[1], ls.hc_q8_up[1],
+                               ls.hc_q8_inj[1], ls.hc_inj[1], EPS, T, R.xn, R.rs, R.inj2, R.mixed, R.nat_xq, cs);
+        q8_ffn = true;
     } else {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
@@ -2523,6 +2533,10 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
                               R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
+        q8_head = true;
+    } else if (hc_fast_active_) {
+        ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj2, true, R.head.hc_norm, R.head.hc_q8_down, R.head.hc_q8_up,
+                               nullptr, nullptr, EPS, T, R.xn, R.rs, nullptr, R.head_mixed, R.xq, cs);
         q8_head = true;
     } else {
         FusedGrArgs fa[kFusedGrMaxT];
