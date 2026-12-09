@@ -218,7 +218,7 @@ export function apply(ctx, config = {}) {
     try { model = await llm.resolveModelInfo(options.provider, options.model, options.signal); } catch { /* use the Harness defaults */ }
     // Keep the cheaper summary (#7385) when this exact model supports turning reasoning off.
     const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
-    const turnReasoningOff = !compactionReasoning && model?.reasoning?.efforts.some(effort => effort.id === 'off');
+    const turnReasoningOff = !compactionReasoning && model?.reasoning?.efforts?.some(effort => effort.id === 'off');
     options = { ...options, ...(turnReasoningOff ? { reasoningEffort: 'off' } : {}), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
     const window = model?.context?.contextWindow ?? 0;
     const messages = options.messages ?? [];
