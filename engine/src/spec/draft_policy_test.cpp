@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -25,6 +26,66 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured shape
+
+// ---- the lookup-window trap (STRATA_DRAFT_PROBE_FULL / STRATA_DRAFT_GUESS_NO1)
+// A start that has run MTP windows of 1, 2, 3 and 6 rows (20 rounds each, the weight cap of cost_ms; the 1-row round time is bimodal per start: m1 = 13.3 or 17.7 ms; m2 15.4,
+// m3 17.3) and then meets an edit-like lookup (proposal of 4 drafts, match 26, q = 0.96 from the prior): the full lookup window is 5 rows, never measured.
+#ifndef DP_OLD_API   // DP_OLD_API: the scenario hash is recorded against the policy without the two switches
+struct Trap {
+    int l5_rounds = 0;      // rounds that ran the 5-row window
+    int l3_rounds = 0;
+    int first_t5 = -1;      // the round index of the first 5-row window
+    int tail_t = 0;         // the window of the last round
+    int tail_l5 = 0;        // 5-row windows among the last 20 rounds
+    double guess5 = 0.0;    // cost_ms(5) before any lookup round
+    std::string table;
+};
+Trap run_trap(bool probe_full, bool guess_no1, double m1, double true_c5, int rounds) {
+    DraftPolicy p(6);
+    p.set_probe_options(probe_full, guess_no1);
+    for (int i = 0; i < 20; ++i) p.observe(false, 1, 0, 0, m1);
+    for (int i = 0; i < 20; ++i) p.observe(false, 2, 1, 0, 15.4);
+    for (int i = 0; i < 20; ++i) p.observe(false, 3, 1, 0, 17.3);   // the MTP window of 3 commits 2 tokens a round
+    for (int i = 0; i < 20; ++i) p.observe(false, 6, 3, 0, 29.0);   // a wider MTP window seen earlier: with 1, 2, 3 it is the fourth size the guess is made from
+    Trap r;
+    r.guess5 = p.cost_ms(5);
+    for (int i = 0; i < rounds; ++i) {
+        const DraftPolicy::Pick k = p.choose(3, 4, 26);
+        const double ms = k.t == 5 ? true_c5 : k.t == 3 ? 17.3 : k.t == 4 ? 21.0 : k.t == 2 ? 15.4 : m1;
+        p.observe(k.lookup, k.t, k.t - 1, 26, ms);       // the whole proposal is accepted
+        if (k.t == 5) { ++r.l5_rounds; if (r.first_t5 < 0) r.first_t5 = i; }
+        if (k.t == 3) ++r.l3_rounds;
+        if (i >= rounds - 20 && k.t == 5) ++r.tail_l5;
+        r.tail_t = k.t;
+    }
+    r.table = p.cost_table_text();
+    return r;
+}
+#endif
+
+// A recorded scenario (a deterministic LCG: proposals, match lengths, acceptances, round times) run with default settings: a hash of every pick.
+// The value was recorded with the policy as it was before the two switches (draft_policy.cpp of positives-v0229).
+uint64_t scenario_hash() {
+    uint64_t h = 1469598103934665603ull, x = 12345;
+    auto rnd = [&x](int n) { x = x * 6364136223846793005ull + 1442695040888963407ull; return (int) ((x >> 33) % (uint64_t) n); };
+    for (int variant = 0; variant < 3; ++variant) {
+        DraftPolicy p(variant == 2 ? 8 : 6);
+        if (variant == 1) p.set_robust(true);
+        for (int i = 0; i < 1500; ++i) {
+            if (i % 200 == 0) p.set_context(variant == 1 ? (long long) i * 40 : 0);
+            const int t_mtp = 1 + rnd(4);
+            const int lk = rnd(3) == 0 ? 0 : 1 + rnd(7);
+            const int match = rnd(40);
+            const DraftPolicy::Pick k = p.choose(t_mtp, lk, match);
+            const int acc = rnd(k.t);
+            const double ms = cost(k.t) * (0.9 + 0.01 * rnd(30)) + (rnd(50) == 0 ? 40.0 : 0.0);
+            p.observe(k.lookup, k.t, acc, match, ms);
+            h = (h ^ (uint64_t) (k.t * 2 + (k.lookup ? 1 : 0))) * 1099511628211ull;
+        }
+    }
+    return h;
+}
+constexpr uint64_t kGoldenScenarioHash = 0x2353df07b3f6ad4cull;
 }  // namespace
 
 int main() {
@@ -951,6 +1012,49 @@ int main() {
         check(held.table_held() && held.calibrating() && !held.fixed(), "learn (b): a table without marks is still held back (the passive path is unchanged)");
         std::error_code ec;
         fs::remove_all(dir, ec);
+    }
+    {
+        std::printf("  (golden hash of the default scenario: 0x%016llx)\n", (unsigned long long) scenario_hash());
+#ifndef DP_OLD_API
+        const char* const n_full = "STRATA_DRAFT_PROBE_FULL";   // (names in variables: the settings register lists only what the engine reads)
+        const char* const n_no1 = "STRATA_DRAFT_GUESS_NO1";
+        const bool env_on = std::getenv(n_full) != nullptr || std::getenv(n_no1) != nullptr;
+        if (env_on) std::printf("  probe switches: the environment sets a switch, the default-hash check is skipped\n");
+        else check(scenario_hash() == kGoldenScenarioHash, "probe switches unset: every pick of a recorded scenario equals the old policy's");
+        // 1. current behaviour (the bug): the 5-row window is never measured after a start with m1 = 17.7, and is taken at once with m1 = 13.3
+        const Trap fast = run_trap(false, false, 13.3, 24.0, 60), slow = run_trap(false, false, 17.7, 24.0, 60);
+        std::printf("  trap: default m1=13.3 guess5=%.2f l5=%d; m1=17.7 guess5=%.2f l5=%d l3=%d\n", fast.guess5, fast.l5_rounds, slow.guess5, slow.l5_rounds, slow.l3_rounds);
+        check(std::fabs(fast.guess5 - 27.6) < 0.1 && std::fabs(slow.guess5 - 30.3) < 0.1, "trap (current behaviour): guessed cost of 5 rows 27.6 ms (m1 13.3) / 30.3 ms (m1 17.7)");
+        check(fast.first_t5 == 0 && fast.tail_l5 == 20, "trap (current behaviour): m1 = 13.3 takes the 5-row window at once and keeps it");
+        check(slow.l5_rounds == 0 && slow.tail_t == 3 && slow.table.find("T5:") == std::string::npos,
+              "trap (current behaviour): m1 = 17.7 stays on the 3-row window, the 5-row one is never measured in 60 rounds");
+        // 2. STRATA_DRAFT_PROBE_FULL: both starts reach the 5-row window within kProbes probes, then the measured cost decides
+        for (const double m1 : {13.3, 17.7}) {
+            const Trap good = run_trap(true, false, m1, 24.0, 60);    // 5 rows really cost 24 ms: kept
+            const Trap bad = run_trap(true, false, m1, 33.0, 60);     // 5 rows really cost 33 ms: probed 3 times, then the 3-row window
+            char w[160];
+            std::snprintf(w, sizeof w, "probe full (m1 %.1f): the 5-row window is measured at the first round and kept when cheaper", m1);
+            check(good.first_t5 == 0 && good.tail_l5 == 20, w);
+            std::snprintf(w, sizeof w, "probe full (m1 %.1f): a really dearer 5-row window is probed 3 times, then the 3-row window wins", m1);
+            check(bad.first_t5 == 0 && bad.l5_rounds == 3 && bad.tail_t == 3 && bad.tail_l5 == 0, w);
+        }
+        // 3. STRATA_DRAFT_GUESS_NO1: the guess no longer moves with the 1-row time
+        const Trap n13 = run_trap(false, true, 13.3, 24.0, 60), n17 = run_trap(false, true, 17.7, 24.0, 60);
+        std::printf("  guess no1: m1=13.3 guess5=%.2f; m1=17.7 guess5=%.2f\n", n13.guess5, n17.guess5);
+        check(std::fabs(n17.guess5 - n13.guess5) < 0.02 * n13.guess5, "guess no1: guess of 5 rows with m1 = 17.7 within 2% of the one with m1 = 13.3");
+        check(n17.first_t5 == 0 && n17.tail_l5 == 20, "guess no1: m1 = 17.7 takes the 5-row window too");
+        // size 1 alone is still a guess base (nothing else measured)
+        DraftPolicy only1(6);
+        only1.set_probe_options(false, true);
+        for (int i = 0; i < 5; ++i) only1.observe(false, 1, 0, 0, 13.3);
+        DraftPolicy only1_def(6);
+        only1_def.set_probe_options(false, false);
+        for (int i = 0; i < 5; ++i) only1_def.observe(false, 1, 0, 0, 13.3);
+        check(only1.cost_ms(5) == only1_def.cost_ms(5), "guess no1: with only size 1 measured the guess is the same as before");
+        // both
+        const Trap both = run_trap(true, true, 17.7, 24.0, 60);
+        check(both.first_t5 == 0 && both.tail_l5 == 20, "both switches: the 5-row window at once, kept");
+#endif
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
