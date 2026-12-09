@@ -15,6 +15,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cfloat>
@@ -227,10 +228,23 @@ constexpr int AS4 = 33;   // local row stride of the Q / K / V tiles in float4 (
 constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query] in float4 (36 floats)
 }
 
-bool df2_bf16_ring_supported() { return false; }
+bool df2_bf16_ring_supported() {
+    const char* e = std::getenv("STRATA_DF2_KV_BF16");
+    return !(e && e[0] == '0');
+}
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
-                   int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+namespace {
+inline sycl::float4 load_ring4(const float* p) {
+    return *reinterpret_cast<const sycl::float4*>(p);
+}
+inline sycl::float4 load_ring4(const uint16_t* p) {
+    const sycl::ushort4 u = *reinterpret_cast<const sycl::ushort4*>(p);
+    return sycl::float4(f32_from_bf16(u.x()), f32_from_bf16(u.y()), f32_from_bf16(u.z()), f32_from_bf16(u.w()));
+}
+
+template <typename RingT>
+void df2_attention_impl(const float* q, const RingT* kring, const RingT* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                        int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
     if (q_heads < 4 || (q_heads % 4) != 0 || kv_heads < 1 || ((q_heads / 4) % kv_heads) != 0)
         throw std::invalid_argument("df2_attention: unsupported q_heads / kv_heads");
     const int nqg = q_heads / 4;
@@ -280,12 +294,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                 const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*2, qg*2+1, dims dg*8 .. +7
                 const int qg = tid >> 4, kg = tid & 15;         // S: queries qg*2 .. +1, keys kg*2 .. +1
                 const int k_end = sycl::min(k_begin + CK, nkeys);
-                auto load_tile = [&](int k0, const float* ring, const float* blk) {
+                auto load_tile = [&](int k0, const RingT* ring, const float* blk) {
 #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         const int i = tid + u * 256, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                         sycl::float4 v(0.f, 0.f, 0.f, 0.f);
-                        if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+                        if (k < nctx) v = load_ring4(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
                         else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
                         Ks[t * AS4 + d4] = v;
                     }
@@ -417,12 +431,12 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             const int qg_pv = tid >> 4, dg_pv = tid & 15;   // PV: queries qg*4 .. +3, dims dg*8 .. +7
             const int k_end = sycl::min(k_begin + CK, nkeys);
             // a tile is 32 keys x 128 dims = 1024 float4: eight per work-item
-            auto load_tile = [&](int k0, const float* ring, const float* blk) {
+            auto load_tile = [&](int k0, const RingT* ring, const float* blk) {
                 #pragma unroll
                 for (int u = 0; u < 8; ++u) {
                     const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                     sycl::float4 v(0.f, 0.f, 0.f, 0.f);
-                    if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+                    if (k < nctx) v = load_ring4(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
                     else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
                     Ks[t * AS4 + d4] = v;
                 }
@@ -536,6 +550,17 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         const int row = qi >> 2, g = qi & 3;
         quant_block(sg, L > 0.0f ? o / L : 0.0f, (qgrp * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, static_cast<int8_t*>(xq), xd);
     });
+}
+}  // namespace
+
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                   int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    df2_attention_impl<float>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal);
+}
+
+void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                        int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr, bool causal) {
+    df2_attention_impl<uint16_t>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch_ptr, causal);
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
@@ -945,6 +970,29 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
             const size_t at = ((size_t) h * slots + slot) * HD + d;
             kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
             vring[at] = vin[((size_t) r * heads + h) * HD + d];
+            if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
+        });
+    });
+}
+
+void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows, int heads,
+                      float eps, void* stream, int64_t* tag, const int32_t* epoch_ptr) {
+    sycl::queue* qu = strata::q_of(stream);
+    qu->submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> red(4, hd), y(HD, hd);
+        hd.parallel_for(sycl::nd_range<2>({(size_t) heads, (size_t) rows * HD}, {1, HD}), [=](nd_item<2> it) DF2_SG32 {
+            const int h = (int) it.get_group(0), r = (int) it.get_group(1), d = (int) it.get_local_id(1);
+            const float x = kin[((size_t) r * heads + h) * HD + d];
+            const float tot = head_norm(it, red, x, eps);
+            const float v = x * sycl::rsqrt(tot / (float) HD + eps) * gk[d];
+            y[d] = v;
+            bar(it);
+            const int i = d & 63;
+            const float c = table[(r * 2 + 0) * 64 + i], sn = table[(r * 2 + 1) * 64 + i];
+            const int slot = (int) (pos[r] % slots);
+            const size_t at = ((size_t) h * slots + slot) * HD + d;
+            kring[at] = bf16_from_f32(d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn);
+            vring[at] = bf16_from_f32(vin[((size_t) r * heads + h) * HD + d]);
             if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
         });
     });
