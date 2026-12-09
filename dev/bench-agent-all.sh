@@ -35,6 +35,7 @@ STRATA_FAIL_ON_REGRESSION="${STRATA_FAIL_ON_REGRESSION:-0}"
 STRATA_TOK_THRESHOLD="${STRATA_TOK_THRESHOLD:-5.0}"
 STRATA_LAT_THRESHOLD="${STRATA_LAT_THRESHOLD:-10.0}"
 STRATA_QUALITY_THRESHOLD="${STRATA_QUALITY_THRESHOLD:-10.0}"
+STRATA_POWER="${STRATA_POWER:-0}"
 QUALIFIED_PORT=1234
 DEV_PORT=19184
 QUALIFIED_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4.json"
@@ -101,6 +102,17 @@ if [[ "$STRATA_PLAN" == 1 ]]; then
     done
   done
   echo "[plan] $total case-runs total across 2 engines (live qualified + dev abliterated)"
+  exit 0
+fi
+
+if [[ "$STRATA_POWER" == 1 ]]; then
+  echo "[power] statistical power analysis (pilot data from dev engine results)"
+  python3 "$REPO/dev/bench-agent-power.py" \
+    --pilot "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+    --effect-size 5.0 --alpha 0.05 --power 0.80 \
+    --baseline-mean 38.0 --secs-per-run 60 \
+    --cases 7 --modes 3 --engines 2 2>/dev/null || \
+    echo "   (power analysis needs pilot data — run once with STRATA_RUNS=1 first)"
   exit 0
 fi
 
@@ -326,3 +338,21 @@ python3 "$REPO/dev/bench-agent-report.py" \
   --baseline-flags "$REPO/dev/bench-agent-baseline-flags.json" \
   --out "$REPO/dev/bench-agent-report.html" 2>/dev/null || \
   echo "   (HTML report could not be generated — results files may not exist yet)"
+
+# --- case health / flakiness check --------------------------------------------
+echo "==> checking case health (flakiness / variance)"
+python3 "$REPO/dev/bench-agent-health.py" \
+  --cv-threshold 15.0 --hold-threshold 25.0 \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
+  echo "   (health check could not be run — results files may not exist yet)"
+
+# --- answer diff (live vs dev abliterated) ------------------------------------
+QUALITY_DATASET="$REPO/benchmarks/strata_graph_eval_v1.jsonl"
+echo "==> answer diff: live vs dev abliterated"
+python3 "$REPO/dev/bench-agent-diff.py" \
+  --label-a "live" --label-b "dev-abliterated" \
+  --dataset "$QUALITY_DATASET" \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
+  echo "   (answer diff could not be run — results files may not exist yet)"

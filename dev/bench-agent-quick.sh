@@ -21,6 +21,7 @@ STRATA_MAX_RETRIES="${STRATA_MAX_RETRIES:-0}"
 STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
 STRATA_LAUNCH="${STRATA_LAUNCH:-0}"
 STRATA_PLAN="${STRATA_PLAN:-0}"
+STRATA_POWER="${STRATA_POWER:-0}"
 DEV_PORT="${STRATA_PORT:-19184}"
 DEV_MODEL="${STRATA_MODEL:-strata/qwen4-35b-a3b-compact-abliterated}"
 
@@ -81,6 +82,17 @@ if [[ "$STRATA_PLAN" == 1 ]]; then
     done
   done
   echo "[plan] $total case-runs total"
+  exit 0
+fi
+
+if [[ "$STRATA_POWER" == 1 ]]; then
+  echo "[power] statistical power analysis (pilot data from $OUTDIR)"
+  python3 "$REPO/dev/bench-agent-power.py" \
+    --pilot "$OUTDIR/results_"*.jsonl \
+    --effect-size 5.0 --alpha 0.05 --power 0.80 \
+    --baseline-mean 38.0 --secs-per-run 60 \
+    --cases 7 --modes 3 --engines 1 2>/dev/null || \
+    echo "   (power analysis needs pilot data — run once with STRATA_RUNS=1 first)"
   exit 0
 fi
 
@@ -188,3 +200,10 @@ python3 "$REPO/dev/bench-agent-quality.py" \
   "$OUTDIR/results_"*.jsonl \
   --dataset "$QUALITY_DATASET" 2>/dev/null || \
   echo "   (quality scoring could not be run — results files may not exist yet)"
+
+# --- case health / flakiness check --------------------------------------------
+echo "==> checking case health (flakiness / variance)"
+python3 "$REPO/dev/bench-agent-health.py" \
+  --cv-threshold 15.0 --hold-threshold 25.0 \
+  "$OUTDIR/results_"*.jsonl 2>/dev/null || \
+  echo "   (health check could not be run — results files may not exist yet)"
