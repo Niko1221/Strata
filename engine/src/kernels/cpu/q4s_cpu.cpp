@@ -44,7 +44,9 @@ namespace strata::kernels::cpu {
 
 namespace {
 
+#if STRATA_Q4S_HAVE_NEON
 #include "q4s_unpack.inl"
+#endif
 
 inline float q4s_div255_exact(uint32_t u) {
     const float uf = static_cast<float>(u);
