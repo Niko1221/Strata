@@ -6,6 +6,7 @@
 #   STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh   # retry fleet-pressure holds
 #   STRATA_ISOLATE=0 dev/bench-agent-all.sh   # don't pause Hermes gateway
 #   STRATA_VALIDATE=1 dev/bench-agent-all.sh  # dry-run: check configs only, don't run
+#   STRATA_PLAN=1 dev/bench-agent-all.sh      # show execution plan, don't run
 #
 # Consolidates inference around the abliterated Qwen4-35B-A3B-Compact model
 # (SC117/Qwen4-35B-A3B-abliterated-Strata) for the dev engine.
@@ -21,6 +22,7 @@ STRATA_RUNS="${STRATA_RUNS:-1}"
 STRATA_MAX_RETRIES="${STRATA_MAX_RETRIES:-0}"
 STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
 STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
+STRATA_PLAN="${STRATA_PLAN:-0}"
 QUALIFIED_PORT=1234
 DEV_PORT=19184
 QUALIFIED_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4.json"
@@ -70,6 +72,23 @@ trap restore EXIT
 
 if [[ "$STRATA_VALIDATE" == 1 ]]; then
   validate_config || exit 1
+  exit 0
+fi
+
+if [[ "$STRATA_PLAN" == 1 ]]; then
+  echo "[plan] execution plan (STRATA_RUNS=$STRATA_RUNS, STRATA_MAX_RETRIES=$STRATA_MAX_RETRIES)"
+  echo "[plan] modes: $MODES"
+  echo "[plan] cases: $CASES"
+  total=0
+  for mode in $MODES; do
+    for case_id in $CASES; do
+      total=$((total + 1))
+      ctx="no"
+      [[ "$mode" != "no_context" ]] && ctx="yes"
+      echo "  $mode / $case_id (runs=$STRATA_RUNS, repository_context=$ctx)"
+    done
+  done
+  echo "[plan] $total case-runs total across 2 engines (live qualified + dev abliterated)"
   exit 0
 fi
 
@@ -214,3 +233,11 @@ python3 "$REPO/dev/bench-agent-summary.py" \
   "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
   "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
   echo "   (summary table could not be generated — results files may not exist yet)"
+
+# --- trend tracking ------------------------------------------------------------
+TREND_FILE="$REPO/dev/bench-agent-trend.jsonl"
+echo "==> recording trend to $TREND_FILE"
+record_trend_from_results "$TREND_FILE" \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
+  echo "   (trend could not be recorded — results files may not exist yet)"

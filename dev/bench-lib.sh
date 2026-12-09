@@ -211,3 +211,113 @@ with open(sys.argv[1]) as f:
 sys.exit(0 if found >= runs else 1)
 " "$jsonl_file" "$case_id" "$mode" "$runs" 2>/dev/null
 }
+
+# --- trend tracking -----------------------------------------------------------
+
+# Compute aggregate metrics from results files and append to trend file.
+# Usage: record_trend_from_results <trend_file> <results_dir_or_glob> [...]
+record_trend_from_results() {
+  local trend_file="$1"
+  shift
+  python3 -c "
+import json,sys,glob,os
+from collections import defaultdict
+
+trend_file=sys.argv[1]
+paths=sys.argv[2:]
+
+# Expand directories into results files
+expanded=[]
+for p in paths:
+    if os.path.isdir(p):
+        expanded.extend(sorted(glob.glob(os.path.join(p,'results_*.jsonl'))))
+        expanded.extend(sorted(glob.glob(os.path.join(p,'results.jsonl'))))
+    else:
+        expanded.extend(sorted(glob.glob(p)))
+
+records=[]
+for p in expanded:
+    with open(p) as f:
+        for line in f:
+            line=line.strip()
+            if not line: continue
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                continue
+
+# Aggregate by (engine, mode)
+agg=defaultdict(lambda: {'completed':0,'held':0,'completion_tokens':0,'model_ms':0.0,'cases':0})
+for r in records:
+    mode=r.get('mode')
+    result=r.get('result') or {}
+    status=result.get('status') or r.get('status')
+    model=result.get('model')
+    if 'abliterated' in (model or '').lower():
+        engine='dev-0.1.77-abliterated'
+    elif 'compact' in (model or '').lower():
+        engine='live-0.1.75.1'
+    else:
+        continue
+    key=(engine,mode)
+    agg[key]['cases']+=1
+    if status=='completed':
+        agg[key]['completed']+=1
+        usage=result.get('usage') or {}
+        ct=usage.get('completion_tokens',0) or 0
+        agg[key]['completion_tokens']+=int(ct)
+        for rd in result.get('model_rounds') or []:
+            agg[key]['model_ms']+=float(rd.get('latency_ms',0) or 0)
+    else:
+        agg[key]['held']+=1
+
+import datetime
+ts=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+lines=[]
+for key in sorted(agg):
+    a=agg[key]
+    tok_s=None
+    lat_s=None
+    if a['completed']>0 and a['model_ms']>0:
+        tok_s=round(a['completion_tokens']/(a['model_ms']/1000.0),2)
+        lat_s=round(a['model_ms']/1000.0,2)
+    lines.append('{\"timestamp_utc\":\"%s\",\"engine\":\"%s\",\"mode\":\"%s\",\"completed\":%d,\"held\":%d,\"tok_s\":%s,\"latency_s\":%s}' % (ts,key[0],key[1],a['completed'],a['held'],tok_s if tok_s is not None else 'null',lat_s if lat_s is not None else 'null'))
+
+with open(trend_file,'a') as f:
+    for l in lines:
+        f.write(l+'\n')
+" "$trend_file" "$@"
+}
+
+# Print trend history from a trend file.
+# Usage: show_trend <trend_file>
+show_trend() {
+  local trend_file="$1"
+  [[ -f "$trend_file" ]] || { echo "no trend file: $trend_file"; return 0; }
+  python3 -c "
+import json,sys
+rows=[]
+with open(sys.argv[1]) as f:
+    for line in f:
+        line=line.strip()
+        if not line: continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+if not rows:
+    print('no trend records'); sys.exit(0)
+from collections import defaultdict
+by_em=defaultdict(list)
+for r in rows:
+    by_em[(r['engine'],r['mode'])].append(r)
+for key in sorted(by_em):
+    entries=by_em[key]
+    print(f\"{key[0]} / {key[1]} (last {min(5,len(entries))} runs):\")
+    for e in entries[-5:]:
+        ts=e['timestamp_utc']; c=e['completed']; h=e['held']
+        tk=e['tok_s']; la=e['latency_s']
+        print('  %s completed=%s held=%s tok_s=%s latency_s=%s' % (ts,c,h,tk,la))
+" "$trend_file"
+}
+

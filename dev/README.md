@@ -355,6 +355,9 @@ STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh
 
 # override which modes / cases to run
 STRATA_MODES="no_context adaptive" STRATA_CASES="provider-resolution mcp-tooling" dev/bench-agent-all.sh
+
+# show execution plan without running anything
+STRATA_PLAN=1 dev/bench-agent-all.sh
 ```
 
 Per-case status (completed/held/skipped) is printed inline and saved to
@@ -363,6 +366,8 @@ are skipped on re-run (resume support), so interrupted multi-run sessions can
 be continued without re-running finished cases.
 
 An aggregate comparison table is generated automatically at the end of the run.
+Trend data is appended to `dev/bench-agent-trend.jsonl` for tracking
+improvements/regressions across multiple runs.
 
 **How it works (order matters):** the live qualified suite runs first while port
 1234 is up; then the qualified service is stopped and the dev engine 0.1.77
@@ -402,6 +407,9 @@ STRATA_MAX_RETRIES=5 dev/bench-agent-quick.sh
 
 # override which modes / cases to run
 STRATA_MODES="no_context adaptive" STRATA_CASES="provider-resolution mcp-tooling" dev/bench-agent-quick.sh
+
+# show execution plan without running anything
+STRATA_PLAN=1 dev/bench-agent-quick.sh
 ```
 
 Cases already completed in the output file are skipped on re-run (resume
@@ -435,6 +443,13 @@ python3 dev/bench-agent-summary.py --per-case \
 # per-case as CSV, sorted by delta magnitude (most improved first)
 python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
   dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
+
+# trend history across multiple runs
+python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
+  dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/ > trend.csv
+
+# view trend history (last 5 runs per engine/mode)
+source dev/bench-lib.sh && show_trend dev/bench-agent-trend.jsonl
 ```
 
 `dev/bench-agent-all.sh` runs this summary automatically at the end of a full
