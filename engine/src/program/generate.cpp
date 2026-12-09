@@ -19320,13 +19320,11 @@ int main(int argc, char** argv) {
                             ? ((kv_pool_mgr.gdn_mapped(0) ? kv_pool_mgr.gdn_vmm_chunks() : 0) +
                                kv_pool_mgr.idx_chunks_mapped(0) * kv_pool_mgr.n_qsa())
                             : 0;
+                        const bool non_budget_fail = (short_slabs == 0 && short_vmm == 0);
                         const bool alone_exceeds = (n_active == 1) &&
                             ((cands[0].slabs + solo_slabs + cur_need.extra_slabs > cur_st.budget_slabs) ||
-                             (cands[0].vmm_chunks + solo_vmm + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks) ||
-                             (short_slabs == 0 && short_vmm == 0));
-                        if (n_active <= 1 && (!in_prompt_read || alone_exceeds)) {
-                            // Only slot b is active and all idle owners have been reclaimed: slot b alone
-                            // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.
+                             (cands[0].vmm_chunks + solo_vmm + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks));
+                        auto fail_slot_full = [&](const char* why) {
                             BSlot& vs = bs[b0];
                             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - vs.t0).count();
                             const int64_t vprod = vs.produced;
@@ -19338,17 +19336,23 @@ int main(int argc, char** argv) {
                             vs.ids.clear();
                             vs.checks.clear();
                             (void) kv_pool_mgr.release_owner(b + 1, main_cs);
-                            std::fprintf(stderr, "strata kv-pool: slot %d (pos=%lld) exceeded pool budget alone (%s); ending request\n",
-                                         b, (long long) vpos, perr.c_str());
+                            std::fprintf(stderr, "strata kv-pool: slot %d (pos=%lld) %s (%s); ending request\n",
+                                         b, (long long) vpos, why, perr.c_str());
                             std::printf("BDONE %d %lld kvpool_full %.1f\n", b, (long long) vprod, ms);
                             std::fflush(stdout);
+                        };
+                        if (non_budget_fail || (n_active <= 1 && (!in_prompt_read || alone_exceeds))) {
+                            fail_slot_full(non_budget_fail ? "failed allocation outside pool budget" : "exceeded pool budget alone");
                             break;
                         }
                         const auto decision = strata::core::kv_pool_pick_victim(
                             cands, short_slabs, short_vmm, kvpool_preempt_policy,
                             kvpool_resume_guard, kvpool_max_preempts);
                         const int victim = decision.victim;
-                        if (victim < 0) break;
+                        if (victim < 0) {
+                            fail_slot_full("all active slots reached STRATA_KVPOOL_MAX_PREEMPTS");
+                            break;
+                        }
                         strata::core::KvPoolPreemptCandidate vinfo{};
                         for (const auto& c : cands) {
                             if (c.slot == victim) { vinfo = c; break; }
@@ -21208,6 +21212,16 @@ int main(int argc, char** argv) {
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
                         continue;
+                    }
+                    // --kv-pool: reclaim idle batch owners and verify budget before mutating device state
+                    if (kv_pool_mgr.initialized()) {
+                        std::string kerr;
+                        if (!kvpool_ensure_with_reclaim(0, std::max<int64_t>((int64_t) image.live.ids.size(), 1), -1,
+                                                        /*can_reclaim_solo=*/false, kerr, /*gdn_zero=*/false)) {
+                            refuse("the shared KV pool cannot fit the saved conversation: " + kerr,
+                                   strata::core::SessionError::memory);
+                            continue;
+                        }
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;

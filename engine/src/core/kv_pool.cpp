@@ -168,14 +168,11 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
         budget_vmm_chunks_ = cfg_.vmm_budget_chunks;
     } else if (env_mib > 0) {
         budget_vmm_chunks_ = std::max<int64_t>(single_full, ((uint64_t) env_mib << 20) / vmm_gran_);
-    } else if (cfg_.budget_tokens >= 131072) {
-        // Default at 262K + 4 slots: 240 chunks (480 MiB), covering 1x262K (192-202), 4xshort (168),
-        // 1x100K+3xshort (228), and 4x32K (208), while keeping expert cache within ~0.8% of 1-slot.
-        const int64_t mix_need = std::min<int64_t>(n_batch, 4) * gdn_vmm_chunks_ +
-                                 std::max<int64_t>(n_qsa_ * std::min<int64_t>(n_batch, 4), (idx_chunks_full * 2) / 3);
-        budget_vmm_chunks_ = std::max<int64_t>(single_full, std::min<int64_t>(mix_need, 240));
     } else {
-        budget_vmm_chunks_ = std::max<int64_t>(single_full, idx_chunks_full + std::min<int64_t>(n_batch, 4) * gdn_vmm_chunks_);
+        // Monotonic VMM budget: never shrinks as budget_tokens grows, capped at 240 chunks (480 MiB)
+        // for large pools unless single_full itself requires more.
+        const int64_t full_need = idx_chunks_full + std::min<int64_t>(n_batch, 4) * gdn_vmm_chunks_;
+        budget_vmm_chunks_ = std::max<int64_t>(single_full, std::min<int64_t>(full_need, 240));
     }
 
     // 1. Allocate ONE shared resident VRAM KV pool + SharedKvStreamMap per QSA layer,
@@ -707,6 +704,11 @@ int64_t KvPoolManager::release_owner(int owner, void* stream) {
         }
         used_slabs_ -= O.slabs_mapped;
         O.slabs_mapped = 0;
+        if (O.d_slab_buf != nullptr && !O.h_slab_buf.empty()) {
+            (void) cudaMemsetAsync(O.d_slab_buf, 0,
+                                   O.h_slab_buf.size() * sizeof(strata::kernels::KvHostSlab),
+                                   (cudaStream_t) stream);
+        }
     }
     if (O.idx_chunks > 0) {
         for (int64_t qi = 0; qi < n_qsa_; ++qi) {
@@ -846,6 +848,11 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
         }
         F.slabs_mapped = 0;
         T.slabs_mapped = keep_slabs;
+        if (F.d_slab_buf != nullptr && !F.h_slab_buf.empty()) {
+            (void) cudaMemsetAsync(F.d_slab_buf, 0,
+                                   F.h_slab_buf.size() * sizeof(strata::kernels::KvHostSlab),
+                                   (cudaStream_t) stream);
+        }
         if (!upload_owner_slab_tables(to_owner, err, stream)) {
             fail_cleanup();
             return false;

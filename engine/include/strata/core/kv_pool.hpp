@@ -284,21 +284,25 @@ inline KvPoolPreemptDecision kv_pool_pick_victim(
     int64_t resume_guard,
     int max_preempts) {
     if (cands.empty()) return {-1, "none"};
-    auto pick_lifo = [&]() -> int {
+    auto is_hard_capped = [&](const KvPoolPreemptCandidate& c) -> bool {
+        return max_preempts > 0 && c.preempt_count >= max_preempts;
+    };
+    auto pick_lifo_eligible = [&]() -> int {
         const KvPoolPreemptCandidate* best = nullptr;
         for (const auto& c : cands) {
-            if (!best || c.admit_seq > best->admit_seq ||
-                (c.admit_seq == best->admit_seq && c.slot > best->slot)) {
+            if (is_hard_capped(c)) continue;
+            if (!best || c.admit_seq > best->admit_seq || (c.admit_seq == best->admit_seq && c.slot > best->slot)) {
                 best = &c;
             }
         }
         return best ? best->slot : -1;
     };
     if (policy == KvPoolPreemptPolicy::lifo) {
-        return {pick_lifo(), "lifo"};
+        const int v = pick_lifo_eligible();
+        return {v, v >= 0 ? "lifo" : "max_preempts"};
     }
     auto is_guarded = [&](const KvPoolPreemptCandidate& c) -> bool {
-        if (max_preempts > 0 && c.preempt_count >= max_preempts) return true;
+        if (is_hard_capped(c)) return true;
         if (c.preempt_count > 0 && resume_guard > 0 && c.produced < resume_guard) return true;
         return false;
     };
@@ -313,7 +317,8 @@ inline KvPoolPreemptDecision kv_pool_pick_victim(
         if (!is_guarded(c)) unguarded.push_back(&c);
     }
     if (unguarded.empty()) {
-        return {pick_lifo(), "fallback_lifo"};
+        const int v = pick_lifo_eligible();
+        return {v, v >= 0 ? "fallback_lifo" : "max_preempts"};
     }
     // 1. Cheapest single unguarded candidate that resolves the shortfall on its own.
     const KvPoolPreemptCandidate* best_single = nullptr;
@@ -356,7 +361,8 @@ inline KvPoolPreemptDecision kv_pool_pick_victim(
     if (!contribs.empty()) {
         return {contribs[0]->slot, "cheapest_multi"};
     }
-    return {pick_lifo(), "fallback_lifo"};
+    const int v = pick_lifo_eligible();
+    return {v, v >= 0 ? "fallback_lifo" : "max_preempts"};
 }
 
 }  // namespace strata::core

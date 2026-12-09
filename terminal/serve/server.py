@@ -2116,13 +2116,17 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      priority: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
+        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these).
+        `priority`: a preempted --kv-pool request resuming ahead of newly arriving (`new=True`) requests."""
         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
         with self.slot_cv:
             self.waiting += 1
+            if priority:
+                self.kvpool_priority_waiters = getattr(self, "kvpool_priority_waiters", 0) + 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
         beat = time.monotonic()
@@ -2138,13 +2142,16 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    if turn and new and getattr(self, "kvpool_priority_waiters", 0) > 0:
+                        turn = False
                     if turn and new and ADMIT_SHORT_FIRST > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new and ADMIT_SHORT_FIRST > 0:
-                        with self.slot_cv:              # a shorter one came while this one waited in acquire()
-                            first = self._admit_next() is entry
+                    if new:
+                        with self.slot_cv:              # a priority or shorter waiter arrived while acquiring ctl
+                            first = getattr(self, "kvpool_priority_waiters", 0) == 0 and (
+                                ADMIT_SHORT_FIRST <= 0 or self._admit_next() is entry)
                         if not first:
                             self.ctl.release()
                             with self.slot_cv:
@@ -2163,6 +2170,8 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                        if eligible and new and getattr(self, "kvpool_priority_waiters", 0) > 0:
+                            eligible = False
                         if eligible and new and ADMIT_SHORT_FIRST > 0:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
@@ -2176,9 +2185,11 @@ class StrataEngine:
             with self.slot_cv:
                 previous_waiting = self.waiting
                 self.waiting = max(0, self.waiting - 1)
+                if priority:
+                    self.kvpool_priority_waiters = max(0, getattr(self, "kvpool_priority_waiters", 0) - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if (previous_waiting > 1 and self.waiting <= 1) or priority or (new and ADMIT_SHORT_FIRST > 0):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -2398,6 +2409,8 @@ class StrataEngine:
                 return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
             return keys0
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+        orig_deadline = getattr(cancel, "_strata_queue_deadline", None)
+        queue_timeout_s = max(0.0, orig_deadline - time.monotonic()) if orig_deadline is not None else None
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
@@ -2423,7 +2436,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), priority=(preempt_count > 0))
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2642,6 +2655,17 @@ class StrataEngine:
                                 yield None
                     except ValueError as e:
                         # --kv-pool: if the request alone can NEVER fit in the total pool budget, fail immediately (HTTP 400).
+                        if self._ctl_erred and ("kvpool full" in str(e) or "kvpool budget exceeded" in str(e)) and cancel.is_set():
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
+                            phase = "none"
+                            self._ctl_erred = False
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot = None
+                            return
                         if "kvpool budget exceeded" in str(e):
                             raise
                         # --kv-pool: shared KV/VMM budget temporarily full across active slots. Release the slot and
@@ -2662,13 +2686,17 @@ class StrataEngine:
                             if holding:
                                 self.ctl.release()
                                 holding = False
+                            if orig_deadline is not None:
+                                cancel._strata_queue_deadline = orig_deadline
                             yield from self._kvpool_wait_for_release(epoch0, born, cancel)
                             yield None
                             if cancel.is_set():
                                 return
-                            holding = yield from self._take_control(cancel, len(prompt))
+                            holding = yield from self._take_control(cancel, len(prompt), priority=(preempt_count > 0))
                             if not holding:
                                 return
+                            born = self.gen
+                            lines_q, sq = self.lines, self.slot_q
                             continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
@@ -2787,6 +2815,8 @@ class StrataEngine:
                             if holding:
                                 self.ctl.release()
                                 holding = False
+                            if queue_timeout_s is not None:
+                                cancel._strata_queue_deadline = time.monotonic() + queue_timeout_s
                             yield from self._kvpool_wait_for_release(epoch0, born, cancel)
                             yield None
                             break
