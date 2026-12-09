@@ -1287,7 +1287,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         __syncthreads();                                          // srow
         // the rows past the item's end are not loaded: a warp entirely past it skips the products, and the columns
         // of a partial one are never written (no reduction mixes columns)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         auto load_act = [&](int s, int slot) {
             uint8_t* st = stages + slot * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += NT) {
@@ -1334,7 +1334,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         };
 #pragma unroll
         for (int s = 0; s < AST - 1; ++s) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (s < NS) load_act(s, s);
 #else
             if (s < NS) load_act(s);
@@ -1368,7 +1368,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         static_assert(AST == 2 || AST == 3 || AST == 4, "AST ring depth");
         int cur_slot = 0;
         for (int s = 0; s < NS; ++s) {
