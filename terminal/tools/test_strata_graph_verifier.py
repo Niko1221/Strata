@@ -69,6 +69,24 @@ class ProvenanceVerifierTests(unittest.TestCase):
         result = V.audit_answer(careful, [a, b], events)
         self.assertNotIn("unsupported_cross_path_attribution", {f["code"] for f in result["flags"]})
 
+    def test_negative_cooccurrence_statements_are_not_flagged(self):
+        a, b = "tools/delegate_tool.py", "hermes_cli/runtime_provider.py"
+        answer = (
+            f"No trace-level evidence has been supplied to establish co-occurrence of {a} and {b}. "
+            "That relationship remains unknown."
+        )
+        result = V.audit_answer(answer, [a, b], [])
+        self.assertNotIn("unsupported_cross_path_attribution", {f["code"] for f in result["flags"]})
+
+    def test_execution_caveat_is_not_flagged_as_an_execution_claim(self):
+        literal = "hermes_cli/runtime_provider.py"
+        answer = (
+            f"No native trace anchor was returned for {literal}. "
+            "This does not confirm that the file was compiled, invoked, or altered."
+        )
+        result = V.audit_answer(answer, [literal], [event(literal, "no_anchor_match")])
+        self.assertNotIn("unsupported_execution_or_modification_claim", {f["code"] for f in result["flags"]})
+
     def test_no_flags_is_explicitly_not_a_correctness_proof(self):
         result = V.audit_answer("No path-level claim.", ["src/main.rs"], [])
         self.assertEqual(result["status"], "no_flags")
