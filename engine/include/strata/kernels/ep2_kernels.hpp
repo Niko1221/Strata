@@ -59,6 +59,12 @@ void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_
 void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq_out,
                                 int n_tok, int n_head, int head_dim, void* stream);
 
+void ep2_hc_q8_pascal_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                            const float* w_norm, const uint8_t* q8_down, const uint8_t* q8_up,
+                            const uint8_t* q8_inject, const uint16_t* w_inject,
+                            float eps, int n_tok, float* scratch, float* rs_out,
+                            float* inject_out, float* mixed_out, void* q8_mixed_out, void* stream);
+
 void ep2_hc_q8_split_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
                            const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,
                            int up_stream_stride, const uint8_t* q8_inject, const uint16_t* w_inject,

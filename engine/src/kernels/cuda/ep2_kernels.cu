@@ -934,6 +934,7 @@ constexpr int kHcHalfN = 1024;
 constexpr int kHcC = 4;
 constexpr int kHcD = kHcN * kHcC;
 constexpr int kHcLr = 256;
+constexpr int kHcPr = kHcLr + kHcC;
 constexpr int kHcHalfLr = 128;
 constexpr int kHcHalfPr = kHcHalfLr + kHcC;
 constexpr int kHcQ8B = 34;
@@ -941,7 +942,8 @@ constexpr int kHcKc = 1024;
 constexpr int kHcNkc = kHcD / kHcKc;   // 8
 constexpr int kHcCps = kHcN / kHcKc;   // 2
 constexpr int kHcSpb = kHcKc / 128;    // 8
-constexpr int kHcRpw = 2;              // 2 rows/warp -> 16 rows/block -> 8 row groups (no 64-reg spill on Pascal)
+constexpr int kHcRpw = 2;              // 2 rows/warp -> 16 rows/block (no 64-reg spill on Pascal)
+constexpr int kHcFullRg = kHcLr / (8 * kHcRpw);      // 16
 constexpr int kHcHalfRg = kHcHalfLr / (8 * kHcRpw);  // 8
 
 __device__ __forceinline__ float ep2_hc_warp_sum(float v) {
@@ -1352,6 +1354,273 @@ ep2_hc_q8_gather_mixed_kernel(float* __restrict__ mixed, Ep2Q81Block* __restrict
 }
 
 template <int T>
+__global__ void __launch_bounds__(256, 4)
+ep2_hc_q8_down_pascal_kernel(const float* __restrict__ R, const float* __restrict__ bo_prev,
+                             const float* __restrict__ inj_prev, bool apply,
+                             const float* __restrict__ w_norm, const uint8_t* __restrict__ q8_down,
+                             const uint8_t* __restrict__ q8_inject, const uint16_t* __restrict__ w_inject,
+                             float* __restrict__ part, float* __restrict__ ssg) {
+    __shared__ __align__(16) float xs[T][kHcKc];
+    __shared__ float red[8][T];
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int rg = (int) blockIdx.x;
+    const int kc = (int) blockIdx.y;
+    const int c = kc / kHcCps;
+    const bool inj = (rg == kHcFullRg);
+    const bool inj_bf16 = inj && (q8_inject == nullptr);
+    const int nrows = inj ? (((q8_inject != nullptr || w_inject != nullptr) && warp < kHcC) ? 1 : 0) : kHcRpw;
+    const int row0 = inj ? warp : (rg * 8 + warp) * kHcRpw;
+    const uint8_t* wb = inj ? q8_inject : q8_down;
+    const int sub = lane & 7;
+    const int bl = lane >> 3;
+
+    const int col = kc * kHcKc + 4 * t;
+    const int col_bo = col - c * kHcN;
+    const float4 g = *reinterpret_cast<const float4*>(w_norm + col);
+    float ssp[T];
+    if constexpr (T <= 4) {
+        float4 rr[T];
+        float4 bb[T];
+        float gwk[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            rr[k] = *reinterpret_cast<const float4*>(R + (size_t) k * kHcD + col);
+            if (apply) {
+                bb[k] = *reinterpret_cast<const float4*>(bo_prev + (size_t) k * kHcN + col_bo);
+                gwk[k] = 2.0f * ep2_hc_sigmoid(inj_prev[(size_t) k * kHcC + c] * 0.25f);
+            } else {
+                bb[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                gwk[k] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float4 r = rr[k];
+            if (apply) {
+                r.x = fmaf(bb[k].x, gwk[k], r.x);
+                r.y = fmaf(bb[k].y, gwk[k], r.y);
+                r.z = fmaf(bb[k].z, gwk[k], r.z);
+                r.w = fmaf(bb[k].w, gwk[k], r.w);
+            }
+            ssp[k] = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            float4 r = *reinterpret_cast<const float4*>(R + (size_t) k * kHcD + col);
+            if (apply) {
+                const float gw = 2.0f * ep2_hc_sigmoid(inj_prev[(size_t) k * kHcC + c] * 0.25f);
+                const float4 b = *reinterpret_cast<const float4*>(bo_prev + (size_t) k * kHcN + col_bo);
+                r.x = fmaf(b.x, gw, r.x);
+                r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z);
+                r.w = fmaf(b.w, gw, r.w);
+            }
+            ssp[k] = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float v = ep2_hc_warp_sum(ssp[k]);
+        if (lane == 0) red[warp][k] = v;
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += red[w][t];
+        ssg[t * kHcNkc + kc] = s;
+    }
+    if (nrows == 0) return;
+
+#pragma unroll
+    for (int r = 0; r < kHcRpw; ++r) {
+        if (r >= nrows) break;
+        float acc[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+        const uint8_t* row_q8 = inj_bf16
+                                    ? nullptr
+                                    : (wb + (size_t) (row0 + r) * (kHcD / 32) * kHcQ8B +
+                                       (size_t) kc * (kHcKc / 32) * kHcQ8B);
+#pragma unroll
+        for (int s = 0; s < kHcSpb; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            float4 w;
+            if (inj_bf16) {
+                const uint2 b = *reinterpret_cast<const uint2*>(
+                    w_inject + (size_t) row0 * kHcD + (size_t) kc * kHcKc + v);
+                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else {
+                const uint8_t* blk = row_q8 + (4 * s + bl) * kHcQ8B;
+                const float dq = ep2_hc_half(ep2_hc_ld16(blk));
+                const uint32_t qv = ep2_hc_ld16(blk + 2 + 4 * sub) | (ep2_hc_ld16(blk + 4 + 4 * sub) << 16);
+                w = ep2_hc_q8_four(qv, dq);
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]);
+                acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]);
+                acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const int prow = inj ? (kHcLr + warp) : (row0 + r);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float v = ep2_hc_warp_sum(acc[k]);
+            if (lane == 0) part[((size_t) k * kHcNkc + kc) * kHcPr + prow] = v;
+        }
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(512, 2)
+ep2_hc_q8_up_pascal_kernel(float* __restrict__ R, const float* __restrict__ bo_prev,
+                           const float* __restrict__ inj_prev, bool apply,
+                           const float* __restrict__ w_norm, const uint8_t* __restrict__ q8_up,
+                           const float* __restrict__ part, const float* __restrict__ ssg,
+                           float eps, float* __restrict__ rs_out, float* __restrict__ inject_out,
+                           float* __restrict__ mixed_out, Ep2Q81Block* __restrict__ q8_mixed_out) {
+    __shared__ __align__(16) float s_lo[T][kHcLr];
+    __shared__ float s_rs[T][kHcC];
+    __shared__ float s_mix[T][33];
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    if (t < T * kHcC) {
+        const int k = t >> 2;
+        const int c = t & 3;
+        const float ss = ssg[k * kHcNkc + c * kHcCps] + ssg[k * kHcNkc + c * kHcCps + 1];
+        const float r = rsqrtf(ss / (float) kHcN + eps);
+        s_rs[k][c] = r;
+        if (blockIdx.x == 0 && rs_out != nullptr) rs_out[t] = r;
+    }
+    __syncthreads();
+    for (int i = t; i < T * kHcPr; i += 512) {
+        const int k = i / kHcPr;
+        const int r = i - k * kHcPr;
+        if (r >= kHcLr && (blockIdx.x != 0 || inject_out == nullptr)) continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kHcC; ++c) {
+            const float p = part[((size_t) k * kHcNkc + c * kHcCps) * kHcPr + r] +
+                            part[((size_t) k * kHcNkc + c * kHcCps + 1) * kHcPr + r];
+            sum = fmaf(s_rs[k][c], p, sum);
+        }
+        if (r < kHcLr) {
+            const float x = sum / (float) kHcC;
+            s_lo[k][r] = x / (1.0f + __expf(-x));
+        } else {
+            inject_out[(size_t) k * kHcC + (r - kHcLr)] = sum;
+        }
+    }
+    __syncthreads();
+
+    const int d0 = (int) blockIdx.x * 32;
+    const int v0 = 4 * lane;
+    const int v1 = 4 * lane + 128;
+    const int blk0_off = (v0 >> 5) * kHcQ8B;
+    const int blk1_off = (v1 >> 5) * kHcQ8B;
+    const int sub_off = v0 & 31;
+
+#pragma unroll
+    for (int col_it = 0; col_it < 2; ++col_it) {
+        const int col = col_it * 16 + warp;
+        const int d = d0 + col;
+        float my_sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kHcC; ++c) {
+            const size_t w_row = (size_t) c * kHcN + (size_t) d;
+            const uint8_t* row_q8 = q8_up + w_row * (kHcLr / 32) * kHcQ8B;
+            const uint8_t* b0 = row_q8 + blk0_off;
+            const uint8_t* b1 = row_q8 + blk1_off;
+            const float4 w0 = ep2_hc_q8_four(ep2_hc_ld16(b0 + 2 + sub_off) | (ep2_hc_ld16(b0 + 4 + sub_off) << 16),
+                                             ep2_hc_half(ep2_hc_ld16(b0)));
+            const float4 w1 = ep2_hc_q8_four(ep2_hc_ld16(b1 + 2 + sub_off) | (ep2_hc_ld16(b1 + 4 + sub_off) << 16),
+                                             ep2_hc_half(ep2_hc_ld16(b1)));
+            float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+            if (lane < T) {
+                const size_t r_idx = (size_t) lane * kHcD + w_row;
+                rv = R[r_idx];
+                wn = w_norm[w_row];
+                if (apply) {
+                    bo = bo_prev[(size_t) lane * kHcN + (size_t) d];
+                    ip = inj_prev[(size_t) lane * kHcC + c];
+                }
+            }
+            float mine = 0.0f;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_lo[k][v0]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_lo[k][v1]);
+                float acc = fmaf(w0.x, x0.x, 0.0f);
+                acc = fmaf(w0.y, x0.y, acc);
+                acc = fmaf(w0.z, x0.z, acc);
+                acc = fmaf(w0.w, x0.w, acc);
+                acc = fmaf(w1.x, x1.x, acc);
+                acc = fmaf(w1.y, x1.y, acc);
+                acc = fmaf(w1.z, x1.z, acc);
+                acc = fmaf(w1.w, x1.w, acc);
+                acc = ep2_hc_warp_sum(acc);
+                if (lane == k) mine = acc;
+            }
+            if (lane < T) {
+                if (apply) {
+                    rv = fmaf(bo, 2.0f * ep2_hc_sigmoid(ip * 0.25f), rv);
+                    R[(size_t) lane * kHcD + w_row] = rv;
+                }
+                const float x = rv * wn * s_rs[lane][c];
+                my_sum += x * ep2_hc_sigmoid(mine);
+            }
+        }
+        if (lane < T) {
+            s_mix[lane][col] = my_sum / (float) kHcC;
+        }
+    }
+    __syncthreads();
+    if (warp < T) {
+        const float xi = s_mix[warp][lane];
+        mixed_out[(size_t) warp * kHcN + (size_t) (d0 + lane)] = xi;
+        if (q8_mixed_out != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            Ep2Q81Block* y = q8_mixed_out + (size_t) warp * (kHcN >> 5) + (size_t) blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
+template <int T>
+void launch_ep2_hc_q8_pascal_t(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                               const float* w_norm, const uint8_t* q8_down, const uint8_t* q8_up,
+                               const uint8_t* q8_inject, const uint16_t* w_inject,
+                               float eps, float* scratch, float* rs_out,
+                               float* inject_out, float* mixed_out, void* q8_mixed_out, cudaStream_t cs) {
+    float* part = scratch;
+    float* ssg = scratch + (size_t) T * kHcNkc * kHcPr;
+    const bool has_inject = (inject_out != nullptr && (q8_inject != nullptr || w_inject != nullptr));
+    const unsigned down_gx = (unsigned) (kHcFullRg + (has_inject ? 1 : 0));
+    ep2_hc_q8_down_pascal_kernel<T><<<dim3(down_gx, kHcNkc), 256, 0, cs>>>(
+        R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_inject, w_inject, part, ssg);
+    ep2_hc_q8_up_pascal_kernel<T><<<kHcN / 32, 512, 0, cs>>>(
+        R, bo_prev, inj_prev, apply, w_norm, q8_up, part, ssg, eps, rs_out, inject_out, mixed_out,
+        static_cast<Ep2Q81Block*>(q8_mixed_out));
+}
+
+template <int T>
 void launch_ep2_hc_q8_split_t(float* R, const float* bo_prev, const float* inj_prev, bool apply,
                               const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,
                               int up_stream_stride, const uint8_t* q8_inject, const uint16_t* w_inject,
@@ -1380,6 +1649,29 @@ void launch_ep2_hc_q8_split_t(float* R, const float* bo_prev, const float* inj_p
 }
 
 }  // namespace
+
+void ep2_hc_q8_pascal_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                            const float* w_norm, const uint8_t* q8_down, const uint8_t* q8_up,
+                            const uint8_t* q8_inject, const uint16_t* w_inject,
+                            float eps, int n_tok, float* scratch, float* rs_out,
+                            float* inject_out, float* mixed_out, void* q8_mixed_out, void* stream) {
+    if (n_tok < 1 || n_tok > 8) {
+        std::fprintf(stderr, "ep2_hc_q8_pascal_multi: invalid n_tok=%d\n", n_tok);
+        std::exit(1);
+    }
+    cudaStream_t cs = (cudaStream_t) stream;
+    switch (n_tok) {
+        case 1: launch_ep2_hc_q8_pascal_t<1>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 2: launch_ep2_hc_q8_pascal_t<2>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 3: launch_ep2_hc_q8_pascal_t<3>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 4: launch_ep2_hc_q8_pascal_t<4>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 5: launch_ep2_hc_q8_pascal_t<5>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 6: launch_ep2_hc_q8_pascal_t<6>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        case 7: launch_ep2_hc_q8_pascal_t<7>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+        default: launch_ep2_hc_q8_pascal_t<8>(R, bo_prev, inj_prev, apply, w_norm, q8_down, q8_up, q8_inject, w_inject, eps, scratch, rs_out, inject_out, mixed_out, q8_mixed_out, cs); break;
+    }
+    check("ep2_hc_q8_pascal_multi");
+}
 
 void ep2_hc_q8_split_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
                            const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,

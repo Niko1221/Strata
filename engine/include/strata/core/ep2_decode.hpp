@@ -375,6 +375,7 @@ private:
     bool gdn_grouped_ = false;
     bool ple_enabled_ = false;
     bool hc_q8_active_ = false;
+    bool hc_fast_active_ = false;
     bool hc_split_active_ = false;
     bool dropped_native_dense_ = false;
     uint64_t vram_native_freed_ = 0;
