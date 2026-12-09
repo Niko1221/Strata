@@ -848,6 +848,92 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // Native regression for shared-input dense_i8_tc_q8_multi_mmvq (K=512/2048/2560, T=1/5/8, 2 & 3 outputs + fallback checks).
+    if (!bench_l2act && strata::kernels::dense_i8_tc_supported()) {
+        std::mt19937 rng(86841u);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        const int ks[] = {512, 2048, 2560};
+        const int ts[] = {1, 5, 8};
+        const int nouts_2[] = {2048, 1024};
+        const int nouts_3[] = {2048, 512, 512};
+        int bitwise_checks = 0;
+        for (int n_in : ks) {
+            std::vector<float> hx((size_t) 8 * (size_t) n_in);
+            for (float& v : hx) v = nd(rng);
+            const size_t xqb = strata::kernels::native_q8_1_bytes(n_in, 8);
+            float* dx = nullptr;
+            uint8_t* dxq = nullptr;
+            ck(cudaMalloc(&dx, hx.size() * sizeof(float)), "multi malloc x");
+            ck(cudaMalloc(&dxq, xqb + 16), "multi malloc xq");
+            ck(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "multi h2d x");
+            strata::kernels::native_quantize_q8_1(dx, dxq, n_in, 8, s);
+            ck(cudaStreamSynchronize(s), "multi quant sync");
+
+            for (int n_outs : {2, 3}) {
+                const int* nouts = (n_outs == 2) ? nouts_2 : nouts_3;
+                uint8_t* dw[3] = {};
+                float* dy_ref[3] = {};
+                float* dy_got[3] = {};
+                for (int o = 0; o < n_outs; ++o) {
+                    std::vector<uint8_t> hw;
+                    fill_weights(8, n_in, nouts[o], hw, rng);
+                    ck(cudaMalloc(&dw[o], hw.size() + 16), "multi malloc w");
+                    ck(cudaMemcpy(dw[o], hw.data(), hw.size(), cudaMemcpyHostToDevice), "multi h2d w");
+                    ck(cudaMalloc(&dy_ref[o], (size_t) 8 * (size_t) nouts[o] * sizeof(float)), "multi malloc ref");
+                    ck(cudaMalloc(&dy_got[o], (size_t) 8 * (size_t) nouts[o] * sizeof(float)), "multi malloc got");
+                }
+                strata::kernels::DenseI8TcQ8Out outs[3] = {};
+                for (int o = 0; o < n_outs; ++o) outs[o] = {dw[o], dy_got[o], nouts[o]};
+
+                for (int T : ts) {
+                    for (int o = 0; o < n_outs; ++o) {
+                        if (!strata::kernels::dense_i8_tc_mmvq(8, dw[o], dxq, dy_ref[o], n_in, nouts[o], T, s)) {
+                            std::fprintf(stderr, "FAIL multi ref launch K=%d T=%d o=%d\n", n_in, T, o);
+                            std::exit(1);
+                        }
+                    }
+                    if (!strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, T, outs, n_outs, s)) {
+                        std::fprintf(stderr, "FAIL dense_i8_tc_q8_multi_mmvq launch K=%d T=%d n_outs=%d\n", n_in, T, n_outs);
+                        std::exit(1);
+                    }
+                    ck(cudaStreamSynchronize(s), "multi sync");
+                    for (int o = 0; o < n_outs; ++o) {
+                        const size_t n = (size_t) T * (size_t) nouts[o];
+                        std::vector<float> href(n), hgot(n);
+                        ck(cudaMemcpy(href.data(), dy_ref[o], n * sizeof(float), cudaMemcpyDeviceToHost), "multi d2h ref");
+                        ck(cudaMemcpy(hgot.data(), dy_got[o], n * sizeof(float), cudaMemcpyDeviceToHost), "multi d2h got");
+                        if (std::memcmp(href.data(), hgot.data(), n * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "FAIL dense_i8_tc_q8_multi_mmvq 0-ULP bitwise K=%d T=%d n_outs=%d o=%d\n",
+                                         n_in, T, n_outs, o);
+                            std::exit(1);
+                        }
+                        ++bitwise_checks;
+                    }
+                }
+
+                // Fallback guard checks (run once on K=2048, n_outs=2)
+                if (n_in == 2048 && n_outs == 2) {
+                    strata::kernels::DenseI8TcQ8Out bad_nout[2] = {{dw[0], dy_got[0], 24}, {dw[1], dy_got[1], nouts[1]}};
+                    strata::kernels::DenseI8TcQ8Out bad_align[2] = {{dw[0] + 4, dy_got[0], nouts[0]}, {dw[1], dy_got[1], nouts[1]}};
+                    strata::kernels::DenseI8TcQ8Out four_outs[4] = {outs[0], outs[1], outs[0], outs[1]};
+                    if (strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 1, outs, 1, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 1, four_outs, 4, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 9, outs, 2, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, 256, 1, outs, 2, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 1, bad_nout, 2, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq + 4, n_in, 1, outs, 2, s) ||
+                        strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 1, bad_align, 2, s)) {
+                        std::fprintf(stderr, "FAIL dense_i8_tc_q8_multi_mmvq fallback guard accepted invalid input\n");
+                        std::exit(1);
+                    }
+                }
+                for (int o = 0; o < n_outs; ++o) { cudaFree(dw[o]); cudaFree(dy_ref[o]); cudaFree(dy_got[o]); }
+            }
+            cudaFree(dx); cudaFree(dxq);
+        }
+        std::printf("  Q8_MULTI_MMVQ K={512,2048,2560} T={1,5,8} n_outs={2,3} (%d bitwise + 7 fallback checks) OK\n",
+                    bitwise_checks);
+    }
     if (!bench_l2act)
     for (auto [ty, nm] : types) {
         test_prefill_type(ty, nm, 2560, 8192, bench ? 2048 : 131, bench, s);
