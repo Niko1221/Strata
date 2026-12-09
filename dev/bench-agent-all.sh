@@ -3,6 +3,7 @@
 #
 #   dev/bench-agent-all.sh                    # live qualified (port 1234) + dev 0.1.77 (port 19184)
 #   STRATA_RUNS=3 dev/bench-agent-all.sh      # multi-run statistical confidence
+#   STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh   # retry fleet-pressure holds
 #
 # Stops the qualified service, launches the dev engine 0.1.77 abliterated model
 # via dev/serve-fast.sh, runs the graph benchmark suite (no_context, fixed_context,
@@ -24,6 +25,9 @@ DEV_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json"
 
 MODES="no_context fixed_context adaptive"
 CASES="provider-resolution mcp-tooling gateway-session-routing delegation-routing model-selection negative-control provenance-cardinality"
+
+SUMMARY_FILE="$REPO/dev/bench-agent-all-summary.txt"
+: > "$SUMMARY_FILE"
 
 echo "==> stop qualified service"
 systemctl --user stop xwing-strata-qwen4.service || true
@@ -54,11 +58,14 @@ fi
 
 run_suite() {
   local port="$1" outdir="$2" label="$3"
+  local completed=0 held=0 total=0
   echo "==> $label ($port)"
+  mkdir -p "$outdir"
   for mode in $MODES; do
     for case_id in $CASES; do
-      echo "   $mode / $case_id"
-      STRATA_RUNS="$STRATA_RUNS" STRATA_MAX_RETRIES="$STRATA_MAX_RETRIES" \
+      total=$((total + 1))
+      printf "   %-20s / %-30s ... " "$mode" "$case_id"
+      out=$(STRATA_RUNS="$STRATA_RUNS" STRATA_MAX_RETRIES="$STRATA_MAX_RETRIES" \
         python3 "$REPO/terminal/tools/strata_graph_benchmark.py" \
           --dataset "$REPO/benchmarks/strata_graph_eval_v1.jsonl" \
           --case-id "$case_id" \
@@ -66,9 +73,20 @@ run_suite() {
           --output "$outdir/results_${mode}.jsonl" \
           --base-url "http://127.0.0.1:$port" \
           --enable-repository-context \
-          --max-tokens 768 --timeout 120 > /dev/null 2>&1 || true
+          --max-tokens 768 --timeout 120 2>&1) || true
+      status=$(echo "$out" | python3 -c "import sys,json; d=json.load(sys.stdin.read()); r=d[-1] if isinstance(d,list) else d; print(r.get('result',{}).get('status','?'))" 2>/dev/null || echo "?")
+      if [[ "$status" == "completed" ]]; then
+        completed=$((completed + 1))
+        echo "completed"
+      else
+        held=$((held + 1))
+        echo "held ($status)"
+      fi
+      echo "   $label / $mode / $case_id = $status" >> "$SUMMARY_FILE"
     done
   done
+  echo "   summary: $completed completed / $held held / $total total"
+  echo "$label: completed=$completed held=$held total=$total" >> "$SUMMARY_FILE"
 }
 
 run_suite "$QUALIFIED_PORT" "$REPO/dev/agent-bench-live-1234-final" "live qualified 0.1.75.1"
@@ -83,3 +101,5 @@ systemctl --user start xwing-strata-qwen4.service || true
 sleep 5
 
 echo "==> done. Results in dev/agent-bench-live-1234-final/ and dev/agent-bench-dev-0177-19184-final/"
+echo "==> per-case summary in $SUMMARY_FILE"
+cat "$SUMMARY_FILE"

@@ -327,6 +327,39 @@ STRATA_MAX_RETRIES=5 python3 terminal/tools/strata_graph_benchmark.py \
   --max-retries 5
 ```
 
+### Full suite runner — both engines, abliterated dev by default
+
+`dev/bench-agent-all.sh` runs the complete agent suite (7 cases × 3 modes) against
+both the live qualified service (port 1234) and the dev engine 0.1.77 abliterated
+Compact (port 19184), then restores the qualified service. The dev engine is
+launched via `dev/serve-fast.sh`, which defaults to the abliterated Compact
+model (`dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json`).
+
+```sh
+# one run per case, both engines
+dev/bench-agent-all.sh
+
+# multi-run statistical confidence (3 runs per case)
+STRATA_RUNS=3 dev/bench-agent-all.sh
+
+# retry fleet-pressure holds on the dev engine (x1-370 backpressure)
+STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh
+```
+
+Per-case status (completed/held) is printed inline and saved to
+`dev/bench-agent-all-summary.txt`.
+
+### Aggregate results across engines
+
+`dev/bench-agent-summary.py` reads results JSONL files and prints a markdown
+comparison table of decode tok/s and total model latency per engine/mode:
+
+```sh
+python3 dev/bench-agent-summary.py \
+  dev/agent-bench-live-1234-final/results_*.jsonl \
+  dev/agent-bench-dev-0177-19184-final/results_*.jsonl
+```
+
 ## Tuning plan (gfx1151, Linux)
 
 Defaults already on for gfx1151 are in `docs/STRIX_HALO.md` §4. Opt-in switches
