@@ -43,3 +43,44 @@ test('a model the person pointed at their own GGUF folder keeps that folder for 
  const call=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(call.arguments.gguf_dir,own);assert.equal(call.arguments.data_dir,undefined,'the person\'s folder is not the data folder');
  await f.control.plan({family:'qwen',model:'IQ3_S',context:131072});const other=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(other.arguments.gguf_dir,undefined,'a model Strata downloaded itself keeps its normal folders');
 }finally{await f.cleanup();}});
+
+test('preparing a selected custom Qwen4 build reuses its source and keeps the official build separate', async () => {
+ const f = nativeFixture();
+ try {
+  const family = 'qwen4-35b-a3b', variant = 'UD-IQ4_XS';
+  const official = 'qwen4-35b-a3b-ud-iq4_xs';
+  const model = 'qwen4-35b-a3b-custom-my-qwen';
+  const sibling = 'qwen4-35b-a3b-custom-my-qwen-other';
+  const source = join(f.directory, 'my-qwen.gguf');
+  writeFileSync(source, 'GGUF');
+  const config = `strata-${model}.json`;
+  const siblingConfig = `strata-${sibling}.json`;
+  writeFileSync(join(f.repo, siblingConfig), JSON.stringify({ custom: true, display_name: 'My Qwen',
+   base_family: family, base_model: variant, custom_source: join(f.directory, 'other.gguf') }));
+  writeFileSync(join(f.repo, config), JSON.stringify({ custom: true, display_name: 'My Qwen',
+   base_family: family, base_model: variant, custom_source: source, own_gguf_files: { shard1: source } }));
+  f.catalog.families.push({ family, sizes: [{ id: official, model: variant }] });
+  f.installed.models.push({ model: sibling, config: siblingConfig, ready: true }, { model, config, ready: true });
+  await f.control.refresh(true);
+
+  const args = { family, model: variant, context: 524288, customModelId: model };
+  const calls = () => f.rpcCalls.filter(c => c.name === 'strata_install' && c.arguments?.family === family);
+  await f.control.plan(args);
+  const job = await finishJob(f.control, f.control.operation('install', { ...args, loadAfter: true }).id);
+  assert.equal(job.state, 'done', job.error);
+  assert.equal(f.control.resolveInstance(job.result.instanceId).model, model);
+  assert.deepEqual(calls().map(c => [c.arguments.confirm, c.arguments.custom_label, c.arguments.gguf_dir, c.arguments.gguf_files]),
+   [[false, 'My Qwen', source, { shard1: source }], [true, 'My Qwen', source, { shard1: source }]]);
+
+  await f.control.plan({ family, model: variant, context: 524288 });
+  assert.equal(calls().at(-1).arguments.custom_label, undefined);
+  assert.equal(calls().at(-1).arguments.gguf_dir, undefined);
+  writeFileSync(join(f.repo, config), JSON.stringify({ custom: true, display_name: 'My Qwen',
+   base_family: family, base_model: variant, custom_source: join(f.directory, 'moved.gguf') }));
+  const before = calls().length;
+  await assert.rejects(f.control.plan(args), /local source/);
+  const missing = await finishJob(f.control, f.control.operation('install', args).id);
+  assert.match(missing.error, /local source/);
+  assert.equal(calls().length, before);
+ } finally { await f.cleanup(); }
+});
