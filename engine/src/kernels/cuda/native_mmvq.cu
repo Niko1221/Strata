@@ -660,7 +660,10 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 // P2: __vsubss4(x, 0x20202020) for bytes of x in [0, 63] (Q6_K's codes, so nothing saturates): x | 0x80 is x + 0x80 per
 // byte, minus 0x20 never borrows (0x60..0x9f), and the xor takes the 0x80 back: the same int8 bytes, 2 instructions
 // instead of ptxas's 8 for the saturating subtract sm_80 lacks
-__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+__device__ __forceinline__ int sub32_bytes(int x) {
+    const uint32_t ux = static_cast<uint32_t>(x);
+    return static_cast<int>((ux + 0x60606060u) ^ 0x80808080u);
+}
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
@@ -1136,14 +1139,13 @@ struct IQ4XSTraits {
     [[maybe_unused]] static constexpr int TYPE = 23;   // ggml type
     static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
     __device__ static int kqs(int tid) { return 4 * (tid % 8); }
-    struct W { int2 v[4]; int ls; float dw; float d; };
+    struct W { int2 v[4]; int ls; float dw; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
 #pragma unroll
         for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
         r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = __half2float(w->d);
-        r.d = r.dw * (r.ls - 32);
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
@@ -1155,7 +1157,8 @@ struct IQ4XSTraits {
             sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
             sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
         }
-        const float d = r.d * __low2float(x[iqs / 4].ds);
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
         return d * sumi;
     }
 };

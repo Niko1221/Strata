@@ -23,14 +23,14 @@ run swap swapon --show
 run pci_gpus bash -lc "lspci -nn | grep -Ei 'vga|display|3d|accel|1002|10de'"
 run pci_amd_verbose bash -lc "lspci -nnvv -d 1002: 2>/dev/null | sed -n '1,260p'"
 run drm_ls bash -lc "ls -la /dev/kfd /dev/dri/* 2>/dev/null || true"
-run dmesg_amdgpu bash -lc "dmesg 2>/dev/null | grep -iE 'amdgpu|gfx906|vega20|kfd|xgmi|mi50|radeon vii' | tail -200 || echo 'dmesg not readable (permission denied is expected without root)'"
-run rocm_info bash -lc "command -v rocminfo >/dev/null 2>&1 && rocminfo || echo 'rocminfo missing'"
-run rocm_smi bash -lc "command -v rocm-smi >/dev/null 2>&1 && rocm-smi -a || echo 'rocm-smi missing'"
+run dmesg_amdgpu bash -lc "if ! dmesg 2>/dev/null | grep -iE 'amdgpu|gfx906|vega20|kfd|xgmi|mi50|radeon vii' | tail -200; then echo 'dmesg unavailable or no matching lines (permission denied is expected without root)'; fi"
+run rocm_info bash -lc "if command -v rocminfo >/dev/null 2>&1; then rocminfo || echo 'rocminfo failed (see stderr above)'; else echo 'rocminfo not installed'; fi"
+run rocm_smi bash -lc "if command -v rocm-smi >/dev/null 2>&1; then rocm-smi -a || echo 'rocm-smi failed (see stderr above)'; else echo 'rocm-smi not installed'; fi"
 run hipcc bash -lc "command -v hipcc >/dev/null 2>&1 && hipcc --version || echo 'hipcc missing'"
 run rocm_version bash -lc "ls -la /opt/rocm/.info/ 2>/dev/null || true; echo '---'; cat /opt/rocm/.info/version* 2>/dev/null || true"
 run cmake bash -lc "command -v cmake >/dev/null 2>&1 && cmake --version | head -2 || echo 'cmake missing'"
 run clang bash -lc "command -v clang >/dev/null 2>&1 && clang --version | head -2 || echo 'clang missing'"
-run git_status bash -lc "git rev-parse --show-toplevel 2>/dev/null && git remote -v && git status --short && git log --oneline -1"
+run git_status bash -lc "git rev-parse --show-toplevel 2>/dev/null; git remote 2>/dev/null | sed 's/^/remote: /'; git status --short; git log --oneline -1"
 
 python3 - <<'PY' >"$OUT_DIR/gfx906_candidates.txt" 2>&1 || true
 import re, json, os

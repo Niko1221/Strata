@@ -7089,7 +7089,7 @@ public:
         float* cur = reinterpret_cast<float*>(d_cur.dev_ptr);
         const int merged_dim = merge * merge * D;
         const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
-        if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
+        if (blaslt_.bf16_ready() && sc_x_bf16_.bytes < vit_xbf_need) {
             free_gpu_buffer(sc_x_bf16_);
             (void)alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma);
         }
@@ -7336,7 +7336,7 @@ private:
                 return;
             }
         }
-        if (blaslt_.ready() && M >= blaslt_min_m_ && N >= 64 && K >= 64) {
+        if (blaslt_.bf16_ready() && M >= blaslt_min_m_ && N >= 64 && K >= 64) {
             const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
             if (sc_x_bf16_.bytes >= need) {
                 uint16_t* x_bf = reinterpret_cast<uint16_t*>(sc_x_bf16_.dev_ptr);
@@ -8541,7 +8541,7 @@ private:
                     float* cg  = reinterpret_cast<float*>(sc_ctrl_gain_.dev_ptr);
                     float* cf  = reinterpret_cast<float*>(sc_ctrl_forget_.dev_ptr);
                     if (is_bf && c_.gate_rank == 64 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                        if (blaslt_.ready() && sc_x_bf16_.bytes >= static_cast<size_t>(B) * 2 * D * sizeof(uint16_t)) {
+                        if (blaslt_.bf16_ready() && sc_x_bf16_.bytes >= static_cast<size_t>(B) * 2 * D * sizeof(uint16_t)) {
                             uint16_t* cin_bf = reinterpret_cast<uint16_t*>(sc_x_bf16_.dev_ptr);
                             k1_loop_ctrl_pack_in_bf16<<<dim3(((D >> 2) + 255) / 256, B), 256, 0, stream_>>>(
                                 target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, cin_bf, B, D);

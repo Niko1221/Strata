@@ -128,6 +128,7 @@ public:
     }
 
     bool ready() const noexcept { return ready_; }
+    bool bf16_ready() const noexcept { return ready_ && !rb_mode_; }
 
     // One-time warmup inside backend init(): pays the ~600ms lazy Tensile library load at startup
     // instead of the user's first prompt TTFT, and pre-caches common trunk (M, N, K) shapes!

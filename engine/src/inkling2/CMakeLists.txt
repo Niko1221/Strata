@@ -239,7 +239,12 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
   add_subdirectory(cuda)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND STRATA_ENABLE_HIP)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hip/CMakeLists.txt" AND (STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
+  if(STRATA_HIP_GFX906)
+    # The gfx906 compat path forces STRATA_ENABLE_CUDA and leaves the normal HIP backend off.
+    # Compile the Inkling HIP plugin for gfx906 only so the rocBLAS FP16 fallback is actually built.
+    set(STRATA_HIP_ARCHS "gfx906")
+  endif()
   add_subdirectory(hip)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/metal/CMakeLists.txt" AND APPLE)

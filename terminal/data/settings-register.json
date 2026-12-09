@@ -45563,6 +45563,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_WAVE_R",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2650,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2abb8c2c2",
+   "first_date": "2026-12-09",
+   "since": "v0.2.29",
+   "last_commit": "2abb8c2c2",
+   "last_date": "2026-12-09",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "[gfx906] opt-in rows per wavefront for Wave64 MMVQ (1 default, 2 or 4 when n_out is large).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVQ_WAVE_R_MINOUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2655,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2560",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2abb8c2c2",
+   "first_date": "2026-12-09",
+   "since": "v0.2.29",
+   "last_commit": "2abb8c2c2",
+   "last_date": "2026-12-09",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "[gfx906] minimum n_out before STRATA_MMVQ_WAVE_R applies; test hook.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_WIDE",
    "backends": [
     "sycl"
@@ -65982,6 +66048,39 @@
    "status": "research",
    "owner": "sycl/core",
    "note": "[reviewed] Ring wait timeout for hang diagnosis. [round0213/RESULTS-HWSTALL.md:147]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROCBLAS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_blaslt.hpp",
+     "line": 55,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2abb8c2c2",
+   "first_date": "2026-12-09",
+   "since": "v0.2.29",
+   "last_commit": "2abb8c2c2",
+   "last_date": "2026-12-09",
+   "status": "research",
+   "owner": "inkling2/hip",
+   "note": "[gfx906] force the small rocBLAS FP16 GEMM fallback for Inkling on gfx906.",
    "retire_after": "",
    "retired_in": ""
   },
