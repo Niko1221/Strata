@@ -93,8 +93,14 @@ public:
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
-    // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
+    // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison).
+    // Copies the FIRST `rows` rows from streams_dev() (row 0). A one-token forward's only row is row 0.
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
+    // One row of that buffer. `row` is 0 .. nrows-1 of the last forward(); the last token of a multi-row chunk is row nrows-1.
+    // Copies and synchronises only this row. Valid until the next forward, as streams_dev().
+    bool copy_residual_row(std::vector<float>& out, int row, int nrows, std::string& err);
+    // layer index (n_layers - 1), hyper-connection streams, hidden width. False before the model is loaded.
+    bool residual_shape(int& layer, int& streams, int& dim) const;
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
 

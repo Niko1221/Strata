@@ -645,6 +645,9 @@ def check_request_sampling(req) -> None:
     lct = (req or {}).get("loop_cd_thinking")
     if lct is not None and not isinstance(lct, bool):
         raise ValueError("loop_cd_thinking: true or false")
+    hs = (req or {}).get("return_hidden_states")
+    if hs is not None and hs != "last_prompt_token":
+        raise ValueError("return_hidden_states: \"last_prompt_token\", or omit the field")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

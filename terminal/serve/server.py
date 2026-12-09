@@ -369,6 +369,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve.hidden_state import HiddenExport, not_produced_payload, not_supported_payload, parse_hs_line  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -1514,8 +1515,8 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, q4s: bool = False) -> str:
         if q4s:
-            # Qwen4's standalone engine (serve/qwen4_kind.py, qwen4_family.STRATA_GEN_KEYS): temperature, top_p, top_k (at most 64), min_p, the three penalties and their window, seed.  Never hold=, logprobs=, image=, the 
-            # loop keys or any other: the engine answers `ERR unsupported key` (pen_from is added per continued leg by pen_from_key; thinking= is not needed: the template carries the level)
+            # Qwen4's standalone engine (serve/qwen4_kind.py, qwen4_family.STRATA_GEN_KEYS): temperature, top_p, top_k (at most 64), min_p, the three penalties and their window, seed, and hidden= when the client asked
+            # for the last prompt token. Never hold=, logprobs=, image=, the loop keys or any other: the engine answers `ERR unsupported key` (pen_from is added per continued leg by pen_from_key; thinking= is not needed: the template carries the level)
             keys = ""
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0:
@@ -1551,6 +1552,10 @@ class StrataEngine:
             lct = sampling.get("loop_cd_thinking")
             if isinstance(lct, bool):
                 keys += f" loop_cd_thinking={1 if lct else 0}"
+            # Only when the caller left the field in. generate() removes it unless INFO says hidden=r39, so an older
+            # engine (which rejects an unknown key) is never sent it.
+            if sampling.get("return_hidden_states") == "last_prompt_token":
+                keys += " hidden=last_prompt_token"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
                 keys += " image=" + ling32_kind.encode_path(p)
             return keys
@@ -2911,12 +2916,25 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    def _prompt_hidden_ready(self) -> bool:
+        """The single-request q4 loop advertised `hidden=r39`. A batch engine did not, and an older engine has no such word."""
+        info = getattr(self, "info", None) or {}
+        if str(info.get("hidden") or "") != "r39":
+            return False
+        if info.get("batch_slots"):
+            return False
+        return getattr(self, "q4s_engine", False) is True
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if sampling and sampling.get("return_hidden_states") == "last_prompt_token" and not self._prompt_hidden_ready():
+            # Before any token, and without the GEN key: an older engine would refuse the request on an unknown key.
+            yield HiddenExport(not_supported_payload())
+            sampling = {k: v for k, v in sampling.items() if k != "return_hidden_states"}
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "batch", 0):
@@ -2949,6 +2967,8 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
         done = False
+        saw_hidden = False
+        want_hidden = (sampling or {}).get("return_hidden_states") == "last_prompt_token"
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -2996,10 +3016,17 @@ class StrataEngine:
                 beat = heard
                 if stall_state:
                     stall_state.clear()
+                if line.startswith("HS "):
+                    saw_hidden = True
+                    yield HiddenExport(parse_hs_line(line))
+                    continue
                 if line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
                         return
+                    if want_hidden and not saw_hidden:
+                        saw_hidden = True
+                        yield HiddenExport(not_produced_payload())
                     t = int(line[2:])
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
@@ -3035,6 +3062,9 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
+                    if want_hidden and not saw_hidden and self.last.get("finish") != "cancel":
+                        saw_hidden = True
+                        yield HiddenExport(not_produced_payload())
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
@@ -6735,6 +6765,11 @@ class Service:
                             # the engine's heartbeat sends when nothing has gone out for KEEPALIVE_S.
                             last_out = time.perf_counter()
                             for t in gen:
+                                if isinstance(t, HiddenExport):
+                                    payload = dict(t.payload)
+                                    payload["request_id"] = request_id
+                                    yield "hidden", payload
+                                    continue
                                 if t is None:               # heartbeat while the engine is quiet
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.perf_counter()
@@ -7453,6 +7488,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c = chunk({})
             c["strata_mcp"] = x
             yield c
+        elif kind == "hidden":
+            # Empty delta: the vector is not answer text. It goes out before the role chunk and before any content.
+            c = chunk({})
+            c["strata_hidden_state"] = x
+            yield c
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
@@ -7524,6 +7564,10 @@ def structured_chunks(chunks, validator):
                 yield chunk
                 continue
             progress = chunk is not None and "prompt_progress" in chunk
+            # The hidden-state chunk has no answer text to validate. Send it as it arrives, ahead of the buffered reply.
+            if chunk is not None and chunk.get("strata_hidden_state") and not ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content"):
+                yield chunk
+                continue
             if chunk is not None and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
                 yield from buffered
                 yield chunk

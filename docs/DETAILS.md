@@ -657,6 +657,34 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `--parallel`, only a `max_tokens` 1 request gets them: it is the one a batch slot decodes through the single-token
   path, which writes an LP line. A longer reply there is a 400, since the slot's `BT` lines carry none -- entries for
   a prefix only, which a client cannot tell from the model's own answer.
+- **Last prompt token's hidden state (opt-in, Qwen4 Compact on the single-request q4 engine).** A client that wants the
+  residual of the prompt it just sent, for a classifier of its own, adds `"return_hidden_states": "last_prompt_token"`
+  on `POST /v1/chat/completions`. Strata does not choose the classifier. Omit the field and the request is unchanged.
+  When the loaded engine's INFO line says `hidden=r39`, the same request returns one vector and then the answer.
+  A streamed reply sends the vector in its own chunk, before any `delta.content`:
+
+  ```json
+  {"model": "qwen4-35b-a3b", "stream": true, "messages": [{"role": "user", "content": "Say hi."}], "return_hidden_states": "last_prompt_token"}
+  ```
+
+  ```json
+  {"choices": [{"index": 0, "delta": {}, "finish_reason": null}], "strata_hidden_state": {"status": "ok", "request": "last_prompt_token", "representation": "r39", "point": "residual_streams_after_last_layer", "layer_index": 39, "shape": [4, 2048], "dtype": "float32", "order": "stream_major", "format": "float32_le_base64", "model": "Qwen4-35B-A3B-Compact.strata", "rows": 32, "row": 31, "request_id": "216cca0bca30", "data": "<base64>"}}
+  ```
+
+  `data` is little-endian float32, base64. `order` `stream_major` is stream 0, then stream 1, each of length `shape[1]`.
+  `representation` `r39` is the residual streams after the last layer, the point `--jobs` writes as `R39.f32`. It is not
+  the final mixer and not the logits. `shape` alone is not enough: match `representation`, `point`, `dtype`, `order`
+  and `model` to the classifier. A non-streaming reply puts the same object on the completion, not in `message.content`.
+  Any other value is a 400. A model or backend that cannot export it, including an older engine and `--parallel` above 1,
+  still answers, and the same object has `"status": "unavailable"` and `"code": "not_supported"`. A request that was
+  stopped before the prompt's last token was read does not keep the vector for the next request.
+  The read point is the one `--jobs` writes as `R39.f32`: the residual streams after the last layer, after the
+  prompt's last token. `row` is the last row of the last prefill chunk (`rows - 1`). One CUDA run: Qwen4-35B-A3B
+  Compact, q4_lite, an RTX 4070 Laptop (8 GB), one slot, chunk 32, a 160-token prompt whose last chunk was 32 rows.
+  The exported 8192 float32 values matched that prompt's `--jobs` `R39.f32` with maximum absolute error 0.0275 and
+  mean absolute error 0.0036 (cosine 0.999996). The first row of the same chunk differed by 18.7. The remaining gap
+  is the multi-row prefill against `--jobs`, which forwards the last token on its own. HIP, SYCL, Metal, other packs
+  and `--parallel` above 1 were not run.
 - `STRATA_SPEC_PROB=1` with the default `--spec-min-p` gate: the gate tests the token the draft head drew from its distribution
   q. A draft that fails the gate still counts as a proposal. The verifier keeps q's mass on the tokens that pass the gate
   (not renormalised; call it mu), accepts an offered token D with probability min(1, p(D)/mu(D)), and draws the replacement

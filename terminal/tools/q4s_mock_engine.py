@@ -12,15 +12,17 @@ Environment: Q4S_MOCK_END_IDS ("248046,248044"), Q4S_MOCK_STAT, and for the flag
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import struct
 import sys
 import threading
 import time
 
 #: flag -> number of values (the engine's list: SHIP's GATE-Q4-SERVE).  Anything else exits 2.
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-         "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--mtp": 1, "--spec": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,       # --kv fp16|int8|fp8|k8v4|q4_0 (Q4-KV, merged into int-0226)
+         "--vram-budget": 1, "--vram-reserve": 1, "--ram-reserve-mib": 1, "--embed-host": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--mtp": 1, "--spec": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,       # --kv fp16|int8|fp8|k8v4|q4_0 (Q4-KV, merged into int-0226)
          "--script": 1, "--record": 1, "--delay": 1}
 #: accepted and ignored by the real engine (a stderr note)
 IGNORED_FLAGS = {"--vision": 1, "--loop-coda": 1, "--loop-direct-t1": 0, "--spec-min-p": 1,
@@ -92,8 +94,10 @@ def main(argv=None) -> int:
     slots = 1 if (opts.get("--loop-adapter") or opts.get("--loop-file")) else min(asked_slots, int(os.environ.get("Q4S_MOCK_SLOTS") or asked_slots))
     loop_file = opts.get("--loop-adapter") or opts.get("--loop-file")                      # Q4S_MOCK_OLD=1: an engine from before the Loop (it rejects the flag's keys)
     loop_passes = int(opts.get("--loop-passes") or opts.get("--loop") or 2) if loop_file and not os.environ.get("Q4S_MOCK_OLD") else 0
+    hidden_on = os.environ.get("Q4S_MOCK_HIDDEN") == "1" and slots == 1
     say(f"INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model={base} layers=40 vocab=248320 chunk={chunk} session_reuse=1 tier=A vram_ranks=256 host_ranks=0 "
         f"spec=off images=0 loop={1 if loop_passes else 0}" + (f" loop_passes={loop_passes}" if loop_passes else "") + " vram_experts=10240 host_experts=0 embed_host=0"
+        + (" hidden=r39" if hidden_on else "")
         + (f" batch_slots={slots}" if slots > 1 else ""))
     say(f"READY {ctx} stop")
     stop = threading.Event()
@@ -145,9 +149,15 @@ def main(argv=None) -> int:
         if loop_passes and "loop_passes" in keys and keys["loop_passes"] not in ("1", str(loop_passes)):
             say(f"ERR loop_passes: 1 or {loop_passes} (the loaded --loop), got {keys['loop_passes']}")
             continue
-        bad = [k for k in keys if k not in GEN_KEYS and not (loop_passes and k in LOOP_GEN_KEYS)]
+        allowed = set(GEN_KEYS)
+        if hidden_on:
+            allowed.add("hidden")
+        bad = [k for k in keys if k not in allowed and not (loop_passes and k in LOOP_GEN_KEYS)]
         if bad:
             say(f"ERR GEN: unsupported key {bad[0]}")
+            continue
+        if "hidden" in keys and keys["hidden"] != "last_prompt_token":
+            say("ERR hidden: unsupported representation " + keys["hidden"])
             continue
         if "top_k" in keys and int(keys["top_k"]) > 64:
             say("ERR GEN: top_k above 64")
@@ -170,6 +180,12 @@ def main(argv=None) -> int:
             done_to = min(len(ids), done_to + chunk)
             say(f"PP {done_to} {len(ids)} {(time.monotonic() - t0) * 1000:.0f} 1000.0")
         prompt_ms = (time.monotonic() - t0) * 1000
+        if keys.get("hidden") == "last_prompt_token" and not stop.is_set():
+            # A 3-row chunk whose last row is not the first. Four little-endian floats, stream-major.
+            raw = struct.pack("<4f", 9.0, 10.0, 11.0, 12.0)
+            say("HS status=ok asked=last_prompt_token rep=r39 point=residual_streams_after_last_layer "
+                "layer=39 hc=1 dim=4 dtype=f32 order=stream_major format=f32le_b64 model=Qwen4-35B-A3B-Compact.strata "
+                f"rows=3 row=2 {base64.b64encode(raw).decode('ascii')}")
         t1 = time.monotonic()
         made, finish = 0, "length"
         for tok in script:

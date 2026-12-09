@@ -8,7 +8,9 @@
 //   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N] id,id,...
 //                          (Ling's keys plus min_p / penalty_* / pen_from of the Flash-Next engine; `thinking`, pcie_frac, spec_min_p, prefill_pipe are accepted and ignored;
 //                          image=<path> is refused with ERR image: the picture reader is not built yet.)
-//   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
+//   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)
+//                          HS ...   (only when the GEN line asked hidden=last_prompt_token: one vector, before the first T)
+//                          T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
@@ -31,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +46,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "q4_stream_row.hpp"
 
 namespace strata::q4lite {
 
@@ -150,6 +155,7 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    bool hidden = false;      // GEN hidden=last_prompt_token: export the last prompt token's residual before the first T
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -210,6 +216,13 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "hidden") {
+            if (val != "last_prompt_token") {
+                err = "hidden: unsupported representation " + val;
+                return false;
+            }
+            r.hidden = true;
+        }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -338,6 +351,72 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 
 }  // namespace serve_detail
 
+// One HS line. The vector is little-endian float32, base64, so it stays on the text pipe and out of the answer tokens.
+inline std::string b64_f32le(const std::vector<float>& v) {
+    static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string raw;
+    raw.resize(v.size() * 4);
+    for (size_t i = 0; i < v.size(); ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, &v[i], 4);
+        raw[i * 4] = static_cast<char>(u & 0xff);
+        raw[i * 4 + 1] = static_cast<char>((u >> 8) & 0xff);
+        raw[i * 4 + 2] = static_cast<char>((u >> 16) & 0xff);
+        raw[i * 4 + 3] = static_cast<char>((u >> 24) & 0xff);
+    }
+    std::string o;
+    o.reserve((raw.size() + 2) / 3 * 4);
+    const auto* p = reinterpret_cast<const unsigned char*>(raw.data());
+    for (size_t i = 0; i < raw.size(); i += 3) {
+        unsigned b = static_cast<unsigned>(p[i]) << 16;
+        if (i + 1 < raw.size()) b |= static_cast<unsigned>(p[i + 1]) << 8;
+        if (i + 2 < raw.size()) b |= static_cast<unsigned>(p[i + 2]);
+        o.push_back(A[(b >> 18) & 63]);
+        o.push_back(A[(b >> 12) & 63]);
+        o.push_back(i + 1 < raw.size() ? A[(b >> 6) & 63] : '=');
+        o.push_back(i + 2 < raw.size() ? A[b & 63] : '=');
+    }
+    return o;
+}
+
+inline std::string pct_model(const std::string& s) {
+    static const char* H = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '.' || c == '_' || c == '-') o.push_back(static_cast<char>(c));
+        else {
+            o.push_back('%');
+            o.push_back(H[c >> 4]);
+            o.push_back(H[c & 15]);
+        }
+    }
+    return o;
+}
+
+inline void proto_line(const std::string& line) {
+    FILE* o = serve_detail::g_out ? serve_detail::g_out : stdout;
+    fwrite(line.data(), 1, line.size(), o);
+    fputc('\n', o);
+    fflush(o);
+}
+
+// `rep` is r39 when this model’s last layer is layer 39 (the offline --jobs point). The bytes are the residual
+// streams after that layer, shape [hc, D], stream-major, not the final mixer and not the logits.
+inline void emit_hidden(const Q4Engine& E, const ServeCfg& cfg, const std::vector<float>& row, int nrows, int which) {
+    int layer = -1, hc = 0, dim = 0;
+    if (!E.residual_shape(layer, hc, dim) || static_cast<int>(row.size()) != hc * dim || which != last_prompt_row(nrows)) {
+        proto_line("HS status=unavailable code=not_produced asked=last_prompt_token");
+        return;
+    }
+    const char* rep = layer == 39 ? "r39" : "residual_streams_after_last_layer";
+    std::string line = std::string("HS status=ok asked=last_prompt_token rep=") + rep +
+        " point=residual_streams_after_last_layer layer=" + std::to_string(layer) +
+        " hc=" + std::to_string(hc) + " dim=" + std::to_string(dim) +
+        " dtype=f32 order=stream_major format=f32le_b64 model=" + pct_model(cfg.model_base) +
+        " rows=" + std::to_string(nrows) + " row=" + std::to_string(which) + " " + b64_f32le(row);
+    proto_line(line);
+}
+
 // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
@@ -360,7 +439,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run = df2_run_own.get();
         }
     }
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d hidden=r39%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
@@ -453,6 +532,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int done = start;
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
+        std::vector<float> hidden_row;  // this request only; dropped when the request ends, including cancel
+        int hidden_rows = 0;
+        bool have_hidden = false;
         lg.clear();
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
@@ -462,6 +544,18 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
+            }
+            // After this forward and before MTP / DFlash / the next forward, which reuse streams_dev(). A prefix
+            // cache hit still runs this loop for the tail (start < T0), so the last row is this prompt's last token,
+            // not a row left from the previous request. Copy only when the client asked.
+            if (last && q.hidden) {
+                const int which = last_prompt_row(n);
+                if (!E.copy_residual_row(hidden_row, which, n, err)) {
+                    proto("ERR hidden: %s", err.c_str());
+                    return 1;
+                }
+                hidden_rows = n;
+                have_hidden = true;
             }
             if (df2_dev && !mm_req) {
                 if (!df2_dev->ingest_taps(E.taps_dev(), n, done, E.stream(), err)) {
@@ -485,9 +579,14 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
+            // The vector, if a later chunk had been copied, belongs to this request and is not kept for the next one.
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
+        }
+        if (q.hidden) {
+            if (have_hidden) emit_hidden(E, cfg, hidden_row, hidden_rows, last_prompt_row(hidden_rows));
+            else proto_line("HS status=unavailable code=not_produced asked=last_prompt_token");
         }
 
         // ---- decode
