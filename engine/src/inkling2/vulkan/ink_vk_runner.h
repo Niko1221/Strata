@@ -2898,7 +2898,7 @@ struct InkVulkanRunner {
 
     // Single-slot decode may overlap: while token N runs, the tape for N+1 (same slot, pos+1) is recorded.
     // A call that matches the prediction submits that tape; any other call discards it.
-    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA) only.
+    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA, RADV).
     bool overlap_ok(const InkBatchStep& step) const {
         static const int forced = [] {
             const char* e = std::getenv("STRATA_VK_OVERLAP");
@@ -2909,7 +2909,7 @@ struct InkVulkanRunner {
             return (pe && pe[0] == '1') || std::getenv("INK_VK_DSLIST") || std::getenv("INK_VK_STEPDUMP") ||
                    std::getenv("INK_VK_VISIT_DUMP") || std::getenv("INK_VK_PREFIX");
         }();
-        const bool on = forced >= 0 ? forced == 1 : is_nvidia;
+        const bool on = forced >= 0 ? forced == 1 : (is_nvidia || is_radv);
         return on && !debug_env && step.M == 1 && !step.is_tree && !step.capture_taps && step.is_img.empty() &&
                !(m5.active && m5.use_flat_tape);
     }
