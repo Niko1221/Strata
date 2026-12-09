@@ -370,6 +370,7 @@ void Ep2Decode::close() {
             r_[rk].exec_nodes[t] = 0;
         }
         if (r_[rk].commit_exec) { cudaGraphExecDestroy(r_[rk].commit_exec); r_[rk].commit_exec = nullptr; }
+        if (r_[rk].commit_done) { cudaEventDestroy(r_[rk].commit_done); r_[rk].commit_done = nullptr; }
         for (auto& qs : r_[rk].qsa_states) {
             if (qs.owns_rope) {
                 strata::kernels::rope_table_release(qs.cos_tab);
@@ -430,6 +431,7 @@ void Ep2Decode::close() {
     p2p_active_ = false;
     hc_q8_active_ = false;
     dropped_native_dense_ = false;
+    commit_pending_ = false;
     vram_native_freed_ = 0;
     check_done_ = false;
     check_multi_done_ = false;
@@ -469,6 +471,8 @@ bool Ep2Decode::init(const Config& cfg,
     ple_enabled_ = ss0.ple.ready();
     check_mode_ = ep2_check_mode();
     profile_every_ = ep2_profile_every();
+    commit_async_ = ep2_commit_async_enabled();
+    commit_pending_ = false;
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
@@ -496,7 +500,8 @@ bool Ep2Decode::init(const Config& cfg,
     r_[1].dev = cfg.dev1;
     for (int rk = 0; rk < 2; ++rk) {
         OnDevice on(r_[rk].dev);
-        if (!ck(cudaStreamCreateWithFlags(&r_[rk].cs, cudaStreamNonBlocking), "create stream", err)) {
+        if (!ck(cudaStreamCreateWithFlags(&r_[rk].cs, cudaStreamNonBlocking), "create stream", err) ||
+            !ck(cudaEventCreateWithFlags(&r_[rk].commit_done, cudaEventDisableTiming), "create commit event", err)) {
             close();
             return false;
         }
@@ -1805,6 +1810,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
 
 bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::string& err) {
     if (!active_) { err = "ep2: not initialized"; return false; }
+    if (!wait_commit(err)) return false;
     const int d0 = r_[0].dev, d1 = r_[1].dev;
     const int64_t S = g_.ssm_state_size;
     const uint64_t gdn_full_floats =
@@ -1963,6 +1969,7 @@ bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::s
 
 bool Ep2Decode::sync_to_prefill(SessionState& ss0, int64_t n_ctx, std::string& err) {
     if (!active_) return true;
+    if (!wait_commit(err)) return false;
     const int d0 = r_[0].dev, d1 = r_[1].dev;
     const int64_t S = g_.ssm_state_size;
     const uint64_t gdn_full_floats =
@@ -3742,15 +3749,18 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
     if (multi_chk_.pending) multi_chk_ = MultiCheckState{};
 
     if (check_mode_ > 0 && !check_done_) {
+        if (!wait_commit(err)) return false;
         check_done_ = true;
         if (!run_check_first_token(tokens[0], pos0, cpu_dispatch, err)) return false;
     }
     if (check_mode_ > 0 && T > 1 && !check_multi_done_) {
+        if (!wait_commit(err)) return false;
         check_multi_done_ = true;
         if (!prepare_check_window(T, tokens, pos0, cpu_dispatch, err)) return false;
     }
 
     const bool first_cap = (r_[0].exec[T] == nullptr || r_[1].exec[T] == nullptr);
+    if (first_cap && !wait_commit(err)) return false;
     if (!capture_rank(0, T, err) || !capture_rank(1, T, err)) return false;
     if (T > 1 && (!capture_commit_rank(0, err) || !capture_commit_rank(1, err))) return false;
     if (first_cap) {
@@ -3775,7 +3785,11 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
     stage_inputs(T, tokens, pos0);
 
     const bool do_prof = ep2_should_profile_window(stat_windows_, profile_every_);
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool need_host_sync = !commit_async_ || sampled || hist_d_ != nullptr ||
+                                sampling_.logit_bias != nullptr || multi_chk_.pending;
     if (do_prof) {
+        if (!wait_commit(err)) return false;
         if (!run_profiled_replay(T, T == 1, cpu_dispatch, ple_enabled_ ? ple_rows : nullptr, err)) return false;
     } else {
         // Launch both GPUs' independent graphs back-to-back and flush both streams immediately.
@@ -3844,21 +3858,33 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
         cpu_dispatch.pcie_num = saved_pcie;
         cpu_dispatch.peer = saved_peer;
 
-        cudaError_t s0 = cudaSuccess, s1 = cudaSuccess;
-        { OnDevice on0(r_[0].dev); s0 = cudaStreamSynchronize(r_[0].cs); }
-        { OnDevice on1(r_[1].dev); s1 = cudaStreamSynchronize(r_[1].cs); }
-        if (s0 != cudaSuccess || s1 != cudaSuccess) {
-            err = std::string("ep2: stream sync failed (GPU0=") + cudaGetErrorString(s0) + ", GPU1=" + cudaGetErrorString(s1) + ")";
-            return false;
-        }
+        // By the time h_win_done_ == 1, any prior async commit on r_[0].cs / r_[1].cs has already finished.
+        commit_pending_ = false;
+
         const uint32_t err_code = *(volatile const uint32_t*) h_err_;
+        if (need_host_sync || err_code != 0u) {
+            cudaError_t s0 = cudaSuccess, s1 = cudaSuccess;
+            { OnDevice on0(r_[0].dev); s0 = cudaStreamSynchronize(r_[0].cs); }
+            { OnDevice on1(r_[1].dev); s1 = cudaStreamSynchronize(r_[1].cs); }
+            if (s0 != cudaSuccess || s1 != cudaSuccess) {
+                err = std::string("ep2: stream sync failed (GPU0=") + cudaGetErrorString(s0) + ", GPU1=" + cudaGetErrorString(s1) + ")";
+                return false;
+            }
+        } else {
+            cudaError_t q0 = cudaSuccess, q1 = cudaSuccess;
+            { OnDevice on0(r_[0].dev); q0 = cudaStreamQuery(r_[0].cs); }
+            { OnDevice on1(r_[1].dev); q1 = cudaStreamQuery(r_[1].cs); }
+            if ((q0 != cudaSuccess && q0 != cudaErrorNotReady) || (q1 != cudaSuccess && q1 != cudaErrorNotReady)) {
+                err = std::string("ep2: stream error (GPU0=") + cudaGetErrorString(q0) + ", GPU1=" + cudaGetErrorString(q1) + ")";
+                return false;
+            }
+        }
         if (err_code != 0u) {
             err = "ep2: device error/timeout code " + std::to_string(err_code);
             return false;
         }
     }
 
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) {
         OnDevice on0(r_[0].dev);
         const size_t full_b = (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float);
@@ -3906,17 +3932,38 @@ bool Ep2Decode::commit(int n_keep, std::string& err) {
     }
     stat_tokens_ += n_keep;
     if (last_t_ == 1 && n_keep == 1) return true;   // self-committed inside T=1 graph
+    if (commit_pending_ && !wait_commit(err)) return false;
     ep2_fill_commit_buf(last_pos0_, n_keep, max_t_, h_commit_);
     store_fence();
     for (int rk = 0; rk < 2; ++rk) {
         OnDevice on(r_[rk].dev);
         if (!ck(cudaGraphLaunch(r_[rk].commit_exec, r_[rk].cs), "launch commit", err)) return false;
     }
-    for (int rk = 0; rk < 2; ++rk) {
-        OnDevice on(r_[rk].dev);
-        if (!ck(cudaStreamSynchronize(r_[rk].cs), "sync commit", err)) return false;
+    if (!commit_async_ || multi_chk_.pending) {
+        for (int rk = 0; rk < 2; ++rk) {
+            OnDevice on(r_[rk].dev);
+            if (!ck(cudaStreamSynchronize(r_[rk].cs), "sync commit", err)) return false;
+        }
+    } else {
+        // Overlap both ranks' commit graphs with host token emission and rank-0 MTP drafting (which reads only R).
+        for (int rk = 0; rk < 2; ++rk) {
+            OnDevice on(r_[rk].dev);
+            if (!ck(cudaEventRecord(r_[rk].commit_done, r_[rk].cs), "record commit event", err)) return false;
+            (void) cudaStreamQuery(r_[rk].cs);
+        }
+        commit_pending_ = true;
     }
     if (multi_chk_.pending) report_check_window_commit(n_keep);
+    return true;
+}
+
+bool Ep2Decode::wait_commit(std::string& err) {
+    if (!commit_pending_) return true;
+    commit_pending_ = false;
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!ck(cudaEventSynchronize(r_[rk].commit_done), "wait commit", err)) return false;
+    }
     return true;
 }
 
@@ -3924,13 +3971,15 @@ bool Ep2Decode::copy_logits(int row, float* host_dst) const {
     if (!active_ || host_dst == nullptr || row < 0 || row >= last_t_) return false;
     {
         OnDevice on0(r_[0].dev);
-        if (cudaMemcpy(host_dst, r_[0].head_logits + (size_t) row * (size_t) r_[0].head.rows,
+        if (cudaStreamSynchronize(r_[0].cs) != cudaSuccess ||
+            cudaMemcpy(host_dst, r_[0].head_logits + (size_t) row * (size_t) r_[0].head.rows,
                        (size_t) r_[0].head.rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return false;
     }
     {
         OnDevice on1(r_[1].dev);
-        if (cudaMemcpy(host_dst + (size_t) r_[0].head.rows,
+        if (cudaStreamSynchronize(r_[1].cs) != cudaSuccess ||
+            cudaMemcpy(host_dst + (size_t) r_[0].head.rows,
                        r_[1].head_logits + (size_t) row * (size_t) r_[1].head.rows,
                        (size_t) r_[1].head.rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return false;
