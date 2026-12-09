@@ -48,6 +48,27 @@ inline int ep2_check_mode() {
     return ep2_check_mode_of(std::getenv("STRATA_EP2_CHECK"));
 }
 
+inline int ep2_profile_every_of(const char* prof, const char* every) {
+    if (prof == nullptr || prof[0] == '\0') return 0;
+    const int p = std::atoi(prof);
+    if (p <= 0) return 0;
+    if (every != nullptr && every[0] != '\0') {
+        const int e = std::atoi(every);
+        if (e > 0) return e;
+    }
+    return p > 1 ? p : 16;
+}
+
+inline int ep2_profile_every() {
+    return ep2_profile_every_of(std::getenv("STRATA_EP2_PROFILE"), std::getenv("STRATA_EP2_PROFILE_EVERY"));
+}
+
+inline bool ep2_should_profile_window(int64_t window_idx, int every) {
+    if (every <= 0 || window_idx < 0) return false;
+    if (every == 1) return true;
+    return window_idx == 1 || (window_idx > 1 && ((window_idx - 1) % every) == 0);
+}
+
 struct Ep2QsaSyncCounts {
     int64_t used_pages = 0;
     int64_t used_blocks = 0;

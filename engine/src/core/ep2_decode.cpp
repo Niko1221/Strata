@@ -39,8 +39,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <thread>
+#if defined(__GNUC__) && !defined(_WIN32)
+#include <cxxabi.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -271,6 +275,72 @@ bool alloc_mapped_portable(size_t bytes, int dev0, int dev1, void** h_out, void*
     return true;
 }
 
+std::string short_kernel_name(const char* raw) {
+    if (!raw) return "kernel";
+    std::string s(raw);
+#if defined(__GNUC__) && !defined(_WIN32)
+    int status = 0;
+    char* dem = abi::__cxa_demangle(raw, nullptr, nullptr, &status);
+    if (status == 0 && dem != nullptr) {
+        s = dem;
+        std::free(dem);
+        const size_t paren = s.find('(');
+        if (paren != std::string::npos) s.resize(paren);
+        const size_t ns = s.rfind("::");
+        if (ns != std::string::npos) s = s.substr(ns + 2);
+    }
+#endif
+    if (s.size() > 60) s.resize(60);
+    return s;
+}
+
+void dump_graph_nodes(cudaGraph_t graph, int dev, const char* label) {
+    size_t nn = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess || nn == 0) return;
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) return;
+    std::map<std::string, int> kinds;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty{};
+        if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) continue;
+        std::string name = "type" + std::to_string((int) ty);
+        if (ty == cudaGraphNodeTypeKernel) {
+            cudaKernelNodeParams kp{};
+            if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+                const char* fn = nullptr;
+                if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn != nullptr) {
+                    name = short_kernel_name(fn);
+                } else {
+                    name = "kernel";
+                }
+#else
+                name = "kernel";
+#endif
+            }
+        } else if (ty == cudaGraphNodeTypeMemcpy) {
+            name = "memcpy";
+        } else if (ty == cudaGraphNodeTypeMemset) {
+            name = "memset";
+        }
+        ++kinds[name];
+    }
+    std::vector<std::pair<int, std::string>> sorted;
+    sorted.reserve(kinds.size());
+    for (const auto& kv : kinds) sorted.emplace_back(kv.second, kv.first);
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    std::fprintf(stderr, "strata ep2 profile: %s GPU%d graph (%zu nodes):", label, dev, nn);
+    for (size_t i = 0; i < sorted.size() && i < 48; ++i) {
+        std::fprintf(stderr, " %d x %s;", sorted[i].first, sorted[i].second.c_str());
+    }
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+}
+
+constexpr int kProfLayerEvents = 9;
+
 }  // namespace
 
 Ep2Decode::~Ep2Decode() { close(); }
@@ -312,6 +382,10 @@ void Ep2Decode::close() {
         if (r_[rk].d_res_union) { cudaFree(r_[rk].d_res_union); r_[rk].d_res_union = nullptr; }
         for (void* p : r_[rk].owned_allocs) if (p) cudaFree(p);
         r_[rk].owned_allocs.clear();
+        for (cudaEvent_t ev : r_[rk].prof_ev) {
+            if (ev) cudaEventDestroy(ev);
+        }
+        r_[rk].prof_ev.clear();
         if (r_[rk].cs) { cudaStreamDestroy(r_[rk].cs); r_[rk].cs = nullptr; }
         if (rk == 1) cache1_.close();
         if (rk == 0 && full_logits_dev0_) { cudaFree(full_logits_dev0_); full_logits_dev0_ = nullptr; }
@@ -386,9 +460,11 @@ bool Ep2Decode::init(const Config& cfg,
     ss0_ = &ss0;
     ple_enabled_ = ss0.ple.ready();
     check_mode_ = ep2_check_mode();
+    profile_every_ = ep2_profile_every();
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
+    prof_acc_ = ProfileAccum{};
     max_t_ = std::max(1, std::min(cfg.max_t, strata::kernels::kVerifyNarrowT));
     n_vocab_ = g.n_vocab;
 
@@ -417,15 +493,24 @@ bool Ep2Decode::init(const Config& cfg,
             return false;
         }
         strata::kernels::fused_gr_check();
-    }
-    {
         cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, cfg.dev0) == cudaSuccess && prop.clockRate > 0) {
-            timeout_cycles_ = (unsigned long long) prop.clockRate * 1000ull * 15ull;
+        if (cudaGetDeviceProperties(&prop, r_[rk].dev) == cudaSuccess && prop.clockRate > 0) {
+            r_[rk].clock_khz = (double) prop.clockRate;
         } else {
-            timeout_cycles_ = 22500000000ull;
+            r_[rk].clock_khz = 1500000.0;
+        }
+        if (profile_every_ > 0) {
+            const size_t n_ev = 2u + (size_t) g_.n_layers * kProfLayerEvents + 2u;
+            r_[rk].prof_ev.resize(n_ev, nullptr);
+            for (size_t i = 0; i < n_ev; ++i) {
+                if (!ck(cudaEventCreate(&r_[rk].prof_ev[i]), "create prof event", err)) {
+                    close();
+                    return false;
+                }
+            }
         }
     }
+    timeout_cycles_ = (unsigned long long) (r_[0].clock_khz * 1000.0 * 15.0);
 
     if (!init_mailbox(err) || !probe_p2p(err)) {
         close();
@@ -1680,6 +1765,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].max_val = b.take<float>(T);
         r_[rk].max_idx = b.take<int32_t>(T);
         r_[rk].one = b.take<int32_t>(4);
+        r_[rk].d_prof_cycles = profile_every_ > 0 ? b.take<unsigned long long>(4) : nullptr;
     };
 
     Bump sz{};
@@ -2017,7 +2103,7 @@ void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs) {
 }
 
 void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
-                                   bool self_commit, cudaStream_t cs) {
+                                   bool self_commit, cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2076,6 +2162,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         }
         fused_gr_read_multi(fa, T, R.xn, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
 
     if (!is_qsa_layer(g, l)) {
         float* state = R.gdn_state + (size_t) gi * gdn_floats;
@@ -2147,13 +2234,15 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         native_quantize_q8_1(R.attn32, R.xq, (int) (NH * HD), T, cs);
         native_mmvq(ls.qsa_o.type, ls.qsa_o.data, R.xq, R.bo, (int) (NH * HD), (int) N, T, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 
     ep2_allreduce_f32(R.bo, (int) (T * N), R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                       R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step++, rk,
-                      timeout_cycles_, cs);
+                      timeout_cycles_, cs, prof ? (prof->cycles ? prof->cycles + 0 : nullptr) : nullptr);
+    if (prof && prof->ev) cudaEventRecord(prof->ev[2], cs);
 }
 
-void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs) {
+void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2182,6 +2271,7 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
         }
         fused_gr_read_multi(fa, T, R.xn, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[3], cs);
 
     bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T, cs);
 #ifdef STRATA_Q4_OPT
@@ -2195,6 +2285,7 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
                          R.m_x, R.m_ids, R.m_miss_layer, R.m_miss_seq, R.d_miss_seq, R.d_has_miss,
                          R.d_miss_layers, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[4], cs);
 
     {
         NativeSharedWeights nsw;
@@ -2206,6 +2297,7 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
         shared_expert_multi(T, R.mixed, R.sh_bf16, nsw, ls.shexp_gate_inp,
                             R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[5], cs);
 
     const auto& f = lay.fmt[(size_t) l];
     if (f.had_gu) {
@@ -2228,27 +2320,31 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     if (f.had_d) { L.had_block = f.had_block; L.d_signs = R.had_sh; }
     native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, capx, capx,
                           R.nat_xq, R.hit_scratch, R.hit_out, cs);
+    if (prof && prof->ev) cudaEventRecord(prof->ev[6], cs);
 
     if (rk == 0) {
-        ep2_wait_miss_ack(R.d_has_miss, R.m_miss_ack, R.m_err, timeout_cycles_, cs);
+        ep2_wait_miss_ack(R.d_has_miss, R.m_miss_ack, R.m_err, timeout_cycles_, cs,
+                          prof ? (prof->cycles ? prof->cycles + 1 : nullptr) : nullptr);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[7], cs);
     ep2_moe_combine_local(R.hit_out, p_dst, p_counts + 1, R.w, R.shared, R.bo, T, (int) N, (int) K,
                           rk == 0 ? R.m_ymiss : nullptr, R.ids,
                           rk == 0 ? (R.d_res_union + l * NE) : nullptr, (int) NE,
                           rk == 0 ? R.d_has_miss : nullptr, R.d_hit_count, cs);
 }
 
-void Ep2Decode::record_layer_ffn_ar(int rk, int T, uint32_t& ar_step, cudaStream_t cs) {
+void Ep2Decode::record_layer_ffn_ar(int rk, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const int64_t N = g_.n_embd;
     const int ar_stride = (int) (max_t_ * N);
     ep2_allreduce_f32(R.bo, (int) (T * N), R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                       R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step++, rk,
-                      timeout_cycles_, cs);
+                      timeout_cycles_, cs, prof ? (prof->cycles ? prof->cycles + 2 : nullptr) : nullptr);
+    if (prof && prof->ev) cudaEventRecord(prof->ev[8], cs);
 }
 
-void Ep2Decode::record_head(int rk, int T, cudaStream_t cs) {
+void Ep2Decode::record_head(int rk, int T, cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2271,6 +2367,7 @@ void Ep2Decode::record_head(int rk, int T, cudaStream_t cs) {
         a.mixed = R.head_mixed + (size_t) t * N;
     }
     fused_gr_read_multi(fa, T, R.xn, cs);
+    if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
     native_quantize_q8_1(R.head_mixed, R.xq, (int) N, T, cs);
     native_mmvq(R.head.type, R.head.w, R.xq, R.head_logits, (int) N, R.head.rows, T, cs);
     argmax_rows_val_idx(R.head_logits, T, R.head.rows, R.head.row_offset, R.arg_scratch,
@@ -2279,10 +2376,12 @@ void Ep2Decode::record_head(int rk, int T, cudaStream_t cs) {
         ep2_head_push_argmax(R.max_val, R.max_idx, T, R.head_peer_val, R.head_peer_idx,
                              R.head_peer_flag, R.d_win_gen, cs);
     } else {
-        ep2_head_wait_argmax(R.head_local_flag, R.m_err, R.d_win_gen, timeout_cycles_, cs);
+        ep2_head_wait_argmax(R.head_local_flag, R.m_err, R.d_win_gen, timeout_cycles_, cs,
+                             prof ? (prof->cycles ? prof->cycles + 3 : nullptr) : nullptr);
         argmax_merge_halves(R.max_val, R.max_idx, R.head_local_val, R.head_local_idx, T, R.m_out, cs);
         ep2_signal_done(R.m_win_done, cs);
     }
+    if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 }
 
 bool Ep2Decode::record_rank(int rk, int T, cudaStream_t cs, std::string& err) {
@@ -3457,6 +3556,11 @@ bool Ep2Decode::capture_rank(int rk, int T, std::string& err) {
     }
     size_t nn = 0;
     (void) cudaGraphGetNodes(graph, nullptr, &nn);
+    if (profile_every_ > 0) {
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), "T=%d", T);
+        dump_graph_nodes(graph, r_[rk].dev, lbl);
+    }
     cudaGraphExec_t ex = nullptr;
     const cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     cudaGraphDestroy(graph);
@@ -3531,6 +3635,9 @@ bool Ep2Decode::capture_commit_rank(int rk, std::string& err) {
     if (!ck(ce, "end commit capture", err)) {
         if (graph) cudaGraphDestroy(graph);
         return false;
+    }
+    if (profile_every_ > 0) {
+        dump_graph_nodes(graph, r_[rk].dev, "commit");
     }
     cudaGraphExec_t ex = nullptr;
     const cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
@@ -3607,83 +3714,88 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
 
     stage_inputs(T, tokens, pos0);
 
-    // Launch both GPUs' independent graphs back-to-back and flush both streams immediately.
-    {
-        OnDevice on0(r_[0].dev);
-        if (!ck(cudaGraphLaunch(r_[0].exec[T], r_[0].cs), "launch graph GPU0", err)) return false;
-        (void) cudaStreamQuery(r_[0].cs);
-    }
-    {
-        OnDevice on1(r_[1].dev);
-        if (!ck(cudaGraphLaunch(r_[1].exec[T], r_[1].cs), "launch graph GPU1", err)) return false;
-        (void) cudaStreamQuery(r_[1].cs);
-    }
-
-    // Gather Layer 1 PLE while Layer 0 runs on both GPUs.
-    if (ple_enabled_) {
-        std::string perr;
-        if (!ss0_->ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
-            *(volatile uint32_t*) h_err_ = 4u;
-            store_fence();
-            err = "ep2: PLE gather failed: " + perr;
-            return false;
+    const bool do_prof = ep2_should_profile_window(stat_windows_, profile_every_);
+    if (do_prof) {
+        if (!run_profiled_replay(T, T == 1, cpu_dispatch, ple_enabled_ ? ple_rows : nullptr, err)) return false;
+    } else {
+        // Launch both GPUs' independent graphs back-to-back and flush both streams immediately.
+        {
+            OnDevice on0(r_[0].dev);
+            if (!ck(cudaGraphLaunch(r_[0].exec[T], r_[0].cs), "launch graph GPU0", err)) return false;
+            (void) cudaStreamQuery(r_[0].cs);
         }
-        store_fence();
-        *(volatile uint32_t*) h_ple_ready_ = 1u;
-        store_fence();
-    }
+        {
+            OnDevice on1(r_[1].dev);
+            if (!ck(cudaGraphLaunch(r_[1].exec[T], r_[1].cs), "launch graph GPU1", err)) return false;
+            (void) cudaStreamQuery(r_[1].cs);
+        }
 
-    // Sparse CPU miss loop: only executes on layers where an expert is in neither GPU 0 nor GPU 1 VRAM.
-    const int64_t saved_layers = cpu_dispatch.layers;
-    const int32_t* saved_host_res = cpu_dispatch.host_res;
-    GpuPlanSink* saved_plan = cpu_dispatch.plan;
-    const int saved_pcie = cpu_dispatch.pcie_num;
-    PeerExperts* saved_peer = cpu_dispatch.peer;
-    cpu_dispatch.host_res = host_res_union_.data();
-    cpu_dispatch.plan = nullptr;
-    cpu_dispatch.pcie_num = 0;
-    cpu_dispatch.peer = nullptr;
-
-    uint32_t served = 0;
-    for (;;) {
-        const uint32_t seq = *(volatile const uint32_t*) h_miss_seq_;
-        if (seq > served) {
-            ++served;
-            ++stat_cpu_miss_layers_;
-            const int32_t layer = *(volatile const int32_t*) h_miss_layer_;
-            cpu_dispatch.layers = layer;
-            expert_pool_dispatch_multi(cpu_dispatch, h_x_, h_ids_, T, g_.n_expert_used, h_ymiss_);
-            if (cpu_dispatch.failed) {
-                *(volatile uint32_t*) h_err_ = 5u;
+        // Gather Layer 1 PLE while Layer 0 runs on both GPUs.
+        if (ple_enabled_) {
+            std::string perr;
+            if (!ss0_->ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
+                *(volatile uint32_t*) h_err_ = 4u;
                 store_fence();
-                break;
+                err = "ep2: PLE gather failed: " + perr;
+                return false;
             }
             store_fence();
-            *(volatile uint32_t*) h_miss_ack_ = served;
+            *(volatile uint32_t*) h_ple_ready_ = 1u;
             store_fence();
-            continue;
         }
-        if (*(volatile const uint32_t*) h_win_done_ != 0u || *(volatile const uint32_t*) h_err_ != 0u) break;
-        cpu_pause();
-    }
 
-    cpu_dispatch.layers = saved_layers;
-    cpu_dispatch.host_res = saved_host_res;
-    cpu_dispatch.plan = saved_plan;
-    cpu_dispatch.pcie_num = saved_pcie;
-    cpu_dispatch.peer = saved_peer;
+        // Sparse CPU miss loop: only executes on layers where an expert is in neither GPU 0 nor GPU 1 VRAM.
+        const int64_t saved_layers = cpu_dispatch.layers;
+        const int32_t* saved_host_res = cpu_dispatch.host_res;
+        GpuPlanSink* saved_plan = cpu_dispatch.plan;
+        const int saved_pcie = cpu_dispatch.pcie_num;
+        PeerExperts* saved_peer = cpu_dispatch.peer;
+        cpu_dispatch.host_res = host_res_union_.data();
+        cpu_dispatch.plan = nullptr;
+        cpu_dispatch.pcie_num = 0;
+        cpu_dispatch.peer = nullptr;
 
-    cudaError_t s0 = cudaSuccess, s1 = cudaSuccess;
-    { OnDevice on0(r_[0].dev); s0 = cudaStreamSynchronize(r_[0].cs); }
-    { OnDevice on1(r_[1].dev); s1 = cudaStreamSynchronize(r_[1].cs); }
-    if (s0 != cudaSuccess || s1 != cudaSuccess) {
-        err = std::string("ep2: stream sync failed (GPU0=") + cudaGetErrorString(s0) + ", GPU1=" + cudaGetErrorString(s1) + ")";
-        return false;
-    }
-    const uint32_t err_code = *(volatile const uint32_t*) h_err_;
-    if (err_code != 0u) {
-        err = "ep2: device error/timeout code " + std::to_string(err_code);
-        return false;
+        uint32_t served = 0;
+        for (;;) {
+            const uint32_t seq = *(volatile const uint32_t*) h_miss_seq_;
+            if (seq > served) {
+                ++served;
+                ++stat_cpu_miss_layers_;
+                const int32_t layer = *(volatile const int32_t*) h_miss_layer_;
+                cpu_dispatch.layers = layer;
+                expert_pool_dispatch_multi(cpu_dispatch, h_x_, h_ids_, T, g_.n_expert_used, h_ymiss_);
+                if (cpu_dispatch.failed) {
+                    *(volatile uint32_t*) h_err_ = 5u;
+                    store_fence();
+                    break;
+                }
+                store_fence();
+                *(volatile uint32_t*) h_miss_ack_ = served;
+                store_fence();
+                continue;
+            }
+            if (*(volatile const uint32_t*) h_win_done_ != 0u || *(volatile const uint32_t*) h_err_ != 0u) break;
+            cpu_pause();
+        }
+
+        cpu_dispatch.layers = saved_layers;
+        cpu_dispatch.host_res = saved_host_res;
+        cpu_dispatch.plan = saved_plan;
+        cpu_dispatch.pcie_num = saved_pcie;
+        cpu_dispatch.peer = saved_peer;
+
+        cudaError_t s0 = cudaSuccess, s1 = cudaSuccess;
+        { OnDevice on0(r_[0].dev); s0 = cudaStreamSynchronize(r_[0].cs); }
+        { OnDevice on1(r_[1].dev); s1 = cudaStreamSynchronize(r_[1].cs); }
+        if (s0 != cudaSuccess || s1 != cudaSuccess) {
+            err = std::string("ep2: stream sync failed (GPU0=") + cudaGetErrorString(s0) + ", GPU1=" + cudaGetErrorString(s1) + ")";
+            return false;
+        }
+        const uint32_t err_code = *(volatile const uint32_t*) h_err_;
+        if (err_code != 0u) {
+            err = "ep2: device error/timeout code " + std::to_string(err_code);
+            return false;
+        }
     }
 
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
@@ -3766,6 +3878,226 @@ bool Ep2Decode::copy_logits(int row, float* host_dst) const {
     return true;
 }
 
+void Ep2Decode::observe_commit_ms(double ms) {
+    if (profile_every_ <= 0) return;
+    prof_acc_.commit_ms += ms;
+    ++prof_acc_.commit_n;
+}
+
+void Ep2Decode::observe_draft_ms(double ms) {
+    if (profile_every_ <= 0) return;
+    prof_acc_.draft_ms += ms;
+    ++prof_acc_.draft_n;
+}
+
+bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu_dispatch,
+                                    const uint32_t* ple_rows, std::string& err) {
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (r_[rk].d_prof_cycles) {
+            if (!ck(cudaMemsetAsync(r_[rk].d_prof_cycles, 0, 4 * sizeof(unsigned long long), r_[rk].cs),
+                    "zero prof cycles", err))
+                return false;
+        }
+    }
+
+    std::thread enq([&]() {
+        uint32_t ar[2] = {0u, 0u};
+        for (int rk = 0; rk < 2; ++rk) {
+            OnDevice on(r_[rk].dev);
+            cudaEventRecord(r_[rk].prof_ev[0], r_[rk].cs);
+            record_prologue(rk, T, r_[rk].cs);
+            cudaEventRecord(r_[rk].prof_ev[1], r_[rk].cs);
+            (void) cudaStreamQuery(r_[rk].cs);
+        }
+        int64_t gi = 0, qi = 0;
+        for (int64_t l = 0; l < g_.n_layers; ++l) {
+            const size_t base = 2u + (size_t) l * kProfLayerEvents;
+            for (int rk = 0; rk < 2; ++rk) {
+                OnDevice on(r_[rk].dev);
+                ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_cycles};
+                record_layer_mixer(rk, T, l, gi, qi, ar[rk], self_commit, r_[rk].cs, &ph);
+                record_layer_ffn_local(rk, T, l, r_[rk].cs, &ph);
+                record_layer_ffn_ar(rk, T, ar[rk], r_[rk].cs, &ph);
+                (void) cudaStreamQuery(r_[rk].cs);
+            }
+            if (!is_qsa_layer(g_, l)) ++gi;
+            else ++qi;
+        }
+        const size_t hbase = 2u + (size_t) g_.n_layers * kProfLayerEvents;
+        for (int rk = 0; rk < 2; ++rk) {
+            OnDevice on(r_[rk].dev);
+            ProfileHooks ph{r_[rk].prof_ev.data() + hbase, r_[rk].d_prof_cycles};
+            record_head(rk, T, r_[rk].cs, &ph);
+            (void) cudaStreamQuery(r_[rk].cs);
+        }
+    });
+
+    if (ple_enabled_ && ple_rows != nullptr) {
+        std::string perr;
+        if (!ss0_->ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
+            *(volatile uint32_t*) h_err_ = 4u;
+            store_fence();
+            enq.join();
+            err = "ep2: PLE gather failed: " + perr;
+            return false;
+        }
+        store_fence();
+        *(volatile uint32_t*) h_ple_ready_ = 1u;
+        store_fence();
+    }
+
+    const int64_t saved_layers = cpu_dispatch.layers;
+    const int32_t* saved_host_res = cpu_dispatch.host_res;
+    GpuPlanSink* saved_plan = cpu_dispatch.plan;
+    const int saved_pcie = cpu_dispatch.pcie_num;
+    PeerExperts* saved_peer = cpu_dispatch.peer;
+    cpu_dispatch.host_res = host_res_union_.data();
+    cpu_dispatch.plan = nullptr;
+    cpu_dispatch.pcie_num = 0;
+    cpu_dispatch.peer = nullptr;
+
+    uint32_t served = 0;
+    for (;;) {
+        const uint32_t seq = *(volatile const uint32_t*) h_miss_seq_;
+        if (seq > served) {
+            ++served;
+            ++stat_cpu_miss_layers_;
+            const int32_t layer = *(volatile const int32_t*) h_miss_layer_;
+            cpu_dispatch.layers = layer;
+            expert_pool_dispatch_multi(cpu_dispatch, h_x_, h_ids_, T, g_.n_expert_used, h_ymiss_);
+            if (cpu_dispatch.failed) {
+                *(volatile uint32_t*) h_err_ = 5u;
+                store_fence();
+                break;
+            }
+            store_fence();
+            *(volatile uint32_t*) h_miss_ack_ = served;
+            store_fence();
+            continue;
+        }
+        if (*(volatile const uint32_t*) h_win_done_ != 0u || *(volatile const uint32_t*) h_err_ != 0u) break;
+        cpu_pause();
+    }
+
+    cpu_dispatch.layers = saved_layers;
+    cpu_dispatch.host_res = saved_host_res;
+    cpu_dispatch.plan = saved_plan;
+    cpu_dispatch.pcie_num = saved_pcie;
+    cpu_dispatch.peer = saved_peer;
+
+    enq.join();
+
+    cudaError_t s0 = cudaSuccess, s1 = cudaSuccess;
+    { OnDevice on0(r_[0].dev); s0 = cudaStreamSynchronize(r_[0].cs); }
+    { OnDevice on1(r_[1].dev); s1 = cudaStreamSynchronize(r_[1].cs); }
+    if (s0 != cudaSuccess || s1 != cudaSuccess) {
+        err = std::string("ep2: profiled stream sync failed (GPU0=") + cudaGetErrorString(s0) + ", GPU1=" + cudaGetErrorString(s1) + ")";
+        return false;
+    }
+    const uint32_t err_code = *(volatile const uint32_t*) h_err_;
+    if (err_code != 0u) {
+        err = "ep2: device error/timeout code " + std::to_string(err_code);
+        return false;
+    }
+
+    accumulate_profile(T);
+    if (prof_acc_.windows > 0 && (prof_acc_.windows % profile_every_) == 0) {
+        print_profile("periodic");
+    }
+    return true;
+}
+
+void Ep2Decode::accumulate_profile(int T) {
+    auto dt = [](cudaEvent_t a, cudaEvent_t b) -> double {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0.0;
+        }
+        return (double) ms;
+    };
+    const size_t hbase = 2u + (size_t) g_.n_layers * kProfLayerEvents;
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        const auto& ev = r_[rk].prof_ev;
+        prof_acc_.prologue_ms[rk] += dt(ev[0], ev[1]);
+        for (int64_t l = 0; l < g_.n_layers; ++l) {
+            const size_t base = 2u + (size_t) l * kProfLayerEvents;
+            const size_t prev = (l == 0) ? 1u : (2u + (size_t) (l - 1) * kProfLayerEvents + 8u);
+            prof_acc_.hc_ple_ms[rk] += dt(ev[prev], ev[base + 0]) + dt(ev[base + 2], ev[base + 3]);
+            if (!is_qsa_layer(g_, l)) prof_acc_.mixer_gdn_ms[rk] += dt(ev[base + 0], ev[base + 1]);
+            else prof_acc_.mixer_qsa_ms[rk] += dt(ev[base + 0], ev[base + 1]);
+            prof_acc_.mixer_ar_ms[rk] += dt(ev[base + 1], ev[base + 2]);
+            prof_acc_.router_plan_ms[rk] += dt(ev[base + 3], ev[base + 4]);
+            prof_acc_.shared_exp_ms[rk] += dt(ev[base + 4], ev[base + 5]);
+            prof_acc_.moe_gpu_ms[rk] += dt(ev[base + 5], ev[base + 6]);
+            prof_acc_.miss_join_ms[rk] += dt(ev[base + 6], ev[base + 7]);
+            prof_acc_.ffn_comb_ar_ms[rk] += dt(ev[base + 7], ev[base + 8]);
+        }
+        const size_t last_end = 2u + (size_t) (g_.n_layers - 1) * kProfLayerEvents + 8u;
+        prof_acc_.hc_ple_ms[rk] += dt(ev[last_end], ev[hbase + 0]);
+        prof_acc_.head_logits_ms[rk] += dt(ev[hbase + 0], ev[hbase + 1]);
+        prof_acc_.total_gpu_ms[rk] += dt(ev[0], ev[hbase + 1]);
+
+        unsigned long long cyc[4] = {};
+        if (r_[rk].d_prof_cycles &&
+            cudaMemcpy(cyc, r_[rk].d_prof_cycles, sizeof(cyc), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const double khz = r_[rk].clock_khz > 0.0 ? r_[rk].clock_khz : 1500000.0;
+            prof_acc_.mixer_ar_wait_ms[rk] += (double) cyc[0] / khz;
+            prof_acc_.miss_join_spin_ms[rk] += (double) cyc[1] / khz;
+            prof_acc_.ffn_ar_wait_ms[rk] += (double) cyc[2] / khz;
+            prof_acc_.head_wait_ms[rk] += (double) cyc[3] / khz;
+        }
+    }
+    ++prof_acc_.windows;
+    prof_acc_.tokens_t += T;
+}
+
+void Ep2Decode::print_profile(const char* tag) const {
+    if (profile_every_ <= 0 || prof_acc_.windows == 0) return;
+    const double n = (double) prof_acc_.windows;
+    const double avg_t = (double) prof_acc_.tokens_t / n;
+    const double avg_commit = prof_acc_.commit_n > 0 ? (prof_acc_.commit_ms / (double) prof_acc_.commit_n) : 0.0;
+    const double avg_draft = prof_acc_.draft_n > 0 ? (prof_acc_.draft_ms / (double) prof_acc_.draft_n) : 0.0;
+    std::fprintf(stderr,
+                 "strata ep2 profile (%s, %lld profiled windows, every=%d, avg T=%.2f):\n"
+                 "  segment                 GPU%d (ms)               GPU%d (ms)\n"
+                 "  prologue                %7.3f                 %7.3f\n"
+                 "  hc/ple (81x)            %7.3f                 %7.3f\n"
+                 "  mixer_gdn (30L)         %7.3f                 %7.3f\n"
+                 "  mixer_qsa (10L)         %7.3f                 %7.3f\n"
+                 "  mixer_ar (40L)          %7.3f (wait %6.3f)  %7.3f (wait %6.3f)\n"
+                 "  router+plan (40L)       %7.3f                 %7.3f\n"
+                 "  shared_exp (40L)        %7.3f                 %7.3f\n"
+                 "  moe_gpu (40L)           %7.3f                 %7.3f\n"
+                 "  miss_join (40L)         %7.3f (spin %6.3f)  %7.3f\n"
+                 "  ffn_comb+ar (40L)       %7.3f (wait %6.3f)  %7.3f (wait %6.3f)\n"
+                 "  head/logits             %7.3f (wait %6.3f)  %7.3f\n"
+                 "  total_gpu               %7.3f                 %7.3f\n"
+                 "  host commit / mtp_draft %7.3f / %7.3f ms (n=%lld/%lld)\n",
+                 tag ? tag : "decode", (long long) prof_acc_.windows, profile_every_, avg_t,
+                 r_[0].dev, r_[1].dev,
+                 prof_acc_.prologue_ms[0] / n, prof_acc_.prologue_ms[1] / n,
+                 prof_acc_.hc_ple_ms[0] / n, prof_acc_.hc_ple_ms[1] / n,
+                 prof_acc_.mixer_gdn_ms[0] / n, prof_acc_.mixer_gdn_ms[1] / n,
+                 prof_acc_.mixer_qsa_ms[0] / n, prof_acc_.mixer_qsa_ms[1] / n,
+                 prof_acc_.mixer_ar_ms[0] / n, prof_acc_.mixer_ar_wait_ms[0] / n,
+                 prof_acc_.mixer_ar_ms[1] / n, prof_acc_.mixer_ar_wait_ms[1] / n,
+                 prof_acc_.router_plan_ms[0] / n, prof_acc_.router_plan_ms[1] / n,
+                 prof_acc_.shared_exp_ms[0] / n, prof_acc_.shared_exp_ms[1] / n,
+                 prof_acc_.moe_gpu_ms[0] / n, prof_acc_.moe_gpu_ms[1] / n,
+                 prof_acc_.miss_join_ms[0] / n, prof_acc_.miss_join_spin_ms[0] / n,
+                 prof_acc_.miss_join_ms[1] / n,
+                 prof_acc_.ffn_comb_ar_ms[0] / n, prof_acc_.ffn_ar_wait_ms[0] / n,
+                 prof_acc_.ffn_comb_ar_ms[1] / n, prof_acc_.ffn_ar_wait_ms[1] / n,
+                 prof_acc_.head_logits_ms[0] / n, prof_acc_.head_wait_ms[0] / n,
+                 prof_acc_.head_logits_ms[1] / n,
+                 prof_acc_.total_gpu_ms[0] / n, prof_acc_.total_gpu_ms[1] / n,
+                 avg_commit, avg_draft, (long long) prof_acc_.commit_n, (long long) prof_acc_.draft_n);
+    std::fflush(stderr);
+}
+
 void Ep2Decode::print_stats(const char* tag) const {
     if (!active_ || stat_windows_ == 0) return;
     unsigned long long h0 = 0, h1 = 0, ml = 0;
@@ -3778,6 +4110,7 @@ void Ep2Decode::print_stats(const char* tag) const {
                  tag ? tag : "decode", (long long) stat_windows_, (long long) stat_tokens_,
                  r_[0].dev, h0, r_[1].dev, h1, ml, (long long) ars,
                  p2p_active_ ? "P2P" : "mapped-host");
+    print_profile(tag);
 }
 
 void Ep2Decode::print_vram_budget(const char* tag) const {

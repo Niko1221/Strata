@@ -373,6 +373,18 @@ int main() {
         check(clamped == ((1ull << 1) | (1ull << 2) | (1ull << 3) | (1ull << 4)), "clamps T=12 out of serve window mask");
         check(ep2_clamp_size_mask(serve_mask, 12) == serve_mask, "keeps T=12 when max_t=12");
         check(ep2_clamp_size_mask(serve_mask, 0) == 0u, "max_t=0 yields empty mask");
+
+        // STRATA_EP2_PROFILE cadence helpers.
+        check(ep2_profile_every_of(nullptr, nullptr) == 0, "profile unset is off");
+        check(ep2_profile_every_of("0", nullptr) == 0, "profile=0 is off");
+        check(ep2_profile_every_of("1", nullptr) == 16, "profile=1 defaults to every 16 windows");
+        check(ep2_profile_every_of("8", nullptr) == 8, "profile=N uses period N");
+        check(ep2_profile_every_of("1", "4") == 4, "STRATA_EP2_PROFILE_EVERY overrides period");
+        check(!ep2_should_profile_window(0, 0) && !ep2_should_profile_window(1, 0), "off never profiles");
+        check(ep2_should_profile_window(0, 1) && ep2_should_profile_window(1, 1), "every=1 profiles all");
+        check(!ep2_should_profile_window(0, 16) && ep2_should_profile_window(1, 16) &&
+                  !ep2_should_profile_window(2, 16) && ep2_should_profile_window(17, 16),
+              "every=16 profiles window 1, 17, ...");
     }
 
     // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.

@@ -26,7 +26,8 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                          const float* __restrict__ local_buf, int stride_floats,
                          uint32_t* __restrict__ peer_flag, const uint32_t* __restrict__ local_flag,
                          uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
-                         uint32_t step, int rank, unsigned long long timeout_cycles) {
+                         uint32_t step, int rank, unsigned long long timeout_cycles,
+                         unsigned long long* __restrict__ spin_cycles) {
     if (*(volatile const uint32_t*) err_flag != 0u) return;
     const uint32_t tag = (*d_win_gen) * 256u + step + 1u;
     const uint32_t slot = step & 1u;
@@ -38,7 +39,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     if (threadIdx.x == 0) {
         __threadfence_system();
         *(volatile uint32_t*) (peer_flag + slot) = tag;
-        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
             if ((++it & 1023u) == 0u) {
@@ -50,6 +51,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                 }
             }
         }
+        if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
     }
     __syncthreads();
     if (*(volatile const uint32_t*) err_flag != 0u) return;
@@ -107,10 +109,11 @@ ep2_miss_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__
 __global__ void ep2_wait_miss_ack_kernel(const uint32_t* __restrict__ d_has_miss,
                                          const uint32_t* __restrict__ m_miss_ack,
                                          uint32_t* __restrict__ err_flag,
-                                         unsigned long long timeout_cycles) {
+                                         unsigned long long timeout_cycles,
+                                         unsigned long long* __restrict__ spin_cycles) {
     const uint32_t want = *d_has_miss;
     if (want == 0u || *(volatile const uint32_t*) err_flag != 0u) return;
-    const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+    const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
     unsigned it = 0;
     while (*(volatile const uint32_t*) m_miss_ack < want) {
         if ((++it & 1023u) == 0u) {
@@ -122,6 +125,7 @@ __global__ void ep2_wait_miss_ack_kernel(const uint32_t* __restrict__ d_has_miss
             }
         }
     }
+    if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
     __threadfence_system();
 }
 
@@ -183,10 +187,11 @@ __global__ void ep2_head_push_argmax_kernel(const float* __restrict__ max_val, c
 __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_flag,
                                             uint32_t* __restrict__ err_flag,
                                             const uint32_t* __restrict__ d_win_gen,
-                                            unsigned long long timeout_cycles) {
+                                            unsigned long long timeout_cycles,
+                                            unsigned long long* __restrict__ spin_cycles) {
     if (*(volatile const uint32_t*) err_flag != 0u) return;
     const uint32_t tag = (*d_win_gen) * 256u + 200u;
-    const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+    const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
     unsigned it = 0;
     while (*(volatile const uint32_t*) local_flag < tag) {
         if ((++it & 1023u) == 0u) {
@@ -198,6 +203,7 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
             }
         }
     }
+    if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
     __threadfence_system();
 }
 
@@ -236,14 +242,14 @@ void ep2_window_prologue(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_
 void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* local_buf, int stride_floats,
                        uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
                        const uint32_t* d_win_gen, uint32_t step, int rank, unsigned long long timeout_cycles,
-                       void* stream) {
+                       void* stream, unsigned long long* spin_cycles) {
     if (n_floats <= 0 || (n_floats & 3) != 0) {
         std::fprintf(stderr, "ep2_allreduce_f32: n_floats (%d) must be positive multiple of 4\n", n_floats);
         std::exit(1);
     }
     ep2_allreduce_f32_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
-        d_win_gen, step, rank, timeout_cycles);
+        d_win_gen, step, rank, timeout_cycles, spin_cycles);
     check("ep2_allreduce_f32");
 }
 
@@ -258,8 +264,10 @@ void ep2_miss_publish(const float* x, const int32_t* ids, const int32_t* res_uni
 }
 
 void ep2_wait_miss_ack(const uint32_t* d_has_miss, const uint32_t* m_miss_ack, uint32_t* err_flag,
-                       unsigned long long timeout_cycles, void* stream) {
-    ep2_wait_miss_ack_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_has_miss, m_miss_ack, err_flag, timeout_cycles);
+                       unsigned long long timeout_cycles, void* stream,
+                       unsigned long long* spin_cycles) {
+    ep2_wait_miss_ack_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_has_miss, m_miss_ack, err_flag, timeout_cycles,
+                                                                spin_cycles);
     check("ep2_wait_miss_ack");
 }
 
@@ -287,8 +295,10 @@ void ep2_head_push_argmax(const float* max_val, const int32_t* max_idx, int n_to
 }
 
 void ep2_head_wait_argmax(const uint32_t* local_flag, uint32_t* err_flag, const uint32_t* d_win_gen,
-                          unsigned long long timeout_cycles, void* stream) {
-    ep2_head_wait_argmax_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(local_flag, err_flag, d_win_gen, timeout_cycles);
+                          unsigned long long timeout_cycles, void* stream,
+                          unsigned long long* spin_cycles) {
+    ep2_head_wait_argmax_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(local_flag, err_flag, d_win_gen, timeout_cycles,
+                                                                    spin_cycles);
     check("ep2_head_wait_argmax");
 }
 
