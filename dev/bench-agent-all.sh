@@ -28,8 +28,8 @@ DEV_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json"
 QUALIFIED_MODEL="strata/qwen4-35b-a3b-compact"
 DEV_MODEL="strata/qwen4-35b-a3b-compact-abliterated"
 
-MODES="no_context fixed_context adaptive"
-CASES="provider-resolution mcp-tooling gateway-session-routing delegation-routing model-selection negative-control provenance-cardinality"
+MODES="${STRATA_MODES:-no_context fixed_context adaptive}"
+CASES="${STRATA_CASES:-provider-resolution mcp-tooling gateway-session-routing delegation-routing model-selection negative-control provenance-cardinality}"
 
 SUMMARY_FILE="$REPO/dev/bench-agent-all-summary.txt"
 : > "$SUMMARY_FILE"
@@ -42,83 +42,9 @@ STANDARD_MODEL_FILE="/home/scott/.local/state/xwing-strata-qwen4-20261207/Qwen4-
 HERMES_UNIT="hermes-gateway.service"
 hermes_was_active=0
 
-# --- helpers -----------------------------------------------------------------
+# --- shared library ----------------------------------------------------------
 
-report_model() {
-  # Print the model ID reported by a Strata server on a given port, or "".
-  curl -sS --max-time 3 "http://127.0.0.1:$1/v1/models" 2>/dev/null \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["data"][0]["id"])' 2>/dev/null || echo ""
-}
-
-extract_status() {
-  # Parse the final result status from benchmark JSON output.
-  python3 -c "
-import sys,json
-try:
-    text=sys.stdin.read().strip()
-    if not text:
-        print('?'); sys.exit(0)
-    d=json.loads(text)
-    r=d[-1] if isinstance(d,list) else d
-    print(r.get('result',{}).get('status','?'))
-except Exception:
-    print('?')
-" 2>/dev/null || echo "?"
-}
-
-# --- validation (dry-run) ----------------------------------------------------
-
-validate_config() {
-  local errors=0
-  echo "[validate] checking benchmax configuration"
-
-  if [[ ! -f "$QUALIFIED_CONFIG" ]]; then
-    echo "  MISSING qualified config: $QUALIFIED_CONFIG"; errors=$((errors+1))
-  else
-    echo "  OK   qualified config: $QUALIFIED_CONFIG"
-  fi
-
-  if [[ ! -f "$DEV_CONFIG" ]]; then
-    echo "  MISSING dev config: $DEV_CONFIG"; errors=$((errors+1))
-  else
-    echo "  OK   dev config: $DEV_CONFIG"
-  fi
-
-  if [[ ! -f "$ABLITERATED_MODEL_FILE" ]]; then
-    echo "  MISSING abliterated model file: $ABLITERATED_MODEL_FILE"; errors=$((errors+1))
-  else
-    echo "  OK   abliterated model file: $(basename "$ABLITERATED_MODEL_FILE")"
-  fi
-
-  if [[ -n "$STANDARD_MODEL_FILE" && ! -f "$STANDARD_MODEL_FILE" ]]; then
-    echo "  MISSING standard model file: $STANDARD_MODEL_FILE"; errors=$((errors+1))
-  fi
-
-  if [[ ! -x /media/scott/data/strata-build-halo/strata-q4-lite ]]; then
-    echo "  MISSING dev engine binary: /media/scott/data/strata-build-halo/strata-q4-lite"; errors=$((errors+1))
-  else
-    echo "  OK   dev engine binary present"
-  fi
-
-  if [[ ! -f "$REPO/benchmarks/strata_graph_eval_v1.jsonl" ]]; then
-    echo "  MISSING benchmark dataset"; errors=$((errors+1))
-  else
-    echo "  OK   benchmark dataset present"
-  fi
-
-  if [[ ! -x "$REPO/terminal/tools/strata_graph_benchmark.py" ]]; then
-    echo "  MISSING benchmark tool"; errors=$((errors+1))
-  else
-    echo "  OK   benchmark tool present"
-  fi
-
-  if [[ "$errors" -gt 0 ]]; then
-    echo "[validate] $errors issue(s) found; fix before running benchmarks"
-    return 1
-  fi
-  echo "[validate] all configuration checks passed"
-  return 0
-}
+source "$REPO/dev/bench-lib.sh"
 
 restore() {
   # Restore Hermes gateway if we paused it.
@@ -187,6 +113,32 @@ run_suite() {
   for mode in $MODES; do
     for case_id in $CASES; do
       total=$((total + 1))
+      # Resume: skip cases already completed in the output file.
+      if [[ -f "$outdir/results_${mode}.jsonl" ]] && \
+         grep -q "\"case_id\": \"$case_id\"" "$outdir/results_${mode}.jsonl" 2>/dev/null && \
+         grep -q '"status": "completed"' "$outdir/results_${mode}.jsonl" 2>/dev/null; then
+        # Verify the completed record matches this mode by checking the last record for this case.
+        if python3 -c "
+import json,sys
+found=False
+with open('$outdir/results_${mode}.jsonl') as f:
+    for line in f:
+        line=line.strip()
+        if not line: continue
+        try:
+            r=json.loads(line)
+        except ValueError:
+            continue
+        if r.get('case_id')=='$case_id' and r.get('mode')=='$mode' and (r.get('result') or {}).get('status')=='completed':
+            found=True; break
+print('skip' if found else 'run')
+" 2>/dev/null | grep -q skip; then
+          echo "skipped (already completed)"
+          completed=$((completed + 1))
+          echo "   $label / $mode / $case_id = skipped (already completed)" >> "$SUMMARY_FILE"
+          continue
+        fi
+      fi
       # no_context must NOT enable repository context; fixed_context/adaptive MUST.
       CTX_FLAG=""
       if [[ "$mode" != "no_context" ]]; then
@@ -244,8 +196,7 @@ sleep 20
 dev_ready=0
 for i in $(seq 1 30); do
   if curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>&1; then
-    reported=$(curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models 2>/dev/null \
-      | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["data"][0]["id"])' 2>/dev/null || echo "")
+    reported=$(report_model "$DEV_PORT")
     if [[ "$reported" == "$DEV_MODEL" ]]; then
       echo "   dev engine ready on port $DEV_PORT with model $DEV_MODEL"
       dev_ready=1
@@ -271,3 +222,10 @@ run_suite "$DEV_PORT" "$REPO/dev/agent-bench-dev-0177-19184-final" "dev engine 0
 echo "==> done. Results in dev/agent-bench-live-1234-final/ and dev/agent-bench-dev-0177-19184-final/"
 echo "==> per-case summary in $SUMMARY_FILE"
 cat "$SUMMARY_FILE"
+
+# --- aggregate results across engines ----------------------------------------
+echo "==> generating aggregate comparison table"
+python3 "$REPO/dev/bench-agent-summary.py" \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl 2>/dev/null || \
+  echo "   (summary table could not be generated — results files may not exist yet)"

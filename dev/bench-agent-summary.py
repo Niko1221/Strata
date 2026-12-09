@@ -12,10 +12,17 @@ Usage:
         dev/agent-bench-live-1234-final/results_*.jsonl \
         dev/agent-bench-dev-0177-19184-final/results_*.jsonl
 
+    # directories are auto-expanded (matches results_*.jsonl and results.jsonl)
+    python3 dev/bench-agent-summary.py \
+        dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
+
     # machine-readable JSON output
     python3 dev/bench-agent-summary.py --format json \
-        dev/agent-bench-live-1234-final/results_*.jsonl \
-        dev/agent-bench-dev-0177-19184-final/results_*.jsonl
+        dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
+
+    # per-case completed/held comparison across engines
+    python3 dev/bench-agent-summary.py --per-case \
+        dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
 
 Each results file is JSONL with one record per case/run. Records have:
 
@@ -202,20 +209,80 @@ def print_json(agg: dict[str, dict[str, dict[str, Any]]]) -> None:
     print(json.dumps(out, indent=2))
 
 
+def print_per_case(records: list[dict[str, Any]]) -> None:
+    """Print a per-case completed/held comparison across engines.
+
+    Groups records by (case_id, mode) and shows status for live vs dev.
+    """
+    from collections import defaultdict
+
+    # key: (case_id, mode) -> {engine: status}
+    by_case: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    for rec in records:
+        case_id = rec.get("case_id")
+        mode = rec.get("mode")
+        result = rec.get("result") or {}
+        status = result.get("status") or rec.get("status")
+        model = result.get("model")
+        engine = engine_of(model)
+        if engine == "unknown" or not case_id or not mode:
+            continue
+        by_case[(case_id, mode)][engine] = status
+
+    if not by_case:
+        print("no per-case data available")
+        return
+
+    live_engine = "live-0.1.75.1"
+    dev_engine = "dev-0.1.77-abliterated"
+    pairs = sorted(by_case.keys())
+    header = ["case_id", "mode", "live", "dev_0.1.77_abliterated", "match"]
+    rows = []
+    for case_id, mode in pairs:
+        statuses = by_case[(case_id, mode)]
+        l = statuses.get(live_engine, "—")
+        d = statuses.get(dev_engine, "—")
+        match = "✓" if l == d and l != "—" else "✗"
+        rows.append([case_id, mode, l, d, match])
+
+    widths = [max(len(str(r[i])) for r in [header] + rows) for i in range(len(header))]
+    def fmt(row):
+        return " | ".join(str(v).ljust(w) for v, w in zip(row, widths))
+    print("Per-case status (live vs dev abliterated):")
+    print(fmt(header))
+    print("-+-".join("-" * w for w in widths))
+    for row in rows:
+        print(fmt(row))
+    print()
+    print("Legend: ✓ = same status on both engines; ✗ = differ (e.g. held on dev due to fleet pressure)")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path,
-                        help="results_*.jsonl files to aggregate")
+                        help="results_*.jsonl files or directories containing them")
     parser.add_argument(
         "--format", choices=("table", "json"), default="table",
         help="output format (default: table)",
     )
+    parser.add_argument(
+        "--per-case", action="store_true",
+        help="also print a per-case completed/held comparison across engines",
+    )
     args = parser.parse_args(argv)
-    all_records = []
+    # Expand directories into their results_*.jsonl files.
+    expanded: list[Path] = []
     for path in args.results:
-        if not path.is_file():
-            print(f"warning: not a file, skipping: {path}", file=sys.stderr)
-            continue
+        if path.is_dir():
+            # Match both results_*.jsonl (per-mode) and results.jsonl (legacy).
+            expanded.extend(sorted(path.glob("results_*.jsonl")))
+            expanded.extend(sorted(path.glob("results.jsonl")))
+        elif path.is_file():
+            expanded.append(path)
+        else:
+            print(f"warning: not found, skipping: {path}", file=sys.stderr)
+    all_records = []
+    for path in expanded:
         all_records.extend(load_records(path))
     if not all_records:
         print("no records found", file=sys.stderr)
@@ -225,6 +292,9 @@ def main(argv=None) -> int:
         print_json(agg)
     else:
         print_table(agg)
+        if args.per_case:
+            print()
+            print_per_case(all_records)
     return 0
 
 

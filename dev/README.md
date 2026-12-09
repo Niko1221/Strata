@@ -352,10 +352,17 @@ STRATA_RUNS=3 dev/bench-agent-all.sh
 
 # retry fleet-pressure holds on the dev engine (x1-370 backpressure)
 STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh
+
+# override which modes / cases to run
+STRATA_MODES="no_context adaptive" STRATA_CASES="provider-resolution mcp-tooling" dev/bench-agent-all.sh
 ```
 
-Per-case status (completed/held) is printed inline and saved to
-`dev/bench-agent-all-summary.txt`.
+Per-case status (completed/held/skipped) is printed inline and saved to
+`dev/bench-agent-all-summary.txt`. Cases already completed in the output file
+are skipped on re-run (resume support), so interrupted multi-run sessions can
+be continued without re-running finished cases.
+
+An aggregate comparison table is generated automatically at the end of the run.
 
 **How it works (order matters):** the live qualified suite runs first while port
 1234 is up; then the qualified service is stopped and the dev engine 0.1.77
@@ -375,6 +382,9 @@ STRATA_FAST=1 dev/serve-fast.sh   # in one terminal, leave running
 # quick benchmark against it (another terminal)
 dev/bench-agent-quick.sh
 
+# auto-launch dev engine if it is not already running
+STRATA_LAUNCH=1 dev/bench-agent-quick.sh
+
 # dry-run: validate configuration without launching anything
 STRATA_VALIDATE=1 dev/bench-agent-quick.sh
 
@@ -383,18 +393,42 @@ STRATA_RUNS=3 dev/bench-agent-quick.sh
 
 # retry fleet-pressure holds
 STRATA_MAX_RETRIES=5 dev/bench-agent-quick.sh
+
+# override which modes / cases to run
+STRATA_MODES="no_context adaptive" STRATA_CASES="provider-resolution mcp-tooling" dev/bench-agent-quick.sh
 ```
+
+Cases already completed in the output file are skipped on re-run (resume
+support), so interrupted multi-run sessions can be continued without
+re-running finished cases.
 
 ### Aggregate results across engines
 
-`dev/bench-agent-summary.py` reads results JSONL files and prints a markdown
-comparison table of decode tok/s and total model latency per engine/mode:
+`dev/bench-agent-summary.py` reads results JSONL files (or directories
+containing them) and prints a markdown comparison table of decode tok/s and
+total model latency per engine/mode, with % delta of dev (abliterated) vs live:
 
 ```sh
+# explicit files
 python3 dev/bench-agent-summary.py \
   dev/agent-bench-live-1234-final/results_*.jsonl \
   dev/agent-bench-dev-0177-19184-final/results_*.jsonl
+
+# directories are auto-expanded (matches results_*.jsonl and results.jsonl)
+python3 dev/bench-agent-summary.py \
+  dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
+
+# machine-readable JSON output
+python3 dev/bench-agent-summary.py --format json \
+  dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
+
+# per-case completed/held comparison across engines
+python3 dev/bench-agent-summary.py --per-case \
+  dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
 ```
+
+`dev/bench-agent-all.sh` runs this summary automatically at the end of a full
+suite.
 
 ## Tuning plan (gfx1151, Linux)
 
