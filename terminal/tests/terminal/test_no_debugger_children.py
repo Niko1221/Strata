@@ -169,13 +169,17 @@ STRATA_PROGRAMS = {
     "strata_control/inkling_probe.py": 1,   # the launch-time drafting probe: the engine (quiet_crash_env on its environment)
     "strata_control/strata_manifest.py": 1,  # `strata-inkling|strata-hy4 --info FILE` for a .strata whose manifest Python cannot unpack (quiet_crash_env on its environment, short timeout)
     "strata_control/runtime.py": 4,    # the runtime host (inherits) and the server (quiet_crash_env on its environment); taskkill
+    "strata_control/download_service.py": 5,   # the download worker and its downloader child (both through quiet_crash_env) + taskkill
     "strata_control/tune_api.py": 1,   # tuning worker (wrapped)
     "strata_control/tune_engine.py": 2,  # tuning engine (wrapped) + ps
     "strata_control/tune_session.py": 1,  # tuning worker (quiet_crash_env)
     "strata_control/tuning.py": 2,     # engine --help and the bare-flag probe of an undocumented flag (#4652), both engine_env
-    "strata_control/shape_engine.py": 2,  # engine --version / --geometry (inherit)
+    "strata_control/shape_engine.py": 3,  # engine --version / --geometry, and a shape's second program's --version (strata-q4-lite); all three run with the environment _test_start builds through quiet_crash_env
     "serve/hy4_kind.py": 1,            # `strata-hy4 --info <model>` before a Hy4-Flash start (what the engine can do: drafter, images); env through quiet_crash_env
     "serve/inkling_kind.py": 1,        # `strata-inkling --info <model>` before an Inkling-2-Mini start (drafter, images); env through quiet_crash_env
+    "strata_control/ling32_fit.py": 1,   # `strata-ling32 --probe-cap` (how much one process can allocate for a Windows integrated GPU; setup asks it once); env through quiet_crash_env
+    "serve/ling32_kind.py": 1,         # `strata-ling32 --info <model> --kv` before a Ling-3.2-Air start (drafter, images, tiers); env through quiet_crash_env
+    "serve/qwen4_kind.py": 2,          # `<q4_lite engine> --info <model> --kv` before a Qwen4-35B-A3B start (drafter, images) and `<engine> --features` (the picture flag: which options the engine takes); env through quiet_crash_env
     "strata_control/native_helpers.py": 1,  # an opted-in native helper (strata-<name>, no ggml; inherits)
     "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
     "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)
@@ -184,7 +188,8 @@ STRATA_PROGRAMS = {
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
     "strata_cli/cli.py": 2,               # setup.py, the revise command
-    "setup.py": 21,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
+    "strata_cli/drafting_cmd.py": 1,      # setup.py --refresh-draft-layer (main sets the quiet env)
+    "setup.py": 21,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
                                           # re-run of the pulled setup.py (it inherits main's environment, Q6); vm_stat on macOS (free RAM for the
                                           # Inkling planner, #6662: read-only, nothing of ours)
 }

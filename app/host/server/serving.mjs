@@ -15,6 +15,9 @@ export function setTunnel(value) { tunnel = value; emit(); }
 const tunnelActive = () => ['starting', 'connected', 'stopping'].includes(tunnel.status);
 let sharing = { active: false, url: null };
 export function setSharing(value) { sharing = value; emit(); }
+/** #8065: the person's own choice of the LAN sharing switch (on or off) is kept, so the app brings sharing back up after a restart or a reboot. Nothing is shared that was not switched on by the person; a fresh install has no value (off). */
+export function rememberSharing(on) { const s = getStore(); update({ serving: { ...(s.serving ?? {}), shareOnStart: on === true } }); }
+export const sharingWasOn = () => getStore().serving?.shareOnStart === true;
 let port = 8080;
 let running = false;
 let bindHost = '127.0.0.1';

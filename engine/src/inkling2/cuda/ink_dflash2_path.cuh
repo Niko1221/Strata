@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <string>
 
+#include "../ink_df2_budget.h"
+
 namespace strata::ink {
 
 inline std::string& df2_model_path() {
@@ -144,8 +146,16 @@ inline double df2_big_mib(Df2Variant v) {
 }
 
 // what the drafter holds on a small card: the bf16 rest (fc, K/V, convolutions, selector, norms: 112 MiB), the block weights, rings (42 MiB a slot, up to 8), scratch and a margin
-inline size_t df2_total_mib(Df2Variant v, int slots) {
-    return (size_t)((df2_f32_path() ? 224.0 : 112.0) + df2_big_mib(v) + 42.0 * (double)(slots < 8 ? slots : 8) + 120.0);
+// ring_slots < 0: the rings of the first 8 slots (the shipped rule); >= 0: that many (STRATA_INK_DF2_RING_PLAN, ink_df2_budget.h df2_planned_rings)
+inline size_t df2_total_mib(Df2Variant v, int slots, int ring_slots = -1) {
+    const int rings = ring_slots >= 0 ? ring_slots : (slots < 8 ? slots : 8);
+    return (size_t)((df2_f32_path() ? 224.0 : 112.0) + df2_big_mib(v) + 42.0 * (double)rings + 120.0);
+}
+
+// The rings the K/V planner reserves room for at this slot count on this card (8 unless STRATA_INK_DF2_RING_PLAN=1: then every slot the drafter serves).
+inline int df2_planned_rings_here(int max_slots, size_t total_vram, bool all_sf4_vram) {
+    const char* e = std::getenv("STRATA_INK_DFLASH2_SLOTS");
+    return ink2::df2_planned_rings(max_slots, all_sf4_vram || (total_vram > 0 && total_vram < (24ull << 30)), e ? std::atoi(e) : 0, ink2::df2_ring_plan_on());
 }
 
 // STRATA_INK_DFLASH2 (a file, or a folder holding model.safetensors / dflash2.safetensors), else a sidecar in the model's folder. "" = none found.

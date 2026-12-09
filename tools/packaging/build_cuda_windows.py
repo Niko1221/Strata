@@ -18,6 +18,8 @@ Settings (environment, all optional):
   ARCHS               the architecture list instead of the variant's (semicolons, e.g. 120; the last one also gets PTX), as in build_cuda_linux.sh
   BUILD_JOBS          compile jobs (default 6: the CUDA compiler takes several GB of RAM per job)
   COMMIT              the source commit for the build id (default: git rev-parse HEAD; required in a tree without .git)
+  SHAPE               the engine of a model shape (SHAPE=q4_lite): configures -DSTRATA_GEOMETRY=<SHAPE>, checks `strata.exe --geometry`, packages it with
+                      package_engine.py --shape (its own component strata-q4-lite, next to the Strata engine), as tools/packaging/shape_build.sh does on Linux
 """
 from __future__ import annotations
 
@@ -33,6 +35,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeLists.txt is here since the 0.2.16 layout (the repository root has none)
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
+# SHAPE=q4_lite also builds strata-q4-lite (engine/src/q4lite, the .strata host); its own arch lists (Q4-CORE's, tested): CUDA 13 75..120, CUDA 12.9 60..89 and 120 (an RTX 50 card on a 570-579 driver gets machine code, not a JIT of the compute_89 PTX)
+Q4LITE_ARCHS = {"cuda13": "75;86;89;120", "cuda12": "60;61;70;75;80;86;89;120"}
+# cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
+# sm_120a image to the sm_120 one; with neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76
+Q4LITE_EXTRA = {"cuda13": ["-DQ4LITE_BW_Q4=ON"], "cuda12": []}
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -168,6 +175,14 @@ def main(argv: list[str]) -> int:
     out = Path(os.environ.get("OUT") or src / ("out-engine-win-" + variant))
     jobs = os.environ.get("BUILD_JOBS") or "6"
     extra = (os.environ.get("STRATA_CMAKE_EXTRA") or "").split()
+    shape = os.environ.get("SHAPE", "")        # the engine of a model shape (SHAPE=q4_lite): its own component, as tools/packaging/shape_build.sh does on Linux
+    if shape:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", shape):
+            fail("SHAPE=%s is not a geometry name (lower case, digits and _, like q4_lite)" % shape)
+        if not any(x.startswith("-DSTRATA_GEOMETRY") for x in extra):     # a header named there (a file made from the model's GGUF) has its own kGeometryName, checked below
+            if not (ENGINE_SRC / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
+                fail("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with STRATA_CMAKE_EXTRA=-DSTRATA_GEOMETRY_FILE=<path>" % shape)
+            extra.append("-DSTRATA_GEOMETRY=" + shape)
     version, commit = project_version(ENGINE_SRC), source_commit(src)
     cuda = find_cuda(variant)
     env = msvc_env()
@@ -179,7 +194,28 @@ def main(argv: list[str]) -> int:
     targets = engine_targets(cmake, build, env)
     print("engine targets: " + " ".join(targets), flush=True)
     run([cmake, "--build", str(build), "-j", jobs, "--target", *targets], env)
-    symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("strata-engine-%s-windows-x86_64-cuda-%s" % (version, variant))
+    if shape:
+        named = subprocess.run([str(build / "strata.exe"), "--geometry"], capture_output=True, text=True, env=env, errors="replace").stdout.splitlines()
+        if (named[0].strip() if named else "") != shape:
+            fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
+        print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
+    q4lite_exe = None
+    if shape == "q4_lite" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
+        # the shape's package carries TWO programs: `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata files,
+        # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
+        qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
+        run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
+             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()] + Q4LITE_EXTRA[variant], env)
+        run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
+        q4lite_exe = qb / "strata-q4-lite.exe"
+        if not q4lite_exe.is_file():
+            fail("the build made no strata-q4-lite.exe")
+        said = subprocess.run([str(q4lite_exe), "--version"], capture_output=True, text=True, env=env, errors="replace").stdout.strip()
+        if said != "strata-q4-lite " + version:
+            fail("strata-q4-lite.exe --version says %r, not %r" % (said, "strata-q4-lite " + version))
+        print("strata-q4-lite.exe: %s" % said, flush=True)
+    sym_base = ("strata-" + shape.replace("_", "-")) if shape else "strata-engine"     # the same names as build_cuda_linux.sh
+    symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("%s-%s-windows-x86_64-cuda-%s" % (sym_base, version, variant))
     if keep_symbols():
         # the PDBs of the exes this package ships, copied out of the build folder before anything cleans it (never into the package)
         run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols), "--pdb-dir", str(build), "--require",
@@ -192,6 +228,8 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
+        if q4lite_exe is not None:
+            shutil.copy2(q4lite_exe, stage / "strata-q4-lite.exe")
         (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
                                                       "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
                                                       "portable": True}, indent=1), encoding="utf-8")
@@ -208,6 +246,10 @@ def main(argv: list[str]) -> int:
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
+        if shape:
+            cmd += ["--shape", shape]
+        if q4lite_exe is not None:
+            cmd += ["--include", "strata-q4-lite.exe"]
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

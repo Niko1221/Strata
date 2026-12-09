@@ -29,6 +29,10 @@
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/commit.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#include "strata/core/vmm.hpp"
+#include "../ink_elastic_sec4.hpp"
+#include "strata/platform/vram_guard.hpp"
+#include "strata/platform/vram_guard_driver.hpp"
 #if defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -227,6 +231,21 @@ static bool hip_ok(hipError_t e, const char* ctx, std::string& err) {
     return false;
 }
 
+// Where an elastic (virtual-memory) K/V pool gets its 2 MiB chunks (the backend: chunks other programs left free above a floor, chunks the expert pool
+// donated). reserve_chunks makes `n` chunks available (it may take them from the coldest experts) or says no; take_chunk then hands them out.
+struct KvChunkSource {
+    virtual ~KvChunkSource() = default;
+    virtual bool reserve_chunks(int64_t n, hipStream_t st, size_t min_free_headroom) = 0;
+    virtual strata::core::VmmChunk take_chunk() = 0;
+};
+
+// A VmmRange that can sit in a std::vector: the pools are resized (moved) before init() reserves anything, so moving only ever sees an empty range.
+struct VmmRangeBox : strata::core::VmmRange {
+    VmmRangeBox() = default;
+    VmmRangeBox(VmmRangeBox&&) noexcept {}
+    VmmRangeBox& operator=(VmmRangeBox&&) noexcept { return *this; }
+};
+
 // Growable on-demand GPU Paged KV Pool for ONE visit (SWA or Global) across all max_slots!
 struct VisitKvPool {
     bool is_swa = true;
@@ -250,19 +269,41 @@ struct VisitKvPool {
     GpuBuffer k_scales;
     GpuBuffer v_scales;
 
-    void release() {
-        free_gpu_buffer(d_pt);
+    // Elastic K/V (STRATA_INK_KV_VMM, global pools of a discrete card): the whole address range is reserved once, 2 MiB chunks are mapped as pages are
+    // needed. The base never moves (no copy, no new graph), the pool grows without the 3x peak of realloc + copy, and the chunks can come from the experts.
+    bool vmm = false;
+    int vmm_max_pages = 0;
+    KvChunkSource* src = nullptr;
+    VmmRangeBox r_k, r_v, r_ks, r_vs;
+
+    size_t page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * kv_dim * (is_fp8 ? 1u : 2u); }
+    size_t scale_page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * sizeof(float); }
+
+    void drop_pool_buffers() {
+        if (vmm) {
+            k_pool = GpuBuffer{}; v_pool = GpuBuffer{}; k_scales = GpuBuffer{}; v_scales = GpuBuffer{};
+            r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
+            vmm = false;
+            return;
+        }
         free_gpu_buffer(k_pool);
         free_gpu_buffer(v_pool);
         free_gpu_buffer(k_scales);
         free_gpu_buffer(v_scales);
+    }
+
+    void release() {
+        free_gpu_buffer(d_pt);
+        drop_pool_buffers();
         free_pages.clear();
         h_pt.clear();
         cap_pages = used_pages = 0;
         host_offload = false;
+        src = nullptr;
+        vmm_max_pages = 0;
     }
 
-    bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err) {
+    bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err, KvChunkSource* chunk_src = nullptr) {
         release();
         is_swa = swa;
         is_fp8 = fp8;
@@ -273,7 +314,116 @@ struct VisitKvPool {
         kv_dim = kvd;
         h_pt.assign(static_cast<size_t>(max_slots) * max_pages_per_slot, -1);
         pt_dirty = true;
+        if (chunk_src != nullptr && !swa && !uma && strata::core::vmm_available()) {
+            const uint64_t tot_pages = static_cast<uint64_t>(max_slots) * static_cast<uint64_t>(max_pages_per_slot);
+            if (r_k.reserve(tot_pages * page_bytes()) && r_v.reserve(tot_pages * page_bytes()) &&
+                (!fp8 || (r_ks.reserve(tot_pages * scale_page_bytes()) && r_vs.reserve(tot_pages * scale_page_bytes())))) {
+                vmm = true;
+                vmm_max_pages = static_cast<int>(std::min<uint64_t>(tot_pages, 0x7fffffffu));
+                src = chunk_src;
+                k_pool.dev_ptr = r_k.base();
+                v_pool.dev_ptr = r_v.base();
+                if (fp8) { k_scales.dev_ptr = r_ks.base(); v_scales.dev_ptr = r_vs.base(); }
+            } else {
+                r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
+            }
+        }
         return hip_ok(alloc_gpu_buffer(d_pt, h_pt.size() * sizeof(int32_t), is_uma), "kv d_pt alloc", err);
+    }
+
+    // Maps chunks so that `pages` pages fit in every range; false when the chunks are not there (what was mapped stays mapped).
+    bool map_pages_vmm(int pages, hipStream_t st, size_t headroom) {
+        const uint64_t gran = strata::core::vmm_granularity();
+        const int64_t n_k = static_cast<int64_t>((static_cast<uint64_t>(pages) * page_bytes() + gran - 1) / gran);
+        const int64_t n_s = is_fp8 ? static_cast<int64_t>((static_cast<uint64_t>(pages) * scale_page_bytes() + gran - 1) / gran) : 0;
+        const int64_t add = 2 * std::max<int64_t>(0, n_k - r_k.mapped_count()) + 2 * std::max<int64_t>(0, n_s - r_ks.mapped_count());
+        if (add > 0) {
+            if (!src->reserve_chunks(add, st, headroom)) return false;
+            auto take = [this] { return src->take_chunk(); };
+            if (!r_k.map_range(0, n_k, take) || !r_v.map_range(0, n_k, take)) return false;
+            if (is_fp8 && (!r_ks.map_range(0, n_s, take) || !r_vs.map_range(0, n_s, take))) return false;
+        }
+        return true;
+    }
+
+    void refresh_vmm_view() {
+        const uint64_t gran = strata::core::vmm_granularity();
+        // pages that fit in every range, counted from the start (chunks are mapped front to back)
+        auto front = [&](const strata::core::VmmRange& r) { int64_t n = 0; while (r.mapped(n)) ++n; return static_cast<uint64_t>(n) * gran; };
+        const uint64_t kb = std::min(front(r_k), front(r_v));
+        uint64_t cap = kb / page_bytes();
+        k_pool.bytes = v_pool.bytes = static_cast<size_t>(kb);
+        if (is_fp8) {
+            const uint64_t sb = std::min(front(r_ks), front(r_vs));
+            cap = std::min<uint64_t>(cap, sb / scale_page_bytes());
+            k_scales.bytes = v_scales.bytes = static_cast<size_t>(sb);
+        }
+        cap_pages = static_cast<int>(std::min<uint64_t>(cap, static_cast<uint64_t>(vmm_max_pages)));
+    }
+
+    // Unmaps the chunks behind the first `keep_pages` pages and hands them to `give` (nothing is copied; the caller knows no slot holds a page above that).
+    template <class Give>
+    int64_t trim_vmm(int keep_pages, Give give) {
+        if (!vmm) return 0;
+        const uint64_t gran = strata::core::vmm_granularity();
+        auto keep = [&](uint64_t per_page) { return static_cast<int64_t>((static_cast<uint64_t>(keep_pages) * per_page + gran - 1) / gran); };
+        int64_t freed = 0;
+        auto cut = [&](strata::core::VmmRange& r, int64_t from) {
+            for (int64_t c = r.chunks() - 1; c >= from; --c) {
+                const strata::core::VmmChunk h = r.unmap(c);
+                if (h != 0) { give(h); ++freed; }
+            }
+        };
+        cut(r_k, keep(page_bytes())); cut(r_v, keep(page_bytes()));
+        if (is_fp8) { cut(r_ks, keep(scale_page_bytes())); cut(r_vs, keep(scale_page_bytes())); }
+        refresh_vmm_view();
+        return freed;
+    }
+
+    bool grow_vmm(int min_pages, hipStream_t st, size_t headroom) {
+        const int step = std::max(128, min_pages / 8);
+        const int want = std::min(vmm_max_pages, std::max(min_pages, cap_pages + step));
+        bool ok = map_pages_vmm(want, st, headroom);
+        if (!ok && want > min_pages) ok = map_pages_vmm(min_pages, st, headroom);
+        refresh_vmm_view();
+        return cap_pages >= min_pages;
+    }
+
+    // The chunks are not there: the same last resort as before (this pool moves to host-mapped pinned memory), keeping what it holds.
+    bool spill_vmm(int min_pages, hipStream_t st, std::string& err) {
+        const int new_cap = std::min(std::max(min_pages, cap_pages + 32), std::max(min_pages, vmm_max_pages));
+        GpuBuffer nk, nv, nks, nvs;
+        int cap = new_cap;
+        if (!try_alloc_pool_buffers(cap, true, nk, nv, nks, nvs)) {
+            (void)hipGetLastError();
+            cap = min_pages;
+            if (!try_alloc_pool_buffers(cap, true, nk, nv, nks, nvs)) {
+                err = "[ink-hip] kv grow failed in both VRAM and host-mapped pinned memory";
+                return false;
+            }
+        }
+        if (cap_pages > 0) {
+            const size_t old_b = static_cast<size_t>(cap_pages) * page_bytes();
+            bool ok = hipMemcpyAsync(nk.dev_ptr, k_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess &&
+                      hipMemcpyAsync(nv.dev_ptr, v_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess;
+            if (ok && is_fp8) {
+                const size_t old_sc = static_cast<size_t>(cap_pages) * scale_page_bytes();
+                ok = hipMemcpyAsync(nks.dev_ptr, k_scales.dev_ptr, old_sc, hipMemcpyDefault, st) == hipSuccess &&
+                     hipMemcpyAsync(nvs.dev_ptr, v_scales.dev_ptr, old_sc, hipMemcpyDefault, st) == hipSuccess;
+            }
+            if (!ok || hipStreamSynchronize(st) != hipSuccess) {
+                free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
+                err = "[ink-hip] kv spill copy failed";
+                return false;
+            }
+        }
+        drop_pool_buffers();
+        k_pool = nk; v_pool = nv; k_scales = nks; v_scales = nvs;
+        cap_pages = cap;
+        host_offload = true;
+        ++pool_gen;
+        std::fprintf(stderr, "[ink-hip] Global KV pool: the card has no chunks left for it (experts at their floor) -> spilled to host-mapped pinned KV (cap=%d pages)\n", cap);
+        return true;
     }
 
     void free_slot_pages(int slot) {
@@ -311,6 +461,10 @@ struct VisitKvPool {
     }
 
     bool grow_pool(int min_pages, hipStream_t st, std::string& err, size_t min_vram_headroom = 0) {
+        if (vmm) {
+            if (grow_vmm(min_pages, st, min_vram_headroom)) return true;
+            return spill_vmm(min_pages, st, err);
+        }
         const int max_total_pages = std::max(min_pages, max_slots * max_pages_per_slot);
         const size_t elem_b = is_fp8 ? 1u : 2u;
         const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b;
@@ -525,6 +679,51 @@ struct GpuVisionState {
         loaded = false;
     }
 };
+
+// ---- elastic experts: the exact lane of a decode visit (B == 1) ----
+// An expert that left the card lives in a pinned host arena the card can read. A layer that lost experts keeps its table (body == nullptr for them);
+// before the MoE kernels of a visit the router's picks are looked up: every pick that is not on the card is copied into one of a few staging slots and a copy
+// of the layer's table (the step table) points at the slot. The MoE kernels then run exactly as for a resident expert (same kernels, same bytes, same bits),
+// graph capture included (no host decision is made, the picks are read on the card).
+struct ElasticColdEnt {
+    const uint8_t* src;   // device-visible address of the host copy, nullptr = the expert is on the card
+    uint32_t bytes;
+    uint32_t pad;
+};
+
+__global__ void __launch_bounds__(128) k_elastic_stage_plan(const GpuExpertDesc* tbl, const ElasticColdEnt* cold, const int32_t* tk_i, int n_pick,
+                                                            GpuExpertDesc* step, int32_t* plan, uint8_t* stage, size_t slot_bytes, int n_slots, int n_experts) {
+    const int t = threadIdx.x;
+    if (t < n_experts) step[t] = tbl[t];
+    if (t < n_slots) plan[t] = -1;
+    __syncthreads();
+    if (t == 0) {
+        int cnt = 0;
+        for (int k = 0; k < n_pick; ++k) {
+            const int e = tk_i[k];
+            if (e < 0 || e >= n_experts) continue;
+            if (step[e].body != nullptr || cold[e].src == nullptr) continue;   // on the card, or already given a slot by an earlier pick
+            if (cnt < n_slots) {
+                plan[cnt] = e;
+                step[e].body = stage + static_cast<size_t>(cnt) * slot_bytes;
+                ++cnt;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_elastic_stage_copy(const ElasticColdEnt* cold, const int32_t* plan, uint8_t* stage, size_t slot_bytes) {
+    const int e = plan[blockIdx.y];
+    if (e < 0) return;
+    const uint8_t* src = cold[e].src;
+    const uint32_t n = cold[e].bytes;
+    uint8_t* dst = stage + static_cast<size_t>(blockIdx.y) * slot_bytes;
+    const uint32_t n16 = n >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) d4[i] = s4[i];
+    if (blockIdx.x == 0 && threadIdx.x < (n & 15u)) dst[(n16 << 4) + threadIdx.x] = src[(n16 << 4) + threadIdx.x];
+}
 
 class HipBackend final : public InkBackend {
 public:
@@ -1989,8 +2188,41 @@ public:
         } else if (arena_bytes > 0) {
             // #6711: one contiguous arena can still fail on a discrete card whose free VRAM is fragmented or capped by the driver (Windows WDDM). Give up the
             // coldest GPU-planned experts in 5% steps (they go to the RAM tier, or the SSD tier when RAM is short) and try again, instead of failing the start.
-            hipError_t arena_err = alloc_gpu_buffer(expert_gpu_arena_, arena_bytes, mem_info_.is_uma);
-            while (arena_err == hipErrorOutOfMemory && !mem_info_.is_uma && !gpu_plan.empty() && arena_bytes > (1ULL << 30)) {
+            // Elastic expert pool (STRATA_INK_ELASTIC_EXPERTS, ink_elastic_sec4.hpp): when every expert is in the card the arena is one virtual-memory range
+            // (same bytes, same offsets, packed in load order), so its tail can be given to the K/V chunk by chunk when the K/V needs the room. Anything else
+            // (hybrid, dual GPU, UMA, the in-place coda transcode) keeps the plain allocation below.
+            bool arena_in_pool = false;
+            if (gpu_plan.size() == n_dir && ram_plan.empty() && !ep2_active_ && !mem_info_.is_uma && !(r9700_ && r9700_->cfg.coda_sf4) &&
+                strata::ink::InkElasticSec4Pool::env_enabled() && strata::core::vmm_available()) {
+                std::vector<strata::ink::InkElasticSlot> slots;
+                slots.reserve(gpu_plan.size());
+                for (uint16_t idx : gpu_plan) {
+                    strata::ink::InkElasticSlot s;
+                    s.key = static_cast<int>(idx);
+                    s.body_off = expert_gpu_offset_[idx];
+                    s.body_bytes = static_cast<uint32_t>(dir[idx].body_bytes);
+                    s.gu_code = dir[idx].gu_code_id;
+                    s.dn_code = dir[idx].dn_code_id;
+                    slots.push_back(s);
+                }
+                if (elastic_.init_vmm(arena_bytes, arena_bytes, slots)) {
+                    elastic_.heat().init(c_.n_phys, c_.n_experts, c_.core_start, c_.core_end, model.vram_load_order);
+                    expert_gpu_arena_ = GpuBuffer{};
+                    expert_gpu_arena_.dev_ptr = elastic_.base();
+                    expert_gpu_arena_.bytes = arena_bytes;
+                    arena_in_pool = true;
+                    elastic_max_body_ = max_exp_bytes;
+                    std::fprintf(stderr, "[ink-hip] elastic expert pool: %zu experts, %.2f GiB in %lld chunks of %.0f MiB (virtual memory; the K/V may take chunks from the coldest experts)\n",
+                                 gpu_plan.size(), static_cast<double>(arena_bytes) / 1073741824.0, static_cast<long long>(elastic_.mapped_chunks()),
+                                 static_cast<double>(elastic_.granularity()) / 1048576.0);
+                } else {
+                    elastic_.release();
+                    (void)hipGetLastError();
+                }
+            }
+            hipError_t arena_err = hipSuccess;
+            if (!arena_in_pool) arena_err = alloc_gpu_buffer(expert_gpu_arena_, arena_bytes, mem_info_.is_uma);
+            while (!arena_in_pool && arena_err == hipErrorOutOfMemory && !mem_info_.is_uma && !gpu_plan.empty() && arena_bytes > (1ULL << 30)) {
                 (void)hipGetLastError();
                 const size_t target = arena_bytes - std::max<size_t>(arena_bytes / 20, 256ULL << 20);
                 size_t dropped = 0;
@@ -2381,8 +2613,28 @@ public:
             if (!swa_pools_[i].init(true, is_fp8, mem_info_.is_uma, max_slots_, max_swa_pages, kv_dim, err)) return false;
         }
         glob_pools_.resize(c_.n_global_visits);
+        {
+            const char* kv_vmm_env = std::getenv("STRATA_INK_KV_VMM");
+            kv_vmm_on_ = !(kv_vmm_env && kv_vmm_env[0] == '0') && !mem_info_.is_uma && !ep2_active_ && strata::core::vmm_available();
+        }
         for (int i = 0; i < c_.n_global_visits; ++i) {
-            if (!glob_pools_[i].init(false, is_fp8, mem_info_.is_uma, max_slots_, max_glob_pages, kv_dim, err)) return false;
+            if (!glob_pools_[i].init(false, is_fp8, mem_info_.is_uma, max_slots_, max_glob_pages, kv_dim, err, kv_vmm_on_ ? &kv_src_ : nullptr)) return false;
+        }
+        if (kv_vmm_on_ && !glob_pools_.empty() && glob_pools_[0].vmm) {
+            std::fprintf(stderr, "[ink-hip] elastic K/V: the %d global pools reserve %.2f GiB of address space and map %.0f MiB chunks as the context grows (free floor %.0f MiB%s)\n",
+                         c_.n_global_visits,
+                         static_cast<double>(c_.n_global_visits) * 2.0 * static_cast<double>(glob_pools_[0].vmm_max_pages) * static_cast<double>(glob_pools_[0].page_bytes()) / 1073741824.0,
+                         static_cast<double>(strata::core::vmm_granularity()) / 1048576.0, static_cast<double>(kv_free_floor_bytes()) / 1048576.0,
+                         elastic_.active() ? ", the coldest experts give chunks when the card is full" : "");
+        } else {
+            kv_vmm_on_ = false;
+            const char* off_env = std::getenv("STRATA_INK_KV_VMM");
+            const char* off_env2 = std::getenv("STRATA_INK_ELASTIC_EXPERTS");
+            if (!(off_env && off_env[0] == '0') && !(off_env2 && off_env2[0] == '0')) {
+                std::fprintf(stderr, "[ink-hip] elastic K/V and expert pool: off (%s); the K/V and the experts are allocated as before\n",
+                             mem_info_.is_uma ? "this GPU shares system memory with the CPU: there is no card memory to give back"
+                                              : (ep2_active_ ? "two GPUs (EP2)" : "virtual memory is not available here (ROCm older than 6, gfx906, or STRATA_HIP_VMM=0)"));
+            }
         }
 
         const size_t kv_all_b = static_cast<size_t>(c_.n_visits) * max_slots_ * 3 * kv_dim * sizeof(uint16_t);
@@ -2921,6 +3173,7 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        elastic_trim_kv_and_regrow();
     }
 
     void reset_slot(int slot) override {
@@ -2945,6 +3198,11 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        if (elastic_have_evicted()) {
+            // experts are off the card for this conversation's K/V: it starts again, so the K/V goes back to its start size and the experts come back
+            for (auto& p : glob_pools_) if (p.vmm) p.free_slot_pages(slot);
+            elastic_trim_kv_and_regrow(slot);
+        }
     }
 
     void snapshot_slot(int slot) override {
@@ -7654,6 +7912,16 @@ private:
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
         // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        if (elastic_.active() && max_slots_ == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (one clock read between samples)
+        if (elastic_test_evict_mib_ > 0 && B == 1 && elastic_.active()) {
+            // test hook (STRATA_INK_ELASTIC_TEST_EVICT_MIB=N): the first decode step gives N MiB of the coldest experts away, so decode runs on a layer table with cold experts
+            // while the prompt was read with every expert on the card (isolates the exact lane of decode from the prompt's path)
+            const int64_t n = static_cast<int64_t>((static_cast<uint64_t>(elastic_test_evict_mib_) << 20) / strata::core::vmm_granularity());
+            elastic_test_evict_mib_ = 0;
+            const int64_t got = shed_experts_for_chunks(n, stream_);
+            kv_collect_donated();
+            std::fprintf(stderr, "[ink-hip] test hook: %lld chunks of experts given away at the first decode step\n", static_cast<long long>(got));
+        }
         for (int b = 0; b < B; ++b) {
             const int s = batch.slot_ids[b];
             const int p = batch.pos[b];
@@ -7914,7 +8182,9 @@ private:
 
         // Check eligibility for HIP Graph Capture (all distinct slots, all GPU-resident layers, no images/host-taps, want all logits)
         bool all_gpu_layers = true;
-        for (bool ok_l : layer_all_gpu_) if (!ok_l) { all_gpu_layers = false; break; }
+        for (int il_c = 0; il_c < static_cast<int>(layer_all_gpu_.size()); ++il_c) {
+            if (!layer_all_gpu_[il_c] && !elastic_stageable(il_c, B)) { all_gpu_layers = false; break; }
+        }
         bool all_want_logits = (logits_out != nullptr || cand_out != nullptr);
         for (int b = 0; b < B && all_want_logits; ++b) if (!batch.want_logits[b]) all_want_logits = false;
         const bool need_taps = (taps_out != nullptr) || ((has_dspark_ || has_df2_) && batch.capture_taps);
@@ -8130,6 +8400,7 @@ private:
 
         int visit = 0;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
+            const bool lgpu = layer_all_gpu_[ip] || elastic_stageable(ip, B) || (!exact_rows_ && elastic_multipass_ok(ip, B));   // "all experts readable by the fast path in this visit" (cold ones staged)
             pmark(0);
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
@@ -9573,7 +9844,7 @@ private:
             // MoE sublayer: fused single-read 576-thread AttnRes+mlp_norm + Q8 LoopCtrl + Q8 Router (0 ACQ_REL flushes!)
             const bool use_r9700_fast_rq =
                 (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ && !ep2_active_ &&
-                 layer_all_gpu_[ip] && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
+                 lgpu && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
                  c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                  (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
                  (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
@@ -9699,7 +9970,7 @@ private:
             dbg_hash(visit * 4 + 0, cur, B, D);
             dbg_hash(visit * 4 + 1, mlpin, B, D);
             pmark(5);
-            const HipTailArgs tail_a = hip_tail_args(visit, layer_all_gpu_[ip] && (r9700_direct_b || exact_rows_) && !ep2_active_);
+            const HipTailArgs tail_a = hip_tail_args(visit, lgpu && (r9700_direct_b || exact_rows_) && !ep2_active_);
             bool r9700_defer_topk_dir = false;
             bool r9700_defer_topk_hyb = false;
             if (use_r9700_fast_rq) {
@@ -9733,7 +10004,7 @@ private:
                 }
                 dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
                 r9700_defer_topk_dir = false;
-                r9700_defer_topk_hyb = (!tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && layer_all_gpu_[ip] &&
+                r9700_defer_topk_hyb = (!tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && lgpu &&
                                         c_.top_k == 8 && c_.n_experts == 128 && r9700_->d_moe_small_eids.dev_ptr != nullptr);
                 if (!r9700_defer_topk_dir && !r9700_defer_topk_hyb) {
                     r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
@@ -9746,7 +10017,7 @@ private:
                     launch_f32_linear(f32_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D, stream_, mem_info_.gen);
                 }
                 dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
-                fused_router_f16 = (layer_all_gpu_[ip] && (r9700_direct_b || exact_rows_) && (D & 3) == 0);
+                fused_router_f16 = (lgpu && (r9700_direct_b || exact_rows_) && (D & 3) == 0);
                 if (fused_router_f16) {
                     k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
                         rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale, tail_a);
@@ -9825,8 +10096,9 @@ private:
             }
             if (ep2_active_ && layer_all_ep2_[ip]) {
                 // Already completed on GPU 0 || GPU 1 above!
-            } else if (layer_all_gpu_[ip] && (r9700_direct_b || exact_rows_)) {
-                const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+            } else if (lgpu && (r9700_direct_b || exact_rows_)) {
+                // (a layer that lost experts, B == 1: the router's cold picks are staged into the step table first, see moe_exps_table)
+                const GpuExpertDesc* d_exps = moe_exps_table(ip, tk_i, B, stream_);
                 const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
                                                (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
@@ -10091,8 +10363,8 @@ private:
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
-            } else if (layer_all_gpu_[ip]) {
-                const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+            } else if (lgpu) {
+                const GpuExpertDesc* d_exps0 = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
@@ -10108,6 +10380,38 @@ private:
                     k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
                 } else if (!r9700_defer_topk_hyb) {
                     k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                }
+                // A layer that lost experts (elastic pool), prompt-sized batch: the kernels below run once over the experts on the card (the table has body == nullptr for the others, which
+                // every MoE kernel skips) and then once more per group of <= elastic_slots_ cold experts the batch routes to, each group copied into the staging slots first. Every expert is
+                // computed by the same kernel from the same bytes as on the card, so the rows are the same bits; the reduce below runs once over all rows.
+                std::vector<int> ecold_used;
+                if (!layer_all_gpu_[ip] && elastic_cold_layer_[ip] && elastic_multipass_ok(ip, B)) {
+                    int32_t h_off_c[129];
+                    if (!hip_ok(hipMemcpyAsync(h_off_c, d_off, 129 * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "elastic moe off D2H", err) ||
+                        !hip_ok(hipStreamSynchronize(stream_), "elastic moe off sync", err)) {
+                        return false;
+                    }
+                    for (int e = 0; e < c_.n_experts; ++e) {
+                        if (h_off_c[e + 1] - h_off_c[e] > 0 && elastic_cold_ent_h_[ip][e].src != nullptr) ecold_used.push_back(e);
+                    }
+                }
+                const int ecold_passes = static_cast<int>((ecold_used.size() + elastic_slots_ - 1) / elastic_slots_);
+                for (int epass = 0; epass <= ecold_passes; ++epass) {
+                const GpuExpertDesc* d_exps = d_exps0;
+                if (epass > 0) {
+                    std::vector<GpuExpertDesc> step(c_.n_experts);
+                    for (auto& s_e : step) s_e = GpuExpertDesc{nullptr, 0u, 0, 0, 0};
+                    const size_t g0 = static_cast<size_t>(epass - 1) * elastic_slots_;
+                    for (int s = 0; s < elastic_slots_ && g0 + s < ecold_used.size(); ++s) {
+                        const int e = ecold_used[g0 + s];
+                        const ElasticColdEnt& ce = elastic_cold_ent_h_[ip][e];
+                        uint8_t* slot_p = d_elastic_stage_.dev_ptr + static_cast<size_t>(s) * elastic_slot_bytes_;
+                        if (!hip_ok(hipMemcpyAsync(slot_p, ce.src, ce.bytes, hipMemcpyHostToDevice, stream_), "elastic expert H2D", err)) return false;
+                        step[e] = h_layer_exps_[ip][e];
+                        step[e].body = slot_p;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(d_elastic_step_.dev_ptr, step.data(), step.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_), "elastic step table H2D", err)) return false;
+                    d_exps = reinterpret_cast<const GpuExpertDesc*>(d_elastic_step_.dev_ptr);
                 }
                 const bool use_r9700_kcoal_moe = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
                                                   B <= 256 && D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
@@ -10529,6 +10833,7 @@ private:
                     launch_moe_w13_rdna2(d_exps, d_off, d_btk, mlpf16, d_act, B, D, c_.inter, c_.n_experts, c_.situ_beta, c_.situ_lb, stream_);
                     launch_moe_w2_rdna2(d_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
                 }
+                }   // for (epass)
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
@@ -10775,8 +11080,8 @@ private:
                         gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
                     } else {
                         const uint8_t* hp = nullptr;
-                        if (!expert_ram_bodies_[dir_idx].empty()) {
-                            hp = expert_ram_bodies_[dir_idx].data();
+                        if (const uint8_t* hb = host_body_of(dir_idx)) {
+                            hp = hb;   // RAM tier, or the pinned copy of an expert that left the card
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
                             const uint8_t* cp = cold_store_.demand_wait(dir_idx, ip, cold_gen_, cslot);
@@ -10803,7 +11108,7 @@ private:
                     const auto& ent = dir[ae.dir_idx];
                     float sf4_w13 = expert_sf4_outer_[ae.dir_idx].first;
                     float sf4_w2  = expert_sf4_outer_[ae.dir_idx].second;
-                    if (ae.host_ptr && expert_ram_bodies_[ae.dir_idx].empty() &&
+                    if (ae.host_ptr && host_body_of(ae.dir_idx) == nullptr &&
                         (ent.gu_code_id == CODE_SF4 || ent.dn_code_id == CODE_SF4)) {
                         float hdr[4];
                         std::memcpy(hdr, ae.host_ptr, 16);
@@ -14420,6 +14725,374 @@ private:
     std::unordered_set<const void*> r9700_tap_ws_;   // bf16 weight pointers of the tapped layers that were also converted to FP8 (only with more than 16 slots)
     bool r9700_taps_fp8_now_ = false;
 
+    // ---- elastic K/V: where the chunks come from ----
+    static size_t kv_free_floor_bytes() {
+        size_t floor_b = 256ULL << 20;   // the card keeps this much free for the driver, the desktop and the next allocations
+        if (const char* e = std::getenv("STRATA_INK_KV_FLOOR_MIB")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 0 && v <= 8192) floor_b = static_cast<size_t>(v) << 20;
+        }
+        return floor_b;
+    }
+
+    strata::core::VmmChunk kv_take_chunk() {
+        if (kv_spare_.empty()) return 0;
+        const strata::core::VmmChunk h = kv_spare_.back();
+        kv_spare_.pop_back();
+        return h;
+    }
+
+    // Moves the chunks the pool gave up (donated by reclaim_chunks) to the K/V's list.
+    void kv_collect_donated() {
+        for (;;) {
+            const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+            if (h == 0) break;
+            kv_spare_.push_back(h);
+        }
+    }
+
+    // `n` chunks ready for the K/V: those already ready, then chunks of free memory above the floor, then the coldest experts. All or nothing is up to the
+    // caller (a short count is left ready for the next try).
+    bool kv_reserve_chunks(int64_t n, hipStream_t st, size_t headroom) {
+        if (static_cast<int64_t>(kv_spare_.size()) >= n) return true;
+        const uint64_t gran = strata::core::vmm_granularity();
+        if (gran == 0) return false;
+        int64_t need = n - static_cast<int64_t>(kv_spare_.size());
+        const size_t floor_b = std::max(kv_free_floor_bytes(), headroom);
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) == hipSuccess && fr > floor_b) {
+            int64_t spare = static_cast<int64_t>((fr - floor_b) / gran);
+            if (elastic_.active()) {
+                // the guard sees what the driver's number does not (other programs' memory on WDDM) and keeps its own low watermark
+                if (!elastic_guard_started_) { elastic_guard_started_ = true; elastic_guard_init(); }
+                if (vram_guard_.enabled()) spare = std::min<int64_t>(spare, static_cast<int64_t>(vram_guard_.spare_for_growth() / gran));
+            }
+            while (need > 0 && spare > 0) {
+                const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
+                if (h == 0) break;
+                kv_spare_.push_back(h);
+                --need; --spare;
+            }
+        }
+        if (need > 0 && elastic_.active()) {
+            const int64_t got = shed_experts_for_chunks(need, st);
+            (void)got;
+            kv_collect_donated();
+            need = n - static_cast<int64_t>(kv_spare_.size());
+        }
+        return need <= 0;
+    }
+
+    // ---- elastic experts: leaving and returning ----
+    static uint64_t host_mem_available_bytes() {
+        uint64_t avail = 0;
+#ifdef __linux__
+        if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+            char key[64];
+            unsigned long long kb = 0;
+            char unit[32];
+            while (std::fscanf(fp, "%63[^:]: %llu %31s\n", key, &kb, unit) == 3) {
+                if (std::strcmp(key, "MemAvailable") == 0) { avail = kb * 1024ull; break; }
+            }
+            std::fclose(fp);
+        }
+#elif defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) avail = static_cast<uint64_t>(ms.ullAvailPhys);
+#endif
+        return avail;
+    }
+
+    bool elastic_have_evicted() const noexcept { return elastic_n_evicted_ > 0; }
+
+    // The host copy of the experts that leave: one pinned arena, sized from what the K/V can still ask for (and what the host can spare). A slot stays with its expert.
+    bool elastic_prepare_arena() {
+        if (h_elastic_arena_ != nullptr) return true;
+        if (elastic_arena_failed_) return false;
+        uint64_t kv_full = 0, kv_have = 0;
+        for (const auto& p : glob_pools_) {
+            if (!p.vmm) continue;
+            const uint64_t per_page = 2ull * p.page_bytes() + (p.is_fp8 ? 2ull * p.scale_page_bytes() : 0ull);
+            kv_full += static_cast<uint64_t>(p.vmm_max_pages) * per_page;
+            kv_have += static_cast<uint64_t>(p.cap_pages) * per_page;
+        }
+        size_t fr = 0, tot = 0;
+        (void)hipMemGetInfo(&fr, &tot);
+        const uint64_t floor_b = kv_free_floor_bytes();
+        const uint64_t free_above = fr > floor_b ? fr - floor_b : 0;
+        const uint64_t deficit = kv_full > kv_have + free_above ? kv_full - kv_have - free_above : 0;
+        uint64_t plan = std::min<uint64_t>(elastic_.reclaimable_bytes(), deficit + (1ull << 30));
+        plan = std::max<uint64_t>(plan, 1ull << 30);
+        if (const char* e = std::getenv("STRATA_INK_ELASTIC_HOST_GIB")) {
+            const long g = std::strtol(e, nullptr, 10);
+            if (g >= 1 && g <= 64) plan = static_cast<uint64_t>(g) << 30;
+        }
+        const uint64_t host_avail = host_mem_available_bytes();
+        if (host_avail > 0) plan = std::min<uint64_t>(plan, host_avail / 3);   // never take more than a third of the free RAM
+        plan = std::min<uint64_t>(plan, 24ull << 30);
+        plan = (plan + 255ull) & ~255ull;
+        void* p = nullptr;
+        while (plan >= (512ull << 20)) {
+            if (hipHostMalloc(&p, static_cast<size_t>(plan), hipHostMallocMapped) == hipSuccess && p != nullptr) break;
+            (void)hipGetLastError();
+            p = nullptr;
+            plan = (plan / 2 + 255ull) & ~255ull;
+        }
+        if (p == nullptr) {
+            elastic_arena_failed_ = true;
+            std::fprintf(stderr, "[ink-hip] elastic experts: no pinned host memory for the experts that would leave the card; the K/V spills to host as before\n");
+            return false;
+        }
+        void* dp = nullptr;
+        if (hipHostGetDevicePointer(&dp, p, 0) != hipSuccess || dp == nullptr) dp = p;   // unified addressing: the same address
+        h_elastic_arena_ = static_cast<uint8_t*>(p);
+        d_elastic_arena_ = static_cast<const uint8_t*>(dp);
+        elastic_arena_bytes_ = plan;
+        elastic_arena_used_ = 0;
+        elastic_arena_off_.assign(adj_dir_.size(), -1);
+        elastic_evicted_.assign(adj_dir_.size(), 0);
+        std::fprintf(stderr, "[ink-hip] elastic experts: pinned host copy %.2f GiB for the experts that leave the card\n", static_cast<double>(plan) / 1073741824.0);
+        return true;
+    }
+
+    // What leaving needs on the card (the swap buffer, the table of the step, the plan); the staging slots follow after the first chunks are freed.
+    bool elastic_prepare_device_small() {
+        if (elastic_small_ready_) return true;
+        elastic_slot_bytes_ = (elastic_max_body_ + 255ull) & ~255ull;
+        elastic_cold_ent_h_.assign(c_.n_phys, std::vector<ElasticColdEnt>(c_.n_experts, ElasticColdEnt{nullptr, 0u, 0u}));
+        elastic_cold_ent_d_.assign(c_.n_phys, GpuBuffer{});
+        elastic_cold_layer_.assign(c_.n_phys, 0);
+        elastic_layer_cold_n_.assign(c_.n_phys, 0);
+        if (d_exp_stage_.dev_ptr == nullptr && !hip_ok_log(alloc_gpu_buffer(d_exp_stage_, elastic_max_body_, false), "elastic swap buffer")) return false;
+        for (int il = 0; il < c_.n_phys; ++il) {
+            if (!hip_ok_log(alloc_gpu_buffer(elastic_cold_ent_d_[il], c_.n_experts * sizeof(ElasticColdEnt), false), "elastic cold table")) return false;
+            (void)hipMemsetAsync(elastic_cold_ent_d_[il].dev_ptr, 0, elastic_cold_ent_d_[il].bytes, stream_);
+        }
+        if (!hip_ok_log(alloc_gpu_buffer(d_elastic_step_, c_.n_experts * sizeof(GpuExpertDesc), false), "elastic step table") ||
+            !hip_ok_log(alloc_gpu_buffer(d_elastic_plan_, 64u * sizeof(int32_t), false), "elastic plan")) return false;
+        elastic_small_ready_ = true;
+        return true;
+    }
+
+    bool elastic_prepare_stage_slots() {
+        if (elastic_stage_ready_) return true;
+        if (!hip_ok_log(alloc_gpu_buffer(d_elastic_stage_, static_cast<size_t>(elastic_slots_) * elastic_slot_bytes_, false), "elastic staging slots")) return false;
+        (void)hipStreamSynchronize(stream_);
+        elastic_stage_ready_ = true;
+        return true;
+    }
+
+    static bool hip_ok_log(hipError_t e, const char* what) {
+        if (e == hipSuccess) return true;
+        (void)hipGetLastError();
+        std::fprintf(stderr, "[ink-hip] elastic experts: %s allocation failed: %s\n", what, hipGetErrorString(e));
+        return false;
+    }
+
+    void elastic_upload_layer(int il) {
+        (void)hipMemcpyAsync(d_layer_exps_[il].dev_ptr, h_layer_exps_[il].data(), h_layer_exps_[il].size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(elastic_cold_ent_d_[il].dev_ptr, elastic_cold_ent_h_[il].data(), elastic_cold_ent_h_[il].size() * sizeof(ElasticColdEnt), hipMemcpyHostToDevice, stream_);
+    }
+
+    // The experts of the arena that sit in the chunks to be given up: the hot ones move down (swap), the rest is copied to the host and turned off in the tables.
+    // Returns the number of chunks that went to the donor list of the pool.
+    int64_t elastic_reclaim(int64_t want_chunks) {
+        if (!elastic_.active() || want_chunks <= 0) return 0;
+        const auto& dir = adj_dir_;
+        uint8_t* arena = const_cast<uint8_t*>(expert_gpu_arena_.dev_ptr);
+        auto sync_fn = [&]() { (void)hipStreamSynchronize(stream_); };
+        auto swap_fn = [&](uint64_t off_a, uint64_t off_b, uint32_t bytes) -> bool {
+            if (d_exp_stage_.dev_ptr == nullptr || bytes > d_exp_stage_.bytes) return false;
+            if (hipMemcpyAsync(d_exp_stage_.dev_ptr, arena + off_a, bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(arena + off_a, arena + off_b, bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
+            return hipMemcpyAsync(arena + off_b, d_exp_stage_.dev_ptr, bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+        };
+        auto publish_fn = [&](const std::vector<int>& evicted, const std::vector<std::pair<int, uint64_t>>& moved) {
+            std::vector<char> touched(c_.n_phys, 0);
+            for (const auto& mk : moved) {
+                const int key = mk.first;
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                expert_gpu_offset_[key] = static_cast<size_t>(mk.second);
+                h_layer_exps_[il][eid].body = arena + mk.second;
+                touched[il] = 1;
+            }
+            for (const int key : evicted) {
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                const size_t bytes = dir[key].body_bytes;
+                int64_t ao = elastic_arena_off_[key];
+                if (ao < 0) {
+                    ao = static_cast<int64_t>(elastic_arena_used_);
+                    elastic_arena_used_ += (bytes + 255ull) & ~255ull;
+                    elastic_arena_off_[key] = ao;
+                }
+                (void)hipMemcpyAsync(h_elastic_arena_ + ao, arena + expert_gpu_offset_[key], bytes, hipMemcpyDeviceToHost, stream_);
+                expert_gpu_offset_[key] = static_cast<size_t>(-1);
+                elastic_evicted_[key] = 1;
+                h_layer_exps_[il][eid].body = nullptr;   // dn_offset and the codes stay: the staged copy has the same layout
+                elastic_cold_ent_h_[il][eid] = ElasticColdEnt{d_elastic_arena_ + ao, static_cast<uint32_t>(bytes), 0u};
+                ++elastic_n_evicted_;
+                ++elastic_evicted_total_;
+                ++elastic_layer_cold_n_[il];
+                elastic_cold_layer_[il] = 1;
+                layer_all_gpu_[il] = false;
+                touched[il] = 1;
+            }
+            for (int il = 0; il < c_.n_phys; ++il) if (touched[il]) elastic_upload_layer(il);
+        };
+        return elastic_.reclaim_chunks(want_chunks, /*release_to_os=*/false, sync_fn, swap_fn, publish_fn);
+    }
+
+    // The K/V asks for `need` chunks: take them from the coldest experts. The first time, a little more is taken and handed to the OS, and what leaving
+    // needs on the card (the staging slots) is allocated out of it: nothing is set aside in advance. Returns the chunks now donated for the K/V.
+    int64_t shed_experts_for_chunks(int64_t need, hipStream_t /*st*/) {
+        if (!elastic_.active() || elastic_off_ || need <= 0) return 0;
+        const uint64_t gran = strata::core::vmm_granularity();
+        if (!elastic_prepare_arena() || !elastic_prepare_device_small()) { elastic_off_ = true; return 0; }
+        int64_t extra = 0;
+        if (!elastic_stage_ready_) extra = static_cast<int64_t>((static_cast<uint64_t>(elastic_slots_) * elastic_slot_bytes_ + gran - 1) / gran) + 3;
+        int64_t want = need + extra;
+        // the host copy must have room for what could leave (new experts only; a returning expert keeps its slot)
+        const uint64_t room = elastic_arena_bytes_ > elastic_arena_used_ ? elastic_arena_bytes_ - elastic_arena_used_ : 0;
+        const int64_t fit = room > 2ull * elastic_slot_bytes_ ? static_cast<int64_t>((room - 2ull * elastic_slot_bytes_) / gran) : 0;
+        if (fit < want) {
+            if (fit < need) return 0;
+            want = fit;
+            extra = std::min<int64_t>(extra, want - need);
+        }
+        const int64_t got = elastic_reclaim(want);
+        if (got <= 0) return 0;
+        invalidate_graph();   // the layers that lost experts take other branches; a graph captured before holds the old ones
+        int64_t kept = got;
+        if (extra > 0) {
+            // hand `extra` chunks to the OS and allocate the staging slots; more chunks are freed when the driver still says no
+            int64_t freed = 0;
+            for (int tries = 0; tries < 8 && !elastic_stage_ready_; ++tries) {
+                for (; freed < extra + tries * 2 && kept > 0; ++freed) {
+                    const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                    if (h == 0) break;
+                    strata::core::vmm_chunk_free(h);
+                    --kept;
+                }
+                if (elastic_prepare_stage_slots()) break;
+            }
+            if (!elastic_stage_ready_) std::fprintf(stderr, "[ink-hip] elastic experts: no room for the staging slots; decode runs the host-copy path (not bit-identical) for the layers that lost experts\n");
+        }
+        std::fprintf(stderr, "[ink-hip] elastic experts: %lld chunks (%.0f MiB) of the coldest experts go to the K/V; %zu experts are off the card now\n",
+                     static_cast<long long>(kept), static_cast<double>(kept) * static_cast<double>(gran) / 1048576.0, elastic_n_evicted_);
+        return kept;
+    }
+
+    // Chunks the K/V gives back (the conversation ended): the experts come back into them, read from the host copy.
+    int64_t elastic_regrow(int64_t add_chunks, bool allow_os = false) {
+        if (!elastic_.active() || elastic_n_evicted_ == 0 || add_chunks <= 0) return 0;
+        const auto& dir = adj_dir_;
+        uint8_t* arena = const_cast<uint8_t*>(expert_gpu_arena_.dev_ptr);
+        auto reload = [&](int key, uint64_t off, uint32_t bytes) -> bool {
+            if (key < 0 || static_cast<size_t>(key) >= elastic_arena_off_.size() || elastic_arena_off_[key] < 0) return false;
+            return hipMemcpyAsync(arena + off, h_elastic_arena_ + elastic_arena_off_[key], bytes, hipMemcpyHostToDevice, stream_) == hipSuccess;
+        };
+        auto sync_fn = [&]() { (void)hipStreamSynchronize(stream_); };
+        auto publish_fn = [&](const std::vector<std::pair<int, uint64_t>>& restored) {
+            std::vector<char> touched(c_.n_phys, 0);
+            for (const auto& rk : restored) {
+                const int key = rk.first;
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                expert_gpu_offset_[key] = static_cast<size_t>(rk.second);
+                elastic_evicted_[key] = 0;
+                h_layer_exps_[il][eid].body = arena + rk.second;
+                elastic_cold_ent_h_[il][eid] = ElasticColdEnt{nullptr, 0u, 0u};
+                if (elastic_n_evicted_ > 0) --elastic_n_evicted_;
+                if (elastic_layer_cold_n_[il] > 0) --elastic_layer_cold_n_[il];
+                touched[il] = 1;
+            }
+            for (int il = 0; il < c_.n_phys; ++il) {
+                if (!touched[il]) continue;
+                if (elastic_layer_cold_n_[il] == 0) { elastic_cold_layer_[il] = 0; layer_all_gpu_[il] = true; }
+                elastic_upload_layer(il);
+            }
+        };
+        const int64_t got = elastic_.regrow_chunks(add_chunks, /*allow_os_alloc=*/allow_os, reload, sync_fn, publish_fn);
+        if (got > 0) invalidate_graph();
+        if (got > 0) std::fprintf(stderr, "[ink-hip] elastic experts: %lld chunks back to the experts; %zu experts are off the card\n", static_cast<long long>(got), elastic_n_evicted_);
+        return got;
+    }
+
+    // ---- live VRAM pressure (strata/platform/vram_guard.hpp): another program took memory, or gave it back ----
+    // Shed: idle chunks first, then the coldest experts (copied to the host first); the chunks go back to the OS. MayReclaim (only for what was shed): the experts come
+    // back into chunks taken from the OS again. Polled once per batch (one clock read between samples).
+    void elastic_guard_init() {
+        if (!elastic_.active()) return;
+        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(gpu0_id_ >= 0 ? gpu0_id_ : 0);
+        c.chunk_bytes = strata::core::vmm_granularity();
+        if (vram_guard_.init(c)) {
+            std::fprintf(stderr, "[ink-hip] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard_.status(),
+                         static_cast<unsigned long long>(vram_guard_.low_bytes() >> 20), static_cast<unsigned long long>(vram_guard_.target_bytes() >> 20),
+                         static_cast<unsigned long long>(vram_guard_.high_bytes() >> 20));
+        }
+    }
+
+    void elastic_guard_poll() {
+        if (!elastic_guard_started_) { elastic_guard_started_ = true; elastic_guard_init(); }
+        if (!vram_guard_.enabled() || !elastic_.active() || elastic_off_) return;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return;
+        const strata::platform::VramAdvice adv = vram_guard_.poll(elastic_shed_bytes_);
+        static const bool guard_dbg = [] { const char* e = std::getenv("STRATA_INK_GUARD_DEBUG"); return e && e[0] == '1'; }();
+        if (guard_dbg && adv.snap.source != 0) {
+            std::fprintf(stderr, "[ink-hip] guard sample: headroom %.0f MiB (driver free %.0f MiB) advice %d bytes %llu shed_total %.0f MiB\n",
+                         static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(adv.snap.driver_free) / 1048576.0, adv.kind,
+                         static_cast<unsigned long long>(adv.bytes), static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        }
+        if (adv.kind == strata::platform::VramAdvice::Shed) {
+            const int64_t want = static_cast<int64_t>(adv.bytes / g);
+            int64_t done = 0;
+            while (done < want && !kv_spare_.empty()) { strata::core::vmm_chunk_free(kv_take_chunk()); ++done; }   // idle chunks first
+            if (done < want) {
+                const int64_t got = shed_experts_for_chunks(want - done, stream_);
+                kv_collect_donated();
+                for (int64_t i = 0; i < got && !kv_spare_.empty(); ++i) strata::core::vmm_chunk_free(kv_take_chunk());
+                done += got;
+            }
+            elastic_shed_bytes_ += static_cast<uint64_t>(done) * g;
+            vram_guard_.report_applied(static_cast<uint64_t>(done) * g, 0);
+            std::fprintf(stderr, "[ink-hip] VRAM pressure (headroom %.0f MiB): %.0f MiB of experts / idle chunks went back to the OS (%.0f MiB shed in all)\n",
+                         static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(done * static_cast<int64_t>(g)) / 1048576.0,
+                         static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && elastic_shed_bytes_ > 0) {
+            const int64_t want = static_cast<int64_t>(std::min<uint64_t>(adv.bytes, elastic_shed_bytes_) / g);
+            const int64_t got = elastic_regrow(want, /*allow_os=*/true);
+            elastic_shed_bytes_ -= std::min<uint64_t>(elastic_shed_bytes_, static_cast<uint64_t>(got) * g);
+            vram_guard_.report_applied(0, static_cast<uint64_t>(got) * g);
+            if (got > 0) std::fprintf(stderr, "[ink-hip] memory is free again (headroom %.0f MiB): %.0f MiB of experts are back on the card (%.0f MiB still shed)\n",
+                                      static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(got * static_cast<int64_t>(g)) / 1048576.0,
+                                      static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        }
+    }
+
+    // A conversation ended and no slot holds a K/V page any more: the global K/V returns to its start size and the freed chunks go back to the experts.
+    void elastic_trim_kv_and_regrow(int resetting_slot = -1) {
+        if (!elastic_.active() || elastic_n_evicted_ == 0 || !kv_vmm_on_) return;
+        for (int s = 0; s < max_slots_; ++s) if (s != resetting_slot && slots_[s].allocated) return;
+        const int keep_pages = std::max(1, 8192 / kKvPageTokens);
+        int64_t freed = 0;
+        for (auto& p : glob_pools_) {
+            if (!p.vmm || p.host_offload) continue;
+            p.used_pages = 0;
+            p.free_pages.clear();
+            freed += p.trim_vmm(keep_pages, [&](strata::core::VmmChunk h) { kv_spare_.push_back(h); });
+        }
+        if (freed <= 0) return;
+        int64_t n = 0;
+        for (const strata::core::VmmChunk h : kv_spare_) { elastic_.donate_chunk(h); ++n; }
+        kv_spare_.clear();
+        elastic_regrow(n);
+        kv_collect_donated();   // chunks the experts did not need stay ready for the K/V
+    }
+
     void cleanup() {
         invalidate_graph();
         if (r9700_) {
@@ -14490,7 +15163,15 @@ private:
         static_sconv_.clear(); d_msg_queries_.clear(); dspark_bf16_.clear(); dspark_f32_.clear();
         d_layer_exps_.clear(); h_layer_exps_.clear();
         adj_dir_.clear();
-        free_gpu_buffer(expert_gpu_arena_); free_gpu_buffer(d_exp_stage_);
+        if (elastic_.active()) { expert_gpu_arena_ = GpuBuffer{}; elastic_.release(); } else { free_gpu_buffer(expert_gpu_arena_); }
+        for (strata::core::VmmChunk h : kv_spare_) strata::core::vmm_chunk_free(h);
+        kv_spare_.clear();
+        for (auto& b : elastic_cold_ent_d_) free_gpu_buffer(b);
+        elastic_cold_ent_d_.clear(); elastic_cold_ent_h_.clear();
+        free_gpu_buffer(d_elastic_stage_); free_gpu_buffer(d_elastic_step_); free_gpu_buffer(d_elastic_plan_);
+        if (h_elastic_arena_) { (void)hipHostFree(h_elastic_arena_); h_elastic_arena_ = nullptr; d_elastic_arena_ = nullptr; }
+        elastic_n_evicted_ = 0; elastic_small_ready_ = elastic_stage_ready_ = false;
+        free_gpu_buffer(d_exp_stage_);
         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
         free_gpu_buffer(d_dspark_state_); free_gpu_buffer(d_dspark_state2_); free_gpu_buffer(d_dspark_latent_);
         free_gpu_buffer(d_dspark_corr_); free_gpu_buffer(d_dspark_toks_);
@@ -14663,6 +15344,75 @@ private:
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
+    // Elastic memory (ink_elastic_sec4.hpp): the expert arena as a virtual-memory pool and the global K/V that grows through chunks.
+    strata::ink::InkElasticSec4Pool elastic_;
+    bool kv_vmm_on_ = false;
+    std::vector<strata::core::VmmChunk> kv_spare_;   // chunks made ready for the K/V (donated by the pool, or created above the free floor), not mapped yet
+    struct KvSrcImpl final : KvChunkSource {
+        HipBackend* b;
+        explicit KvSrcImpl(HipBackend* p) : b(p) {}
+        bool reserve_chunks(int64_t n, hipStream_t st, size_t headroom) override { return b->kv_reserve_chunks(n, st, headroom); }
+        strata::core::VmmChunk take_chunk() override { return b->kv_take_chunk(); }
+    };
+    KvSrcImpl kv_src_{this};
+    // Experts that left the card (see shed_experts_for_chunks). A layer that lost experts has layer_all_gpu_ false; a decode visit (B == 1) stages the router's cold picks
+    // inside the fast path (k_elastic_stage_*), any other visit takes the host-copy path of the hybrid layers (batched, exact GPU compute after a copy-in).
+    size_t elastic_max_body_ = 0;
+    bool elastic_off_ = false;
+    bool elastic_arena_failed_ = false;
+    bool elastic_small_ready_ = false;
+    bool elastic_stage_ready_ = false;
+    int elastic_slots_ = 8;              // top_k: one decode visit picks at most 8 experts
+    size_t elastic_slot_bytes_ = 0;
+    size_t elastic_n_evicted_ = 0;       // experts off the card now
+    uint64_t elastic_evicted_total_ = 0;
+    uint8_t* h_elastic_arena_ = nullptr;
+    const uint8_t* d_elastic_arena_ = nullptr;
+    uint64_t elastic_arena_bytes_ = 0;
+    uint64_t elastic_arena_used_ = 0;
+    std::vector<int64_t> elastic_arena_off_;    // per directory index: its slot in the host copy (-1 none yet)
+    std::vector<uint8_t> elastic_evicted_;      // per directory index: off the card now
+    std::vector<std::vector<ElasticColdEnt>> elastic_cold_ent_h_;
+    std::vector<GpuBuffer> elastic_cold_ent_d_;
+    std::vector<uint8_t> elastic_cold_layer_;   // per layer: some expert is off the card
+    std::vector<int> elastic_layer_cold_n_;
+    GpuBuffer d_elastic_stage_, d_elastic_step_, d_elastic_plan_;
+    strata::platform::VramGuard vram_guard_;
+    uint64_t elastic_shed_bytes_ = 0;    // bytes of experts / chunks given back to the OS because other programs needed the memory
+    bool elastic_guard_started_ = false;
+    int elastic_test_evict_mib_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_TEST_EVICT_MIB"); return e ? std::atoi(e) : 0; }();
+    bool elastic_multi_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_MULTI"); return e && e[0] == '0'; }();   // test: cold layers of prompt batches take the host-copy path
+    bool elastic_stage_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_STAGE"); return e && e[0] == '0'; }();   // test: no staging in the fast path (cold layers take the host-copy path)
+
+    // The host copy of an expert that is not on the card (RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
+    const uint8_t* host_body_of(int dir_idx) const {
+        if (dir_idx < 0) return nullptr;
+        if (static_cast<size_t>(dir_idx) < expert_ram_bodies_.size() && !expert_ram_bodies_[dir_idx].empty()) return expert_ram_bodies_[dir_idx].data();
+        if (static_cast<size_t>(dir_idx) < elastic_evicted_.size() && elastic_evicted_[dir_idx]) return h_elastic_arena_ + elastic_arena_off_[dir_idx];
+        return nullptr;
+    }
+
+    // Can this decode visit run the layer's fast path although it lost experts (the cold picks are staged inside the visit)?
+    // Prompt-sized batch (the routed rows fill the experts): the cold experts of the layer are computed in extra passes of the batched MoE kernels (see the epass loop).
+    bool elastic_multipass_ok(int il, int B) const {
+        return B >= 16 && elastic_stage_ready_ && !elastic_stage_off_ && !elastic_multi_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+    }
+    bool elastic_stageable(int il, int B) const {
+        return B == 1 && elastic_stage_ready_ && !elastic_stage_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+    }
+
+    // The table the MoE kernels of layer `ip` read in this visit: the layer's own, or (B == 1, experts off the card) the step table with the router's cold picks staged.
+    const GpuExpertDesc* moe_exps_table(int ip, const int32_t* tk_i, int B, hipStream_t s) {
+        const GpuExpertDesc* base = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+        if (!elastic_stageable(ip, B)) return base;
+        k_elastic_stage_plan<<<1, 128, 0, s>>>(base, reinterpret_cast<const ElasticColdEnt*>(elastic_cold_ent_d_[ip].dev_ptr), tk_i, c_.top_k,
+                                               reinterpret_cast<GpuExpertDesc*>(d_elastic_step_.dev_ptr), reinterpret_cast<int32_t*>(d_elastic_plan_.dev_ptr),
+                                               d_elastic_stage_.dev_ptr, elastic_slot_bytes_, elastic_slots_, c_.n_experts);
+        k_elastic_stage_copy<<<dim3(16, elastic_slots_), 256, 0, s>>>(reinterpret_cast<const ElasticColdEnt*>(elastic_cold_ent_d_[ip].dev_ptr),
+                                                                       reinterpret_cast<const int32_t*>(d_elastic_plan_.dev_ptr), d_elastic_stage_.dev_ptr, elastic_slot_bytes_);
+        return reinterpret_cast<const GpuExpertDesc*>(d_elastic_step_.dev_ptr);
+    }
+
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
@@ -14798,3 +15548,10 @@ std::unique_ptr<InkBackend> make_hip_backend() {
 }
 
 }  // namespace ink2
+
+// The ROCm 6+ virtual memory ranges (hipMemAddressReserve / hipMemCreate / hipMemMap) of the elastic K/V and expert pool: core/vmm.cpp is compiled
+// into this object, so the HIP package needs no extra object and no change to the packaging scripts. Its HIP branch is selected by STRATA_USE_HIP
+// (set for this include only); it reports "not available" on ROCm older than 6, on gfx906 and when STRATA_HIP_VMM=0.
+#define STRATA_USE_HIP 1
+#include "../../core/vmm.cpp"
+#undef STRATA_USE_HIP

@@ -323,7 +323,77 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
+    args = slot_cache_args(args, cfg, exe, announce)
+    args = conversation_cache_args(args, cfg, exe, announce)
     return args
+
+
+def conversation_cache_dir(args: list, environ=None) -> Path | None:
+    """The folder of the conversation cache for the model in `args` (--native): <Strata state folder>/conversations/<model file name>.  One folder per model, because the engine
+    removes the files of another model, engine build or K/V layout it finds in its folder (two packs would delete each other's conversations in a shared one)."""
+    try:
+        native = args[args.index("--native") + 1]
+    except (ValueError, IndexError):
+        return None
+    name = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in Path(str(native)).name)[:120].strip("._") or "model"
+    from strata_control import paths
+    return paths.state_base(environ) / "conversations" / name
+
+
+def conversation_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True, environ=None) -> list:
+    """0.2.25 item 1: `--conversation-cache-dir <state>/conversations/<model> --conversation-cache-gb N` for an Inkling engine that has the options, and only then.  On by default
+    (inkling_family.CONVERSATION_CACHE_DEFAULT_ON, cap CONVERSATION_CACHE_GB); the run config's "conversation_cache_gb" changes the cap, 0 turns it off.  An option already in the
+    arguments (the person's own) wins; an engine without the options (an older one refuses an option it does not know) is left alone."""
+    from strata_control import inkling_family
+    if "--conversation-cache-dir" in args or "--conversation-cache-gb" in args:
+        return args
+    if cfg.get("backend") in ("hip", "sycl", "metal", "cpu"):          # only the CUDA engine exports a conversation so far (the others print "cannot" and write nothing)
+        return args
+    gb = cfg.get("conversation_cache_gb")
+    if gb is None:
+        if not inkling_family.CONVERSATION_CACHE_DEFAULT_ON:
+            return args
+        gb = inkling_family.CONVERSATION_CACHE_GB
+    if isinstance(gb, bool) or not isinstance(gb, (int, float)) or gb <= 0:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--conversation-cache-dir" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        return args
+    d = conversation_cache_dir(args, environ)
+    if d is None:
+        return args
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return args
+    if announce:
+        print(f"[strata] conversation cache on disk: up to {gb:g} GB in {d} (a chat continues after a restart; \"conversation_cache_gb\": 0 turns it off)", flush=True)
+    return args + ["--conversation-cache-dir", str(d), "--conversation-cache-gb", f"{gb:g}"]
+
+
+def slot_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True) -> list:
+    """#7620: the run config's "slot_cache_mib" (host RAM for conversations the engine parks instead of overwriting, MiB; 0 / absent = off, the default) as
+    `--slot-cache-mib N`, only for an engine that has the option (an older one refuses an option it does not know): the flag's name is looked for in the
+    program, as effort_end_args does for --tail-role-token.  An option already in the arguments (the person's own) wins."""
+    mib = cfg.get("slot_cache_mib")
+    if isinstance(mib, bool) or not isinstance(mib, int) or mib <= 0 or "--slot-cache-mib" in args:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--slot-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        if announce:
+            print('[strata] "slot_cache_mib" is set, but this engine has no --slot-cache-mib: conversations are not parked (update Strata)', flush=True)
+        return args
+    if announce:
+        print(f"[strata] slot cache: up to {mib} MiB of RAM keep a conversation the engine would overwrite (a title, a summary, a helper), and put it back", flush=True)
+    return args + ["--slot-cache-mib", str(mib)]
 
 
 def detected_reader(cfg: dict) -> tuple[str | None, float]:

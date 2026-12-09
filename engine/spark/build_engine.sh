@@ -63,6 +63,19 @@ targets=$(engine_targets "$cmake" "$build")
 # shellcheck disable=SC2086
 "$cmake" --build "$build" --target $targets -j "$jobs"
 
+# SHAPE=q4_lite: the package carries TWO programs, `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata
+# files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it); as tools/packaging/build_cuda_linux.sh does on x86.
+# Without SHAPE nothing here changes.
+q4lite_bin=""
+if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+  q4a=$(echo "$archs" | tr ',' ';')      # 121 on a GB10 (Q4-CORE's q4lite CMake takes the list as CMAKE_CUDA_ARCHITECTURES)
+  q4build=${Q4LITE_BUILD:-$repo/build-q4lite-spark}
+  "$cmake" -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON \
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+  "$cmake" --build "$q4build" --target strata-q4-lite -j "$jobs"
+  q4lite_bin="$q4build/strata-q4-lite"
+fi
+
 if [ "${BUILD_VISION:-1}" = 1 ]; then
   # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
@@ -75,6 +88,7 @@ ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/
 rm -rf "$out"
 mkdir -p "$out"
 cp "$build/strata" "$out/"
+[ -n "$q4lite_bin" ] && cp "$q4lite_bin" "$out/strata-q4-lite"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$out/"
 vision_json=""
 if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
@@ -83,6 +97,12 @@ if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
 fi
 # the CUDA libraries the engine loads (cuBLAS, cuBLASLt, cudart) go beside it: the Spark needs only its driver
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+if [ -n "$q4lite_bin" ]; then      # the second program: its libraries beside it too, and its own version check
+  "$py" tools/packaging/collect_libs.py --binary "$q4lite_bin" --search /usr/local/cuda/lib64 --out "$out"
+  said=$(env LD_LIBRARY_PATH="$out" "$out/strata-q4-lite" --version | head -n 1)
+  [ "$said" = "strata-q4-lite $ver" ] || { echo "build_engine.sh: strata-q4-lite --version says '$said', not 'strata-q4-lite $ver'" >&2; exit 1; }
+  echo "build_engine.sh: $said"
+fi
 echo "{\"version\": \"$ver\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"ptx\": true, \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$out/BUILD.json"
 "$out/strata" --version 2>/dev/null || true
 echo "built: $out"

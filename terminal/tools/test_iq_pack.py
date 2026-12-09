@@ -722,14 +722,17 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
             m = iq_pack.Model.__new__(iq_pack.Model)
             m.where = {}
             first = None
+            first_file = None
             for s in FX.load()["sets"][set_name]["shards"]:
                 if not s["header"]:
                     continue
                 p = FX.materialize(s, Path(t) / s["name"])
                 g = G.GGUFFile(p)
                 first = first or p
+                first_file = first_file or g
                 for ti in g.tensors:
                     m.where[ti.name] = (g, ti, Map, p)
+            m.files = [first_file]                     # expert_layout reads the first shard's metadata (the in-file MTP block of Qwen4-35B-A3B, 3e862df6e8)
             return iq_pack.expert_layout(m, first)
 
     def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):

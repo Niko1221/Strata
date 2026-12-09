@@ -45,6 +45,9 @@ mod shell;
 // Plain std, built on every platform so its decisions are tested everywhere; only the Linux window process uses it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fontguard;
+// Linux AppImage: absolute paths in the image-loader and input-method module caches (#8031).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod modulecache;
 // The same for the DMA-BUF renderer choice (#5417).
 mod renderer_choice;
 #[cfg(target_os = "linux")]
@@ -181,6 +184,21 @@ mod job {
         pub fn assign_current(&self) -> bool {
             self.assign_raw(unsafe { GetCurrentProcess() })
         }
+
+        /// Stop ending the job's processes when its last handle closes: they keep running after this app exits. Only the app updater asks,
+        /// when the installer could not be started outside the job and must outlive the app.
+        pub fn disarm(&self) -> bool {
+            unsafe {
+                let mut info = ExtendedLimits::default();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                SetInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut ExtendedLimits as *mut c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                ) != 0
+            }
+        }
     }
 
     impl Drop for Job {
@@ -196,6 +214,12 @@ mod job {
 /// process ends, by any route, and that is the moment the job ends what is left in it.
 #[cfg(windows)]
 static APP_JOB: std::sync::OnceLock<job::Job> = std::sync::OnceLock::new();
+
+/// Make the app's kill-on-close job leave its processes alone when the app exits (the installer is one of them). False if there is no such job.
+#[cfg(windows)]
+pub(crate) fn disarm_app_job() -> bool {
+    APP_JOB.get().map(|job| job.disarm()).unwrap_or(false)
+}
 
 /// Is the app inside a job object right now? Always false off Windows.
 fn app_is_contained() -> bool {
@@ -1363,6 +1387,14 @@ fn run_window_process() -> ! {
         let dirs = fontguard::font_dirs(&env);
         if let Some(conf) = fontguard::config_for(&env, &desktoplog::data_dir().join("fonts"), &dirs, Path::new(fontguard::SYSTEM_CONFIG)) {
             std::env::set_var("FONTCONFIG_FILE", conf);
+        }
+    }
+    // The AppImage names its GTK image-loader and input-method modules by bare file name; where that finds nothing the window aborts at the first SVG icon (#8031, #8580, #7607).
+    // The caches are copied with absolute paths and the variables the AppImage set are pointed at the copies (modulecache.rs). Only this process, before GTK starts.
+    {
+        let env = |k: &str| std::env::var(k).ok();
+        for (var, file) in modulecache::fixes(&env, &desktoplog::data_dir().join("module-caches")) {
+            std::env::set_var(var, file);
         }
     }
     // The shell is this process's parent: when it is gone (killed, crashed, logged off) the window goes too.

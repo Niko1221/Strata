@@ -611,6 +611,7 @@ STATUS_RPC_TIMEOUT = 10.0   # seconds one status question may take; a busy owner
 VERIFY_BUDGET = 180.0       # seconds an engine that says it is up may take to answer its first token, whatever is left of the load wait (#5177 #5059)
 STOP_KILL_GRACE = 8.0       # seconds past shutdown_timeout the host waits for its server to end before it kills the tree (Host._stop_child)
 STOP_REAP_WAIT = 10.0       # seconds it then waits for the killed tree to be gone
+STOP_SETTLE = 12.0          # seconds a server that ended with a non-zero code is given to let go of its port before the stop is called failed (R3: rc=1, down seconds later)
 MAX_START_WAIT = 1800     # seconds a start may wait for the model: a 250 GB set on a slow disk needs more than 10 minutes (#3949)
 
 
@@ -629,6 +630,11 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     began = time.monotonic()
     kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
               expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
+    try:
+        from strata_control import updater
+        updater.expire_fallback_pin()                   # Strata's own fallback pin does not outlive a newer engine: that one is tried by this start (and falls back once more if it fails)
+    except Exception:                                   # noqa: BLE001 - never a reason not to start
+        pass
     result = _start_once(name, wait=wait, **kw)
     try:
         from strata_control import updater
@@ -1235,8 +1241,32 @@ class Host:
         self._close_owner_pipe()
         if self.ready_path is not None:
             self.ready_path.unlink(missing_ok=True)
+        if code != 0 and self._port_let_go(STOP_SETTLE):
+            # the server ended on its way down with a code (the engine under it was still closing) and the port is free: it is stopped
+            return {"ok": True, "state": "stopped", "exit_code": 0, "server_exit_code": code}
         return {"ok": code == 0, "state": "stopped" if code == 0 else "failed",
                 "exit_code": code, "error": None if code == 0 else "server_stop_failed"}
+
+    def _port_let_go(self, wait: float) -> bool:
+        """True once nothing answers on the server's port (checked for up to `wait` seconds); False while something still listens, or when the port is not known."""
+        try:
+            host = self.args[self.args.index("--host") + 1]
+            port = int(self.args[self.args.index("--port") + 1])
+            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        except (ValueError, IndexError, TypeError):
+            return False
+        end = time.monotonic() + wait
+        while True:
+            try:
+                with socket.create_connection((host, port), timeout=1.0):
+                    pass
+            except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
+                pass
+            except OSError:
+                return True
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.25)
 
     def _close_owner_pipe(self) -> None:
         if self.owner_write_fd is not None:
