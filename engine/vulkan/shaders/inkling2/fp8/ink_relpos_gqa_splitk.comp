@@ -19,13 +19,18 @@ shared float sh_m[3][4];
 shared float sh_l[3][4];
 shared float sh_o[3][4 * INK_HD];
 shared float sh_r[3][16];
+#if 1
+// e4m3 has 256 values: a shared LUT turns the per-element decode (a branchy
+// exponent/mantissa expansion) into one shared load.
+shared float sh_fp8lut[256];
+#endif
 
 vec4 load_k4(uint off, uint lane) {
 #if 1
     if (pc.A.kv_fp8 != 0) {
         const uint b = off + uint(lane) * 4;
-        return vec4(ops_fp8_e4m3_to_f32(uint(kc8[b])), ops_fp8_e4m3_to_f32(uint(kc8[b+1])),
-                    ops_fp8_e4m3_to_f32(uint(kc8[b+2])), ops_fp8_e4m3_to_f32(uint(kc8[b+3])));
+        return vec4(sh_fp8lut[uint(kc8[b])], sh_fp8lut[uint(kc8[b+1])],
+                    sh_fp8lut[uint(kc8[b+2])], sh_fp8lut[uint(kc8[b+3])]);
     }
 #endif
     return vec4(float(kc[off + lane*4]), float(kc[off + lane*4+1]),
@@ -35,8 +40,8 @@ vec4 load_v4(uint off, uint lane) {
 #if 1
     if (pc.A.kv_fp8 != 0) {
         const uint b = off + uint(lane) * 4;
-        return vec4(ops_fp8_e4m3_to_f32(uint(vc8[b])), ops_fp8_e4m3_to_f32(uint(vc8[b+1])),
-                    ops_fp8_e4m3_to_f32(uint(vc8[b+2])), ops_fp8_e4m3_to_f32(uint(vc8[b+3])));
+        return vec4(sh_fp8lut[uint(vc8[b])], sh_fp8lut[uint(vc8[b+1])],
+                    sh_fp8lut[uint(vc8[b+2])], sh_fp8lut[uint(vc8[b+3])]);
     }
 #endif
     return vec4(float(vc[off + lane*4]), float(vc[off + lane*4+1]),
@@ -53,6 +58,10 @@ void main() {
     if (sg < 3 && lane < 16) {
         sh_r[sg][lane] = rb[(uint(uint(m)) * INK_NH + uint(h0 + int(sg))) * INK_DREL + lane];
     }
+#if 1
+    sh_fp8lut[gl_LocalInvocationIndex] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex);
+    sh_fp8lut[gl_LocalInvocationIndex + 128u] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex + 128u);
+#endif
     barrier();
     const uint hb0 = (uint(uint(m)) * INK_NH + uint(h0)) * INK_HD;
     const vec4 q0 = vec4(qb[hb0 + lane*4], qb[hb0+lane*4+1], qb[hb0+lane*4+2], qb[hb0+lane*4+3]) * pc.A.scale;

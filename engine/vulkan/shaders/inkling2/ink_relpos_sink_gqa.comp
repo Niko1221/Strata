@@ -19,13 +19,19 @@ shared float sh_m[4];
 shared float sh_l[4];
 shared float sh_o[4 * INK_HD];
 shared float sh_r[16];
+#ifdef INK_KV_FP8_PATH
+// e4m3 has 256 values: a shared LUT turns the per-element decode (a branchy
+// exponent/mantissa expansion) into one shared load. RADV GFX1201 prefill
+// attention was 2.8x the fp16 kernel without it.
+shared float sh_fp8lut[256];
+#endif
 
 vec4 load_k4(uint off, uint lane) {
 #ifdef INK_KV_FP8_PATH
     if (pc.A.kv_fp8 != 0) {
         const uint b = off + uint(lane) * 4;
-        return vec4(ops_fp8_e4m3_to_f32(uint(kc8[b])), ops_fp8_e4m3_to_f32(uint(kc8[b+1])),
-                    ops_fp8_e4m3_to_f32(uint(kc8[b+2])), ops_fp8_e4m3_to_f32(uint(kc8[b+3])));
+        return vec4(sh_fp8lut[uint(kc8[b])], sh_fp8lut[uint(kc8[b+1])],
+                    sh_fp8lut[uint(kc8[b+2])], sh_fp8lut[uint(kc8[b+3])]);
     }
 #endif
     return vec4(float(kc[off + lane*4]), float(kc[off + lane*4+1]),
@@ -35,8 +41,8 @@ vec4 load_v4(uint off, uint lane) {
 #ifdef INK_KV_FP8_PATH
     if (pc.A.kv_fp8 != 0) {
         const uint b = off + uint(lane) * 4;
-        return vec4(ops_fp8_e4m3_to_f32(uint(vc8[b])), ops_fp8_e4m3_to_f32(uint(vc8[b+1])),
-                    ops_fp8_e4m3_to_f32(uint(vc8[b+2])), ops_fp8_e4m3_to_f32(uint(vc8[b+3])));
+        return vec4(sh_fp8lut[uint(vc8[b])], sh_fp8lut[uint(vc8[b+1])],
+                    sh_fp8lut[uint(vc8[b+2])], sh_fp8lut[uint(vc8[b+3])]);
     }
 #endif
     return vec4(float(vc[off + lane*4]), float(vc[off + lane*4+1]),
@@ -53,6 +59,10 @@ void main() {
     if (sg == 0 && lane < 16) {
         sh_r[lane] = rb[(uint(uint(m)) * INK_NH + uint(h)) * INK_DREL + lane];
     }
+#ifdef INK_KV_FP8_PATH
+    sh_fp8lut[gl_LocalInvocationIndex] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex);
+    sh_fp8lut[gl_LocalInvocationIndex + 128u] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex + 128u);
+#endif
     barrier();
     const uint hb = (uint(uint(m)) * INK_NH + uint(h)) * INK_HD;
     const vec4 qv = vec4(qb[hb + lane*4], qb[hb + lane*4+1], qb[hb + lane*4+2], qb[hb + lane*4+3]) * pc.A.scale;
