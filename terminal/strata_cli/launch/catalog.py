@@ -217,6 +217,25 @@ class Computer:
     def main_vram_gb(self) -> float:
         return max((float(g.get("vram_gb") or 0) for g in self.usable_gpus), default=0.0)
 
+    @property
+    def env_card(self) -> tuple[dict, str] | None:
+        """(the usable card, the variable) when the environment chose the card for a start that names none: on AMD
+        HIP_VISIBLE_DEVICES (gpu_roles.env_amd_card, as setup takes it); None otherwise."""
+        if self.engine_vendor != "amd":
+            return None
+        from strata_control import gpu_fit, gpu_roles
+        amd = gpu_fit.for_vendor(self.gpus, "amd")[0]
+        picked, by = gpu_roles.env_amd_card([int(g.get("index", -1)) for g in amd])
+        card = next((g for g in self.usable_gpus if int(g.get("index", -1)) == picked), None) if picked is not None else None
+        return (card, by) if card is not None else None
+
+    @property
+    def engine_card_vram_gb(self) -> float:
+        """The memory of the card the engine runs on when no card is named: the one the environment chose (env_card), else main_vram_gb.  The
+        picture rule reads this: a 16 GB RX 6900 XT chosen beside a 24 GB RX 7900 XTX keeps the CPU reader."""
+        chosen = self.env_card
+        return float(chosen[0].get("vram_gb") or 0) if chosen is not None else self.main_vram_gb
+
     def line(self, data_dir: str | None = None, width: int | None = None) -> str:
         """The computer in one line. `width`: the room it has; the graphics card's NAME gives way (ending in an ellipsis), never the memory and disk figures at the end
         (0217 item 11: "... · 28 GB" lost its "free" at 80 columns)."""
@@ -824,7 +843,7 @@ class Catalog:
         if self.is_mac():
             return VR.default_mode(None, unified=True)           # a Mac (unified memory): the Metal reader, nothing to keep free for a card
         comp = self.computer()
-        vram = comp.main_vram_gb
+        vram = comp.engine_card_vram_gb
         return VR.default_mode(vram, "intel" if comp.engine_vendor == "intel" else "") if vram > 0 else "cpu"      # no usable card: nothing to read on, the CPU reader
 
     def pictures_not_on_card(self, family: str | None = None) -> bool:

@@ -15012,9 +15012,18 @@ def main() -> int:
                 fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable))
             chosen = [gpu]
         else:
-            gpu = min(usable, key=amd_rank)            # a discrete card before an APU, then the most memory
+            # the card the environment chose (HIP_VISIBLE_DEVICES; gpu_roles.env_amd_card): the config names it, so the
+            # server's HIP_VISIBLE_DEVICES, the engine, the picture reader and the sizing below all use it, not the largest card
+            from strata_control import gpu_roles
+            picked, by = (None, "") if WIN else gpu_roles.env_amd_card([g["index"] for g in amd])
+            gpu = next((g for g in usable if g["index"] == picked), None)
+            from_env = gpu is not None
+            if from_env:
+                say(f"  Using GPU {gpu['index']} ({gpu['name']}): {by} chooses it")
+            else:
+                gpu = min(usable, key=amd_rank)        # a discrete card before an APU, then the most memory
             chosen = [gpu]
-            if len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
+            if not from_env and len(usable) > 1 and any(g.get("uma") for g in usable) != all(g.get("uma") for g in usable):
                 others = [g for g in usable if g is not gpu]
                 say(f"  Using GPU {gpu['index']} ({gpu['name']}); setup recommends the card with its own memory over "
                     "the APU's shared memory. To use another: "
