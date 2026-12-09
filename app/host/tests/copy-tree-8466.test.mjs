@@ -35,9 +35,10 @@ test('force overwrites by default and keeps a file that is there when force is o
     copyTree(join(dir, 'src'), join(dir, 'dst'), { force: false });
     assert.equal(readFileSync(join(dir, 'dst', 'a.txt'), 'utf8'), 'old');
     copyTree(join(dir, 'src'), join(dir, 'dst'), { filter: s => !s.endsWith('node_modules') });
-    assert.equal(readFileSync(join(dir, 'dst', 'a.txt'), 'utf8'), 'new');
-    assert.ok(!existsSync(join(dir, 'dst', 'node_modules')));
-    assert.equal(readFileSync(join(dir, 'dst', 'keep', 'k.txt'), 'utf8'), 'k');
+    assert.equal(readFileSync(join(dir, 'dst', 'a.txt'), 'utf8'), 'new', 'force (the default) overwrites');
+    copyTree(join(dir, 'src'), join(dir, 'filtered'), { filter: s => !s.endsWith('node_modules') });
+    assert.ok(!existsSync(join(dir, 'filtered', 'node_modules')), 'the filtered entry and what is under it are left out');
+    assert.equal(readFileSync(join(dir, 'filtered', 'keep', 'k.txt'), 'utf8'), 'k');
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
