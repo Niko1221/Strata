@@ -22086,9 +22086,42 @@ int main(int argc, char** argv) {
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
+            // Opt-in STRATA_BATCH_ITL_TARGET_MS=T (one GPU, off the pipeline and the layer split): while at least one
+            // slot is decoding, cap both the lent prefill workspace (`lend()`) and each read piece (`read_part()`) to
+            // roughly T ms (`busy_piece_cap`: T x measured read rate, seeded at 15000 tok/s before the first piece).
+            // Capping `lend()` alongside `read_part()` avoids borrowing gigabytes of expert cache slots for a full
+            // 8K/16K chunk when reading ~1-2K pieces (which would otherwise re-stream every lent expert per piece and
+            // force CPU-expert decode fallbacks between pieces).  When no slot is decoding, both `lend()` and
+            // `read_part()` stay at the full chunk (unset = byte-identical behavior).
+            static const double itl_target_ms = [] {
+                const char* v = std::getenv("STRATA_BATCH_ITL_TARGET_MS");
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+            }();
+            constexpr double kItlSeedTokS = 15000.0;
+            static const int64_t itl_min_env = [] {
+                const char* v = std::getenv("STRATA_BATCH_ITL_MIN_CHUNK");
+                return v != nullptr ? (int64_t) std::max(1LL, std::atoll(v)) : (int64_t) -1;
+            }();
+            // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): read once here so
+            // both `lend()` / `read_part()` (ITL cap off when concurrent read is on) and `run_conc` share it.
+            static const bool conc1 = [] {
+                const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            static double itl_rate = 0.0;   // tok/s of full pieces read with ITL cap enabled (EWMA, half weight)
+            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped && stages.empty() &&
+                                      !o.prefill_head_alias && !conc1;
+            auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
+                if (!itl_eligible || !batch_on()) return chunk;
+                const int64_t lo = itl_min_env > 0 ? itl_min_env
+                                                   : std::max<int64_t>(512, strata::prefill::Prefill::stream_all_min_tokens());
+                return strata::program::busy_piece_cap(chunk, itl_target_ms, itl_rate > 0.0 ? itl_rate : kItlSeedTokS, lo, 256);
+            };
+            bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+                itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -22129,7 +22162,9 @@ int main(int argc, char** argv) {
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                itl_lent_capped = want < want_raw;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -22241,6 +22276,13 @@ int main(int argc, char** argv) {
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
                 if (any) res_upload();
+                if (itl_lent_capped) {
+                    int64_t n_lent = 0;
+                    for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
+                    std::fprintf(stderr, "strata batch: busy lend cap %lld -> %lld tokens (%lld cache slots lent, target %.0f ms)\n",
+                                 (long long) want_raw, (long long) want, (long long) n_lent, itl_target_ms);
+                    std::fflush(stderr);
+                }
                 if (trace) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
@@ -22428,15 +22470,12 @@ int main(int argc, char** argv) {
                     }
                     return run_ok;
                 };
-                // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
-                // thread of its own while this thread keeps the slots' batch windows going, so the decoding slots do not
-                // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
-                // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
-                // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
-                    const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
+                // STRATA_BATCH_CONCURRENT_READ=1 (`conc1` above, opt-in, one GPU, --batch with --no-prefill-borrow):
+                // the prompt is read on a thread of its own while this thread keeps the slots' batch windows going, so
+                // the decoding slots do not stop for an admission.  The prompt writes the main session, the windows the
+                // slots' sessions; the prompt borrows no cache slots (--no-prefill-borrow), so the windows' experts stay
+                // where they are.  The same bytes are computed as in the serial form (a window's rows do not depend on
+                // what else is on the GPU).
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0))
@@ -22887,13 +22926,33 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+                const bool itl_on = itl_eligible && !pr_on && !planned;
+                int64_t itl_pieces = 0, itl_min_seen = 0;
+                auto piece_for = [&]() -> int64_t {
+                    return itl_on ? itl_cap_chunk(piece) : piece;
+                };
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    const int64_t pc = piece_for();
+                    const int64_t r = std::min(b0, q + pc);
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
+                    if (itl_on && piece_ms > 0.0 && piece_tokens == pc) {
+                        const double rate = 1000.0 * (double) piece_tokens / piece_ms;
+                        itl_rate = itl_rate > 0.0 ? 0.5 * (itl_rate + rate) : rate;
+                    }
+                    if (pc < piece || (itl_lent_capped && itl_on)) {   // a busy-capped piece (via lend or read_part)
+                        ++itl_pieces;
+                        itl_min_seen = itl_min_seen > 0 ? std::min(itl_min_seen, pc) : pc;
+                        if (itl_pieces == 1 || trace) {
+                            std::fprintf(stderr, "strata batch: busy piece %lld of %lld tokens (chunk %lld, target %.0f ms) in %.0f ms; "
+                                                 "read rate now %.0f tok/s\n", (long long) piece_tokens, (long long) pc, (long long) piece,
+                                         itl_target_ms, piece_ms, itl_rate);
+                            std::fflush(stderr);
+                        }
+                    }
                     q = r;
                     if (q >= b0) continue;
                     int ys = -1;
@@ -22949,6 +23008,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (pr_on) { pr_prev_end = Clock::now(); pr_have_prev = true; }   // for the next read's lead-in
+                if (itl_pieces > 0)
+                    std::fprintf(stderr, "strata batch: %lld busy pieces (smallest %lld tokens, chunk %lld) for a read of %lld tokens\n",
+                                 (long long) itl_pieces, (long long) itl_min_seen, (long long) piece, (long long) (b0 - a0));
                 return true;
             };
             apply_pending(true);
