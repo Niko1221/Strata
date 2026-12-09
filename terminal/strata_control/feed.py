@@ -730,7 +730,7 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
 
 
 #: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
-#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
+#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74). Rows older than this are judged as before on Windows.
 #: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
 #: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
 SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
@@ -761,6 +761,9 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
     here = [str(a) for a in (hardware.get("intel_archs") or [])]
     built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
+    if pkg.backend == "sycl" and pkg.platform.startswith("linux") and here == ["skl-gt2"] and (
+            "intel-arc" in pkg.archs or "spir64" in pkg.archs):
+        reasons.append(f"{pkg.label} needs Intel Arc or Xe graphics. This PC has Intel Skylake GT2 graphics.")
     if pkg.backend == "sycl" and built and "spir64" not in pkg.archs and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
         if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
             reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package

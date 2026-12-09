@@ -89,6 +89,9 @@ INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
                      0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
                      0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
 
+# Skylake GT2 display IDs, including the HD 530. The current Intel Linux compute runtime starts at Gen12.
+LINUX_SKYLAKE_GT2_IDS = {"0x1912", "0x1916", "0x191a", "0x191b", "0x191d", "0x191e"}
+
 
 def intel_arch_of(device) -> str:
     """The architecture token of an Intel display adapter's PCI device id (int or "0xe223"): see INTEL_DEVICE_ARCH.  Never raises."""
@@ -123,23 +126,29 @@ def windows_intel_archs(adapters=None) -> list[str]:
 
 
 def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
-    """The architecture tokens (INTEL_DEVICE_ARCH) of every Intel (vendor 0x8086) graphics card of this Linux PC, in card order, duplicates kept out: the PCI vendor and device id files of
-    /sys/class/drm/cardN/device (a connector entry like card0-DP-1 is not a card).  A card whose id cannot be read is left out; [] when there is none or the probe fails (the caller treats [] as
-    "unknown": engine_fit_reasons fails closed for a package built ahead of time).  Read only; the same table as the Windows probe.  Never raises."""
+    """The Intel display architectures in card order, with duplicates removed. A missing Intel device ID gives
+    ``intel-other`` when another Intel card was identified. An empty list means no Intel device ID was read."""
     try:
         out: list[str] = []
+        unreadable = False
         for card in sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name)):
             if "-" in card.name:
                 continue
             try:
                 if (card / "device" / "vendor").read_text().strip().lower() != "0x8086":
                     continue
-                did = (card / "device" / "device").read_text().strip()
             except OSError:
                 continue
-            arch = intel_arch_of(did)
+            try:
+                did = (card / "device" / "device").read_text().strip().lower()
+            except OSError:
+                unreadable = True
+                continue
+            arch = "skl-gt2" if did in LINUX_SKYLAKE_GT2_IDS else intel_arch_of(did)
             if arch not in out:
                 out.append(arch)
+        if unreadable and out and "intel-other" not in out:
+            out.append("intel-other")
         return out
     except Exception:                                          # noqa: BLE001
         return []
