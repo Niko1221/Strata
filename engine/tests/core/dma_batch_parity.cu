@@ -53,6 +53,46 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("PASS: %d byte-parity/event-order cases, CUDA %d\n",cases,CUDART_VERSION);
+    // Direct dst2 and mixed dst2/staging byte-parity cases (reuses disjoint upper half of device buffer).
+    int dst2_cases=0;
+    const size_t direct_off=capacity/2;
+    for(size_t bytes:{size_t(37),size_t(4096)}) {
+        for(int n:{1,4,17}) for(int mode:{0,1,2}) for(int pattern:{0,1}) {
+            // pattern 0 = all direct dst2, pattern 1 = mixed (even -> direct dst2, odd -> staging)
+            std::vector<const uint8_t*> src(n);
+            std::vector<unsigned long long> dst2(n, 0ULL);
+            for(int i=0;i<n;++i) {
+                src[i]=host+(size_t)((i*37)%129)*bytes;
+                if (pattern == 0 || (i % 2) == 0)
+                    dst2[i]=(unsigned long long)(uintptr_t)(device+direct_off+(size_t)i*bytes);
+            }
+            const size_t span=(size_t)n*bytes;
+            CK(cudaMemsetAsync(device,0xa5,span,copy));
+            CK(cudaMemsetAsync(device+direct_off,0x5a,span,copy));
+            CK(strata::core::copy_expert_blobs(device,src.data(),n,bytes,copy,mode,dst2.data()));
+            CK(cudaEventRecord(ready,copy));
+            CK(cudaStreamWaitEvent(consume,ready,0));
+            CK(cudaMemcpyAsync(out,device,span,cudaMemcpyDeviceToHost,consume));
+            CK(cudaMemcpyAsync(out+direct_off,device+direct_off,span,cudaMemcpyDeviceToHost,consume));
+            CK(cudaStreamSynchronize(consume));
+            for(int i=0;i<n;++i) {
+                const bool is_direct=(dst2[i]!=0ULL);
+                const uint8_t* got=is_direct ? (out+direct_off+(size_t)i*bytes) : (out+(size_t)i*bytes);
+                if(std::memcmp(got,src[i],bytes)) {
+                    std::fprintf(stderr,"dst2 mismatch pattern=%d mode=%d n=%d bytes=%zu i=%d\n",pattern,mode,n,bytes,i);
+                    return 2;
+                }
+                const uint8_t* untouched=is_direct ? (out+(size_t)i*bytes) : (out+direct_off+(size_t)i*bytes);
+                const uint8_t sentinel=is_direct ? 0xa5 : 0x5a;
+                for(size_t b=0;b<bytes;++b) if(untouched[b]!=sentinel) {
+                    std::fprintf(stderr,"dst2 clobber pattern=%d mode=%d n=%d bytes=%zu i=%d\n",pattern,mode,n,bytes,i);
+                    return 2;
+                }
+            }
+            ++dst2_cases;
+        }
+    }
+    std::printf("PASS: %d direct/mixed dst2 byte-parity cases\n",dst2_cases);
     // Interleaved copy-only diagnostic at representative expert sizes/counts.
     // Host enqueue cost and total wall time are separate, not additive.
     for(int n:{4,16,48}) {
@@ -96,6 +136,35 @@ int main(int argc, char** argv) {
             std::printf("\n");
         }
     }
+    // Submission-failure fail-closed checks: staging, direct dst2, and mixed batches must return != cudaSuccess.
+    for(int mode:{0,1,2}) {
+        const uint8_t* srcs_ok[2]={host, host+64};
+        const uint8_t* srcs_bad[2]={host, nullptr};
+        const unsigned long long dst2_ok[2]={
+            (unsigned long long)(uintptr_t)(device+direct_off),
+            (unsigned long long)(uintptr_t)(device+direct_off+64)
+        };
+        const unsigned long long dst2_mixed[2]={
+            (unsigned long long)(uintptr_t)(device+direct_off),
+            0ULL
+        };
+        if (strata::core::copy_expert_blobs(nullptr, srcs_ok, 2, 64, copy, mode, nullptr) == cudaSuccess) {
+            std::fprintf(stderr,"expected staging submission failure in mode=%d\n",mode);
+            return 2;
+        }
+        (void) cudaGetLastError();
+        if (strata::core::copy_expert_blobs(device, srcs_bad, 2, 64, copy, mode, dst2_ok) == cudaSuccess) {
+            std::fprintf(stderr,"expected direct dst2 submission failure in mode=%d\n",mode);
+            return 2;
+        }
+        (void) cudaGetLastError();
+        if (strata::core::copy_expert_blobs(nullptr, srcs_ok, 2, 64, copy, mode, dst2_mixed) == cudaSuccess) {
+            std::fprintf(stderr,"expected mixed dst2/staging submission failure in mode=%d\n",mode);
+            return 2;
+        }
+        (void) cudaGetLastError();
+    }
+    std::printf("PASS: submission failure detection cases (staging, direct dst2, mixed)\n");
     CK(cudaEventDestroy(ready)); CK(cudaStreamDestroy(copy)); CK(cudaStreamDestroy(consume));
     CK(cudaFree(device));
 #if defined(_WIN32)
