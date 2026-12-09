@@ -25,7 +25,7 @@ struct DevMat {
     int code = 0, rows = 0, cols = 0;
     const int8_t* qp = nullptr;   // S8_K only: the packed copy for single-token decode (build_packed_s8): q int8 [rows][cols] and the group scales ep fp32 [rows][cols / 64]
     const float* ep = nullptr;
-    explicit operator bool() const { return p != nullptr || qp != nullptr; }
+    explicit operator bool() const { return p != nullptr; }
 };
 
 struct KdaLayer {
