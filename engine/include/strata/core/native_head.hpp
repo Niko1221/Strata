@@ -42,6 +42,8 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
+    /// Monotonic generation incremented each time `bitplane_` is (re)allocated; lets callers invalidate captured graphs.
+    uint64_t bitplane_gen() const { return bitplane_gen_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }
@@ -59,6 +61,11 @@ private:
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
+    uint64_t bitplane_gen_ = 0;
+    void* cached_host_ = nullptr;
+    void* cached_host_dev_ = nullptr;
+    uint64_t cached_host_bytes_ = 0;
+    int cached_host_type_ = -1;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;

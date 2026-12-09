@@ -81455,6 +81455,51 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VHEAD_PINNED_RAW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 140,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 140,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 141,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "69493c3fdc",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "69493c3fdc",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Keep the raw output head weights in pinned host memory when --prefill-head-alias is active (CUDA, default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VNNI_TIER",
    "backends": [
     "cpu"
