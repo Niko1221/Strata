@@ -10,12 +10,12 @@ import { compactionThreshold, localOutputBudget } from '../server/agent/profile.
 
 const limitOf = window => compactionThreshold(window, localOutputBudget(window));
 
-function scripted({ total, nodes, provider = 'strata-local', model = 'inkling' }) {
+function scripted({ total, nodes, provider = 'strata-local', model = 'inkling', range = [0, nodes.length - 1] }) {
   const attempts = [];
   const agent = { session: { requestHeader: () => ({ config: { provider, model } }) } };
   const meter = { measure: () => ({ nodes, totalTokens: total() }) };
   const compaction = {
-    async compactIfNeeded(owner, trigger, signal) { return this.compactRegion(nodes[0].seq, nodes.at(-1).seq, owner, signal); },
+    async compactIfNeeded(owner, trigger, signal) { return this.compactRegion(nodes[range[0]].seq, nodes[range[1]].seq, owner, signal); },
     async compactRegion() { attempts.push('summary request'); return 'checkpoint'; },
   };
   return { agent, meter, compaction, attempts, compact: trigger => compaction.compactIfNeeded(agent, trigger, new AbortController().signal) };
@@ -27,9 +27,9 @@ test('the limits the profile writes: 16K starts below the fixed part, 32K and 12
   assert.equal(limitOf(131072), 86016);
 });
 
-test('a range is left alone when the rest of the conversation already reaches the limit', async () => {
+test('pressure compaction is left alone when the fixed part (instructions and tools) alone reaches the limit', async () => {
   const limits = { 'strata-local': { inkling: limitOf(16384) } };
-  // 12,000 tokens in all: 1,500 in the range, 10,500 outside it (system prompt, tools, the newest steps)
+  // 12,000 tokens in all: 1,500 in the conversation, 10,500 of instructions and tools (the limit is 10,036)
   const s = scripted({ total: () => 12000, nodes: [{ seq: 1, tokens: 600 }, { seq: 2, tokens: 900 }] });
   guardPressureCompaction(s.compaction, s.meter, () => {}, limits);
   assert.equal(await s.compact('pressure'), null);
@@ -39,13 +39,28 @@ test('a range is left alone when the rest of the conversation already reaches th
   assert.deepEqual(s.attempts, ['summary request']);
 });
 
-test('a range that brings the conversation under the limit is still summarised', async () => {
+test('a conversation the summary can bring under the limit is still summarised', async () => {
   const limits = { 'strata-local': { inkling: limitOf(32768) } };
-  // 20,200 tokens in all (over the 20,071 limit): 8,000 in the range, 12,200 outside it, under the limit once the range is a summary
+  // 20,200 tokens in all (over the 20,071 limit): 8,000 in the conversation, 12,200 of instructions and tools, under the limit once it is a summary
   const s = scripted({ total: () => 20200, nodes: [{ seq: 1, tokens: 3000 }, { seq: 2, tokens: 5000 }] });
   guardPressureCompaction(s.compaction, s.meter, () => {}, limits);
   assert.equal(await s.compact('pressure'), 'checkpoint');
   assert.deepEqual(s.attempts, ['summary request']);
+});
+
+test('a huge newest message outside the range does not stop the summary that makes room for it (the retry after a refusal)', async () => {
+  // The real-Harness test "a chat the model server refused once is not stuck" met this: the range is the older messages (22,491 tokens by the meter), the
+  // newest message is huge (30,678 more outside the range), the fixed part is small. 991fe4fc5b judged by what was outside the RANGE, skipped the summary,
+  // and the chat stayed refused.
+  const limits = { 'strata-local': { inkling: limitOf(32768) } };
+  const nodes = [{ seq: 1, tokens: 9000 }, { seq: 2, tokens: 8000 }, { seq: 3, tokens: 5491 }, { seq: 4, tokens: 30000 }, { seq: 5, tokens: 678 }];
+  const s = scripted({ total: () => 53169, nodes, range: [0, 2] });               // the nodes add up to the total: no fixed part measured
+  guardPressureCompaction(s.compaction, s.meter, () => {}, limits);
+  assert.equal(await s.compact('pressure'), 'checkpoint');
+  const withFixed = scripted({ total: () => 53169 + 10000, nodes, range: [0, 2] });   // a fixed part of 10,000 (under the 20,071 limit)
+  guardPressureCompaction(withFixed.compaction, withFixed.meter, () => {}, limits);
+  assert.equal(await withFixed.compact('pressure'), 'checkpoint');
+  assert.deepEqual(withFixed.attempts, ['summary request']);
 });
 
 test('without a limit for the model, or without a measured total, nothing changes', async () => {

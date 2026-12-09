@@ -49,6 +49,52 @@ request stopped 1.2 to 1.8 GB short of the context that had been planned ("VRAM 
   request ends with a message that says how much is free and what to do, and the engine stays up;
 - several slots, layer split and cards without virtual memory keep the earlier growth; `STRATA_INK_KV_VMM=0` takes it back on any card.
 
+## The elastic expert pool (0.2.25)
+
+On an NVIDIA card with virtual memory, one slot, the experts live in one virtual address range (`d_sec4`, or the hybrid engine's slot pool) packed in the pack's own order,
+the 3x-looped core layers first, the 1x layers last. The global K/V does not reserve its full size up front and does not go to host RAM when the card is short: it grows through
+its own virtual memory, and when the card has less than the K/V needs (256 MiB stay free), whole 2 MiB chunks of the coldest experts go to the K/V. An expert that leaves is copied to a
+pinned host arena first and then computed by the card itself after a copy-in (the exact lane: the same bits as when it was on the card), staged inside the decode graph; with
+`STRATA_INK_EXACT=0` the CPU computes it and the answer can differ in rounding. When the conversation ends the K/V goes back to its start size and the experts return.
+Measured against 0.2.24 behaviour (K/V on host RAM), decode tokens per second, drafter off, SQ-10, FP8 K/V: RTX 4060 Ti 16 GB 200K deep 8.3 -> 27.0; RTX 5070 12 GB 128K deep 8.1 -> 42.7,
+262K deep 4.1 -> 27.8; short contexts are unchanged. Hybrid loads (the pack does not fit) 4.5 -> 20.5 at 128K, but their prompt processing is not bit-identical to the old placement
+(it never was between placements: the batched cold-expert path depends on which experts are cold). Teacher-forced KL at 128K against the all-resident run: 0.0032 for the old placement, 0.0032 for the elastic one (0.0002 between the two).
+
+A live guard (`STRATA_INK_VRAM_GUARD=0` turns it off) watches the card's free memory (on Windows also the other programs' memory through the adapter counters): when another program takes
+memory the pool gives experts back to the OS (shed), and when it is given back the experts return. `STRATA_INK_ELASTIC_EXPERTS=0` goes back to one allocation and the old K/V
+placement; `STRATA_INK_ELASTIC_MIN_EXP_MIB` (default 1536) is the floor of experts that stay on the card; `STRATA_INK_VRAM_LOW_MIB` / `_HIGH_MIB` (192 / 512) are the guard's watermarks.
+RTX 50 16 GB COMPACT, several slots, layer split, AMD and Intel keep their earlier behaviour (see the notes for what is covered).
+
+## The default context is 128K (0.2.25)
+
+A start that names no context gets 128K (131072 tokens) on every machine, 8 GB cards included: where the K/V of 128K does not fit the card it goes to host RAM (2.15 GB at 128K
+in FP8, 4.3 GB in FP16), as on a 12 GB card. There is no smaller default for any kind of machine; you change the context in the app (the context choice of the model) or in the TUI
+(`strata launch --context 64k`, the Context step), and a context you named or saved in a preset is never changed.
+
+The default steps down only when the load would truly fail at 128K: the K/V of one slot has nowhere to go (not in the card, not in RAM), for example an 8 GB card with 6 GB of RAM.
+The line says so (`Context set to 32K because 128K cannot be loaded in this machine's memory ...`). Where 128K loads but part of the model streams from the SSD (a 16 GB Mac) it stays 128K
+and the line says what is slow and which size fits. A named or saved context is refused only when the engine could not start it at all, with the number that would fit; one that
+loads, slowly, is accepted with the same honest line. Nothing that ran in 0.2.24 is refused.
+
+What 128K costs against 32K: on an Arc A750 8 GB (SQ-10) the K/V takes 4,256 MiB of the card (1,184 MiB at 32K), 70 of 3,072 experts stay on the card (1,180 at 32K), decode is 5% lower
+and prompt reading 32% lower; on an RTX 5070 12 GB the K/V is 2,112 MiB of host RAM (528 MiB at 32K) with the same experts on the card.
+Each slot reserves the K/V of the whole context, so the number of slots "fit to your card" gives is lower at 128K (a 24 GB card: 1 where 32K gave 2).
+
+## The cold-expert lane (0.2.25)
+
+On a card that cannot hold every expert, the experts that are not on the card are computed either on the CPU where they are, or copied into the card and computed by its kernels (the
+exact lane: the same bits as an all-resident run). The start times a short run of decode steps with each lane and keeps the faster one; `STRATA_INK_EXACT=1` or `0` forces a lane.
+The probe is noisy, and the old rule kept the CPU lane unless the copy-in lane was 10% faster: on an RTX 5070 12 GB that measured 9.1 against 8.7 ms/token it kept the slower lane
+(decode 65-68 tok/s, 34 on a 4K document, against 73 and 56 with the copy-in lane). Now the probe runs three times, alternating the lanes, takes the median of each, and keeps
+the exact lane unless the CPU lane is clearly (10%) faster; a tie goes to the exact lane. `STRATA_INK_LANE_PROBE_OLD=1` brings the old rule back.
+
+0.2.26 changed three things after a rented RTX 3070 8 GB (SQ-20, container CPU quota of 15.36 CPUs on 32 visible CPUs) showed the 0.2.25 rule on the edge: the CPU lane read 67 to 72 ms
+against 79 ms for the copy-in lane (ratio 0.87 to 0.91 against the 0.9 line), one start in eight crossed it and decoded 11.7 tok/s instead of 16, and the 16 spinning worker threads of the
+CPU lane were more than the container's quota allowed. (1) The CPU lane's worker pool stays below the container's CPU quota (one CPU is left for the main thread; a PC without a quota changes
+nothing; `STRATA_INK_THREADS` still wins): the same card reads 57 to 63 ms and decodes 18.3 tok/s instead of 16. (2) The rule compares the best of three rounds of each lane (a noisy start only
+makes readings slower) and gives three more rounds to a noisy lane. (3) The CPU lane is kept when its time is below 0.95 of the copy-in lane's (0.9 before): the quiet RTX 5070 reads 1.03 to 1.10
+and keeps the copy-in lane, the 3070 reads 0.87 to 0.89 and keeps the CPU lane, each with 6 to 10% of room. The engine log now has a second line with all the rounds.
+
 ## Settings
 
 `STRATA_HIP_KV_FP8_SMALL=1` (0.2.23) still gives a discrete AMD card of 13 GiB or less the FP8 cache; see [SETTINGS.md](SETTINGS.md).

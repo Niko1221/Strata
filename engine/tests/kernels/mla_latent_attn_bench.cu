@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     const float sq = std::sqrt(10.0f / (scale * std::sqrt((float)W)));
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
-    const int NMAX = 256;
+    const int NMAX = 4096;
     std::vector<float> hq((size_t)NMAX * H * QW), hqa((size_t)NMAX * H * R), hc((size_t)max_ctx * W);
     for (auto& v : hq) v = nd(rng) * sq;
     for (auto& v : hqa) v = nd(rng) * sq;
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     int* dpos;
     CK(cudaMalloc(&dq, hq.size() * 4)); CK(cudaMalloc(&dqa, hqa.size() * 4)); CK(cudaMalloc(&dc, hc.size() * 4));
     CK(cudaMalloc(&dctx_old, (size_t)NMAX * H * R * 4)); CK(cudaMalloc(&dctx_new, (size_t)NMAX * H * R * 4));
-    CK(cudaMalloc(&ws, 64u << 20)); CK(cudaMalloc(&dpos, 4));
+    CK(cudaMalloc(&ws, 512u << 20)); CK(cudaMalloc(&dpos, 4));
     CK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dqa, hqa.data(), hqa.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dc, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice));
@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
         {"verify  N=16  ctx=16384", 16, 16368, 3, 50},   {"prefill N=256 ctx=256  ", 256, 0, 2, 10},
         {"prefill N=256 ctx=4096 ", 256, 3840, 1, 5},
         {"prefill N=256 ctx=16384", 256, 16128, 1, 3},
+        {"chunk   N=2048 ctx=2048 ", 2048, 0, 1, 3},    {"chunk   N=2048 ctx=8192 ", 2048, 6144, 1, 3},
+        {"chunk   N=2048 ctx=16384", 2048, 14336, 1, 3},
     };
     // fp16 copy of the cache for the fp16 rows
     std::vector<__half> hc16(hc.size());
@@ -98,7 +100,7 @@ int main(int argc, char** argv) {
             a.lat = m.ty == MlaCacheType::kF32 ? (const void*)dc : (const void*)dc16; a.type = m.ty; a.lat_stride = W;
             a.kv_base_dev = dpos; a.max_kv = max_ctx;
             a.out = dctx_new; a.out_tok = (int64_t)H * R; a.out_head = R;
-            a.workspace = ws; a.workspace_bytes = 64u << 20;
+            a.workspace = ws; a.workspace_bytes = 512u << 20;
             a.precision = m.p;
             MlaLatentPlan plan;
             CK(mla_latent_plan(a, &plan));
@@ -108,7 +110,9 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(n.data(), dctx_new, n.size() * 4, cudaMemcpyDeviceToHost));
             double md = 0, mo = 0;
             for (size_t i = 0; i < o.size(); ++i) { md = std::max(md, (double)std::fabs(o[i] - n[i])); mo = std::max(mo, (double)std::fabs(o[i])); }
-            std::printf("    %s %-9s ns=%-2d  %8.3f ms   x%-6.1f vs old   max|old-new| %.1e\n", m.n, plan.name, plan.n_split, t_new, t_old / t_new, md);
+            uint32_t hsh = 2166136261u;
+            for (size_t i = 0; i < n.size(); ++i) { uint32_t u; std::memcpy(&u, &n[i], 4); hsh = (hsh ^ u) * 16777619u; }
+            std::printf("    %s %-9s ns=%-2d  %8.3f ms   x%-6.1f vs old   max|old-new| %.1e  out-hash %08x\n", m.n, plan.name, plan.n_split, t_new, t_old / t_new, md, hsh);
         }
     }
     return 0;

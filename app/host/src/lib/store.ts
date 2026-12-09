@@ -1,6 +1,7 @@
 import { moveSessionToWorkspace, workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';
+import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from './linux-glass';
 import { detectLanguage } from './language-detect';
 import { HIDE_FAILED_TOOLS_BY_DEFAULT } from './features';
 import { validWhileBusy, type WhileBusy } from './while-busy';
@@ -350,6 +351,7 @@ function loadPrefs(): Prefs {
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         chatDefaults: validChatDefaults(parsed.chatDefaults),
+        transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
     } catch {
       /* fall through to the next key */
@@ -357,7 +359,13 @@ function loadPrefs(): Prefs {
   }
   // Nothing saved: a first start. It opens in the language of the computer; a choice made on the first screen is saved like any other.
   const tags = typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
-  return { ...PREFS_DEFAULTS, language: detectLanguage(tags) ?? 'en' };
+  return { ...PREFS_DEFAULTS, language: detectLanguage(tags) ?? 'en', transparency: linuxTransparency(PREFS_DEFAULTS.transparency) };
+}
+
+/** Linux: the glass blur is off until the person chooses Translucent (linux-glass.ts, #7670). */
+function linuxTransparency(saved: 'translucent' | 'opaque'): 'translucent' | 'opaque' {
+  try { return effectiveTransparency(saved, isLinuxDesktop(typeof navigator === 'undefined' ? '' : navigator.userAgent), localStorage.getItem(TRANSPARENCY_CHOSEN_KEY) === '1'); }
+  catch { return saved; }
 }
 
 const prefs = loadPrefs();
@@ -726,7 +734,7 @@ export function resetAppearance() {
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
     motion: PREFS_DEFAULTS.motion,
-    transparency: PREFS_DEFAULTS.transparency,
+    transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,
   });
   savePrefs();
@@ -767,6 +775,7 @@ export function setMotion(motion: 'system' | 'full' | 'reduced') {
 }
 
 export function setTransparency(transparency: 'translucent' | 'opaque') {
+  try { localStorage.setItem(TRANSPARENCY_CHOSEN_KEY, '1'); } catch { /* the choice still applies this run */ }
   set({ transparency });
   savePrefs();
 }
@@ -2447,7 +2456,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         useTools:state.sessions.find(s=>s.id===sessionId)?.preferences?.useTools===true,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(state.sessions.find(s=>s.id===sessionId)?.preferences?.agent===false?{agent:false}:{}),
-        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), the menu shows the same */const n=nativeState();const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];return !state.remoteModel&&!!i&&(i.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(i.model??i.apiModelId??'')));})()?'Low':'Medium'),
+        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), Ling-3.2-Air's is Off (it thinks only when asked), the menu shows the same */const n=nativeState();const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];const is=(arch:string,name:RegExp)=>!state.remoteModel&&!!i&&(i.arch===arch||name.test(String(i.model??i.apiModelId??'')));return is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium';})()),
         thinkingBudget:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinkingBudget??0,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode:state.sessions.find(s=>s.id===sessionId)?.preferences?.mode??'manual',

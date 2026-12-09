@@ -2,7 +2,7 @@
 # MIT License - Copyright (c) 2026 Strata contributors
 cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(strata_inkling VERSION 0.1.72 LANGUAGES C CXX)
+  project(strata_inkling VERSION 0.1.74 LANGUAGES C CXX)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
@@ -69,7 +69,7 @@ if(NOT TARGET strata_quant)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
       else()
         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -83,7 +83,7 @@ if(NOT TARGET strata_quant)
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
         set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
       else()
         set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -116,6 +116,7 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
+  ${_ink_engine_root}/src/platform/vram_guard.cpp
 )
 target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/include
@@ -315,4 +316,14 @@ if(STRATA_INK_BUILD_PREFIX_TESTS)
   add_test(NAME ink_shared_prefix COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test_shared_prefix.py $<TARGET_FILE:ink_prefix_mock>)
   set_tests_properties(ink_shared_prefix PROPERTIES TIMEOUT 30)
+  add_executable(ink_conv_disk_test ink_conv_disk_test.cpp)
+  target_link_libraries(ink_conv_disk_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_conv_disk COMMAND ink_conv_disk_test)
+  set_tests_properties(ink_conv_disk PROPERTIES TIMEOUT 30)
+  add_executable(ink_gov_test ink_gov_test.cpp)
+  add_test(NAME ink_gov COMMAND ink_gov_test)
+  set_tests_properties(ink_gov PROPERTIES TIMEOUT 30)
+  add_executable(ink_df2_budget_test ink_df2_budget_test.cpp)
+  add_test(NAME ink_df2_budget COMMAND ink_df2_budget_test)
+  set_tests_properties(ink_df2_budget PROPERTIES TIMEOUT 30)
 endif()

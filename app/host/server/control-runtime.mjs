@@ -105,8 +105,11 @@ export function controlEnvironment(control, { env = process.env, components = co
     ...(components ? { STRATA_SETTINGS_FILE: env.STRATA_SETTINGS_FILE || join(dirname(components), 'app-settings.json') } : {}),
     ...(control?.dir ? { STRATA_CONTROL_DIR: control.dir } : {}),
   };
-  // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on.
-  if (acquire) {
+  // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on. (The packaged host itself always runs with
+  // STRATA_NO_ACQUIRE=1: that means "starting and serving never download", so it cannot also mean "this run may not download at all".) A sandbox or an offline
+  // QA run says that with STRATA_OFFLINE=1: then even the explicit steps (engine, model files, picture reader, drafter) refuse, in Control itself.
+  const offline = ['1', 'true', 'yes', 'on'].includes(String(env.STRATA_OFFLINE ?? '').trim().toLowerCase());
+  if (acquire && !offline) {
     delete result.STRATA_NO_ACQUIRE;
     // What downloads and packs for a long time ends when the host that asked for it ends, even when the host is killed and cannot say so (strata.py watches its parent).
     result.STRATA_EXIT_WITH_PARENT = '1';
@@ -240,6 +243,16 @@ export function createControl({ control = findControl(), env = process.env, run 
       throw error;
     }
   };
+  /* `--want-engine` (rc1 fix #8) exists in this app's Control and in every newer one. The host takes the newest of the bundled, the app's and the updated Control, so an older one
+     should not be run; but if one without the flag ever is (a Control from the feed that predates it), argparse says "unrecognized arguments" and exits 2. That older Control also
+     has no "not-used" rule (it installs the Strata engine anyway), so the same call without the flag does what is wanted: retry once without it. */
+  const callWantingEngine = async (args, options) => {
+    const result = await call(args, options);
+    if (args.includes('--want-engine') && result.code === 2 && /unrecognized arguments?:?[^\n]*--want-engine/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+      return call(args.filter(a => a !== '--want-engine'), options);
+    }
+    return result;
+  };
   const feedArgs = feed => (feed ? ['--feed', feed] : []);
   return {
     control,
@@ -273,22 +286,22 @@ export function createControl({ control = findControl(), env = process.env, run 
      * The explicit update step. These are the only calls that let Control reach the network: `acquire` removes
      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
      */
-    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? null, appVersion = env.STRATA_APP_VERSION ?? null } = {}) {
+    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
          running" (N-A3). A call that meets a check in flight takes its answer. */
-      const key = JSON.stringify([feed, appVersion]);
+      const key = JSON.stringify([feed, appVersion, !!wantEngine]);
       const running = checksInFlight.get(key);
       if (running) return running;
-      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(appVersion ? ['--app-version', appVersion] : [])];
+      const args = ['update', '--check', '--output', 'json', ...feedArgs(feed), ...(wantEngine ? ['--want-engine'] : []), ...(appVersion ? ['--app-version', appVersion] : [])];
       const before = lastCheck;      // a check about another question (the app's version differs) follows the one in flight, so the two never meet at the lock
       const attempt = (async () => {
         await before.catch(() => {});
         /* A check is short, so a lock held by someone else (a Terminal's `strata update`, the end of another check) is waited for, up to lockWaitMs, before it is an answer. */
         for (let tries = 0; ; tries++) {
           try {
-            const result = await call(args, { timeoutMs: 90_000, acquire: true });
+            const result = await callWantingEngine(args, { timeoutMs: 90_000, acquire: true });
             if (result.json?.ok) return result.json;
             throw failure(result, 'The update check failed.');
           } catch (error) {
@@ -301,10 +314,10 @@ export function createControl({ control = findControl(), env = process.env, run 
       lastCheck = attempt;
       return attempt;
     },
-    async update({ feed = env.STRATA_UPDATE_FEED ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, onEvent = null, signal = null } = {}) {
-      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? [] : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
+    async update({ feed = env.STRATA_UPDATE_FEED ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, onEvent = null, signal = null } = {}) {
+      const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
-      const result = await call(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (result.json?.ok) return result.json;
       const failed = result.json?.results?.find?.(r => r.status === 'failed');
       if (failed) throw Object.assign(new ControlError(failed.error, { exitCode: failed.exit_code ?? result.code, output: result.json }), { code: result.code === 7 && !UPDATE_LOCK_HELD.test(failed.error ?? '') ? 'engine_serving' : result.code === 7 ? 'update_busy' : 'update_failed' });
@@ -358,6 +371,44 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.plan && Array.isArray(result.json.plan.issues)) return result.json.plan;
       throw failure(result, 'The files could not be checked.');
     },
+    /**
+     * What the model files in a folder or one file are, by content (`strata scan`): the builds, each file's role and whether it is the published file, what is missing
+     * with its size and where it would go. Read only: no file is moved, renamed or written. `verify` 'size' | 'sha' | 'none'; `onEvent` gets {event:'verify', name, done_bytes, total_bytes}.
+     */
+    async scan(path, { verify = 'size', dest = null, pictures = true, draft = true, loop = false, onEvent = null, signal = null } = {}) {
+      const args = ['scan', path, '--verify', verify, ...(dest ? ['--dest', dest] : []), ...(pictures ? [] : ['--no-pictures']), ...(draft ? [] : ['--no-draft']), ...(loop ? ['--loop'] : []), '--output', 'jsonl'];
+      let result = null;
+      const line = value => { if (value?.event === 'result') result = value; else if (value?.event === 'verify') onEvent?.(value); };
+      const run = await call(args, { timeoutMs: 6 * 3600_000, onLine: line, signal });
+      if (result) return result;
+      if (run.json?.event === 'result') return run.json;
+      throw failure(run, 'The files could not be checked.');
+    },
+    /** The background downloads (`strata downloads list`): { items: [{id, title, state, percent, done_bytes, total_bytes, speed_bps, eta_s, phase, files: [...]}], active, worker }. */
+    async downloadsList() {
+      const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
+      if (result.json?.ok) return result.json;
+      throw failure(result, 'The downloads could not be read.');
+    },
+    /** Queue the files a scan says are missing (`strata downloads add PATH`): the worker is tied to this host (`--owner-pid`), so they stop when the app is closed and resume next time. */
+    async downloadsAdd(path, { dest = null, optional = false, build = 0, ownerPid = process.pid } = {}) {
+      const args = ['downloads', 'add', path, ...(dest ? ['--dest', dest] : []), ...(optional ? ['--optional'] : []), ...(build ? ['--build', String(build)] : []), ...(ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
+      const result = await call(args, { timeoutMs: 120_000, acquire: true });
+      if (result.json?.ok) return result.json.item;
+      throw failure(result, 'The download could not be started.');
+    },
+    async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
+      if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
+      const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
+      const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' });
+      if (result.json?.ok) return result.json.item;
+      throw failure(result, 'The download could not be changed.');
+    },
+    async downloadsClear() {
+      const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 });
+      if (result.json?.ok) return result.json;
+      throw failure(result, 'The list could not be cleared.');
+    },
     /** What picking `to` as the models folder means (sizes, free space, which choices are possible, why not): nothing is changed. */
     async planModelsMove(from, to) {
       const result = await call(['models', 'move', to, ...(from ? ['--from', from] : []), '--plan', '--output', 'json'], { timeoutMs: 120_000 });
@@ -404,6 +455,26 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(['drafting', 'plan', ...(configPath ? ['--config', configPath] : []), ...(mode ? ['--mode', mode] : []), ...(family ? ['--family', family] : []), ...(model && !configPath ? ['--model', model] : []), ...(dataDir ? ['--data-dir', dataDir] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--output', 'json'], { timeoutMs: 30_000 });
       if (result.json?.ok) return result.json;
       throw failure(result, 'The drafter could not be checked.');
+    },
+    /**
+     * Does this model's draft layer hold Qwen's earlier weights (before 2026-12-07) and is a refresh due now (`strata drafting refresh --check`: the draft layer is on, it is Strata's own file, no failed try a short while
+     * ago)? Nothing is changed or downloaded. Resolves true or false; an older Control without the command, or any failure, is false (the model loads as it did).
+     */
+    async draftRefreshNeeded({ configPath } = {}) {
+      try {
+        const result = await call(['drafting', 'refresh', '--config', configPath, '--check', '--output', 'json'], { timeoutMs: 30_000 });
+        return result.json?.ok === true && result.json.refresh === true;
+      } catch { return false; }
+    },
+    /**
+     * Make the model's draft layer again from Qwen's new weights (`strata drafting refresh`): only that layer is fetched (a GSQ-RCO file gets its changed 464 MiB, the tiers' sidecar is 375 MB), the earlier one stays in place
+     * until the new one is whole, and nothing happens while a model that uses it is loaded. `onEvent` gets {event: 'progress', step, done, total} and {event: 'line', text}. Resolves { refreshed, needed, note }: a refresh that could
+     * not be done (no connection, no room, a wrong file) is refreshed false with the reason in `note`, not an error; the earlier draft layer keeps working. An abort (the person's Stop) rejects.
+     */
+    async draftRefresh({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['drafting', 'refresh', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The draft layer could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'refresh_failed' });
     },
     /** Fetch and pack the drafter when the choice would use it and it is not here (`strata drafting fetch --if-needed`); `onEvent` gets {step, done, total}. */
     async draftingFetch({ configPath, mode = null, noSplit = false, unloading = false, throttle = false, onEvent = null, signal = null } = {}) {

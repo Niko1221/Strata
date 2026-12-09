@@ -264,6 +264,24 @@ class CustomImportFlowTests(unittest.TestCase):
         self.assertEqual(s.custom_label, LABEL)
         self.assertEqual(s.custom_id, lay.tag)
 
+    def test_a_named_model_with_a_label_gets_its_run_config_id_before_setup_runs(self):
+        """#8335: --model and --family named, --custom-label given, and the files the fingerprint table cannot place (plan_import fails, or reports issues): the early
+        returns never named the build, custom_id stayed empty and the launch looked for the official run config after setup had written the custom one."""
+        spec = FAMILIES[0]
+        lay = Layout(self.home, spec, both=False)
+        broken = self.plan_for(spec, lay.weights)
+        broken["issues"] = ["unknown_layout"]
+        for how in (dict(side_effect=ValueError("no fingerprint")), dict(return_value=broken)):
+            with self.subTest(how=sorted(how)[0]):
+                with mock.patch("strata_control.models.plan_import", **how):
+                    s = S.LaunchSettings(family=spec["key"], model=spec["base"], model_path=str(lay.weights), custom_label="abliterated")
+                    r = Runner(s, catalog=catalog(HW_24), emit=lambda e: None)
+                    r.check_own_files()
+                self.assertEqual(s.custom_id, custom_models.run_tag(spec["key"], "abliterated"))
+                self.assertEqual(r.catalog.tag_of(s.family, s.model, s.custom_id), s.custom_id)    # the name setup writes the config under: strata-<custom_id>.json
+                args = r.setup_args()
+                self.assertEqual(args[args.index("--custom-label") + 1], "abliterated")
+
     def test_a_published_build_is_not_made_a_custom_one(self):
         spec = FAMILIES[0]
         lay = Layout(self.home, spec, both=False)

@@ -246,6 +246,8 @@ def _use_shape(ctx: "updater.Context", shape: str, folder: str) -> dict:
             return None
     before = picked()
     if before == folder:
+        if _pin_on_the_newest(updater.State(base), base, ctx.hardware, folder, component_id=cid):
+            return {"component": cid, "family": family, "status": "switched", "changed": True, "automatic": True, "from": target.version, "to": target.version, "folder": folder}
         return {"component": cid, "family": family, "status": "already", "changed": False, "to": target.version, "folder": folder}
     try:
         signing.ensure_component_verifier()
@@ -294,6 +296,26 @@ def _use_qwen(ctx: "updater.Context", folder: str) -> dict:
     return use_qwen_unlocked(ctx, updater.State(ctx.components), folder)
 
 
+def _pin_on_the_newest(state: "updater.State", base: Path, hardware: dict, folder: str, *, component_id: str | None = None, runtime=None) -> bool:
+    """The engine in use is `folder` and the pin names it too: drop the pin when a start picks the same package without it (it is the newest, so it follows updates again).
+    True when a pin was dropped; the pin stays (and False is returned) when without it another package would be picked."""
+    section = state.section("engine")
+    if section.get("pinned") != folder:
+        return False
+    section.pop("pinned", None)
+    state.save()
+    try:
+        kwargs = {"component_id": component_id} if component_id else {}
+        picked = ec.resolve(base, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime"), **kwargs).root.name
+    except ec.EngineMissing:
+        picked = None
+    if picked == folder:
+        return True
+    section["pinned"] = folder
+    state.save()
+    return False
+
+
 def use_qwen_unlocked(ctx: "updater.Context", state: "updater.State", folder: str) -> dict:
     """The switch itself, for a caller that already holds the update lock (the update that finds its engine already installed)."""
     found, _ = ec.scan(ctx.components)
@@ -302,6 +324,8 @@ def use_qwen_unlocked(ctx: "updater.Context", state: "updater.State", folder: st
         raise updater.UpdateError("that engine is not installed (it may have been deleted already)", 2)
     current, _why = updater.installed_engine(ctx.components, ctx.hardware)
     if current is not None and current.root.name == folder:
+        if _pin_on_the_newest(state, ctx.components, ctx.hardware, folder):     # `use newest` after a rollback that left the pin on the newest engine: the pin goes, updates are followed again
+            return {"component": "engine", "family": QWEN, "status": "switched", "changed": True, "automatic": True, "from": target.version, "to": target.version, "folder": folder}
         return {"component": "engine", "family": QWEN, "status": "already", "changed": False, "to": target.version, "folder": folder}
     try:
         signing.ensure_component_verifier()

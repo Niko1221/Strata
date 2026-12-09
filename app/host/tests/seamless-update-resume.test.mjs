@@ -114,7 +114,9 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
   const tauriUpdater = src('../../desktop/src-tauri/src/updater.rs');
 
   assert.match(card, /nav-update-btn/);
-  assert.match(card, /nativeAction<NativeJob>\('operations', \{ kind: 'update-strata', args: \{ seamless: true \} \}\)/);
+  const startUpdate = src('../src/lib/start-update.ts');
+  assert.ok(card.includes('startSeamlessUpdate()'), 'the sidebar button starts the shared one-click update');
+  assert.ok(startUpdate.includes("nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } })"));
   assert.doesNotMatch(card, /Get update/, 'no secondary subtitle clutter');
   assert.doesNotMatch(card, /Pause for update/, 'automatic pause replaces manual button');
 

@@ -41,6 +41,12 @@ int main() {
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
     unset("STRATA_EMULATE_CC");
+    unset("STRATA_Q4_OPT");
+#ifdef STRATA_Q4_OPT
+    constexpr size_t kSm120Base = 17;
+#else
+    constexpr size_t kSm120Base = 12;
+#endif
     // GB10 (12.1): the five measured own-stack switches + 0.2.19 bit-exact pipeline/PLE/quant + native sm_121a mxf4nvf4
     {
         const auto t = nv_default_env(12, 1, false);
@@ -90,7 +96,7 @@ int main() {
     {
         unset("STRATA_SM120_PERF");
         const auto t = nv_default_env(12, 0, false);
-        CHECK(t.size() == 12 && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == kSm120Base && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(!find(t, "STRATA_L2_PF"));                                                   // #6431: opt-in on sm_120
         CHECK(find(t, "STRATA_Q80_ROWS1") && *find(t, "STRATA_Q80_ROWS1") == "1");
         CHECK(find(t, "STRATA_EXP_MODE") && *find(t, "STRATA_EXP_MODE") == "8");
@@ -104,6 +110,16 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
         CHECK(find(t, "STRATA_PREFILL_NVFP4") && *find(t, "STRATA_PREFILL_NVFP4") == "w4a4");
+#ifdef STRATA_Q4_OPT
+        CHECK(find(t, "STRATA_GRAPH_PRIO") && *find(t, "STRATA_GRAPH_PRIO") == "1");
+        CHECK(find(t, "STRATA_LFUSE_PAIR") && *find(t, "STRATA_LFUSE_PAIR") == "0");
+        CHECK(find(t, "STRATA_BATCH_SIDE_MIXER") && *find(t, "STRATA_BATCH_SIDE_MIXER") == "1");
+        CHECK(find(t, "STRATA_BATCH_QSA_STREAM_OPT") && *find(t, "STRATA_BATCH_QSA_STREAM_OPT") == "1");
+        CHECK(find(t, "STRATA_BATCH_SLOT_RUNS") && *find(t, "STRATA_BATCH_SLOT_RUNS") == "1");
+#else
+        CHECK(!find(t, "STRATA_GRAPH_PRIO") && !find(t, "STRATA_LFUSE_PAIR"));
+        CHECK(!find(t, "STRATA_BATCH_SIDE_MIXER") && !find(t, "STRATA_BATCH_QSA_STREAM_OPT") && !find(t, "STRATA_BATCH_SLOT_RUNS"));
+#endif
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS") && !find(t, "STRATA_ADAPT_FETCH"));
         // <= 16 GiB gets ADAPT_FETCH=2; > 16 GiB (RTX 5090 32 GB / RTX PRO 5000) gets VERIFY_DEVICE_HITS=1
         const auto t16 = nv_default_env(12, 0, false, 16ull << 30);
@@ -116,7 +132,7 @@ int main() {
         put("STRATA_SM120_PERF", "0");
         CHECK(nv_default_env(12, 0, false).empty());
         put("STRATA_SM120_PERF", "1");
-        CHECK(nv_default_env(12, 0, false).size() == 12);
+        CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         unset("STRATA_SM120_PERF");
     }
     // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
@@ -223,7 +239,11 @@ int main() {
         CHECK(!find(a, "STRATA_ADAPT_NOWAIT"));
         CHECK(find(a, "STRATA_ADAPT_LAG") && *find(a, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
+#ifdef STRATA_Q4_OPT
+        CHECK(find(a, "STRATA_QFUSE") && *find(a, "STRATA_QFUSE") == "1");
+#else
         CHECK(!find(a, "STRATA_QFUSE"));   // #6583: opt-in on sm_86 (conflicts with GR_UP75 + 1-token self_commit)
+#endif
         CHECK(find(p, "STRATA_ADAPT_NOWAIT") && *find(p, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(p, "STRATA_ADAPT_LAG") && *find(p, "STRATA_ADAPT_LAG") == "2");
         // sm_86 <= 13 GiB (RTX 3060/3070/3080) gets ADAPT_FETCH=2 (not under 026); 16 GiB (A4000) gets neither; > 16 GiB (3090/A6000) gets VERIFY_DEVICE_HITS=1
@@ -298,7 +318,7 @@ int main() {
         unset("STRATA_PF_FUSED_SM86");
     }
     // the other tables are unchanged by it
-    CHECK(nv_default_env(12, 0, false).size() == 12);   // sm_120 default stack (#6431: L2_PF opt-in)
+    CHECK(nv_default_env(12, 0, false).size() == kSm120Base);   // sm_120 default stack (#6431: L2_PF opt-in)
     // round 0212: the NVIDIA prompt-chunk ceiling of a bare `--prefill auto` (nv_chunk.hpp)
     CHECK(nv_chunk_ceiling(nullptr, false) == 32768);
     CHECK(nv_chunk_ceiling("1", false) == 32768);
@@ -325,6 +345,27 @@ int main() {
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());
     unset("STRATA_DEFAULTS");
+    // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
+    {
+#ifdef STRATA_Q4_OPT
+        constexpr size_t kSm120PleBase = 17;
+#else
+        constexpr size_t kSm120PleBase = 12;
+#endif
+        unset("STRATA_DF_PLE");
+        const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
+        CHECK(t0.size() == kSm120PleBase + 1 && !find(t0, "STRATA_DF_PLE"));
+        const auto t128 = nv_default_env(12, 0, false, 32ull << 30, 12080);
+        CHECK(t128.size() == kSm120PleBase + 1 && !find(t128, "STRATA_DF_PLE"));
+        const auto t130 = nv_default_env(12, 0, false, 32ull << 30, 13000);
+        CHECK(t130.size() == kSm120Base + 2 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1");
+        const auto t121 = nv_default_env(12, 1, false, 128ull << 30, 13000);
+        CHECK(!find(t121, "STRATA_DF_PLE"));
+        put("STRATA_SM120_PERF", "0");
+        CHECK(nv_default_env(12, 0, false, 32ull << 30, 13000).empty());
+        unset("STRATA_SM120_PERF");
+        CHECK(nv_default_env(12, 0, true, 32ull << 30, 13000).empty());
+    }
     if (fails == 0) std::printf("nv_defaults_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

@@ -9,7 +9,7 @@ from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import Computer
 from strata_cli.launch.cmd import _cfg_context, add_parsers, settings_from_args
 from strata_cli.launch.runner import Runner, apply_choices, read_config, files_present
-from strata_control import hy4_flash, models
+from strata_control import engine_component as ec, hy4_flash, models
 from tests.terminal.launch_support import Home, catalog
 from tests.terminal.test_models import gguf_fixture
 
@@ -191,7 +191,12 @@ def test_local_runner_writes_real_config_and_plan_is_read_only():
         s = S.LaunchSettings(name="hy4-flash-test", model_path=str(model), engine_path=str(exe),
                              pack_path=str(pack), context=8192, expert_vram=24, resident_experts=True)
         runner = Runner(s, catalog=cat)
-        with mock.patch.object(cat, "computer", return_value=computer()):
+        # The NVIDIA computer above, whatever GPU this host has. plan() also asks the engine-component probe for the backend: on Windows that
+        # is a PowerShell/CIM query, and PowerShell makes %USERPROFILE%\AppData\Local and \Roaming inside the test's home, which breaks
+        # the "plan() writes nothing" check below. A fixed answer keeps the test off the real hardware probe on every platform.
+        with mock.patch.object(cat, "computer", return_value=computer()), \
+             mock.patch.object(ec, "detect_backend", return_value=("cuda", "fixed for the test")), \
+             mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
             before = set(home.base.rglob("*"))
             plan = runner.plan()
             assert set(home.base.rglob("*")) == before
@@ -227,7 +232,8 @@ def test_native_sq_and_local_gguf_route_to_their_own_engines():
         for path, model, shape in [(native, "SQ-64", "hy4"), (gguf, "Q4_K_M", None)]:
             s = S.LaunchSettings(model_path=str(path))
             runner = Runner(s, catalog=cat)
-            runner.check_own_files()
+            with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):     # the GGUF engine is in the NVIDIA builds; this host may have none
+                runner.check_own_files()
             assert (s.family, s.model) == ("hy4-flash", model)
             assert runner.model_shape() == shape
             assert runner.is_hy4() == (path == native)
@@ -472,6 +478,8 @@ def test_runner_default_config_matches_plan_and_keeps_overrides():
                                     "STRATA_HY4_FLASH_CPU_NATIVE_Q8K": "1"})
         runner = Runner(s, catalog=cat)
         with mock.patch.object(cat, "computer", return_value=h20_computer()), \
+             mock.patch.object(ec, "detect_backend", return_value=("cuda", "fixed for the test")), \
+             mock.patch.object(models, "hy4_gguf_runs_here", return_value=True), \
              mock.patch.object(hy4_flash, "mtp_weight_bytes", return_value=4 * 2**30), \
              mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)), \
              mock.patch.object(runner, "_spawn", side_effect=AssertionError("no execution")):

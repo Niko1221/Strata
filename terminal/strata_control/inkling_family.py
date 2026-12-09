@@ -45,6 +45,10 @@ LEGACY_DRAFTING_WORDS = ("dspark", "on")
 DRAFT_BEAM = 1
 #: `--draft-adapt`: per request, drafting goes off for 40 steps when the measured gain (tokens per step over the step cost) falls below 0.93.
 DRAFT_ADAPT = True
+#: The conversation cache on disk (0.2.25 item 1, CUDA): the engine writes a conversation to a file when another request overwrites its slot and when it stops, and reads it back after a restart
+#: (`--conversation-cache-dir DIR --conversation-cache-gb N`). On by default with this cap in GB; the run config key "conversation_cache_gb" changes the cap, 0 turns it off. One constant to flip.
+CONVERSATION_CACHE_DEFAULT_ON = True
+CONVERSATION_CACHE_GB = 8
 
 
 def default_drafting(backend: str | None = None) -> str:

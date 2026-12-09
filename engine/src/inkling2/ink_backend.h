@@ -27,7 +27,7 @@ inline bool dormant_dspark_allowed() {
 }
 
 struct BackendOpts {
-    int max_ctx = 32768;
+    int max_ctx = 131072;    // 128K on every card (owner, 2026-12-02); the plan lowers it with a line when the card cannot hold it
     int parallel = 1;            // 1..64 concurrent slots
     int chunk = 512;             // prompt tokens per step; the CUDA backend picks a larger one by itself while chunk_auto (see strata/core/ink_chunk.hpp)
     bool chunk_auto = true;      // false once --chunk is given; only the CUDA backend reads it, every other backend uses chunk as it is
@@ -117,6 +117,36 @@ public:
     }
     virtual bool restore_prompt_checkpoint(int slot, int seq_len) {
         (void)slot; (void)seq_len;
+        return false;
+    }
+
+    // #7620 (opt-in, --slot-cache-mib): park a slot's conversation in host RAM before another request overwrites it, and put it back later.
+    // park_slot(slot, seq_len) takes the slot's valid prompt-end checkpoint at `seq_len` (the one save_prompt_checkpoint made: ShortConv, SWA rings,
+    // drafter state) and COPIES the global K/V of positions [0, seq_len) out; the slot's own checkpoint is gone afterwards. It returns null when the
+    // backend cannot (no checkpoint at seq_len, layer split, no host memory). unpark_slot(slot, seq_len, st) writes the K/V back into the slot's
+    // global K/V and restores the checkpoint, exactly what restore_prompt_checkpoint does for a slot whose K/V is intact; the slot then holds the
+    // conversation as it was at seq_len, and the checkpoint stays valid for the next request. false: nothing was changed that matters (the caller
+    // reads the prompt from the start).
+    struct ParkedState {
+        virtual ~ParkedState() = default;
+        virtual size_t bytes() const = 0;
+        // 0.2.25 item 1 (--conversation-cache-dir): the state as bytes for a file; false = this state cannot be written (nothing is written, the turn reads cold)
+        virtual bool serialize(std::vector<uint8_t>& out) const { (void)out; return false; }
+    };
+    // The same state back from bytes serialize() made (null: not this engine's layout, damaged, or not supported).
+    virtual std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) { (void)p; (void)n; return nullptr; }
+    // What the bytes of a parked state mean on THIS backend: the layout parts a file must match to be restored here (K/V type and layout, window, drafter state).
+    // "" = this backend / load cannot export a conversation (layer split, elastic tiers ...): no file is written, none is read.
+    virtual std::string conversation_identity() const { return std::string(); }
+    // Whether this load can park a conversation at all (park_slot / unpark_slot do something): the CUDA backend without a layer split, the mock. The serve loop reports and uses a
+    // --slot-cache-mib budget only when it can: the host asks the title only when the engine says it keeps the chat (a load that cannot answers slot_cache_mib=0).
+    virtual bool can_park() const { return false; }
+    virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
+        (void)slot; (void)seq_len;
+        return nullptr;
+    }
+    virtual bool unpark_slot(int slot, int seq_len, ParkedState& st) {
+        (void)slot; (void)seq_len; (void)st;
         return false;
     }
 
@@ -312,6 +342,8 @@ std::unique_ptr<InkBackend> make_metal_backend();
 #endif
 #ifdef INKLING_ENABLE_SYCL
 std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts = nullptr);
+// true when the selected Intel GPU is an Arc Battlemage card (the --turbo trunk compaction is for those only)
+bool ink_sycl_is_battlemage(int gpu_index);
 #endif
 
 inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, const BackendOpts* opts = nullptr) {

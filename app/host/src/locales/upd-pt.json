@@ -15,5 +15,7 @@
  "upd14": "A iniciar {0} de novo",
  "upd15": "O modelo não voltou a iniciar",
  "upd16": "Pode carregá-lo de novo em Modelos.",
- "upd17": "Está em execução um modelo que não foi iniciado a partir desta aplicação, por isso nada foi alterado. Pare-o e atualize o motor de novo."
+ "upd17": "Está em execução um modelo que não foi iniciado a partir desta aplicação, por isso nada foi alterado. Pare-o e atualize o motor de novo.",
+ "upd18": "O Strata baixa a atualização, para o modelo carregado, se houver um, instala a atualização e reinicia. Seus modelos, conversas e configurações são mantidos, e o modelo é carregado de novo depois.",
+ "upd19": "Outra atualização ainda está em andamento. Aguarde a conclusão."
 }

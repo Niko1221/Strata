@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -262,6 +263,7 @@ class State:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
             _atomic_mod.replace(temp, self.path)
+            _ENGINE_MEMO.clear()          # the pin or the bookkeeping may have changed: the engine a start picks is answered again (#7614)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -314,6 +316,18 @@ def _amd_card_names() -> list[str]:
         return []
 
 
+def _installed_model_cuda_devices(environ=None) -> list[int] | None:
+    """The NVIDIA cards (nvidia-smi numbers) the run config of an installed model names: the same config the update's test start uses (discover_run_config).  None when there is none or it
+    names no card; best effort, never raises."""
+    try:
+        path = discover_run_config(environ)
+        if path is None:
+            return None
+        return ec.cuda_devices_of_config(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:                                       # noqa: BLE001 - a card list that cannot be read leaves every card counted
+        return None
+
+
 def detect_hardware(environ=None) -> dict:
     """What the package choice depends on. Read-only probes of tools that are already installed (nvidia-smi, rocminfo, sysfs);
     ``STRATA_ENGINE_BACKEND`` overrides the backend like it does for a start. Anything unreadable is left empty, which the
@@ -331,11 +345,22 @@ def detect_hardware(environ=None) -> dict:
     if backend == "cuda":
         hw["nvidia_driver"] = ec.nvidia_driver_version()
         hw["cuda_archs"] = ec.cuda_archs_present()
+        if len(hw["cuda_archs"]) > 1:                          # several cards: the cards an installed model runs on decide the build (#8520), else every card counts
+            devices = _installed_model_cuda_devices(environ)
+            if devices:
+                hw["cuda_devices"] = devices
+                hw["cuda_archs"] = ec.narrow_archs(hw["cuda_archs"], devices)
     elif backend == "hip":
         hw["gfx"] = _gfx_names()
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 
@@ -610,12 +635,48 @@ def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
 
 
-def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
-    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden."""
+#: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
+#: by far the largest cost of an update run, and one `strata update` asked the same question three times (one decision per pass) plus
+#: once for the prune check. One answer is remembered per (folder, backend, runtime, what the disk holds): a changed package or state
+#: file gives another key, and `State.save()` drops the whole memo, so nothing that changed the pin or the packages inside this process
+#: is ever answered from before the change. A few small reads instead of hashing the engine bytes again.
+_ENGINE_MEMO: dict = {}
+_ENGINE_MEMO_MAX = 8                    # roots, not answers: one per components folder this process looked at (tests make many)
+
+
+def _engine_world(root: Path) -> tuple:
+    """A cheap fingerprint of everything `ec.resolve` reads besides backend and runtime: every package's manifest content and the
+    update state file's stat (the pin a start honours lives in it). Small reads only, no engine bytes (#7614)."""
+    packages = []
     try:
-        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
-    except ec.EngineMissing as exc:
-        return None, str(exc)
+        for folder in sorted(ec.engine_dir(root).iterdir(), key=lambda item: item.name):
+            try:
+                packages.append((folder.name, hashlib.sha256((folder / ec.MANIFEST).read_bytes()).hexdigest()))
+            except OSError:
+                packages.append((folder.name, None))
+    except OSError:
+        pass
+    try:
+        info = (root / ec.UPDATE_STATE).stat()
+        state_file = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        state_file = None
+    return tuple(packages), state_file
+
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden.
+    The full resolve is remembered per disk state (#7614); `State.save()` and a changed folder or state file invalidate it."""
+    key = (str(root), hardware.get("backend"), hardware.get("runtime"), _engine_world(Path(root)))
+    if key not in _ENGINE_MEMO:
+        if len(_ENGINE_MEMO) >= _ENGINE_MEMO_MAX:
+            _ENGINE_MEMO.clear()
+        try:
+            answer = (ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None)
+        except ec.EngineMissing as exc:
+            answer = (None, str(exc))
+        _ENGINE_MEMO[key] = answer
+    return _ENGINE_MEMO[key]
 
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:
@@ -626,9 +687,35 @@ def _engine_view(component: ec.EngineComponent | None) -> dict | None:
             "signed": bool(component.signature)}
 
 
-def decide_engine(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
-    """What an update would do for the engine, without downloading anything."""
-    return _choose_engine(feed, ctx, state)[0]
+def qwen_engine_wanted(ctx: Context, want_engine: bool = False) -> bool:
+    """Is the Strata engine (the one that runs the Qwen models) part of this PC's update? Not on a PC whose only engine is a model shape's (an
+    Inkling-only PC: LIVE-TEST-0171 item 27, the Monitor's `u` asked to stop the model for, and installed, a 920 MB engine the person never had).
+    A PC with a Strata engine, or with no engine at all, keeps it.  ``want_engine`` is the caller saying "I am about to start a Qwen model": a
+    launch (`strata launch`, the app's model install) asks for the engine explicitly (`strata update --want-engine`), so the first Qwen start on an
+    Inkling-only PC installs it; a plain `strata update` (no flag) still leaves it out."""
+    from strata_control import shape_engine
+    if want_engine or ec.newest_installed_version(ctx.components):
+        return True
+    return not shape_engine.installed_shapes(ctx.components)
+
+
+def shape_decisions(feed: feedmod.Feed, ctx: Context) -> list[dict]:
+    """What an update would do for each model-shape engine installed here (strata_control/shape_engine.py), from the feed alone; a PC with none has an empty list."""
+    from strata_control import shape_engine
+    return [shape_engine.decide_one(feed, ctx, shape) for shape in shape_engine.installed_shapes(ctx.components)]
+
+
+NOT_USED_NOTE = ("not installed: this PC has only the engine of a model of its own (see below); the Strata engine, which runs the Qwen models, "
+                 "is installed when you start one")
+
+
+def decide_engine(feed: feedmod.Feed, ctx: Context, state: State, want_engine: bool = False) -> dict:
+    """What an update would do for the engine, without downloading anything.  Status ``not-used``: no Strata engine here and none wanted (an Inkling-only PC),
+    unless the caller wants it (``want_engine``: a Qwen model is about to start)."""
+    report = _choose_engine(feed, ctx, state)[0]
+    if report["installed"] is None and not qwen_engine_wanted(ctx, want_engine):
+        report = {**report, "status": "not-used", "download_bytes": 0, "note": NOT_USED_NOTE}
+    return report
 
 
 GPU_MAKES = ("cuda", "hip", "sycl")
@@ -809,15 +896,16 @@ def sweep_stale_partials(root: Path, *, now: float | None = None, max_age_s: flo
         return []
 
 
-def check(ctx: Context) -> dict:
-    """Read the signed feed and say what an update would do for the engine, Control and the app. Downloads nothing but the feed."""
+def check(ctx: Context, want_engine: bool = False) -> dict:
+    """Read the signed feed and say what an update would do for the engine, Control and the app. Downloads nothing but the feed.
+    ``want_engine``: the caller is about to start a Qwen model, so the Strata engine is wanted even on an Inkling-only PC."""
     with update_lock(ctx.components):
         sweep_stale_partials(ctx.components, lock_held=True)
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         report = {"feed": {"source": ctx.source, "sequence": feed.sequence, "channel": feed.channel, "key_id": feed.key_id,
                            "generated_at": feed.generated_at, "trusted_by": "test key file" if signing.extra_keys_in_effect(ctx.environ) else "built-in keys"},
-                  "engine": decide_engine(feed, ctx, state), "control": decide_control(feed, ctx, state),
+                  "engine": decide_engine(feed, ctx, state, want_engine), "shape_engines": shape_decisions(feed, ctx), "control": decide_control(feed, ctx, state),
                   "app": decide_app(feed, ctx), "serving": _serving_or_empty(ctx), "hardware": ctx.hardware}
         state.data["last_check"] = _last_check(ctx, report)
         state.save()
@@ -831,6 +919,9 @@ def _last_check(ctx: Context, report: dict, control_version: str | None = None) 
         "at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(),
         "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
+        # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
+        "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"], "bytes": row.get("download_bytes") or 0}
+                   for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
         "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
 
@@ -1008,7 +1099,7 @@ def _config_component_id(source) -> str:
         return ec.COMPONENT_ID
     exe = str(cfg.get("exe") or "").strip()
     if ec.is_reference(exe):
-        comp = exe[len(ec.REFERENCE_PREFIX):].strip()
+        comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
         if comp and comp != ec.COMPONENT_ID:
             return comp
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -1016,11 +1107,17 @@ def _config_component_id(source) -> str:
         return "strata-hy4"
     if exe_base.startswith("strata-inkling"):
         return "strata-inkling"
+    if exe_base.startswith("strata-ling32"):
+        return "strata-ling32"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
     if arch in ("inkling2", "inkling2_loop"):
         return "strata-inkling"
+    if arch == "ling32":
+        return "strata-ling32"
+    if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
+        return "strata-q4-lite"
     args = cfg.get("args")
     if isinstance(args, list):
         arg_list = [str(a) for a in args]
@@ -1032,7 +1129,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID
@@ -1355,6 +1452,20 @@ TEST_ENV = {"STRATA_PLE_AUTO_RAM": "0"}
 _TEST_DROP_FLAGS = ("--vision",)
 
 
+def text_only_test_config(cfg: dict) -> dict:
+    """The run config of an engine update's test start, text only (GitHub #5266: on a Blackwell card the new engine's picture reader crashed at its start, and every engine update on that PC was rejected,
+    because the config's "vision" section made the server start the reader even with --vision taken out of the args).  The test asks one thing: does the engine start and answer a token.  So: no "vision" section
+    and the Read pictures box off (the server then adds no --vision), no draft layer ("mtp": false, drafting off) and none of the Qwen4 sidecar keys.  The run config on disk is not changed."""
+    out = dict(cfg)
+    out.pop("vision", None)
+    out["ui_vision_enabled"] = False
+    out["mtp"] = False
+    out["drafting"] = "off"
+    for key in ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_mtp_spec"):
+        out.pop(key, None)
+    return out
+
+
 def light_test_args(args: list) -> list:
     """The saved model's engine options made light for the test start (#3842): a short context, no KV kept in VRAM and no picture reader. The
     test asks whether the NEW engine loads and answers one token, not whether this card holds the model's 262,144-token settings next to the
@@ -1516,9 +1627,15 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
             if not ctx.allow_no_model_smoke:
                 raise TestStartFailed(component.version, "no installed model matching this engine component")
             return binary_smoke(component, ctx=ctx)
-        cfg["exe"] = ec.REFERENCE_PREFIX + target_comp
+        program = ec.reference_program(cfg.get("exe"))               # "component:strata-q4-lite/strata-q4-lite": the program the config runs, kept for the test
+        if program and not ec.program_path(component.exe, program).is_file():
+            if not ctx.allow_no_model_smoke:                           # a package without that program (the GGUF-only engine): it is tested without this config's model
+                raise TestStartFailed(component.version, "no installed model matching this engine's programs")
+            return binary_smoke(component, ctx=ctx)
+        cfg["exe"] = ec.program_reference(target_comp, program)
         cfg["backend"] = component.backend
         cfg.pop("lib_dirs", None)
+        cfg = text_only_test_config(cfg)                             # the test proves the engine starts and answers: no picture reader, no draft layer, whatever the run config says (GitHub #5266)
         if isinstance(cfg.get("args"), list):
             cfg["args"] = light_test_args(cfg["args"])
         mine = sorted(str(k) for k in (cfg.get("env") if isinstance(cfg.get("env"), dict) else {}))
@@ -1874,9 +1991,12 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             ctx.say("verify", "Unpacking the engine file", component="engine")
             extract(archive, folder, fmt, total)
             try:
-                component = ec.read_manifest(folder)
+                component = ec.read_manifest_any(folder)          # the Strata engine, or the engine of a model shape (Inkling-2-Mini's strata-inkling)
             except ec.ComponentProblem as exc:
                 raise UpdateError(f"this file is not a Strata engine package: {exc}", 5) from None
+            if component.shape:                                   # 0.2.25: an engine file of a model shape is installed beside the Strata engine, which is not touched
+                from strata_control import shape_engine
+                return shape_engine.install_staged(ctx, component, folder, archive, fmt, total)
             ctx.say("verify", "Checking the package signature and every file", component="engine")
             outer = ec._verifier
             signing.install_component_verifier(ctx.trusted)
@@ -1922,6 +2042,7 @@ def switch_engine(ctx: Context, state: State, name: str, target: ec.EngineCompon
     previous / skipped bookkeeping: `strata components rollback` and `use_engine` (Settings > Engine, `strata components use`) both come here."""
     section = state.section("engine")
     section.pop("unproven", None)                     # (#5400) an engine the person chose, or went back to, is never switched away from by itself
+    section.pop("pin_by", None)                       # whoever pins through here is a person (fall_back_from_unproven marks its own pin "fallback" afterwards)
     current, _ = installed_engine(ctx.components, ctx.hardware)
     leaving = current.root.name if current else None
     before_identity = preset_marks.identity_of(current, _manifest_sha(current.root)) if current else None
@@ -2026,6 +2147,55 @@ def mark_proven(root: Path | None = None, hardware: dict | None = None) -> bool:
         return False
 
 
+def expire_fallback_pin(root: Path | None = None, *, hardware: dict | None = None) -> dict | None:
+    """A pin that Strata made itself (fall_back_from_unproven: the engine it went back to) does not outlive a NEWER engine on this computer.  Before, such a pin stayed until
+    the person ran an update by hand, whatever app or Control update brought the newer engine, and the app kept saying "the engine you chose".  The newer engine becomes the one in
+    use again and "unproven": its first real start is its test (a failure goes back once more and remembers the version in failed_unproven, so this never loops).  Left alone: a pin
+    the person made (rollback, `components use`: no pin_by), a newer engine that already failed (failed / failed_unproven), no newer engine.  Returns what changed, else None."""
+    root = Path(root) if root else ec.components_dir()
+    # Every start comes through here: looking is read-only and cheap (no `.updates` folder is made for a computer that never updated, no lock, no hardware probe)
+    # until the file says there is a pin of Strata's own to judge.
+    if not (updates_dir(root) / "state.json").is_file():
+        return None
+    peek = State(root).data.get("engine")
+    if not isinstance(peek, dict) or not peek.get("pinned") or peek.get("pin_by") != "fallback":
+        return None
+    hardware = hardware if hardware is not None else detect_hardware()
+    try:
+        with update_lock(root):
+            state = State(root)
+            section = state.section("engine")
+            pin = section.get("pinned")
+            if not pin or section.get("pin_by") != "fallback":
+                return None
+            try:
+                pinned = ec.read_manifest(ec.engine_dir(root) / pin)
+            except (ec.ComponentProblem, OSError):
+                return None
+            section.pop("pinned", None)
+            state.save()                                  # a pick reads the pin from the file: judged without it
+            best = None
+            try:
+                best, _ = installed_engine(root, hardware)
+            except Exception:                             # noqa: BLE001
+                best = None
+            failed = set(section.get("failed_unproven") or {}) | set(section.get("failed") or {})
+            if best is None or best.root.name == pin or feedmod.version_key(best.version) <= feedmod.version_key(pinned.version) or best.version in failed:
+                section["pinned"] = pin                  # nothing newer that may be tried: the pin stays
+                state.save()
+                return None
+            now = dt.datetime.now(dt.timezone.utc).isoformat()
+            section.pop("pin_by", None)
+            section["previous"] = pin
+            section["unproven"] = {"version": best.version, "folder": best.root.name, "previous": pin, "at": now}
+            state.history({"at": now, "action": "expire-fallback-pin", "from": pinned.version, "to": best.version, "ok": True,
+                           "detail": "a newer engine is installed: the automatic fallback to the older one ends; the newer one is tried by the next start"})
+            state.save()
+            return {"from": pinned.version, "to": best.version}
+    except (UpdateError, Busy, OSError):
+        return None
+
+
 def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None = None, emit: Callable[[dict], None] = lambda event: None,
                             serving: Callable[[], list[dict]] = serving_now) -> dict | None:
     """The first real start with an unproven engine failed (#5400): go back to the previous engine (rollback_engine: nothing downloaded), once.
@@ -2046,6 +2216,8 @@ def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None =
         section = state.section("engine")
         section.pop("unproven", None)
         section.setdefault("failed_unproven", {})[u["version"]] = (dt.datetime.now(dt.timezone.utc)).isoformat()
+        if section.get("pinned"):
+            section["pin_by"] = "fallback"             # Strata's own pin, not the person's: expire_fallback_pin lets a newer engine through
         section["skipped"] = [v for v in section.get("skipped", []) if v != u["version"]]
         state.history({"at": dt.datetime.now(dt.timezone.utc).isoformat(), "action": "fallback-engine", "from": u["version"], "to": out.get("to"),
                        "ok": True, "detail": "the first start with an engine switched to without a test load failed"})
@@ -2351,13 +2523,23 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     if not engine:
         return []
     from strata_control import shape_engine
-    return [(shape_engine.component_id(shape), (lambda shape=shape: shape_engine.update_one(ctx, feed, shape, install_missing=False)))
-            for shape in shape_engine.installed_shapes(ctx.components)]
+    def step(shape: str) -> dict:
+        result = shape_engine.update_one(ctx, feed, shape, install_missing=False)
+        if result.get("changed"):                          # the new engine sits beside the old one: a model that is running keeps the old one until it is started again
+            try:
+                if ctx.serving():
+                    result["restart_needed"] = True
+                    result["note"] = f"{result.get('note') or ''} {shape_engine.WORDS['restart']}".strip()
+            except Exception:                              # noqa: BLE001 - not knowing is not a reason to fail the update
+                pass
+        return result
+    return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
-def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False) -> dict:
+def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
-    A component that fails does not undo one that succeeded; the exit code is the worst one."""
+    A component that fails does not undo one that succeeded; the exit code is the worst one.
+    ``want_engine``: a Qwen launch asks for the Strata engine explicitly, so it is part of this update even on an Inkling-only PC."""
     require_acquisition("the update")
     results, failure = [], None
     with update_lock(ctx.components):
@@ -2366,7 +2548,7 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         feed = open_feed(ctx, state)
         state.save()
         _model_check(ctx, feed, state, engine=engine, control=control)
-        steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine else []) + \
+        steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
                 _shape_steps(ctx, feed, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
@@ -2381,7 +2563,8 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
             state.data.get("last_check", {}).pop("engine", None)
         try:                                              # the feed was read for this update: what it offers that is still newer is kept for the app's one card
             now_control = next((r.get("installed_after") for r in results if r.get("component") == "control" and r.get("status") == "updated"), None)
-            state.data["last_check"] = _last_check(ctx, {"engine": decide_engine(feed, ctx, state), "app": decide_app(feed, ctx)}, now_control)
+            state.data["last_check"] = _last_check(ctx, {"engine": decide_engine(feed, ctx, state), "app": decide_app(feed, ctx),
+                                                         "shape_engines": shape_decisions(feed, ctx)}, now_control)
         except Exception:                                 # noqa: BLE001 - only a hint for the app
             pass
         state.save()
