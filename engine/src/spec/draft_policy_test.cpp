@@ -121,6 +121,23 @@ int main() {
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
     }
     {
+        // Regression: when a shorter allowed lookup size (e.g. T=5) already beats the MTP baseline, an
+        // unmeasured wider size (e.g. T=16) whose pessimistic kShape prior loses to T=5 (e.g. q ~ 0.88,
+        // where expected accepted tokens at T=16 grows slower than kShape[16]/kShape[5] = 2.78x) must
+        // still be probed instead of returning best_t=5 forever.
+        DraftPolicy p(16);
+        p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 16));
+        for (int i = 0; i < 40; ++i) p.observe(false, 5, 2, 0, 18.0);            // MTP T=5: ~3 tok / 18 ms
+        // Build lookup long-match acceptance q ~ 0.89 (above the 0.85 probe threshold, below where T=16 beats 2.78x prior).
+        for (int i = 0; i < 16; ++i) p.observe(true, 5, (i % 3 == 0) ? 2 : 4, 40, 18.0);
+        const DraftPolicy::Pick pick = p.choose(5, 15, 40);
+        check(pick.lookup && pick.t == 16,
+              "probe: unmeasured wider lookup size is probed even when a shorter lookup size beats MTP");
+        for (int i = 0; i < 3; ++i) p.observe(true, 16, 15, 40, 26.0);           // measured T=16 is fast (16 tok / 26 ms)
+        check(p.choose(5, 15, 40).lookup && p.choose(5, 15, 40).t == 16,
+              "probe: after probing, measured fast wider size is selected on merit");
+    }
+    {
         // Gated proposals: within one generation the policy copy learns from committed outcomes only. A size
         // whose cost is still guessed is probed until kProbes rounds of it have run, timed or not, not every round.
         DraftPolicy live(6);
