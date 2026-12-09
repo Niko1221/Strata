@@ -63,6 +63,16 @@ class MonitorTab(unittest.TestCase):
         self.assertEqual(self.cards({"state": "idle"}, last, None)["speed"], (None, "Decode"))
         self.assertEqual(self.cards({"state": "idle"}, last, self.TOTALS)["speed"], ("40.0", "Decode · run average"))
 
+    def test_a_run_of_one_token_requests_has_no_decode_average(self):
+        """#8545, seen live on the Compact engine: one 1-token request gave "Decode avg 6,666.7 t/s" from the run totals (1 token in 0.15 ms of decode time)."""
+        one = {"requests": 1, "prompt_tokens": 25, "reused": 0, "output_tokens": 1, "prompt_ms": 120.0, "decode_ms": 0.15}
+        last = {"output_tokens": 1, "decode_tok_s": 6666.7, "prompt_ms": 120.0, "prompt_tokens": 25, "reused": 0}
+        self.assertEqual(self.cards({"state": "idle"}, last, one)["speed"], (None, "Decode"))
+        two = {**one, "requests": 2, "output_tokens": 2, "decode_ms": 0.3}
+        self.assertEqual(self.cards({"state": "idle"}, last, two)["speed"], (None, "Decode"))
+        real = {**one, "requests": 2, "output_tokens": 202, "decode_ms": 4000.0}
+        self.assertEqual(self.cards({"state": "idle"}, last, real)["speed"], ("50.5", "Decode · run average"))
+
     def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
         for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
             cards = self.cards({"state": "idle"}, self.LAST, totals)
