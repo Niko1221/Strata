@@ -15311,10 +15311,33 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
+            // A park that cannot make room must still leave a snapshot on the tier: the conversation it would
+            // have to evict is often the one this request is serving (pinned), so no eviction is possible, and
+            // skipping costs the next turn a full re-prefill of the whole prompt (measured: 690k tokens, 149 s).
+            // Capture the image as usual and write it to the SSD tier instead of the RAM tier.
+            bool park_tier_only = false;
             if (!conversations.make_room(estimate, held)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
-                             estimate >> 20);
-                return true;
+                // The retained K/V a park carries is a cache, not state: give it back and ask once more first.
+                const size_t reuse_bytes = reuse.bytes() + stage_retained;
+                if (reuse_bytes > 0) {
+                    reuse = {};
+                    stage_reuse.clear();
+                    stage_retained = 0;
+                    estimate = fresh_estimate;
+                    const size_t held_plain = held > reuse_bytes ? held - reuse_bytes : 0;
+                    if (conversations.make_room(estimate, held_plain)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: dropped %zu MiB of retained K/V to "
+                                             "park a %zu MiB snapshot\n", reuse_bytes >> 20, estimate >> 20);
+                    } else {
+                        park_tier_only = true;
+                        std::fprintf(stderr, "strata serve: conversation cache: no RAM room for a %zu MiB snapshot; "
+                                             "writing it to the tier instead\n", estimate >> 20);
+                    }
+                } else {
+                    park_tier_only = true;
+                    std::fprintf(stderr, "strata serve: conversation cache: no RAM room for a %zu MiB snapshot; "
+                                         "writing it to the tier instead\n", estimate >> 20);
+                }
             }
             const auto t0 = Clock::now();
             try {
@@ -15377,7 +15400,7 @@ int main(int argc, char** argv) {
                         cannot_help_note = note;
                     }
                 }
-                if (!fits) {
+                if (!fits && !park_tier_only) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
@@ -15431,6 +15454,12 @@ int main(int argc, char** argv) {
                             std::move(stage_reuse[k]), &reused_bytes))
                         return false;
                     image.stage_images.push_back(std::move(part));
+                }
+                if (park_tier_only) {
+                    if (spill_put(image, "no RAM room for a parked copy")) return true;
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (no RAM room and the tier "
+                                         "refused the write)\n");
+                    return true;
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
@@ -21012,10 +21041,52 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        // The read's RAM gate: when the image does not fit beside the floor, evict the least recently
+                        // active parked conversations one by one, exactly like the park path below (evict_for_ram), until
+                        // it fits or none is left.  An eviction hands its snapshot to the background writer; the memory is
+                        // back once that write is done, so the loop waits for it and re-reads /proc/meminfo.  Measured:
+                        // one 690k-token eviction costs about 2 s of background write, while falling through to a
+                        // re-prefill costs about 149 s.
+                        size_t evicted_for_read = 0;
+                        limits.admit = [floor, &o, &conversations, &pools_budget, &spill_writer, &spill_reclaim,
+                                        &evicted_for_read](uint64_t need, std::string& w) {
+                            auto reading = [&] { return strata::core::sample_host_memory(); };
+                            auto fits = [&](const std::optional<strata::core::HostMemoryReading>& mem) {
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            auto mem = reading();
+                            if (fits(mem)) return true;
+                            // the idle pool and the C library's heap are the first RAM to go back, before any parked
+                            // conversation loses its copy (same order as the park path)
+                            if (pools_budget.idle_bytes() > 0) {
+                                pools_budget.shrink((size_t) -1);
+                                mem = reading();
+                                if (fits(mem)) return true;
+                            }
+                            if (strata::core::release_free_heap()) {
+                                mem = reading();
+                                if (fits(mem)) return true;
+                            }
+                            // oldest first, and no further than the memory that actually comes back: a victim whose bytes
+                            // the reading does not show (the C library kept them) ends the loop, and the rest stay parked
+                            for (size_t guard = 0; guard < conversations.slots(); ++guard) {
+                                if (conversations.oldest_evictable_bytes() == 0) break;
+                                if (!conversations.evict_oldest()) break;
+                                ++evicted_for_read;
+                                if (spill_writer) {
+                                    spill_writer->wait_idle();
+                                    spill_reclaim();
+                                }
+                                if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                mem = reading();
+                                if (fits(mem)) {
+                                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu resident "
+                                                         "conversation(s) to read %llu MiB back\n",
+                                                 evicted_for_read, (unsigned long long) (need >> 20));
+                                    return true;
+                                }
+                            }
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
