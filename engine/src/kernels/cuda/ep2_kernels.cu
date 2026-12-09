@@ -534,12 +534,12 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     __shared__ int32_t s_hit_ids[64];
     __shared__ int32_t s_excl[64];
     __shared__ int32_t s_wsum[2];
-    __shared__ int s_any_miss;
+    __shared__ uint32_t s_tok_miss_mask;
 
     const int lane = (int) threadIdx.x;
     const int warp = (int) threadIdx.y;
     const int tid = warp * 32 + lane;
-    if (tid == 0) s_any_miss = 0;
+    if (tid == 0) s_tok_miss_mask = 0u;
 
     // 1. Top-8 router logits -> ids, weights, s_raw_ids (matches route_topk_logits<256, 8> bit-for-bit).
     if (warp < n_tok) {
@@ -604,7 +604,7 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
             slot = (eid >= 0 && eid < NE) ? res_layer[eid] : -1;
             s_hit_ids[tid] = (slot >= 0) ? eid : -1;
             if (res_union_layer != nullptr && eid >= 0 && eid < NE && res_union_layer[eid] < 0) {
-                atomicOr(&s_any_miss, 1);
+                atomicOr(&s_tok_miss_mask, 1u << (tid >> 3));
             }
         } else {
             s_hit_ids[tid] = -1;
@@ -677,13 +677,18 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
 
     // 3. Rank-0 sparse CPU miss publish (overlaps CPU miss dispatch with shared expert + GPU hits).
     if (m_miss_seq != nullptr) {
-        if (s_any_miss == 0) {
+        const uint32_t miss_mask = s_tok_miss_mask;
+        if (miss_mask == 0u) {
             if (tid == 0) *d_has_miss = 0u;
         } else {
-            const int n4 = (n_tok * n_embd) >> 2;
+            const int emb4 = n_embd >> 2;
             const float4* x4 = reinterpret_cast<const float4*>(x);
             float4* mx4 = reinterpret_cast<float4*>(m_x);
-            for (int i = tid; i < n4; i += 256) mx4[i] = x4[i];
+            for (int t = 0; t < n_tok; ++t) {
+                if ((miss_mask & (1u << t)) == 0u) continue;
+                const size_t base4 = (size_t) t * (size_t) emb4;
+                for (int i = tid; i < emb4; i += 256) mx4[base4 + i] = x4[base4 + i];
+            }
             if (tid < n) ((volatile int32_t*) m_ids)[tid] = s_raw_ids[tid];
             __syncthreads();
             if (tid == 0) {

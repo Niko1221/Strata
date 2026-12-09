@@ -2660,12 +2660,16 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
     GpuPlanSink* saved_plan = cpu_dispatch.plan;
     const int saved_pcie = cpu_dispatch.pcie_num;
     PeerExperts* saved_peer = cpu_dispatch.peer;
+    const bool saved_sparse = cpu_dispatch.ep2_sparse_miss;
+    auto* saved_lookahead = cpu_dispatch.lookahead;
     auto restore_dispatch = [&]() {
         cpu_dispatch.layers = saved_layers;
         cpu_dispatch.host_res = saved_host_res;
         cpu_dispatch.plan = saved_plan;
         cpu_dispatch.pcie_num = saved_pcie;
         cpu_dispatch.peer = saved_peer;
+        cpu_dispatch.ep2_sparse_miss = saved_sparse;
+        cpu_dispatch.lookahead = saved_lookahead;
     };
 
     std::fprintf(stderr, "strata ep2 check: comparing 1-card REF vs EP2 on token=%d pos=%lld (hc=%s, gdn=%s)\n",
@@ -2841,6 +2845,8 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         cpu_dispatch.plan = nullptr;
         cpu_dispatch.pcie_num = 0;
         cpu_dispatch.peer = nullptr;
+        cpu_dispatch.ep2_sparse_miss = true;
+        cpu_dispatch.lookahead = nullptr;
         bool sg_def0 = false, sg_def1 = false;
         { OnDevice on0(d0); sg_def0 = record_layer_ffn_local(0, 1, l, r_[0].cs); (void) cudaStreamQuery(r_[0].cs); }
         { OnDevice on1(d1); sg_def1 = record_layer_ffn_local(1, 1, l, r_[1].cs); (void) cudaStreamQuery(r_[1].cs); }
@@ -2947,6 +2953,7 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         }
         cpu_dispatch.host_res = all_miss.data();
         cpu_dispatch.layers = l;
+        cpu_dispatch.ep2_sparse_miss = false;
         expert_pool_dispatch_multi(cpu_dispatch, ref_x_h.data(), ref_ids_h.data(), 1, K, ref_exp_out.data());
         if (cpu_dispatch.failed) {
             restore_dispatch(); restore_all();
@@ -3163,12 +3170,16 @@ bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0,
     GpuPlanSink* saved_plan = cpu_dispatch.plan;
     const int saved_pcie = cpu_dispatch.pcie_num;
     PeerExperts* saved_peer = cpu_dispatch.peer;
+    const bool saved_sparse = cpu_dispatch.ep2_sparse_miss;
+    auto* saved_lookahead = cpu_dispatch.lookahead;
     auto restore_dispatch = [&]() {
         cpu_dispatch.layers = saved_layers;
         cpu_dispatch.host_res = saved_host_res;
         cpu_dispatch.plan = saved_plan;
         cpu_dispatch.pcie_num = saved_pcie;
         cpu_dispatch.peer = saved_peer;
+        cpu_dispatch.ep2_sparse_miss = saved_sparse;
+        cpu_dispatch.lookahead = saved_lookahead;
     };
 
     multi_chk_.T = T;
@@ -3819,10 +3830,14 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
         GpuPlanSink* saved_plan = cpu_dispatch.plan;
         const int saved_pcie = cpu_dispatch.pcie_num;
         PeerExperts* saved_peer = cpu_dispatch.peer;
+        const bool saved_sparse = cpu_dispatch.ep2_sparse_miss;
+        auto* saved_lookahead = cpu_dispatch.lookahead;
         cpu_dispatch.host_res = host_res_union_.data();
         cpu_dispatch.plan = nullptr;
         cpu_dispatch.pcie_num = 0;
         cpu_dispatch.peer = nullptr;
+        cpu_dispatch.ep2_sparse_miss = true;
+        cpu_dispatch.lookahead = nullptr;
 
         uint32_t served = 0;
         for (;;) {
@@ -3852,6 +3867,8 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
         cpu_dispatch.plan = saved_plan;
         cpu_dispatch.pcie_num = saved_pcie;
         cpu_dispatch.peer = saved_peer;
+        cpu_dispatch.ep2_sparse_miss = saved_sparse;
+        cpu_dispatch.lookahead = saved_lookahead;
 
         // By the time h_win_done_ == 1, any prior async commit on r_[0].cs / r_[1].cs has already finished.
         commit_pending_ = false;
@@ -4056,10 +4073,14 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
     GpuPlanSink* saved_plan = cpu_dispatch.plan;
     const int saved_pcie = cpu_dispatch.pcie_num;
     PeerExperts* saved_peer = cpu_dispatch.peer;
+    const bool saved_sparse = cpu_dispatch.ep2_sparse_miss;
+    auto* saved_lookahead = cpu_dispatch.lookahead;
     cpu_dispatch.host_res = host_res_union_.data();
     cpu_dispatch.plan = nullptr;
     cpu_dispatch.pcie_num = 0;
     cpu_dispatch.peer = nullptr;
+    cpu_dispatch.ep2_sparse_miss = true;
+    cpu_dispatch.lookahead = nullptr;
 
     uint32_t served = 0;
     for (;;) {
@@ -4089,6 +4110,8 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
     cpu_dispatch.plan = saved_plan;
     cpu_dispatch.pcie_num = saved_pcie;
     cpu_dispatch.peer = saved_peer;
+    cpu_dispatch.ep2_sparse_miss = saved_sparse;
+    cpu_dispatch.lookahead = saved_lookahead;
 
     enq.join();
 
