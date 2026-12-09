@@ -433,9 +433,10 @@ int main() {
         check(ep2_format_demangled_kernel_name("", "raw_fallback") == "raw_fallback",
               "empty demangled falls back to raw");
 
-        // Split HC toggle and P2P mailbox tag non-collision across 40L (80 ARs + 162 HC gathers = 242 steps).
-        check(ep2_hc_split_of(nullptr), "HC split default on");
-        check(ep2_hc_split_of("1"), "HC split=1 on");
+        // Split HC toggle (default OFF; opt-in via STRATA_EP2_HC_SPLIT=1) and P2P mailbox tag non-collision across 40L.
+        check(!ep2_hc_split_of(nullptr), "HC split default off");
+        check(!ep2_hc_split_of(""), "HC split empty off");
+        check(ep2_hc_split_of("1"), "STRATA_EP2_HC_SPLIT=1 enables split HC");
         check(!ep2_hc_split_of("0"), "STRATA_EP2_HC_SPLIT=0 disables split HC");
         const uint32_t max_steps_per_win = 40u * 2u + 81u * 2u;   // 242
         check(ep2_mbox_tag(1u, max_steps_per_win - 1u) < ep2_head_tag(1u), "all 242 step tags fit strictly below head tag");
