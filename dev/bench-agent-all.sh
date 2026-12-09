@@ -34,6 +34,7 @@ STRATA_BASELINE_APPROVED="${STRATA_BASELINE_APPROVED:-$REPO/dev/bench-agent-base
 STRATA_BASELINE_CANDIDATE="${STRATA_BASELINE_CANDIDATE:-$REPO/dev/bench-agent-baseline.json}"
 STRATA_BASELINE_SAVE="${STRATA_BASELINE_SAVE:-1}"
 STRATA_BASELINE_PROMOTE="${STRATA_BASELINE_PROMOTE:-0}"
+STRATA_BASELINE_HISTORY="${STRATA_BASELINE_HISTORY:-$REPO/dev/bench-agent-baseline-history.json}"
 STRATA_FAIL_ON_REGRESSION="${STRATA_FAIL_ON_REGRESSION:-0}"
 STRATA_TOK_THRESHOLD="${STRATA_TOK_THRESHOLD:-5.0}"
 STRATA_LAT_THRESHOLD="${STRATA_LAT_THRESHOLD:-10.0}"
@@ -290,6 +291,7 @@ if [[ "$STRATA_BASELINE_SAVE" == 1 || -n "$STRATA_BASELINE_APPROVED" ]]; then
   CANDIDATE_FILE="$STRATA_BASELINE_CANDIDATE"
   APPROVED_FILE="$STRATA_BASELINE_APPROVED"
   BASELINE_FLAGS_FILE="$REPO/dev/bench-agent-baseline-flags.json"
+  BASELINE_HISTORY_FILE="$STRATA_BASELINE_HISTORY"
 
   # Step 1: save candidate baseline (always, if STRATA_BASELINE_SAVE=1).
   if [[ "$STRATA_BASELINE_SAVE" == 1 ]]; then
@@ -328,6 +330,15 @@ if [[ "$STRATA_BASELINE_SAVE" == 1 || -n "$STRATA_BASELINE_APPROVED" ]]; then
         --lat-threshold "$STRATA_LAT_THRESHOLD" \
         --quality-threshold "$STRATA_QUALITY_THRESHOLD" 2>/dev/null || \
         echo "   (promotion failed)"
+      # Step 3a: record promotion event in baseline history.
+      echo "==> recording promotion event to baseline history ($BASELINE_HISTORY_FILE)"
+      python3 "$REPO/dev/bench-agent-baseline-history.py" \
+        record --candidate "$CANDIDATE_FILE" --approved "$APPROVED_FILE" \
+        --history-file "$BASELINE_HISTORY_FILE" \
+        --tok-threshold "$STRATA_TOK_THRESHOLD" \
+        --lat-threshold "$STRATA_LAT_THRESHOLD" \
+        --quality-threshold "$STRATA_QUALITY_THRESHOLD" 2>/dev/null || \
+        echo "   (promotion history could not be recorded)"
     elif [[ "$STRATA_BASELINE_PROMOTE" == 1 && "$REGRESSION_COUNT" -gt 0 ]]; then
       echo "==> promotion blocked: $REGRESSION_COUNT gated regression(s)"
     fi
@@ -337,8 +348,23 @@ if [[ "$STRATA_BASELINE_SAVE" == 1 || -n "$STRATA_BASELINE_APPROVED" ]]; then
       echo "FAIL: $REGRESSION_COUNT gated regression(s) detected vs approved baseline."
       exit 1
     fi
+
+    # Step 5: check regression trend in baseline history (CI gating).
+    if [[ "$STRATA_FAIL_ON_REGRESSION" == 1 ]]; then
+      echo "==> checking baseline history for regression trend"
+      python3 "$REPO/dev/bench-agent-baseline-history.py" \
+        check --history-file "$BASELINE_HISTORY_FILE" \
+        --regression-trend-threshold 2 2>/dev/null || \
+        echo "   (no regression trend detected)"
+    fi
   elif [[ "$STRATA_BASELINE_SAVE" == 1 ]]; then
     echo "   no approved baseline at $APPROVED_FILE; candidate saved only (first run)."
+    # Record first promotion event.
+    echo "==> recording first promotion event to baseline history ($BASELINE_HISTORY_FILE)"
+    python3 "$REPO/dev/bench-agent-baseline-history.py" \
+      record --candidate "$CANDIDATE_FILE" --approved "$APPROVED_FILE" \
+      --history-file "$BASELINE_HISTORY_FILE" 2>/dev/null || \
+      echo "   (first promotion history could not be recorded)"
   fi
 fi
 

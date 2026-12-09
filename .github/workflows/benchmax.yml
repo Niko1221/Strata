@@ -64,6 +64,7 @@ jobs:
       STRATA_BASELINE_CANDIDATE: dev/bench-agent-baseline.json
       STRATA_BASELINE_SAVE: "1"
       STRATA_BASELINE_PROMOTE: "0"
+      STRATA_BASELINE_HISTORY: dev/bench-agent-baseline-history.json
       STRATA_FAIL_ON_REGRESSION: ${{ github.event.inputs.fail-on-regression || '1' }}
       STRATA_TOK_THRESHOLD: "5.0"
       STRATA_LAT_THRESHOLD: "10.0"
@@ -197,6 +198,14 @@ jobs:
         with:
           name: bench-agent-baseline-flags
           path: dev/bench-agent-baseline-flags.json
+          retention-days: 30
+
+      - name: Upload baseline history
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-baseline-history
+          path: dev/bench-agent-baseline-history.json
           retention-days: 30
 
       - name: Upload trend anomaly results
