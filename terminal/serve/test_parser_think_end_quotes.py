@@ -96,6 +96,13 @@ class ThinkEndQuotes(unittest.TestCase):
         text = "plan call `" + END + "x` and on\n" + END + "\n\nanswer"
         self.check(text, "plan call `" + END + "x` and on\n", "answer")
 
+    def test_closing_backtick_after_punctuation(self):
+        for code in ("return view;", "x = (", "x <",
+                     "key:", "a,", "x = 1 "):
+            thought = "Replace with `" + code + "`"
+            self.check(thought + END + "answer", thought, "answer")
+            self.check_every_split(thought + END + "answer", thought, "answer")
+
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
