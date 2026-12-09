@@ -25720,12 +25720,18 @@ int main(int argc, char** argv) {
                 p += a + 1;
             }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (ep2.active() && !pl_ran && !cancelled) {
-                ep2.print_stats("serve");
-                if (!ep2.sync_to_prefill(ss, p + ep2.max_t(), err)) {
+            if (ep2.active() && !pl_ran) {
+                if (!cancelled) {
+                    ep2.print_stats("serve");
+                    if (!ep2.sync_to_prefill(ss, p + ep2.max_t(), err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                } else if (!ep2.wait_adapt(err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                if (!host_res.empty()) host_res = ep2.host_res0();
             }
 #endif
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
@@ -28202,6 +28208,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+            if (!host_res.empty()) host_res = ep2.host_res0();
         }
 #endif
         // the last commit (set_commit_async) before anything reads the session again

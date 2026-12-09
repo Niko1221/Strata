@@ -94,6 +94,154 @@ inline uint32_t ep2_head_tag(uint32_t win_gen) {
     return win_gen * 1024u + 900u;
 }
 
+inline bool ep2_adapt_enabled_of(const char* env, int check_mode) {
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return check_mode == 0;
+}
+
+inline bool ep2_adapt_enabled(int check_mode) {
+    return ep2_adapt_enabled_of(std::getenv("STRATA_EP2_ADAPT"), check_mode);
+}
+
+inline int ep2_adapt_every_of(const char* env, int64_t window_idx) {
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        return v > 0 ? v : 4;
+    }
+    return window_idx < 24 ? 2 : 4;
+}
+
+inline int ep2_adapt_every(int64_t window_idx) {
+    return ep2_adapt_every_of(std::getenv("STRATA_EP2_ADAPT_EVERY"), window_idx);
+}
+
+inline int ep2_adapt_max_swaps_of(const char* env) {
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        return std::max(1, std::min(32, v));
+    }
+    return 5;
+}
+
+inline int ep2_adapt_max_swaps() {
+    return ep2_adapt_max_swaps_of(std::getenv("STRATA_EP2_ADAPT_SWAPS"));
+}
+
+inline float ep2_adapt_decay_of(const char* env) {
+    if (env != nullptr && env[0] != '\0') {
+        const float v = (float) std::atof(env);
+        if (v > 0.0f) return std::max(0.10f, std::min(0.99f, v));
+    }
+    return 0.80f;
+}
+
+inline float ep2_adapt_decay() {
+    return ep2_adapt_decay_of(std::getenv("STRATA_EP2_ADAPT_DECAY"));
+}
+
+inline float ep2_adapt_min_gain_of(const char* env) {
+    if (env != nullptr && env[0] != '\0') {
+        const float v = (float) std::atof(env);
+        if (v > 0.0f) return v;
+    }
+    return 1.5f;
+}
+
+inline float ep2_adapt_min_gain() {
+    return ep2_adapt_min_gain_of(std::getenv("STRATA_EP2_ADAPT_MIN_GAIN"));
+}
+
+struct Ep2AdaptSwap {
+    float gain = 0.0f;
+    int32_t layer = 0;
+    int32_t in_expert = -1;
+    int32_t out_expert = -1;
+    int32_t rank = 0;
+    int32_t slot = -1;
+};
+
+inline std::vector<Ep2AdaptSwap> ep2_plan_adaptive_swaps(
+    int64_t n_layers, int64_t n_expert,
+    const std::vector<float>& usage,
+    const std::vector<int32_t>& res0,
+    const std::vector<int32_t>& res1,
+    const std::vector<int32_t>& profile_rank,
+    const std::vector<uint8_t>& active_mask,
+    const std::vector<float>& layer_load0,
+    const std::vector<float>& layer_load1,
+    double target_share0, float min_usage, float min_gain, int max_swaps) {
+    std::vector<Ep2AdaptSwap> swaps;
+    if (n_layers <= 0 || n_expert <= 0 || max_swaps <= 0) return swaps;
+    const size_t total = (size_t) (n_layers * n_expert);
+    if (usage.size() < total || res0.size() < total || res1.size() < total) return swaps;
+    const double s0 = std::max(0.10, std::min(0.90, target_share0));
+    const double s1 = 1.0 - s0;
+    const bool has_pr = profile_rank.size() >= total;
+    const bool has_act = active_mask.size() >= total;
+
+    struct Item {
+        float u;
+        int32_t pr;
+        int32_t e;
+        int32_t slot;
+    };
+    std::vector<Item> cand, v0, v1;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        cand.clear();
+        v0.clear();
+        v1.clear();
+        const size_t base = (size_t) (l * n_expert);
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+            const size_t idx = base + (size_t) e;
+            const int32_t r0 = res0[idx];
+            const int32_t r1 = res1[idx];
+            const int32_t pr = has_pr ? profile_rank[idx] : e;
+            if (r0 < 0 && r1 < 0) {
+                if (usage[idx] >= min_usage) cand.push_back({usage[idx], pr, e, -1});
+            } else if (!has_act || active_mask[idx] == 0) {
+                if (r0 >= 0) v0.push_back({usage[idx], pr, e, r0});
+                else if (r1 >= 0) v1.push_back({usage[idx], pr, e, r1});
+            }
+        }
+        if (cand.empty() || (v0.empty() && v1.empty())) continue;
+        std::sort(cand.begin(), cand.end(), [](const Item& a, const Item& b) {
+            return a.u != b.u ? a.u > b.u : a.pr < b.pr;
+        });
+        auto cold_first = [](const Item& a, const Item& b) {
+            return a.u != b.u ? a.u < b.u : a.pr > b.pr;
+        };
+        std::sort(v0.begin(), v0.end(), cold_first);
+        std::sort(v1.begin(), v1.end(), cold_first);
+
+        double ld0 = (size_t) l < layer_load0.size() ? (double) layer_load0[(size_t) l] : 0.0;
+        double ld1 = (size_t) l < layer_load1.size() ? (double) layer_load1[(size_t) l] : 0.0;
+        size_t i0 = 0, i1 = 0;
+        for (const Item& c : cand) {
+            const bool ok0 = (i0 < v0.size()) && (c.u >= v0[i0].u + min_gain);
+            const bool ok1 = (i1 < v1.size()) && (c.u >= v1[i1].u + min_gain);
+            if (!ok0 && !ok1) break;
+            int pick = 0;
+            if (ok0 && ok1) {
+                const float du = v0[i0].u - v1[i1].u;
+                if (du < -0.5f) pick = 0;
+                else if (du > 0.5f) pick = 1;
+                else pick = (ld0 / s0 <= ld1 / s1) ? 0 : 1;
+            } else {
+                pick = ok0 ? 0 : 1;
+            }
+            const Item& vic = (pick == 0) ? v0[i0++] : v1[i1++];
+            swaps.push_back({c.u - vic.u, (int32_t) l, c.e, vic.e, pick, vic.slot});
+            if (pick == 0) ld0 += (double) c.u;
+            else ld1 += (double) c.u;
+        }
+    }
+    std::stable_sort(swaps.begin(), swaps.end(), [](const Ep2AdaptSwap& a, const Ep2AdaptSwap& b) {
+        return a.gain > b.gain;
+    });
+    if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
+    return swaps;
+}
+
 inline std::string ep2_format_demangled_kernel_name(const std::string& demangled, const char* fallback = "kernel") {
     std::string s = demangled;
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();

@@ -527,7 +527,8 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
                                     float* __restrict__ m_x, int32_t* __restrict__ m_ids,
                                     int32_t* __restrict__ m_miss_layer, uint32_t* __restrict__ m_miss_seq,
                                     uint32_t* __restrict__ d_miss_seq, uint32_t* __restrict__ d_has_miss,
-                                    unsigned long long* __restrict__ d_miss_layers) {
+                                    unsigned long long* __restrict__ d_miss_layers,
+                                    int32_t* __restrict__ m_all_ids) {
     constexpr int NE = 256;
     constexpr int K = 8;
     constexpr int V = NE / 32;
@@ -597,6 +598,9 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
 
     // 2. Partial-residency device hits plan (Pascal sm_61 native, no __match_any_sync) + union-miss scan.
     const int n = n_tok * K;
+    if (m_all_ids != nullptr && tid < n) {
+        m_all_ids[(size_t) layer * (size_t) n + tid] = s_raw_ids[tid];
+    }
     int32_t eid = -1;
     int32_t slot = -1;
     if (tid < 64) {
@@ -712,7 +716,8 @@ void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weig
                                   const float* x, const int32_t* res_union_layer, int n_embd, int layer,
                                   float* m_x, int32_t* m_ids, int32_t* m_miss_layer, uint32_t* m_miss_seq,
                                   uint32_t* d_miss_seq, uint32_t* d_has_miss,
-                                  unsigned long long* d_miss_layers, void* stream) {
+                                  unsigned long long* d_miss_layers, void* stream,
+                                  int32_t* m_all_ids) {
     if (n_tok < 1 || n_tok > 8 || (n_embd & 3) != 0) {
         std::fprintf(stderr, "ep2_route_plan_publish_256x8: invalid n_tok=%d n_embd=%d\n", n_tok, n_embd);
         std::exit(1);
@@ -720,7 +725,7 @@ void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weig
     ep2_route_plan_publish_256x8_kernel<<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
         logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
         x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
-        d_miss_seq, d_has_miss, d_miss_layers);
+        d_miss_seq, d_has_miss, d_miss_layers, m_all_ids);
     check("ep2_route_plan_publish_256x8");
 }
 
