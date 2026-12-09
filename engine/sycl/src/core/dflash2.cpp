@@ -4,8 +4,10 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -119,6 +121,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
+    causal_ = dflash2_causal_attention(mode ? mode : "", kGeometryName);
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 ||
         HD_ != 128 || NH_ < 4 || NH_ % 4 != 0 ||
         NKV_ < 1 || (NH_ / 4) % NKV_ != 0 || (int64_t) NH_ + NKV_ > 65535 ||
@@ -347,6 +351,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM (Q4_0 weights, %s)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0,
                  cb_q4_ ? "selector codebooks: Q4_0 rows" : "selector codebooks: bf16 rows");
+    std::fprintf(stderr, "strata dflash2: %s block attention\n", causal_ ? "causal" : "noncausal");
     return true;
 } catch (const std::exception& e) {
     err = std::string("dflash2: ") + e.what();
@@ -434,7 +439,7 @@ bool Dflash2Drafter::record_block(std::string& err) {
             df2_conv_quant(xn_, dyn_, cstride, base_a, B, N_, group_, xqp_, xdp_, cs_);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, xqp_, xdp_);
             df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs_);
-            df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
+            df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18, causal_);
             gemm({op.c_str()}, {o_}, B, xqp_, xdp_);
             df2_conv_rms_quant(o_, dyn_ + chalf, cstride, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
             gemm({mkp.c_str()}, {dyn_}, B, xqp_, xdp_);
