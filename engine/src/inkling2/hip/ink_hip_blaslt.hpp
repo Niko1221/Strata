@@ -51,11 +51,21 @@ public:
 
     ~HipBlasLtRunner() { release(); }
 
+#ifndef _WIN32
+    static bool is_gfx906_device() noexcept {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        return hipGetDevice(&dev) == hipSuccess &&
+               hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+               std::strncmp(prop.gcnArchName, "gfx906", 6) == 0;
+    }
+#endif
+
     bool init(bool is_uma, strata::hip_uma::AmdGen gen) noexcept {
         release();
-        if (want_rocblas()) {
-            return init_rocblas();
-        }
+#ifndef _WIN32
+        if (want_rocblas() && is_gfx906_device()) return init_rocblas();
+#endif
         if (gen == strata::hip_uma::AmdGen::Rdna2 || gen == strata::hip_uma::AmdGen::Unknown) {
             return false;
         }

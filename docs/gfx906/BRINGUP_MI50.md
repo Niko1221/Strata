@@ -70,8 +70,10 @@ export HIP_VISIBLE_DEVICES=0
 2. Rodar o binário/engine direto com prompt curto e capturar log:
 ```bash
 mkdir -p bench/gfx906/manifests/manual
-# exemplo (ajustar binário/args reais do q4_lite no dia):
-# ./build/gfx906/strata-q4-lite ... 2>&1 | tee bench/gfx906/manifests/manual/run.log
+# O build documentado acima produz build/gfx906/strata (engine GGUF).
+# Ajuste o modelo e o prompt reais no dia da execução:
+# ./build/gfx906/strata --model <CAMINHO_DO_MODELO> --prompt <PROMPT_CURTO> \
+#   2>&1 | tee bench/gfx906/manifests/manual/run.log
 ```
 
 3. Confirmar no log: device gfx906 selecionado, sem fallback inesperado, sem HSA/hip error, sem OOM.

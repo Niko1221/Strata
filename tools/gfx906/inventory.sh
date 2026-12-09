@@ -47,21 +47,20 @@ path = os.path.join(out,'rocm_info.txt')
 text = open(path).read() if os.path.exists(path) else ''
 agents=[]; cur={}
 for line in text.splitlines():
-    m=re.match(r"\s*Name:\s*(.*)",line)
-    if m:
+    if re.match(r"^\s*Agent\s+\d+", line):
         if cur: agents.append(cur)
-        cur={'name':m.group(1).strip()}
-    for key,pat in [('marketing_name',r"\s*Marketing Name:\s*(.*)"),
-                    ('device_type',r"\s*Device Type:\s*(.*)"),
-                    ('gfx',r"\s*Name:\s*(gfx\w+)"),
-                    ('uuid',r"\s*Uuid:\s*(.*)"),
-                    ('location_id',r"\s*Location ID:\s*(.*)")]:
+        cur = {}
+        continue
+    if cur is None:
+        continue
+    for key,pat in [('marketing_name',r"^\s*Marketing Name:\s*(.*)"),
+                    ('device_type',r"^\s*Device Type:\s*(.*)"),
+                    ('gfx',r"^\s*Name:\s*(gfx\S+)"),
+                    ('uuid',r"^\s*Uuid:\s*(.*)"),
+                    ('location_id',r"^\s*Location ID:\s*(.*)")]:
         m=re.match(pat,line)
-        if m and cur is not None and key not in cur:
+        if m and key not in cur:
             cur[key]=m.group(1).strip()
-    # also capture gfx target separately
-    m=re.match(r"\s*Name:\s*(gfx\d+)",line)
-    if m and cur is not None: cur['gfx']=m.group(1).strip()
 if cur: agents.append(cur)
 cands=[a for a in agents if a.get('gfx')=='gfx906' or 'MI50' in (a.get('marketing_name','') or '').upper() or 'RADEON VII' in (a.get('marketing_name','') or '').upper() or 'VEGA 20' in (a.get('marketing_name','') or '').upper() or 'MI60' in (a.get('marketing_name','') or '').upper()]
 print(json.dumps({'agents':agents,'gfx906_candidates':cands}, indent=2, ensure_ascii=False))
