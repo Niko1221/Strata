@@ -13,9 +13,8 @@ One resolver, used by both sides:
 * ``repair(configs)`` (runtime.start calls it for the profile being started and every saved profile): the same, written once into the file, one plain
   line for each file it changed.
 
-Only paths in Strata's own folders are touched (``components/control``, ``components/engine``), and only when the version folder they
-name is GONE; a path the person typed themselves, a model or pack folder, or a version folder that still exists is left exactly as it is.  A path whose
-file is nowhere in the current version either is not guessed: ``unresolved`` names it.
+Paths in Strata's component folders are repaired when the named version is gone. A missing shipped expert profile can
+also be repaired when pruning left behind part of an old Control. Paths into packs and user files are kept.
 """
 from __future__ import annotations
 
@@ -29,6 +28,7 @@ _COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP})(?P<kind>control|
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
 SKIP_KEYS = ("log",)                      # paths the engine writes, not reads
 SKIP_FLAGS = ("--expert-profile-save",)
+SHIPPED_PROFILES = {"expert-profile.bin", "expert-profile-coder.bin", "expert-profile-sycl.bin"}
 
 
 def _key(name: str) -> tuple:
@@ -64,24 +64,39 @@ def _components() -> Path:
     return ec.components_dir()
 
 
+def _pruned_profile(old: Path, root: Path, rest: str) -> bool:
+    parts = re.split(_SEP, rest)
+    if len(parts) != 2 or parts[0] != "data" or parts[1] not in SHIPPED_PROFILES:
+        return False
+    # Windows can leave the Python directory when removing an old Control with a file in use.
+    return (old.parent.absolute() == root.absolute() and not old.is_symlink()
+            and (old / "python").is_dir() and not (old / "strata.py").exists()
+            and not (old / rest).exists())
+
+
 def resolve_path(value: str) -> tuple[str, bool] | None:
-    """For a string that names a file in a version folder of Strata's own that is gone: (the same file in the current version, True) when it is there,
-    (value, False) when it is nowhere; None when the string is not such a path or its version folder still exists (nothing to do)."""
+    """Return a repaired component path, an unresolved path, or None when no repair applies."""
     if not isinstance(value, str) or len(value) < 8 or "\n" in value:
         return None
     m = _COMPONENT.match(value)
     if not m:
         return None
     old = Path(m["head"] + m["kind"] + os.sep + m["ver"])
-    if old.exists() or not _VERSION.match(m["ver"]):
+    if not _VERSION.match(m["ver"]):
         return None
     root = _components() / m["kind"]
-    current = _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
     rest = m["rest"].lstrip("\\/")
+    partial_control = old.exists()
+    if partial_control and (m["kind"] != "control" or not _pruned_profile(old, root, rest)):
+        return None
+    current = _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
     if current is None:
         return value, False
+    if partial_control and current.name == old.name:
+        return None
     new = current / rest if rest else current
-    return (str(new), True) if new.exists() else (value, False)
+    found = new.is_file() if partial_control else new.exists()
+    return (str(new), True) if found else (value, False)
 
 
 def _walk(obj, found: list, lost: list, key: str = ""):
@@ -105,7 +120,7 @@ def _walk(obj, found: list, lost: list, key: str = ""):
 
 
 def resolve_config(cfg: dict) -> tuple[dict, list, list]:
-    """(the config with every path of a removed version folder pointed at the current one, [(old, new)], [(old, "") that exist nowhere])."""
+    """Return the resolved config, the old and new paths, and the paths that remain missing."""
     found: list = []
     lost: list = []
     return _walk(cfg, found, lost), found, [(old, "") for old, _ in lost]
