@@ -311,6 +311,11 @@ python3 terminal/tools/strata_graph_benchmark.py \
 Note: `fixed_context` and `adaptive` modes require `--enable-repository-context`
 and an SSH bridge to x1-370 (`scott@192.168.1.237`).
 
+For the full both-engine suite, prefer the convenience scripts
+(`dev/bench-agent-all.sh`, `dev/bench-agent-quick.sh`) which handle engine
+lifecycle, Hermes pausing, per-case status, and result aggregation:
+
+
 ### Fleet pressure retry
 
 `strata_graph_agent` checks the x1-370 fleet pressure guard before every model
@@ -348,6 +353,31 @@ STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh
 
 Per-case status (completed/held) is printed inline and saved to
 `dev/bench-agent-all-summary.txt`.
+
+**How it works (order matters):** the live qualified suite runs first while port
+1234 is up; then the qualified service is stopped and the dev engine 0.1.77
+abliterated model is launched on port 19184 via `dev/serve-fast.sh`; finally the
+dev suite runs and the qualified service is restored. Hermes gateway is paused
+for clean measurements and restored on exit (trap).
+
+### Quick dev-engine-only abliterated benchmark
+
+For fast iteration on the abliterated model without touching the qualified
+service or Hermes gateway:
+
+```sh
+# launch dev engine (defaults to abliterated Compact on port 19184)
+STRATA_FAST=1 dev/serve-fast.sh   # in one terminal, leave running
+
+# quick benchmark against it (another terminal)
+dev/bench-agent-quick.sh
+
+# multi-run statistical confidence
+STRATA_RUNS=3 dev/bench-agent-quick.sh
+
+# retry fleet-pressure holds
+STRATA_MAX_RETRIES=5 dev/bench-agent-quick.sh
+```
 
 ### Aggregate results across engines
 

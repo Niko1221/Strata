@@ -4,24 +4,27 @@
 #   dev/bench-agent-all.sh                    # live qualified (port 1234) + dev 0.1.77 (port 19184)
 #   STRATA_RUNS=3 dev/bench-agent-all.sh      # multi-run statistical confidence
 #   STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh   # retry fleet-pressure holds
+#   STRATA_ISOLATE=0 dev/bench-agent-all.sh   # don't pause Hermes gateway
 #
-# Stops the qualified service, launches the dev engine 0.1.77 abliterated model
-# via dev/serve-fast.sh, runs the graph benchmark suite (no_context, fixed_context,
-# adaptive) against both engines, then restores the qualified service.
+# Consolidates inference around the abliterated Qwen4-35B-A3B-Compact model
+# (SC117/Qwen4-35B-A3B-abliterated-Strata) for the dev engine.
 #
-# Fleet pressure on x1-370 may block fixed_context/adaptive modes on the dev
-# engine (strata_resource_admission). Use STRATA_MAX_RETRIES to retry:
-#
-#   STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh
+# Order matters: the live qualified suite runs FIRST while port 1234 is up,
+# then the qualified service is stopped and the dev engine 0.1.77 abliterated
+# model is launched on port 19184. Hermes gateway is paused for clean
+# measurements and restored on exit (trap).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 STRATA_RUNS="${STRATA_RUNS:-1}"
 STRATA_MAX_RETRIES="${STRATA_MAX_RETRIES:-0}"
+STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
 QUALIFIED_PORT=1234
 DEV_PORT=19184
 QUALIFIED_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4.json"
 DEV_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json"
+QUALIFIED_MODEL="strata/qwen4-35b-a3b-compact"
+DEV_MODEL="strata/qwen4-35b-a3b-compact-abliterated"
 
 MODES="no_context fixed_context adaptive"
 CASES="provider-resolution mcp-tooling gateway-session-routing delegation-routing model-selection negative-control provenance-cardinality"
@@ -29,8 +32,105 @@ CASES="provider-resolution mcp-tooling gateway-session-routing delegation-routin
 SUMMARY_FILE="$REPO/dev/bench-agent-all-summary.txt"
 : > "$SUMMARY_FILE"
 
+HERMES_UNIT="hermes-gateway.service"
+hermes_was_active=0
+
+restore() {
+  # Restore Hermes gateway if we paused it.
+  if [[ "$hermes_was_active" == 1 ]]; then
+    echo "[restore] starting $HERMES_UNIT"
+    systemctl --user start "$HERMES_UNIT" 2>/dev/null || echo "[restore] WARNING: could not restore $HERMES_UNIT"
+  fi
+  # Stop any dev engine we launched.
+  if [[ -n "${DEV_PID:-}" ]]; then
+    kill "$DEV_PID" 2>/dev/null || true
+    wait "$DEV_PID" 2>/dev/null || true
+  fi
+  # Restore the qualified service if we stopped it.
+  if [[ "${QUALIFIED_WAS_ACTIVE:-0}" == 1 ]]; then
+    echo "[restore] starting xwing-strata-qwen4.service"
+    systemctl --user start xwing-strata-qwen4.service 2>/dev/null || echo "[restore] WARNING: could not restart qualified service"
+    sleep 5
+  fi
+}
+trap restore EXIT
+
+# --- Phase 0: pause Hermes gateway for clean measurements --------------------
+if [[ "$STRATA_ISOLATE" == 1 ]]; then
+  if systemctl --user is-active --quiet "$HERMES_UNIT" 2>/dev/null; then
+    hermes_was_active=1
+    echo "[isolate] pausing $HERMES_UNIT for a clean measurement (auto-restore on exit)"
+    systemctl --user stop "$HERMES_UNIT" 2>/dev/null || true
+    # Let in-flight requests drain so batch slots settle.
+    for _ in $(seq 1 45); do
+      running=$(curl -sS --max-time 3 http://127.0.0.1:1234/metrics 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["live"]["running"])' 2>/dev/null || echo 1)
+      [[ "$running" == 0 ]] && break
+      sleep 1
+    done
+    echo "[isolate] in-flight requests: $running"
+  fi
+fi
+
+# --- Phase 1: live qualified suite (port 1234 must be up) --------------------
+if ! curl -sS --max-time 3 http://127.0.0.1:"$QUALIFIED_PORT"/v1/models > /dev/null 2>&1; then
+  echo "error: qualified service not reachable on port $QUALIFIED_PORT; cannot run live suite"
+  echo "   start it with: systemctl --user start xwing-strata-qwen4.service"
+  exit 1
+fi
+QUALIFIED_WAS_ACTIVE=1
+
+run_suite() {
+  local port="$1" outdir="$2" label="$3" model="$4"
+  local completed=0 held=0 total=0
+  echo "==> $label ($port, model=$model)"
+  mkdir -p "$outdir"
+  for mode in $MODES; do
+    for case_id in $CASES; do
+      total=$((total + 1))
+      printf "   %-20s / %-30s ... " "$mode" "$case_id"
+      out=$(STRATA_RUNS="$STRATA_RUNS" STRATA_MAX_RETRIES="$STRATA_MAX_RETRIES" \
+        python3 "$REPO/terminal/tools/strata_graph_benchmark.py" \
+          --dataset "$REPO/benchmarks/strata_graph_eval_v1.jsonl" \
+          --case-id "$case_id" \
+          --mode "$mode" \
+          --output "$outdir/results_${mode}.jsonl" \
+          --base-url "http://127.0.0.1:$port" \
+          --model "$model" \
+          --enable-repository-context \
+          --max-tokens 768 --timeout 120 2>&1) || true
+      status=$(echo "$out" | python3 -c "
+import sys,json
+try:
+    text=sys.stdin.read().strip()
+    if not text:
+        print('?'); sys.exit(0)
+    d=json.loads(text)
+    r=d[-1] if isinstance(d,list) else d
+    print(r.get('result',{}).get('status','?'))
+except Exception:
+    print('?')
+" 2>/dev/null || echo "?")
+      if [[ "$status" == "completed" ]]; then
+        completed=$((completed + 1))
+        echo "completed"
+      else
+        held=$((held + 1))
+        echo "held ($status)"
+      fi
+      echo "   $label / $mode / $case_id = $status" >> "$SUMMARY_FILE"
+    done
+  done
+  echo "   summary: $completed completed / $held held / $total total"
+  echo "$label: completed=$completed held=$held total=$total" >> "$SUMMARY_FILE"
+}
+
+run_suite "$QUALIFIED_PORT" "$REPO/dev/agent-bench-live-1234-final" "live qualified 0.1.75.1" "$QUALIFIED_MODEL"
+
+# --- Phase 2: stop qualified service, launch dev engine (abliterated) --------
 echo "==> stop qualified service"
-systemctl --user stop xwing-strata-qwen4.service || true
+QUALIFIED_WAS_ACTIVE=0
+systemctl --user stop xwing-strata-qwen4.service 2>/dev/null || true
 sleep 3
 
 echo "==> launch dev engine 0.1.77 (abliterated Compact) via serve-fast.sh"
@@ -56,49 +156,8 @@ if ! curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>
   exit 1
 fi
 
-run_suite() {
-  local port="$1" outdir="$2" label="$3"
-  local completed=0 held=0 total=0
-  echo "==> $label ($port)"
-  mkdir -p "$outdir"
-  for mode in $MODES; do
-    for case_id in $CASES; do
-      total=$((total + 1))
-      printf "   %-20s / %-30s ... " "$mode" "$case_id"
-      out=$(STRATA_RUNS="$STRATA_RUNS" STRATA_MAX_RETRIES="$STRATA_MAX_RETRIES" \
-        python3 "$REPO/terminal/tools/strata_graph_benchmark.py" \
-          --dataset "$REPO/benchmarks/strata_graph_eval_v1.jsonl" \
-          --case-id "$case_id" \
-          --mode "$mode" \
-          --output "$outdir/results_${mode}.jsonl" \
-          --base-url "http://127.0.0.1:$port" \
-          --enable-repository-context \
-          --max-tokens 768 --timeout 120 2>&1) || true
-      status=$(echo "$out" | python3 -c "import sys,json; d=json.load(sys.stdin.read()); r=d[-1] if isinstance(d,list) else d; print(r.get('result',{}).get('status','?'))" 2>/dev/null || echo "?")
-      if [[ "$status" == "completed" ]]; then
-        completed=$((completed + 1))
-        echo "completed"
-      else
-        held=$((held + 1))
-        echo "held ($status)"
-      fi
-      echo "   $label / $mode / $case_id = $status" >> "$SUMMARY_FILE"
-    done
-  done
-  echo "   summary: $completed completed / $held held / $total total"
-  echo "$label: completed=$completed held=$held total=$total" >> "$SUMMARY_FILE"
-}
-
-run_suite "$QUALIFIED_PORT" "$REPO/dev/agent-bench-live-1234-final" "live qualified 0.1.75.1"
-run_suite "$DEV_PORT" "$REPO/dev/agent-bench-dev-0177-19184-final" "dev engine 0.1.77 abliterated"
-
-echo "==> stop dev engine"
-kill "$DEV_PID" 2>/dev/null || true
-wait "$DEV_PID" 2>/dev/null || true
-
-echo "==> restore qualified service"
-systemctl --user start xwing-strata-qwen4.service || true
-sleep 5
+# --- Phase 3: dev engine suite (port 19184) ----------------------------------
+run_suite "$DEV_PORT" "$REPO/dev/agent-bench-dev-0177-19184-final" "dev engine 0.1.77 abliterated" "$DEV_MODEL"
 
 echo "==> done. Results in dev/agent-bench-live-1234-final/ and dev/agent-bench-dev-0177-19184-final/"
 echo "==> per-case summary in $SUMMARY_FILE"
