@@ -434,44 +434,50 @@ int run_tests() {
         check(ok, "df2_quant_rows == CPU (scales and int8, exact)");
     }
     // attention against a double-precision CPU reference
-    {
-        Drafter* Dp = new Drafter(); Drafter& D = *Dp;
-        const int POS = 700, n_new = 3;
-        D.kring[0] = make_f32((size_t) RING * NKV * HD, 2.f); D.vring[0] = make_f32((size_t) RING * NKV * HD, 2.f);
-        D.tag = dev<int64_t>(RING); D.part = dev<float>((size_t) kDf2PartChunks * 8 * 32 * 130);
-        std::vector<int64_t> t(RING, -1); for (int p = 0; p < POS + n_new; ++p) t[p % RING] = ((int64_t) 1 << 32) | p; up(D.tag, t);
-        std::vector<float> q((size_t) 8 * 32 * HD), kb((size_t) 8 * NKV * HD), vb(kb.size());
+    for (int heads : {32, 16}) {
+        const bool causal = heads == 16;
+        const int kv_heads = causal ? 2 : 8;
+        const int POS = causal ? RING + 73 : 700, n_new = 3;
+        float* kring = make_f32((size_t) RING * kv_heads * HD, 2.f); float* vring = make_f32((size_t) RING * kv_heads * HD, 2.f);
+        auto* tag = dev<int64_t>(RING); auto* part = dev<float>((size_t) kDf2PartChunks * 8 * heads * 130);
+        std::vector<int64_t> t(RING, -1); for (int p = 0; p < POS + n_new; ++p) t[p % RING] = ((int64_t) 1 << 32) | p;
+        t[(POS - 11) % RING] = -1;
+        up(tag, t);
+        std::vector<float> q((size_t) 8 * heads * HD), kb((size_t) 8 * kv_heads * HD), vb(kb.size());
         for (auto& v : q) v = frand() * 2; for (auto& v : kb) v = frand() * 2; for (auto& v : vb) v = frand() * 2;
         float *dq = dev<float>(q.size()), *dk = dev<float>(kb.size()), *dv = dev<float>(vb.size()); up(dq, q); up(dk, kb); up(dv, vb);
         int32_t* ap = dev<int32_t>(1); int32_t sv = POS + n_new; Q->memcpy(ap, &sv, 4).wait(); int32_t* ep = dev<int32_t>(1); int32_t e1 = 1; Q->memcpy(ep, &e1, 4).wait();
-        int8_t* xq = dev<int8_t>(8 * 32 * HD); float* xd = dev<float>(8 * 32 * HD / 32);
+        int8_t* xq = dev<int8_t>(8 * heads * HD); float* xd = dev<float>(8 * heads * HD / 32);
       for (int avk : {1064, 2064, 1128, 2128}) {
         const int av = avk / 1000, ck = avk % 1000;
         df2_attention_variant(av); df2_attention_chunk(ck);
-        df2_attention(dq, D.kring[0], D.vring[0], dk, dv, ap, RING, WINDOW, D.part, xq, xd, Q, D.tag, ep); Q->wait();
-        auto kr = down(D.kring[0], (size_t) RING * NKV * HD); auto vr = down(D.vring[0], (size_t) RING * NKV * HD);
-        auto hq = down(xq, (size_t) 8 * 32 * HD); auto hd = down(xd, (size_t) 8 * 32 * HD / 32);
+        df2_attention(dq, kring, vring, dk, dv, ap, RING, WINDOW, heads, kv_heads,
+                      part, xq, xd, Q, tag, ep, causal);
+        Q->wait();
+        auto kr = down(kring, (size_t) RING * kv_heads * HD); auto vr = down(vring, (size_t) RING * kv_heads * HD);
+        auto hq = down(xq, (size_t) 8 * heads * HD); auto hd = down(xd, (size_t) 8 * heads * HD / 32);
         double maxerr = 0, maxref = 0;
         const int s = POS + n_new, lo = std::max(0, s - (WINDOW - 1));
         for (int row = 0; row < 8; ++row)
-            for (int hh = 0; hh < 32; ++hh) {
-                const int kvh = hh / 4;
+            for (int hh = 0; hh < heads; ++hh) {
+                const int kvh = hh / (heads / kv_heads);
                 std::vector<double> sc; std::vector<const float*> vp;
-                for (int j = lo; j < s; ++j) { if (j <= s + row - WINDOW) continue; double a = 0; const float* kp = &kr[((size_t) kvh * RING + j % RING) * HD]; for (int d = 0; d < HD; ++d) a += (double) q[((size_t) row * 32 + hh) * HD + d] * kp[d]; sc.push_back(a / std::sqrt((double) HD)); vp.push_back(&vr[((size_t) kvh * RING + j % RING) * HD]); }
-                for (int j = 0; j < 8; ++j) { double a = 0; const float* kp = &kb[((size_t) j * NKV + kvh) * HD]; for (int d = 0; d < HD; ++d) a += (double) q[((size_t) row * 32 + hh) * HD + d] * kp[d]; sc.push_back(a / std::sqrt((double) HD)); vp.push_back(&vb[((size_t) j * NKV + kvh) * HD]); }
+                for (int j = lo; j < s; ++j) { if (j <= s + row - WINDOW || t[j % RING] != ((int64_t{1} << 32) | j)) continue; double a = 0; const float* kp = &kr[((size_t) kvh * RING + j % RING) * HD]; for (int d = 0; d < HD; ++d) a += (double) q[((size_t) row * heads + hh) * HD + d] * kp[d]; sc.push_back(a / std::sqrt((double) HD)); vp.push_back(&vr[((size_t) kvh * RING + j % RING) * HD]); }
+                for (int j = 0; j < (causal ? row + 1 : 8); ++j) { double a = 0; const float* kp = &kb[((size_t) j * kv_heads + kvh) * HD]; for (int d = 0; d < HD; ++d) a += (double) q[((size_t) row * heads + hh) * HD + d] * kp[d]; sc.push_back(a / std::sqrt((double) HD)); vp.push_back(&vb[((size_t) j * kv_heads + kvh) * HD]); }
                 double m = -1e300; for (double v : sc) m = std::max(m, v);
                 double Z = 0; std::vector<double> o(HD, 0.0);
                 for (size_t j = 0; j < sc.size(); ++j) { const double w = std::exp(sc[j] - m); Z += w; for (int d = 0; d < HD; ++d) o[d] += w * vp[j][d]; }
                 for (int d = 0; d < HD; ++d) {
                     const double ref = o[d] / Z;
-                    const size_t blk = (size_t) hh * (HD / 32) + d / 32;   // (kvh * 4 + g) * 4 + d / 32
-                    const double got = (double) hq[(size_t) row * 32 * HD + blk * 32 + d % 32] * hd[(size_t) row * 32 * HD / 32 + blk];
+                    const size_t blk = (size_t) hh * (HD / 32) + d / 32;
+                    const double got = (double) hq[(size_t) row * heads * HD + blk * 32 + d % 32] * hd[(size_t) row * heads * HD / 32 + blk];
                     maxerr = std::max(maxerr, std::fabs(got - ref)); maxref = std::max(maxref, std::fabs(ref));
                 }
             }
         std::printf("  attention: max |got - ref| = %.3e (max |ref| = %.3e; int8 quantization step ~ %.1e)\n", maxerr, maxref, maxref / 127.0);
-        { char b2[96]; std::snprintf(b2, sizeof b2, "df2_attention v%d chunk %d (ring 700 + 3, tags, window) == CPU double within the int8 step", av, ck); check(maxerr < 2.0 * maxref / 127.0, b2); }
+        { char b2[96]; std::snprintf(b2, sizeof b2, "df2_attention %d:%d v%d chunk %d vs CPU double", heads, kv_heads, av, ck); check(maxerr < 2.0 * maxref / 127.0, b2); }
       }
+      for (void* ptr : std::initializer_list<void*>{kring, vring, tag, part, dq, dk, dv, ap, ep, xq, xd}) sycl::free(ptr, *Q);
       df2_attention_variant(0); df2_attention_chunk(0);
     }
     prefix_test();
