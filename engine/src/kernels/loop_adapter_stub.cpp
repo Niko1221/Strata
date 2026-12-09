@@ -23,6 +23,8 @@ bool loop_adapter_replicate(std::string&) { return true; }
 
 void loop_adapter_free() {}
 
+void loop_adapter_set_blas(void*, void*) {}
+
 int64_t loop_extra_gdn_slots(int64_t, int64_t, int64_t) { return 0; }
 
 int64_t loop_extra_qsa_slots(int64_t, int64_t, int64_t) { return 0; }
