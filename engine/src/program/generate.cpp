@@ -77,6 +77,7 @@
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
+#include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -8730,18 +8731,24 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const bool slot_slim = strata::program::slot_slim_enabled(std::getenv("STRATA_SLOT_SLIM"));
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const uint64_t full_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, false);
+            const uint64_t bytes = slot_slim ? strata::core::session_bytes(g, o.max_context, K, lo, hi, true) : full_bytes;
             if (k == 0) bytes0 = bytes;
+            size_t fb0 = 0, tb0 = 0;
+            cudaMemGetInfo(&fb0, &tb0);
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_slim ? &main_ss : nullptr, slot_slim) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -8758,8 +8765,17 @@ int main(int argc, char** argv) {
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
-                         (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            const double drop_mib = fb0 > fb ? (double) (fb0 - fb) / 1048576.0 : 0.0;
+            if (slot_slim) {
+                const uint64_t saved = full_bytes > bytes ? (full_bytes - bytes) * (uint64_t) bslot_ss[k].size() : 0;
+                std::fprintf(stderr, "strata generate: --batch (STRATA_SLOT_SLIM=1): %d slim slot sessions on CUDA%d "
+                                     "(%.1f MiB each vs %.1f MiB full, saved %.1f MiB; actual free drop %.1f MiB); %.2f GiB free\n",
+                             (int) bslot_ss[k].size(), dev, (double) bytes / 1048576.0, (double) full_bytes / 1048576.0,
+                             (double) saved / 1048576.0, drop_mib, (double) fb / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each, actual free drop %.1f MiB); %.2f GiB free\n",
+                             (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, drop_mib, (double) fb / 1073741824.0);
+            }
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
