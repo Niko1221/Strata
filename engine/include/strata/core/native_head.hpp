@@ -23,7 +23,8 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1,
+              bool force_split = false);
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -52,6 +53,7 @@ public:
     bool gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_dev, uint8_t* dst, std::string& err) const;
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
+    void run_logits_split(const void* xq, float* head_logits_dev0, int T, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 
 private:

@@ -36,4 +36,7 @@ void ep2_signal_done(uint32_t* m_win_done, void* stream);
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
                             int head_idx, bool pack_to_single, void* stream);
 
+void ep2_scatter_rows_f32(const float* src, float* dst, int dst_off, int slice_rows, int dst_stride, int T,
+                          void* stream);
+
 }  // namespace strata::kernels

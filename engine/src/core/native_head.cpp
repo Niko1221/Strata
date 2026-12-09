@@ -96,7 +96,7 @@ void NativeHead::unload() {
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
-                      int peer_device) {
+                      int peer_device, bool force_split) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -131,7 +131,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
-        if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+        const bool want_split = force_split || (sp != nullptr && std::atoi(sp) != 0);
+        if (want_split && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && std::getenv("STRATA_Q8_SM60") != nullptr) &&
             n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
             int p01 = 0, p10 = 0;
@@ -200,8 +201,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         n_out_ = (int) n_out;
                         type_ = (int) tensor->type;
                         std::fprintf(stderr,
-                                     "strata generate: STRATA_PEER_HEAD_SPLIT=1: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
+                                     "strata generate: %s: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
                                      "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
+                                     force_split ? "STRATA_EP2=1" : "STRATA_PEER_HEAD_SPLIT=1",
                                      strata::gguf_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
                                      peer_device, rows1, (double) bytes1 / 1048576.0);
                         return true;
@@ -214,6 +216,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
 #else
         (void) peer_device;
+        (void) force_split;
 #endif
         // SHORT OF VRAM: the head in mapped pinned host memory.  The head (about 0.4 GiB) is the one buffer a card that holds its sessions and weights but not this can
         // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
@@ -484,6 +487,44 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
     strata::kernels::argmax_merge_halves(max_val0_, max_idx0_, max_val1_, max_idx1_, HT, m_out_row, cs0);
     if (m_nf_row != nullptr)
         strata::kernels::or_u32_rows(m_nf_row, nf1_, HT * strata::kernels::kNonfiniteBlocks, cs0);
+}
+
+void NativeHead::run_logits_split(const void* xq, float* head_logits_dev0, int T, void* stream0) const {
+    if (!is_split() || head_logits_dev0 == nullptr || T <= 0 || T > max_split_t_) {
+        throw std::runtime_error("run_logits_split: split head not active or invalid T");
+    }
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    auto ps = static_cast<cudaStream_t>(peer_stream_);
+    const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, T);
+
+    ck_cuda(cudaEventRecord((cudaEvent_t) ev_in_, cs0), "split logits ev_in");
+    {
+        ScopedDev on1(peer_device_);
+        ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split logits peer wait");
+        ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split logits peer xq");
+        strata::kernels::native_mmvq(type_, peer_weights_, peer_xq_, peer_logits_, n_in_, split_rows1_, T, ps);
+        if (T == 1) {
+            ck_cuda(cudaMemcpyAsync(head_logits_dev0 + (size_t) split_rows0_, peer_logits_,
+                                    (size_t) split_rows1_ * sizeof(float), cudaMemcpyDefault, ps),
+                    "split logits copy1");
+        } else {
+            ck_cuda(cudaMemcpy2DAsync(head_logits_dev0 + (size_t) split_rows0_, (size_t) n_out_ * sizeof(float),
+                                      peer_logits_, (size_t) split_rows1_ * sizeof(float),
+                                      (size_t) split_rows1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, ps),
+                    "split logits copy2d");
+        }
+        ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "split logits ev_done");
+    }
+    if (T == 1) {
+        strata::kernels::native_mmvq(type_, weights_, xq, head_logits_dev0, n_in_, split_rows0_, 1, cs0);
+    } else {
+        const size_t col_b = (size_t) strata::kernels::native_q8_1_bytes(n_in_, 1);
+        for (int t = 0; t < T; ++t) {
+            strata::kernels::native_mmvq(type_, weights_, static_cast<const uint8_t*>(xq) + (size_t) t * col_b,
+                                         head_logits_dev0 + (size_t) t * (size_t) n_out_, n_in_, split_rows0_, 1, cs0);
+        }
+    }
+    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split logits join ev_done");
 }
 
 void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream0) const {

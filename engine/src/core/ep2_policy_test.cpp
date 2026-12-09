@@ -312,6 +312,48 @@ int main() {
         check(merged == full, "GDN 2D split/merge bit-exact round-trip");
     }
 
+    // Verify exact byte-budgeted expert partitioning with heterogeneous per-layer slot sizes.
+    {
+        std::vector<uint64_t> lsb(40, 1700000ull);
+        for (int l = 0; l < 40; l += 4) lsb[(size_t) l] = 2000000ull;  // larger outlier layers
+        const uint64_t b0 = 5700ull << 20;  // ~5.57 GiB (GPU0)
+        const uint64_t b1 = 8150ull << 20;  // ~7.96 GiB (GPU1)
+        std::vector<std::pair<int32_t, int32_t>> bp0, bp1;
+        uint64_t u0 = 0, u1 = 0;
+        ep2_partition_experts_bytes(ranked, 40, 256, lsb, b0, b1, -1, -1, bp0, bp1, u0, u1);
+        check(u0 <= b0 && u1 <= b1, "byte budgets never exceeded");
+        check(u0 + 2000000ull >= b0, "GPU0 byte budget filled within one slot");
+        check(u1 + 2000000ull >= b1, "GPU1 byte budget filled within one slot");
+        std::set<std::pair<int32_t, int32_t>> bu;
+        uint64_t check_u0 = 0, check_u1 = 0;
+        for (const auto& pr : bp0) { check(bu.insert(pr).second, "bp0 unique"); check_u0 += lsb[(size_t) pr.first]; }
+        for (const auto& pr : bp1) { check(bu.insert(pr).second, "bp0/bp1 disjoint"); check_u1 += lsb[(size_t) pr.first]; }
+        check(check_u0 == u0 && check_u1 == u1, "reported byte totals match exact slot sums");
+        check(bu.size() == bp0.size() + bp1.size() && bu.size() > 8000 && bu.size() <= 10240, "realistic 2x1080Ti union > 8000");
+
+        int h0 = 0, h1 = 0;
+        for (const auto& pr : bp0) if (pr.first == 0 && pr.second < 100) ++h0;
+        for (const auto& pr : bp1) if (pr.first == 0 && pr.second < 100) ++h1;
+        check(h0 == 50 && h1 == 50, "byte-budgeted hot layer-0 experts balanced 50/50");
+
+        // Tight remainder packing: when GPU0 has room for one 1.7 MB slot but not a 2.0 MB slot, it still packs a 1.7 MB slot.
+        std::vector<std::pair<int32_t, int32_t>> small_ranked = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+        std::vector<std::pair<int32_t, int32_t>> tp0, tp1;
+        uint64_t tu0 = 0, tu1 = 0;
+        ep2_partition_experts_bytes(small_ranked, 40, 256, lsb, 1800000ull, 2000000ull, -1, -1, tp0, tp1, tu0, tu1);
+        check(tp0.size() == 1 && tp0[0] == std::make_pair(1, 0) && tu0 == 1700000ull, "GPU0 packs smaller layer into tight budget");
+        check(tp1.size() == 1 && tp1[0] == std::make_pair(0, 0) && tu1 == 2000000ull, "GPU1 takes larger outlier layer");
+
+        // Slot cap respected.
+        ep2_partition_experts_bytes(ranked, 40, 256, lsb, b0, b1, 100, 200, tp0, tp1, tu0, tu1);
+        check(tp0.size() == 100 && tp1.size() == 200, "explicit slot caps honored");
+
+        // Full model saturation stops cleanly at 10240 with zero duplicates.
+        ep2_partition_experts_bytes(ranked, 40, 256, lsb, 20ull << 30, 20ull << 30, -1, -1, tp0, tp1, tu0, tu1);
+        check(tp0.size() + tp1.size() == 10240, "saturation caps at total 10240 experts");
+        check(tp0.size() == 5120 && tp1.size() == 5120, "saturation balances 50/50");
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }

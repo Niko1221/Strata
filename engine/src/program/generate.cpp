@@ -8957,6 +8957,9 @@ int main(int argc, char** argv) {
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
         mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
         if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (strata::core::ep2_requested()) mtp.set_trim_unused_tail(true);
+#endif
         }
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
@@ -9128,7 +9131,20 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
+        int head_peer = o.peer_device;
+        bool head_force_split = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (strata::core::ep2_requested() && head_peer < 0) {
+            int ep2_nd = 0;
+            if (cudaGetDeviceCount(&ep2_nd) == cudaSuccess && ep2_nd >= 2) {
+                head_peer = (primary_device == 0) ? 1 : 0;
+                head_force_split = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, head_peer, head_force_split)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -11292,6 +11308,10 @@ int main(int argc, char** argv) {
         ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
                                         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                         : 0ull;
+        ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0 && !o.short_read_set)
+                                         ? (96ull << 20)
+                                         : (160ull << 20);
+        ecfg.graph_headroom1_bytes = 64ull << 20;
         if (!ep2.init(ecfg, wt, g, ss, native_head, xcache, *srcp, profile, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -14753,8 +14773,16 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        int ver_max_t = batch_max_t();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active()) {
+            ver_max_t = (!o.short_read_set && strata::core::ep2_check_mode() == 0)
+                            ? 1
+                            : std::min(ver_max_t, ep2.max_t());
+        }
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_max_t(), err)) {
+                      ver_max_t, err)) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
@@ -15120,6 +15148,9 @@ int main(int argc, char** argv) {
         bool nf_prompt_windows = false, short_read_off_once = false;
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active() && !o.short_read_set && strata::core::ep2_check_mode() == 0) o.short_read = 0;
+#endif
         std::vector<ConvCheckpoint> checks;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
@@ -17735,6 +17766,9 @@ int main(int argc, char** argv) {
                     if (!why.empty()) std::fprintf(stderr, "strata serve: CUDA%d: %s\n", stp->dev, why.c_str());
                 }
             }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (ep2.active()) ep2.print_vram_budget("serve-ready");
+#endif
         }
         // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
@@ -17948,7 +17982,11 @@ int main(int argc, char** argv) {
                 const float prior = strata::route_prior_resolve(std::getenv("STRATA_ROUTE_PRIOR"), false, false, 0.0);
                 return !strata::window_warm_on(std::getenv("STRATA_WINDOW_WARM"), prior);
             }();
-            if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+            bool skip_warm_ep2 = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            skip_warm_ep2 = ep2.active();
+#endif
+            if (!warm_off && !skip_warm_ep2 && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
@@ -18128,6 +18166,9 @@ int main(int argc, char** argv) {
         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
         // -1: a capture failed for another reason (err says why).
         auto graph_fits = [&](int t) -> int {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (ep2.active() && o.short_read == 0) return std::min(t, ep2.max_t());
+#endif
             while (t > 1) {
                 bool no_vram = false;
                 if (ver.prepare(t, no_vram, err)) return t;
@@ -26998,7 +27039,13 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+        int cli_ver_max_t = o.spec;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active()) {
+            cli_ver_max_t = (strata::core::ep2_check_mode() == 0) ? 1 : std::min(cli_ver_max_t, ep2.max_t());
+        }
+#endif
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, cli_ver_max_t, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }

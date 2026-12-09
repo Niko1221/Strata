@@ -31,6 +31,8 @@ public:
         int max_t = strata::kernels::kVerifyNarrowT;
         int reserve_mib = 512;
         uint64_t reserve0_extra_bytes = 0;
+        uint64_t graph_headroom0_bytes = 96ull << 20;
+        uint64_t graph_headroom1_bytes = 64ull << 20;
         int64_t max_slots_gpu1 = 0;
     };
 
@@ -74,12 +76,22 @@ public:
     bool commit(int n_keep, std::string& err);
     bool copy_logits(int row, float* host_dst) const;
     void print_stats(const char* tag = "decode") const;
+    void print_vram_budget(const char* tag = "init") const;
 
 private:
     struct NativeSlice {
         void* data = nullptr;
         int type = -1;
         uint64_t bytes = 0;
+    };
+
+    struct NativeRowSlices {
+        static constexpr int kMaxSlices = 4;
+        int type = -1;
+        int n_slices = 0;
+        const void* data[kMaxSlices] = {};
+        int out_off[kMaxSlices] = {};
+        int rows[kMaxSlices] = {};
     };
 
     struct LayerShard {
@@ -104,6 +116,8 @@ private:
         // GDN half-head weights (HK=8, HV=16, C=4096, ZV=2048)
         NativeSlice gdn_qkv;
         NativeSlice gdn_gate;
+        NativeRowSlices gdn_qkv_alias;
+        NativeRowSlices gdn_gate_alias;
         NativeSlice gdn_out;
         const float* gdn_conv = nullptr;
         const uint16_t* gdn_alpha = nullptr;
@@ -192,6 +206,7 @@ private:
         float* h_L = nullptr;
         float* gate_L = nullptr;
         float* beta_L = nullptr;
+        float* slice_tmp = nullptr;
         float* z = nullptr;
         float* y = nullptr;
         float* qfull = nullptr;
@@ -263,6 +278,15 @@ private:
         cudaGraphExec_t exec[strata::kernels::kVerifyNarrowT + 1] = {};
         size_t exec_nodes[strata::kernels::kVerifyNarrowT + 1] = {};
         cudaGraphExec_t commit_exec = nullptr;
+
+        // VRAM budget accounting (bytes)
+        uint64_t vram_total = 0;
+        uint64_t vram_free_before = 0;
+        uint64_t vram_weights = 0;
+        uint64_t vram_state = 0;
+        uint64_t vram_ws = 0;
+        uint64_t vram_cache = 0;
+        uint64_t vram_keep = 0;
     };
 
     bool validate_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0,
@@ -323,6 +347,10 @@ private:
     int64_t slots0_ = 0;
     int64_t slots1_ = 0;
     int64_t union_resident_ = 0;
+    int64_t dup_resident_ = 0;
+    int reserve_mib_ = 512;
+    uint64_t reserve0_extra_ = 0;
+    uint64_t graph_headroom_[2] = {};
     unsigned long long timeout_cycles_ = 0;
 
     ModelGeometry g_{};

@@ -380,42 +380,72 @@ bool Ep2Decode::init(const Config& cfg,
         close();
         return false;
     }
-    if (!init_weights(wt0, head0, ss0, err) ||
-        !init_decode_state(ss0, err) ||
+    auto query_mem = [](int dev, uint64_t& free_out, uint64_t& total_out) {
+        OnDevice on(dev);
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+            free_out = (uint64_t) fb;
+            total_out = (uint64_t) tb;
+        } else {
+            (void) cudaGetLastError();
+            free_out = 0;
+            total_out = 0;
+        }
+    };
+    for (int rk = 0; rk < 2; ++rk) {
+        query_mem(r_[rk].dev, r_[rk].vram_free_before, r_[rk].vram_total);
+    }
+    if (!init_weights(wt0, head0, ss0, err)) {
+        close();
+        return false;
+    }
+    for (int rk = 0; rk < 2; ++rk) {
+        uint64_t fa = 0, ta = 0;
+        query_mem(r_[rk].dev, fa, ta);
+        r_[rk].vram_weights = r_[rk].vram_free_before > fa ? (r_[rk].vram_free_before - fa) : 0ull;
+    }
+    if (!init_decode_state(ss0, err) ||
         !init_workspace(0, ss0, err) ||
         !init_workspace(1, ss0, err)) {
         close();
         return false;
     }
 
-    // Size both GPUs' expert caches from remaining free VRAM after TP weights + decode state + workspace.
+    // Size both GPUs' expert caches from remaining free VRAM after TP weights + decode state + workspace,
+    // using exact per-layer slot stride bytes so neither card overshoots its reserve floor.
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.max_blob == 0) {
         err = "ep2: native expert layout not initialized";
         close();
         return false;
     }
-    uint64_t avg_blob = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) avg_blob += lay.blob_bytes(l);
-    avg_blob = std::max<uint64_t>(1, avg_blob / (uint64_t) g.n_layers);
-    const uint64_t res_b = (uint64_t) std::max(cfg.reserve_mib, 256) << 20;
-    const uint64_t graph_headroom = 160ull << 20;
+    std::vector<uint64_t> layer_slot_bytes((size_t) g.n_layers, 0);
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        layer_slot_bytes[(size_t) l] = (uint64_t) ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), 0);
+    }
+    reserve_mib_ = std::max(cfg.reserve_mib, 256);
+    reserve0_extra_ = cfg.reserve0_extra_bytes;
+    graph_headroom_[0] = cfg.graph_headroom0_bytes;
+    graph_headroom_[1] = cfg.graph_headroom1_bytes;
+    const uint64_t res_b = (uint64_t) reserve_mib_ << 20;
 
-    auto free_slots_on = [&](int dev, int64_t cap_limit) -> int64_t {
-        OnDevice on(dev);
-        size_t fb = 0, tb = 0;
-        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
-        const uint64_t keep = res_b + graph_headroom + (dev == cfg.dev0 ? cfg.reserve0_extra_bytes : 0ull);
-        if ((uint64_t) fb <= keep) return 0;
-        int64_t n = (int64_t) (((uint64_t) fb - keep) / avg_blob);
-        if (cap_limit > 0) n = std::min(n, cap_limit);
-        return std::min<int64_t>(n, g.n_layers * g.n_expert);
+    auto free_budget_on = [&](int rk) -> uint64_t {
+        uint64_t fb = 0, tb = 0;
+        query_mem(r_[rk].dev, fb, tb);
+        const uint64_t keep = res_b + graph_headroom_[rk] + (rk == 0 ? reserve0_extra_ : 0ull);
+        r_[rk].vram_keep = keep;
+        return fb > keep ? (fb - keep) : 0ull;
     };
 
-    const int64_t cap0 = cache0.valid() ? cache0.slots() : free_slots_on(cfg.dev0, 0);
-    const int64_t cap1 = free_slots_on(cfg.dev1, cfg.max_slots_gpu1);
+    const uint64_t budget0 = cache0.valid() ? (uint64_t) cache0.bytes() : free_budget_on(0);
+    const uint64_t budget1 = free_budget_on(1);
+    const int64_t cap0_slots = cache0.valid() ? cache0.slots() : -1;
+    const int64_t cap1_slots = cfg.max_slots_gpu1 > 0 ? cfg.max_slots_gpu1 : -1;
     std::vector<std::pair<int32_t, int32_t>> p0, p1;
-    ep2_partition_experts(ranked, g.n_layers, g.n_expert, cap0, cap1, p0, p1);
+    uint64_t planned0_b = 0, planned1_b = 0;
+    ep2_partition_experts_bytes(ranked, g.n_layers, g.n_expert, layer_slot_bytes,
+                                budget0, budget1, cap0_slots, cap1_slots,
+                                p0, p1, planned0_b, planned1_b);
 
     auto open_and_fill = [&](int rank, ExpertCache& ec, const std::vector<std::pair<int32_t, int32_t>>& pairs) -> bool {
         OnDevice on(r_[rank].dev);
@@ -461,6 +491,7 @@ bool Ep2Decode::init(const Config& cfg,
     slots0_ = 0;
     slots1_ = 0;
     union_resident_ = 0;
+    dup_resident_ = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         for (int64_t e = 0; e < g.n_expert; ++e) {
             const size_t idx = (size_t) (l * g.n_expert + e);
@@ -470,12 +501,15 @@ bool Ep2Decode::init(const Config& cfg,
             host_res_[1][idx] = s1;
             if (s0 >= 0) ++slots0_;
             if (s1 >= 0) ++slots1_;
+            if (s0 >= 0 && s1 >= 0) ++dup_resident_;
             if (s0 >= 0 || s1 >= 0) {
                 host_res_union_[idx] = 1;
                 ++union_resident_;
             }
         }
     }
+    r_[0].vram_cache = cache0.valid() ? (uint64_t) cache0.bytes() : 0ull;
+    r_[1].vram_cache = cache1_.valid() ? (uint64_t) cache1_.bytes() : 0ull;
 
     auto bind_cache = [&](int rank, const ExpertCache& ec) -> bool {
         OnDevice on(r_[rank].dev);
@@ -487,11 +521,13 @@ bool Ep2Decode::init(const Config& cfg,
             !ck(cudaMemcpy(r_[rank].d_res, host_res_[rank].data(), (size_t) total_pairs * sizeof(int32_t),
                            cudaMemcpyHostToDevice), "upload d_res", err))
             return false;
+        r_[rank].vram_ws += (uint64_t) total_pairs * sizeof(int32_t);
         if (rank == 0) {
             if (!ck(cudaMalloc((void**) &r_[0].d_res_union, (size_t) total_pairs * sizeof(int32_t)), "d_res_union", err) ||
                 !ck(cudaMemcpy(r_[0].d_res_union, host_res_union_.data(), (size_t) total_pairs * sizeof(int32_t),
                                cudaMemcpyHostToDevice), "upload d_res_union", err))
                 return false;
+            r_[0].vram_ws += (uint64_t) total_pairs * sizeof(int32_t);
         }
         if (r_[rank].slot_off_h != nullptr && r_[rank].n_slots > 0) {
             const size_t bytes = (size_t) (r_[rank].n_slots + 1) * sizeof(unsigned long long);
@@ -499,6 +535,7 @@ bool Ep2Decode::init(const Config& cfg,
                 !ck(cudaMemcpy(r_[rank].slot_off_d, r_[rank].slot_off_h, bytes, cudaMemcpyHostToDevice),
                     "upload slot_off_d", err))
                 return false;
+            r_[rank].vram_ws += (uint64_t) bytes;
         }
         return true;
     };
@@ -510,13 +547,15 @@ bool Ep2Decode::init(const Config& cfg,
     active_ = true;
     std::fprintf(stderr,
                  "strata ep2: TP=2 + EP=2 active on CUDA%d + CUDA%d (q4_lite 40L, GDN %s 8K/16V, QSA 8Q/1KV, "
-                 "shexp 256, hc=%s, head %d+%d rows, transport=%s %.1f us/AR, experts GPU%d=%lld GPU%d=%lld union=%lld/%lld in %.1f s)\n",
+                 "shexp 256, hc=%s, head %d+%d rows%s, transport=%s %.1f us/AR, experts GPU%d=%lld GPU%d=%lld union=%lld/%lld in %.1f s)\n",
                  r_[0].dev, r_[1].dev, gdn_grouped_ ? "grouped" : "tiled",
                  hc_q8_active_ ? "Q8_0" : "BF16",
                  r_[0].head.rows, r_[1].head.rows,
+                 head0.is_split() ? " (split)" : "",
                  p2p_active_ ? "P2P" : "mapped-host", probe_us_,
                  r_[0].dev, (long long) slots0_, r_[1].dev, (long long) slots1_,
                  (long long) union_resident_, (long long) total_pairs, fill_s);
+    print_vram_budget("init");
     return true;
 }
 
@@ -1018,25 +1057,48 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
                 ls.gdn_out.type = wout->native_type;
                 const bool alias_v0 = (rk == 0 && sl.n_v_ranges == 1 && sl.v[0].begin == 0);
                 void *pc = nullptr, *pa = nullptr, *pb = nullptr, *pdt = nullptr, *psa = nullptr;
-                if (!slice_quant_rows_to_dev(d0, dst_dev, dst_list, wqkv, (int) N, qkv_rows,
-                                             &ls.gdn_qkv.data, &ls.gdn_qkv.bytes, "gdn_qkv", err) ||
-                    !slice_quant_cols_to_dev(d0, dst_dev, dst_list, wout, (int) g_.ssm_value_dim, (int) N, v_rows,
+                if (rk == 0) {
+                    const size_t qkv_rb = strata::kernels::native_mmvq_weight_bytes(wqkv->native_type, (int) N, 1);
+                    const size_t gate_rb = strata::kernels::native_mmvq_weight_bytes(wg->native_type, (int) N, 1);
+                    ls.gdn_qkv_alias = NativeRowSlices{};
+                    ls.gdn_qkv_alias.type = wqkv->native_type;
+                    int off = 0;
+                    for (const auto& rg : qkv_rows) {
+                        const int s = ls.gdn_qkv_alias.n_slices++;
+                        ls.gdn_qkv_alias.data[s] = static_cast<const uint8_t*>(wqkv->native_data) + (size_t) rg.first * qkv_rb;
+                        ls.gdn_qkv_alias.out_off[s] = off;
+                        ls.gdn_qkv_alias.rows[s] = (int) rg.second;
+                        off += (int) rg.second;
+                    }
+                    ls.gdn_gate_alias = NativeRowSlices{};
+                    ls.gdn_gate_alias.type = wg->native_type;
+                    off = 0;
+                    for (const auto& rg : v_rows) {
+                        const int s = ls.gdn_gate_alias.n_slices++;
+                        ls.gdn_gate_alias.data[s] = static_cast<const uint8_t*>(wg->native_data) + (size_t) rg.first * gate_rb;
+                        ls.gdn_gate_alias.out_off[s] = off;
+                        ls.gdn_gate_alias.rows[s] = (int) rg.second;
+                        off += (int) rg.second;
+                    }
+                } else {
+                    if (!slice_quant_rows_to_dev(d0, dst_dev, dst_list, wqkv, (int) N, qkv_rows,
+                                                 &ls.gdn_qkv.data, &ls.gdn_qkv.bytes, "gdn_qkv", err))
+                        return false;
+                }
+                if (!slice_quant_cols_to_dev(d0, dst_dev, dst_list, wout, (int) g_.ssm_value_dim, (int) N, v_rows,
                                              &ls.gdn_out.data, &ls.gdn_out.bytes, "gdn_out", err) ||
                     !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wc->data, (size_t) g_.ssm_d_conv * sizeof(float),
                                              qkv_rows, &pc, "gdn_conv", err))
                     return false;
                 ls.gdn_conv = static_cast<const float*>(pc);
                 if (alias_v0) {
-                    const size_t gate_rb = strata::kernels::native_mmvq_weight_bytes(wg->native_type, (int) N, 1);
-                    ls.gdn_gate.data = const_cast<void*>(wg->native_data);
-                    ls.gdn_gate.bytes = (uint64_t) g_half_.ssm_value_dim * gate_rb;
                     ls.gdn_alpha = static_cast<const uint16_t*>(wa->data);
                     ls.gdn_beta = static_cast<const uint16_t*>(wb->data);
                     ls.gdn_dt = static_cast<const float*>(wdt->data);
                     ls.gdn_a = static_cast<const float*>(wsa->data);
                 } else {
-                    if (!slice_quant_rows_to_dev(d0, dst_dev, dst_list, wg, (int) N, v_rows,
-                                                 &ls.gdn_gate.data, &ls.gdn_gate.bytes, "gdn_gate", err) ||
+                    if ((rk != 0 && !slice_quant_rows_to_dev(d0, dst_dev, dst_list, wg, (int) N, v_rows,
+                                                             &ls.gdn_gate.data, &ls.gdn_gate.bytes, "gdn_gate", err)) ||
                         !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wa->data, (size_t) N * sizeof(uint16_t),
                                                  v_heads, &pa, "gdn_alpha", err) ||
                         !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wb->data, (size_t) N * sizeof(uint16_t),
@@ -1283,6 +1345,7 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
             qsa_state_zero(r_[rk].qsa_states[(size_t) qi], g_half_, r_[rk].cs);
         }
         if (!ck(cudaStreamSynchronize(r_[rk].cs), "sync init state", err)) return false;
+        r_[rk].vram_state = sz.off + qsa_total;
     }
     return true;
 }
@@ -1332,6 +1395,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].h_L = b.take<float>(nG * T * C);
         r_[rk].gate_L = b.take<float>(nG * T * HV);
         r_[rk].beta_L = b.take<float>(nG * T * HV);
+        r_[rk].slice_tmp = b.take<float>(T * ZV);
         r_[rk].z = b.take<float>(T * ZV);
         r_[rk].y = b.take<float>(T * ZV);
         r_[rk].qfull = b.take<float>(T * NH * 2 * HD);
@@ -1374,6 +1438,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         return false;
     Bump b{static_cast<uint8_t*>(r_[rk].ws_arena), 0};
     carve(b);
+    r_[rk].vram_ws += sz.off;
 
     const int32_t one_h = 1;
     if (!ck(cudaMemcpy(r_[rk].one, &one_h, sizeof(int32_t), cudaMemcpyHostToDevice), "upload one", err)) return false;
@@ -1769,11 +1834,28 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         float* gate = R.gate_L + (size_t) gi * MT * HV;
         float* beta = R.beta_L + (size_t) gi * MT * HV;
 
+        auto run_row_slices = [&](const NativeRowSlices& al, const void* xq, float* dst, int total_out) {
+            if (al.n_slices == 1) {
+                native_mmvq(al.type, al.data[0], xq, dst, (int) N, al.rows[0], T, cs);
+            } else if (T == 1) {
+                for (int s = 0; s < al.n_slices; ++s) {
+                    native_mmvq(al.type, al.data[s], xq, dst + al.out_off[s], (int) N, al.rows[s], 1, cs);
+                }
+            } else {
+                for (int s = 0; s < al.n_slices; ++s) {
+                    native_mmvq(al.type, al.data[s], xq, R.slice_tmp, (int) N, al.rows[s], T, cs);
+                    ep2_scatter_rows_f32(R.slice_tmp, dst, al.out_off[s], al.rows[s], total_out, T, cs);
+                }
+            }
+        };
+
         native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
-        native_mmvq(ls.gdn_qkv.type, ls.gdn_qkv.data, R.xq, qkv, (int) N, (int) C, T, cs);
+        if (ls.gdn_qkv_alias.n_slices > 0) run_row_slices(ls.gdn_qkv_alias, R.xq, qkv, (int) C);
+        else native_mmvq(ls.gdn_qkv.type, ls.gdn_qkv.data, R.xq, qkv, (int) N, (int) C, T, cs);
         gdn_conv_l2_multi(conv, qkv, ls.gdn_conv, hb, (int) C, (int) (2 * HK), EPS, T, cs, 0, self_commit);
         gdn_ab_multi(R.mixed, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a, gate, beta, (int) N, (int) HV, T, cs);
-        native_mmvq(ls.gdn_gate.type, ls.gdn_gate.data, R.xq, R.z, (int) N, (int) ZV, T, cs);
+        if (ls.gdn_gate_alias.n_slices > 0) run_row_slices(ls.gdn_gate_alias, R.xq, R.z, (int) ZV);
+        else native_mmvq(ls.gdn_gate.type, ls.gdn_gate.data, R.xq, R.z, (int) N, (int) ZV, T, cs);
         gdn_step_norm_multi(state, hb, (int) C, gate, beta, R.z, ls.gdn_norm, EPS, R.y,
                             (int) HK, (int) HV, T, self_commit ? R.one : nullptr, cs, 0, nullptr);
         native_quantize_q8_1(R.y, R.xq, (int) ZV, T, cs);
@@ -2534,7 +2616,8 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         a.eps = EPS; a.lo = ref.lo; a.rs = ref.rs; a.mixed = ref.head_mixed;
         fused_gr_read_multi(&a, 1, ref.xn, r_[0].cs);
         native_quantize_q8_1(ref.head_mixed, ref.xq, (int) N, 1, r_[0].cs);
-        native_mmvq(head0_->type(), head0_->weights(), ref.xq, ref.logits, (int) N, (int) n_vocab_, 1, r_[0].cs);
+        if (head0_->is_split()) head0_->run_logits_split(ref.xq, ref.logits, 1, r_[0].cs);
+        else native_mmvq(head0_->type(), head0_->weights(), ref.xq, ref.logits, (int) N, (int) n_vocab_, 1, r_[0].cs);
         if (!ck(cudaStreamSynchronize(r_[0].cs), "check ref head", err)) { restore_all(); return false; }
         cudaMemcpy(ref_logits.data(), ref.logits, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost);
     }
@@ -2950,7 +3033,8 @@ bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0,
             a.eps = EPS; a.lo = ref.lo; a.rs = ref.rs; a.mixed = ref.head_mixed;
             fused_gr_read_multi(&a, 1, ref.xn, r_[0].cs);
             native_quantize_q8_1(ref.head_mixed, ref.xq, (int) N, 1, r_[0].cs);
-            native_mmvq(head0_->type(), head0_->weights(), ref.xq, ref.logits, (int) N, (int) n_vocab_, 1, r_[0].cs);
+            if (head0_->is_split()) head0_->run_logits_split(ref.xq, ref.logits, 1, r_[0].cs);
+            else native_mmvq(head0_->type(), head0_->weights(), ref.xq, ref.logits, (int) N, (int) n_vocab_, 1, r_[0].cs);
             if (!ck(cudaStreamSynchronize(r_[0].cs), "check win ref head", err)) { restore_dispatch(); return false; }
 
             multi_chk_.ref_R[(size_t) t].resize((size_t) (HC * N));
@@ -3460,6 +3544,32 @@ void Ep2Decode::print_stats(const char* tag) const {
                  tag ? tag : "decode", (long long) stat_windows_, (long long) stat_tokens_,
                  r_[0].dev, h0, r_[1].dev, h1, ml, (long long) ars,
                  p2p_active_ ? "P2P" : "mapped-host");
+}
+
+void Ep2Decode::print_vram_budget(const char* tag) const {
+    if (!active_) return;
+    size_t fb[2] = {0, 0}, tb[2] = {0, 0};
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (cudaMemGetInfo(&fb[rk], &tb[rk]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            fb[rk] = 0;
+            tb[rk] = (size_t) r_[rk].vram_total;
+        }
+    }
+    auto mib = [](uint64_t b) -> long long { return (long long) (b >> 20); };
+    const uint64_t pre0 = r_[0].vram_total > r_[0].vram_free_before ? (r_[0].vram_total - r_[0].vram_free_before) : 0ull;
+    const uint64_t pre1 = r_[1].vram_total > r_[1].vram_free_before ? (r_[1].vram_total - r_[1].vram_free_before) : 0ull;
+    std::fprintf(stderr,
+                 "strata ep2: VRAM (%s) GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
+                 "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
+                 "union=%lld/%lld dup=%lld\n",
+                 tag ? tag : "init",
+                 r_[0].dev, mib(tb[0]), mib(pre0), mib(r_[0].vram_weights), mib(r_[0].vram_state),
+                 mib(r_[0].vram_ws), mib(r_[0].vram_cache), (long long) slots0_, mib(fb[0]), mib(r_[0].vram_keep),
+                 r_[1].dev, mib(tb[1]), mib(pre1), mib(r_[1].vram_weights), mib(r_[1].vram_state),
+                 mib(r_[1].vram_ws), mib(r_[1].vram_cache), (long long) slots1_, mib(fb[1]), mib(r_[1].vram_keep),
+                 (long long) union_resident_, (long long) (g_.n_layers * g_.n_expert), (long long) dup_resident_);
 }
 
 }  // namespace strata::core
