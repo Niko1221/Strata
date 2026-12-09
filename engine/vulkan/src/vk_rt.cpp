@@ -133,13 +133,27 @@ Context::Context() : impl_(new Impl) {
     int want = -1;
     if (const char* e = std::getenv("STRATA_VK_DEVICE")) want = std::atoi(e);
     i.phys = phys[0];
-    for (size_t pi = 0; pi < phys.size(); ++pi) {
-        if (want >= 0) { i.phys = phys[want < (int)phys.size() ? want : 0]; break; }
-        VkPhysicalDeviceProperties pr;
-        vkGetPhysicalDeviceProperties(phys[pi], &pr);
-        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-            pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-            { i.phys = phys[pi]; break; }
+    if (want >= 0) {
+        i.phys = phys[want < (int)phys.size() ? want : 0];
+    } else {
+        // Prefer a discrete GPU over an integrated one: on multi-ICD boxes
+        // (eGPU + asahi/aurora) enumeration order would otherwise bind the
+        // integrated device and run the whole model on it.
+        for (VkPhysicalDeviceType t :
+             {VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+              VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU}) {
+            bool got = false;
+            for (size_t pi = 0; pi < phys.size(); ++pi) {
+                VkPhysicalDeviceProperties pr;
+                vkGetPhysicalDeviceProperties(phys[pi], &pr);
+                if (pr.deviceType == t) {
+                    i.phys = phys[pi];
+                    got = true;
+                    break;
+                }
+            }
+            if (got) break;
+        }
     }
     vkGetPhysicalDeviceProperties(i.phys, &i.props);
     fprintf(stderr, "strata-vk: device %s (type %d)\n", i.props.deviceName,
@@ -598,6 +612,30 @@ static void init_spill_pool(auto& i) {
     if (i.spill_pools.empty())
         std::fprintf(stderr, "strata-vk: spill pool unavailable at every size\n");
     std::fflush(stderr);
+}
+
+// STRATA_VK_TIME_GRAPH=1: per-dispatch GPU timestamp attribution, totaled by
+// pipeline name over the process and printed at exit. Timestamp queries land
+// around each dispatch in run_graph; the fence wait already covers readback.
+static std::unordered_map<std::string, double> g_dispatch_ns;
+static std::unordered_map<std::string, uint64_t> g_dispatch_n;
+static bool g_time_graph_reg = false;
+static void dump_dispatch_times() {
+    if (g_dispatch_ns.empty()) return;
+    std::vector<std::pair<std::string, double>> rows(g_dispatch_ns.begin(),
+                                                     g_dispatch_ns.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    double tot = 0;
+    for (auto& r : rows) tot += r.second;
+    std::fprintf(stderr,
+                 "strata-vk: dispatch GPU time by kernel (total %.1f ms):\n",
+                 tot / 1e6);
+    for (size_t r = 0; r < rows.size() && r < 30; ++r)
+        std::fprintf(stderr, "  %8.1f ms %5.1f%%  n=%-7llu %s\n",
+                     rows[r].second / 1e6, 100.0 * rows[r].second / tot,
+                     (unsigned long long)g_dispatch_n[rows[r].first],
+                     rows[r].first.c_str());
 }
 
 Buffer Context::alloc(size_t bytes) {
@@ -2181,6 +2219,22 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
 
+    // STRATA_VK_TIME_GRAPH: a timestamp before each dispatch plus one after
+    // the last; durations attribute to the pipeline name after the fence.
+    const bool time_graph = std::getenv("STRATA_VK_TIME_GRAPH") != nullptr;
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    if (time_graph) {
+        VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = (uint32_t)count + 1;
+        vk_check(vkCreateQueryPool(i.dev, &qpi, nullptr, &qpool), "query pool");
+        vkCmdResetQueryPool(cb, qpool, 0, qpi.queryCount);
+        if (!g_time_graph_reg) {
+            g_time_graph_reg = true;
+            std::atexit(dump_dispatch_times);
+        }
+    }
+
     // Descriptor pool sized for this tape: one set per dispatch, up to
     // 4 descriptors per declared binding (sec4[4] chunk select).
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 64};
@@ -2224,7 +2278,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
         std::vector<VkWriteDescriptorSet> wrs;
         std::vector<VkDescriptorBufferInfo> infos;
-        infos.reserve(64);  // keep pointer-stable for wrs
+        // pBufferInfo pointers are patched in after the fill loop (infos can
+        // reallocate; sec4[64] alone outgrows the old reserve(64)).
+        std::vector<size_t> wr_info_base;
         size_t next_decl = 0;  // next declared binding slot (ascending)
         // Chunked wrap (>maxStorageBufferRange): pick the sub-buffer owning
         // the byte offset, rebase locally, clamp range to the sub-buffer tail.
@@ -2266,8 +2322,11 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             const uint32_t want = p->bindings[di].second;
             const uint32_t base = (uint32_t)infos.size();
             for (uint32_t e = 0; e < want; ++e) {
-                const Buffer* src = (e == 0) ? a.buf
-                    : (e <= (uint32_t)(a.n_bufs - 1) ? a.extra[e - 1] : a.buf);
+                // BArr callers pass a contiguous Buffer array (extra[] kept for
+                // ABI-shaped callers); element e binds bs[e] so arrays larger
+                // than 4 work (sec4 flattens ~25 dl-wrap pieces).
+                const Buffer* src = (e <= (uint32_t)(a.n_bufs - 1))
+                    ? a.buf + e : a.buf;
                 const BufferImpl* bi;
                 VkDeviceSize local;
                 resolve(src, a.off, bi, local);
@@ -2281,9 +2340,12 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             wr.dstArrayElement = 0;
             wr.descriptorCount = want;
             wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            wr.pBufferInfo = &infos[base];
+            wr.pBufferInfo = nullptr;
             wrs.push_back(wr);
+            wr_info_base.push_back(base);
         }
+        for (size_t q = 0; q < wrs.size(); ++q)
+            wrs[q].pBufferInfo = infos.data() + wr_info_base[q];
         size_t n_written = 0;
         {
             std::vector<char> seen(p->bindings.size(), 0);
@@ -2317,11 +2379,17 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                     vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
                 }
         }
+        if (time_graph)
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool,
+                                (uint32_t)k);
         if (d.indirect)
             vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
         else
             vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
     }
+    if (time_graph)
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool,
+                            (uint32_t)count);
     vkEndCommandBuffer(cb);
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -2334,6 +2402,20 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     vkQueueSubmit(i.queue, 1, &si, fence);
     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
     double gpu = now_s() - t0;  // wall-time stand-in until timestamp queries land
+    if (time_graph) {
+        std::vector<uint64_t> ts(count + 1, 0);
+        vkGetQueryPoolResults(i.dev, qpool, 0, (uint32_t)ts.size(),
+                              ts.size() * sizeof(uint64_t), ts.data(),
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        const double period = i.props.limits.timestampPeriod;
+        for (size_t k = 0; k < count; ++k) {
+            const std::string nm =
+                ds[k].p ? ds[k].p->name : std::string("(null)");
+            g_dispatch_ns[nm] += (double)(ts[k + 1] - ts[k]) * period;
+            g_dispatch_n[nm] += 1;
+        }
+        vkDestroyQueryPool(i.dev, qpool, nullptr);
+    }
     vkDestroyFence(i.dev, fence, nullptr);
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
     vkDestroyDescriptorPool(i.dev, dpool, nullptr);

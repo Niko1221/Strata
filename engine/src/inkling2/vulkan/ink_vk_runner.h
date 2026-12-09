@@ -405,9 +405,10 @@ struct InkVulkanRunner {
                 if (ed.dn_code != d0) hd = false;
                 if (ed.gu_code < 32) gm |= (1u << ed.gu_code);
                 if (ed.dn_code < 32) dm |= (1u << ed.dn_code);
-                if (ed.gu_code == FMT_GGUF_RAW && ed.chunk_idx < 4 && mod->sec4_bufs[ed.chunk_idx].ptr) {
+                if (ed.gu_code == FMT_GGUF_RAW && ed.chunk_idx < mod->sec4_piece_bufs.size() &&
+                    mod->sec4_piece_bufs[ed.chunk_idx].ptr) {
                     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(
-                        static_cast<const uint8_t*>(mod->sec4_bufs[ed.chunk_idx].ptr) + ed.body_off);
+                        static_cast<const uint8_t*>(mod->sec4_piece_bufs[ed.chunk_idx].ptr) + ed.body_off);
                     const int gi = rco_idx_for(hdr[1]);
                     const int di = rco_idx_for(hdr[2]);
                     if (gi >= 0) rgm |= (uint8_t)(1u << gi); else all_rg = false;
@@ -2448,7 +2449,7 @@ struct InkVulkanRunner {
                         // vk V1: generic situ kernel covers every codec.
                         { d.p = M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
@@ -2473,7 +2474,7 @@ struct InkVulkanRunner {
                         // vk V1: generic situ dn kernel covers every codec.
                         d.p = M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
+                        d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp)};

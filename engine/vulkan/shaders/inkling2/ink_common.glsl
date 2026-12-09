@@ -172,7 +172,7 @@ vec4 kS5Hi(uint h) {
 
 // GPU-side expert descriptor (16 bytes), matches InkExpertDev layout
 struct InkExpertDev {
-    uint64_t body_off;   // byte offset inside sec4_bufs[chunk_idx]
+    uint64_t body_off;   // byte offset inside sec4 piece buffer [chunk_idx]
     uint dn_off;
     uint8_t gu_code;
     uint8_t dn_code;

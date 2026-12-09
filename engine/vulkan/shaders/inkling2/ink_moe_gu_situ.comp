@@ -1,5 +1,5 @@
 // ink_moe_gu_situ.comp - mixed-codec MoE gate/up+activation. grid (144, n_uniq), 256 thr.
-// sec4 chunk buffers declared in ink_moe_common.glsl as sec4[4] @ binding 0.
+// sec4 dl-wrap pieces declared in ink_moe_common.glsl as sec4[64] @ binding 0.
 layout(local_size_x = 256) in;
 layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
 layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };

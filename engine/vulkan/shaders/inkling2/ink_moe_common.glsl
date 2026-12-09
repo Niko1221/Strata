@@ -1,9 +1,11 @@
 // ink_moe_common.glsl - second prelude for the mixed-codec MoE kernels.
 // Concatenated AFTER ink_common.glsl, BEFORE the kernel body.
-// Declares the 4 sec4 chunk buffers as an array of buffer blocks so
-// InkExpertDev::chunk_idx selects dynamically (Metal's ink_sec4_ptr).
+// Declares the sec4 dl-wrap pieces as an array of buffer blocks so
+// InkExpertDev::chunk_idx selects the flat piece index dynamically (Metal's
+// ink_sec4_ptr). Each bound element covers ONE piece, so piece count - not
+// buffer count - is what the array must hold (<=64, checked at load).
 // Divergent per-invocation index: requires nonuniformEXT + descriptorIndexing.
-layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[4];
+layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[64];
 #define S4C(c) sec4[nonuniformEXT(c)]
 // buffer(2): x_in for gu_situ, topk_w for moe_dn - same float SSBO slot.
 // Kernels refer to it via #define (x_in / topk_w) set in each .comp.

@@ -205,11 +205,11 @@ struct InkManifest {
 
 // GPU-side expert descriptor matching ink_vk_codecs.vulkan (16 bytes)
 struct InkExpertDev {
-    uint64_t body_off;   // byte offset inside sec4_bufs[chunk_idx]
+    uint64_t body_off;   // byte offset inside sec4_piece_bufs[chunk_idx]
     uint32_t dn_off;
     uint8_t gu_code;
     uint8_t dn_code;
-    uint16_t chunk_idx;  // 0..kMaxSec4Chunks-1 (multi-buffer sec4 index for >maxBufferLength models!)
+    uint16_t chunk_idx;  // flat dl-wrap piece index into sec4_piece_bufs / the sec4[] array
 };
 static_assert(sizeof(InkExpertDev) == 16, "InkExpertDev must be 16 B");
 
@@ -341,6 +341,11 @@ struct InkVulkanModel {
     uint64_t sec1_map_off = 0;
     vk::Buffer sec4_bufs[kMaxSec4Chunks]; // 1..4 page-aligned zero-copy Vulkan buffers over Section 4
     size_t n_sec4_chunks = 0;
+    // One descriptor element per dl-wrap piece of the buffers above: an arrayed
+    // binding resolves each element to a single BufferImpl, so InkExpertDev
+    // addresses experts by (flat piece index, offset inside that piece).
+    std::vector<vk::Buffer> sec4_piece_bufs;
+    static constexpr size_t kMaxSec4Pieces = 64;  // == sec4[] extent in ink_moe_common.glsl
     vk::Buffer expert_dev_buf;            // [24 * 128] InkExpertDev
     vk::Buffer msg_queries_buf;           // [12 * 4 * 2304] F32 pre-stacked cross-pass queries
     vk::Buffer static_sconv_buf;          // [24 * (1024+1024+2304+2304) * 4] F32 pre-oriented [C, 4] lag3..lag0
@@ -539,7 +544,37 @@ struct InkVulkanModel {
             return false;
         }
 
-        // 3. Remap every expert's (body_off, chunk_idx) strictly inside its owning sec4_bufs[c]
+        // 3. Flatten each buffer's dl-wrap pieces into sec4_piece_bufs, then remap every
+        //    expert's (body_off, chunk_idx) to (flat piece index, offset inside that piece).
+        //    A bound descriptor element covers only ONE piece (~cap bytes), so an expert
+        //    addressed as (buffer, offset-in-buffer) reads past the bound range once its
+        //    body lands in piece 1+ (robustBufferAccess zero-fill -> NaN scales).
+        std::vector<uint64_t> piece_abs;
+        for (size_t c = 0; c < n_sec4_chunks; ++c) {
+            const vk::Buffer& w = sec4_bufs[c];
+            const bool gridded = (w.chunks && !w.chunks->empty());
+            const size_t np = gridded ? w.chunks->size() : 1;
+            const uint64_t cap = gridded ? (uint64_t)w.stride
+                                         : (chunk_end[c] - chunk_start[c]);
+            const uint64_t ovlp = std::min<uint64_t>(16ull << 20, cap / 8);
+            for (size_t j = 0; j < np; ++j) {
+                const uint64_t ps = chunk_start[c] + j * cap;
+                const uint64_t pe = std::min<uint64_t>(
+                    chunk_end[c], ps + cap + (j + 1 < np ? ovlp : 0));
+                vk::Buffer pb;
+                pb.handle = gridded ? (*w.chunks)[j] : w.handle;
+                pb.ptr = w.ptr ? (uint8_t*)w.ptr + (size_t)j * cap : nullptr;
+                pb.bytes = pe - ps;
+                sec4_piece_bufs.push_back(pb);
+                piece_abs.push_back(ps);
+            }
+        }
+        if (sec4_piece_bufs.size() > kMaxSec4Pieces) {
+            err = "Section 4 spans " + std::to_string(sec4_piece_bufs.size()) +
+                  " dl-wrap pieces, over the sec4[] descriptor array size (" +
+                  std::to_string(kMaxSec4Pieces) + ")";
+            return false;
+        }
         for (size_t gid = 0; gid < experts.size(); ++gid) {
             const uint64_t eb = (gid < exp_body_bytes.size()) ? exp_body_bytes[gid] : 0;
             if (eb == 0) {
@@ -549,17 +584,18 @@ struct InkVulkanModel {
             const uint64_t abs_start = sec4_off + experts[gid].body_off;
             const uint64_t abs_end = abs_start + eb;
             bool placed = false;
-            for (size_t c = 0; c < n_sec4_chunks; ++c) {
-                if (abs_start >= chunk_start[c] && abs_end <= chunk_end[c]) {
-                    experts[gid].body_off = abs_start - chunk_start[c];
-                    experts[gid].chunk_idx = (uint16_t)c;
+            for (size_t k = 0; k < sec4_piece_bufs.size(); ++k) {
+                const uint64_t pe = piece_abs[k] + sec4_piece_bufs[k].bytes;
+                if (abs_start >= piece_abs[k] && abs_end <= pe) {
+                    experts[gid].body_off = abs_start - piece_abs[k];
+                    experts[gid].chunk_idx = (uint16_t)k;
                     placed = true;
                     break;
                 }
             }
             if (!placed) {
                 err = "expert " + std::to_string(gid) + " [" + std::to_string(abs_start) + "," +
-                      std::to_string(abs_end) + ") does not fit any Vulkan sec4 buffer chunk";
+                      std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                 return false;
             }
         }
@@ -871,7 +907,8 @@ struct InkVulkanModel {
         return vk::Arg::B(sec1_buf, (sec1_off - sec1_map_off) + man.get_d(name).off);
     }
     vk::Arg sec4_arg(size_t chunk = 0) const {
-        return vk::Arg::B(sec4_bufs[(chunk < n_sec4_chunks) ? chunk : 0], 0);
+        // chunk is the flat dl-wrap piece index (see sec4_piece_bufs).
+        return vk::Arg::B(sec4_piece_bufs[(chunk < sec4_piece_bufs.size()) ? chunk : 0], 0);
     }
 
     static bool read_section0_json(int fd, uint64_t off, uint64_t len, std::string& out, std::string& err);
