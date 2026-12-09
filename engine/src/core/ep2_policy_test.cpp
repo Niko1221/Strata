@@ -446,14 +446,14 @@ int main() {
         check(ep2_format_demangled_kernel_name("", "raw_fallback") == "raw_fallback",
               "empty demangled falls back to raw");
 
-        // Split HC toggle (default OFF; opt-in via STRATA_EP2_HC_SPLIT=1) and fast Pascal Q8 HC toggle (default ON).
+        // Split HC and fast Pascal Q8 HC toggles (both default OFF; opt-in via =1).
         check(!ep2_hc_split_of(nullptr), "HC split default off");
         check(!ep2_hc_split_of(""), "HC split empty off");
         check(ep2_hc_split_of("1"), "STRATA_EP2_HC_SPLIT=1 enables split HC");
         check(!ep2_hc_split_of("0"), "STRATA_EP2_HC_SPLIT=0 disables split HC");
-        check(ep2_hc_fast_of(nullptr), "HC fast default on");
-        check(ep2_hc_fast_of(""), "HC fast empty on");
-        check(ep2_hc_fast_of("1"), "HC fast=1 on");
+        check(!ep2_hc_fast_of(nullptr), "HC fast default off");
+        check(!ep2_hc_fast_of(""), "HC fast empty off");
+        check(ep2_hc_fast_of("1"), "STRATA_EP2_HC_FAST=1 enables fast HC");
         check(!ep2_hc_fast_of("0"), "STRATA_EP2_HC_FAST=0 disables fast HC");
         const uint32_t max_steps_per_win = 40u * 2u + 81u * 2u;   // 242
         check(ep2_mbox_tag(1u, max_steps_per_win - 1u) < ep2_head_tag(1u), "all 242 step tags fit strictly below head tag");

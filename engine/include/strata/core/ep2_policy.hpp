@@ -87,7 +87,7 @@ inline bool ep2_hc_split_enabled() {
 }
 
 inline bool ep2_hc_fast_of(const char* v) {
-    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    return ep2_env_on(v);
 }
 
 inline bool ep2_hc_fast_enabled() {
