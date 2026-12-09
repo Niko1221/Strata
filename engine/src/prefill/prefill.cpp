@@ -4625,6 +4625,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
+    struct LoopBlasGuard {
+        int dev = -1;
+        bool active = false;
+        LoopBlasGuard(bool on, int device, void* handle, void* stream) : dev(device) {
+            if (on && handle != nullptr) {
+                const core::OnDevice on_dev(dev);
+                strata::kernels::loop_adapter_set_blas(handle, stream);
+                active = true;
+            }
+        }
+        ~LoopBlasGuard() {
+            if (active) {
+                const core::OnDevice on_dev(dev);
+                strata::kernels::loop_adapter_set_blas(nullptr, nullptr);
+            }
+        }
+    };
+    const LoopBlasGuard loop_blas_guard(loop_on, m.device, m.gemm.handle(), m.gemm.stream());
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
