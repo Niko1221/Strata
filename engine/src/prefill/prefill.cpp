@@ -13151,7 +13151,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::lora_apply_f16(lo.slot(LoraTarget::kAttnV, l), m.mixed_h, N, T, m.Vc, 0, cs);
                             strata::kernels::lora_apply_f16(lo.slot(LoraTarget::kAttnQ, l), m.mixed_h, N, T, m.Qf, 0, cs);
                         }
->>>>>>> 6b6149581 (LoRA: --lora / --lora-scaled on the projections the engine adapts)
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (qsa_fuse_nr()) {

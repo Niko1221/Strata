@@ -440,7 +440,10 @@ public:
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
                                   bool cvec, uint64_t loop_key = 0,
-                                bool lora = true) const {
+                                bool lora = true) {
+#else
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+                                bool lora = true) {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m = best_locked(prompt, images, cvec
@@ -547,7 +550,6 @@ public:
         image_live.cvec = cvec;
 #ifdef STRATA_WITH_LOOP
         image_live.loop_key = loop_key;
->>>>>>> 6b6149581 (LoRA: --lora / --lora-scaled on the projections the engine adapts)
 #endif
         image_live.lora = lora;
         std::lock_guard<std::mutex> lk(mu_);
@@ -670,7 +672,6 @@ private:
                               const std::vector<ConversationCheckpoint>& checks) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
-<<<<<<< HEAD
         if (n != 0 && e.cvec == cvec && e.loop_key == loop_key &&
             conversation_rewritten_tail_held(e, ids, imgs, checks))
             return true;   // the same conversation, its tail re-rendered by the client
@@ -679,11 +680,6 @@ private:
         if (n != 0 && e.cvec == cvec && conversation_rewritten_tail_held(e, ids, imgs, checks))
             return true;   // the same conversation, its tail re-rendered by the client
         if (n == 0 || e.cvec != cvec || n > ids.size() ||
-=======
-        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || e.lora != image.lora || n > image.live.ids.size() ||
-#else
-        if (n == 0 || e.cvec != image.cvec || e.lora != image.lora || n > image.live.ids.size() ||
->>>>>>> 6b6149581 (LoRA: --lora / --lora-scaled on the projections the engine adapts)
 #endif
             !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's

@@ -823,7 +823,7 @@ public:
                              &had_sup, &sup_hits, image.loop_key, image.lora);
 #else
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, 0, image.lora);
+                             &had_sup, &sup_hits, image.lora);
 #endif
         if (!make_room(n, held)) return false;
         // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
@@ -866,7 +866,7 @@ public:
                              &had_sup, &sup_hits, staged.loop_key, staged.lora);
 #else
         drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits, 0, staged.lora);
+                             &had_sup, &sup_hits, staged.lora);
 #endif
         if (gdsf_) stamp_gdsf(staged, had_sup, sup_hits);
         entries_.back() = std::move(staged);
@@ -1040,9 +1040,9 @@ private:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
-                                , uint64_t loop_key = 0) {
+                                , uint64_t loop_key = 0, bool lora = true) {
 #else
-                                ) {
+                                , bool lora = true) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;

@@ -19371,9 +19371,9 @@ int main(int argc, char** argv) {
                 if (spill_held_key(key) || spill_failed.count(key)) return false;
                 const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
-                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
+                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached, ss, {},
 #else
-                ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
+                ParkSource src{live, live_imgs, checks, cvec_cached, lora_cached, ss, {},
 #endif
                                (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                                use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
@@ -27804,9 +27804,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key, want_lora);   // (found again when the SSD read evicts)
+            auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key, want_lora);   // (found again when the SSD read evicts)
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_lora);
+            auto parked = conversations.best(ids, req_imgs, want_cvec, want_lora);
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
