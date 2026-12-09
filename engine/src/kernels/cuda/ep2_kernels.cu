@@ -535,13 +535,14 @@ ep2_logits_merge_select_prob_kernel(const float* __restrict__ stat0, const float
 __global__ void __launch_bounds__(256)
 ep2_copy_kv_head_bytes_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
                               int64_t head_stride_bytes, int head_idx, bool pack_to_single) {
-    const int64_t p = (int64_t) blockIdx.y;
+    // Pages go on gridDim.x (2^31-1 limit) rather than gridDim.y (65535 limit, hit at >=262137 ctx).
+    const int64_t p = (int64_t) blockIdx.x;
     const int64_t off_single = p * head_stride_bytes;
     const int64_t off_dual = (p * 2 + (int64_t) head_idx) * head_stride_bytes;
     uint8_t* d = dst + (pack_to_single ? off_single : off_dual);
     const uint8_t* s = src + (pack_to_single ? off_dual : off_single);
-    const int64_t tid = (int64_t) blockIdx.x * 256 + (int64_t) threadIdx.x;
-    const int64_t stride = (int64_t) gridDim.x * 256;
+    const int64_t tid = (int64_t) blockIdx.y * 256 + (int64_t) threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.y * 256;
     if ((head_stride_bytes & 15) == 0) {
         const int64_t n16 = head_stride_bytes >> 4;
         uint4* d4 = reinterpret_cast<uint4*>(d);
@@ -698,8 +699,8 @@ void ep2_logits_merge_select_prob(const float* stat0, const float* stat1,
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
                             int head_idx, bool pack_to_single, void* stream) {
     if (n_pages <= 0 || head_stride_bytes <= 0) return;
-    const unsigned bx = (unsigned) ((head_stride_bytes + 4095) / 4096);
-    const dim3 grid(bx < 16u ? bx : 16u, (unsigned) n_pages);
+    const unsigned by = (unsigned) ((head_stride_bytes + 4095) / 4096);
+    const dim3 grid((unsigned) n_pages, by < 16u ? (by > 0u ? by : 1u) : 16u);
     ep2_copy_kv_head_bytes_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
         dst, src, head_stride_bytes, head_idx, pack_to_single);
     check("ep2_copy_kv_head_bytes");
