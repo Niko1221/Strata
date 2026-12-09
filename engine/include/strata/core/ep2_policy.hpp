@@ -33,6 +33,10 @@ inline bool ep2_should_skip_verifier(bool ep2_active, int check_mode, bool dropp
     return ep2_active && (dropped_native || check_mode == 0);
 }
 
+inline bool ep2_should_split_ss0_kv(bool ep2_active, int check_mode, bool multi_gpu) {
+    return ep2_active && check_mode == 0 && !multi_gpu;
+}
+
 inline uint64_t ep2_clamp_size_mask(uint64_t mask, int max_t) {
     if (max_t <= 0) return 0u;
     if (max_t >= 63) return mask;

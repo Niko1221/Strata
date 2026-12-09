@@ -208,6 +208,20 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+struct QsaState;
+
+struct Ep2KvSplit {
+    QsaState* rank[2] = {nullptr, nullptr};
+    int dev[2] = {-1, -1};
+    bool p2p = false;
+    bool (*stage_in)(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,
+                     const ModelGeometry& g, int64_t n_pages, void* stream, std::string& err) = nullptr;
+    bool (*stage_out)(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,
+                      const ModelGeometry& g, int64_t page_begin, int64_t page_end,
+                      void* stream, std::string& err) = nullptr;
+    void (*zero_ranks)(const Ep2KvSplit& kv, const ModelGeometry& g, void* stream) = nullptr;
+};
+
 struct QsaState {
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
@@ -238,6 +252,9 @@ struct QsaState {
     /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
     int kv_mode = 0;
     int64_t n_slots = 0;
+    bool kv_external = false;
+    bool borrows_idx_pooled = false;
+    Ep2KvSplit* ep2_kv = nullptr;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
@@ -289,9 +306,12 @@ struct QsaState {
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
-                         bool external_kv_pool = false, bool with_page_table = true);
+                         bool external_kv_pool = false, bool with_page_table = true,
+                         bool with_idx_pooled = true);
 int qsa_kv_format_configured();
 bool qsa_kv_rot_configured();
+void qsa_set_kv_external(bool enabled);
+bool qsa_kv_external();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -381,7 +401,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
-                        int32_t shared_layer_idx = -1);
+                        int32_t shared_layer_idx = -1,
+                        const QsaState* share_idx_pooled = nullptr);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

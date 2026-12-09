@@ -343,7 +343,7 @@ private:
     bool probe_card_speed(ExpertCache& cache0, ExpertCache& cache1, ExpertSource& src,
                           double& ms0_out, double& ms1_out, int64_t& probe_layer_out,
                           int& probe_slots_out, int& probe_evals_out, std::string& err);
-    bool init_decode_state(const SessionState& ss0, std::string& err);
+    bool init_decode_state(SessionState& ss0, std::string& err);
     bool init_workspace(int rank, const SessionState& ss0, std::string& err);
     bool capture_rank(int rank, int T, std::string& err);
     bool capture_commit_rank(int rank, std::string& err);
@@ -422,6 +422,7 @@ private:
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;
     int64_t max_cells_ = 0;
+    bool ss0_split_kv_ = false;
     uint64_t vram_ss0_qsa_ = 0;
     const char* kv_fmt_ = "fp16";
     int64_t attn_scratch_floats_ = 0;
@@ -445,6 +446,7 @@ private:
     ExpertSource* src_ = nullptr;
     std::vector<Ep2WeightSplit> split_specs_;
     std::vector<std::string> split_names_;
+    std::vector<Ep2KvSplit> kv_splits_;
     ExpertCache cache1_;
     RankState r_[2];
     std::vector<int32_t> host_res_[2];

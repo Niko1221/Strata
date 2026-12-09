@@ -877,6 +877,11 @@ int main() {
         check(std::string(ep2_kv_format_name(false, false, true, false)) == "int8", "kv fmt int8");
         check(std::string(ep2_kv_format_name(false, false, true, true)) == "fp8", "kv fmt fp8");
         check(std::string(ep2_kv_format_name(false, false, false, false)) == "fp16", "kv fmt fp16");
+
+        check(ep2_should_split_ss0_kv(true, 0, false), "split ss0 KV enabled for normal EP2");
+        check(!ep2_should_split_ss0_kv(false, 0, false), "split ss0 KV off when EP2 unset");
+        check(!ep2_should_split_ss0_kv(true, 1, false), "split ss0 KV off in STRATA_EP2_CHECK mode");
+        check(!ep2_should_split_ss0_kv(true, 0, true), "split ss0 KV off under multi-GPU layer split");
     }
 
     std::printf("ep2_policy_test: ok\n");
