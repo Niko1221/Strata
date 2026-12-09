@@ -83,6 +83,11 @@ int main() {
         bad.g = ModelGeometry{};
         check(!ep2_check(bad).ok, "non-q4_lite geometry refused");
     }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.has_drafter = true;
+        check(!ep2_check(bad).ok, "MTP/DFlash2 drafter refused in v1");
+    }
 
     const ModelGeometry half = ep2_half_geometry(ok_in.g);
     check(half.n_head == 8 && half.n_head_kv == 1, "QSA half heads");

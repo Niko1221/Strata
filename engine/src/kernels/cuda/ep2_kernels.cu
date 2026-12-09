@@ -136,7 +136,7 @@ ep2_moe_combine_local_kernel(const float* __restrict__ hit_out, const int32_t* _
     const int t = (int) blockIdx.y;
     const int col = (int) blockIdx.x * 256 + (int) threadIdx.x;
     const int cnt = *p_count_entries;
-    if (threadIdx.x < k) s_hit[threadIdx.x] = 0;
+    if ((int) threadIdx.x < k) s_hit[threadIdx.x] = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < cnt; i += 256) {
         const int e = p_dst[i];
