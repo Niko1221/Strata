@@ -159,4 +159,84 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
     }
 }
 
+enum class Ep2WeightKind {
+    F32,
+    Bf16,
+    NativeQuant,
+    HcProj,
+    HcInject,
+    PleKey,
+    PleF16,
+};
+
+struct Ep2WeightSpec {
+    std::string name;
+    Ep2WeightKind kind = Ep2WeightKind::F32;
+};
+
+inline std::vector<Ep2WeightSpec> ep2_required_weights(const ModelGeometry& g, bool ple_enabled) {
+    std::vector<Ep2WeightSpec> out;
+    out.reserve((size_t) g.n_layers * 24 + 16);
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* hc : {"hc_attn_", "hc_ffn_"}) {
+            out.push_back({p + hc + "norm.weight", Ep2WeightKind::F32});
+            out.push_back({p + hc + "down.weight", Ep2WeightKind::HcProj});
+            out.push_back({p + hc + "up.weight", Ep2WeightKind::HcProj});
+            out.push_back({p + hc + "inject.weight", Ep2WeightKind::HcInject});
+        }
+        out.push_back({p + "ffn_gate_inp.weight", Ep2WeightKind::Bf16});
+        out.push_back({p + "ffn_gate_inp_shexp.weight", Ep2WeightKind::Bf16});
+        out.push_back({p + "ffn_gate_shexp.weight", Ep2WeightKind::NativeQuant});
+        out.push_back({p + "ffn_up_shexp.weight", Ep2WeightKind::NativeQuant});
+        out.push_back({p + "ffn_down_shexp.weight", Ep2WeightKind::NativeQuant});
+        if (!is_qsa_layer(g, l)) {
+            out.push_back({p + "attn_qkv.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "attn_gate.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "ssm_out.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "ssm_alpha.weight", Ep2WeightKind::Bf16});
+            out.push_back({p + "ssm_beta.weight", Ep2WeightKind::Bf16});
+            out.push_back({p + "ssm_conv1d.weight", Ep2WeightKind::F32});
+            out.push_back({p + "ssm_norm.weight", Ep2WeightKind::F32});
+            out.push_back({p + "ssm_dt.bias", Ep2WeightKind::F32});
+            out.push_back({p + "ssm_a", Ep2WeightKind::F32});
+        } else {
+            out.push_back({p + "attn_q.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "attn_k.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "attn_v.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "attn_output.weight", Ep2WeightKind::NativeQuant});
+            out.push_back({p + "attn_q_norm.weight", Ep2WeightKind::F32});
+            out.push_back({p + "attn_k_norm.weight", Ep2WeightKind::F32});
+            out.push_back({p + "indexer.k_proj.weight", Ep2WeightKind::Bf16});
+            out.push_back({p + "indexer.k_norm.weight", Ep2WeightKind::F32});
+            out.push_back({p + "indexer.q_proj.weight", Ep2WeightKind::Bf16});
+            out.push_back({p + "indexer.q_norm.weight", Ep2WeightKind::F32});
+        }
+    }
+    if (ple_enabled) {
+        out.push_back({"blk.1.ple_key.weight", Ep2WeightKind::PleKey});
+        out.push_back({"blk.1.ple_value.weight", Ep2WeightKind::Bf16});
+        out.push_back({"blk.1.ple_norm_key.weight", Ep2WeightKind::F32});
+        out.push_back({"blk.1.ple_norm_query.weight", Ep2WeightKind::F32});
+        out.push_back({"blk.1.ple_norm_conv.weight", Ep2WeightKind::F32});
+        out.push_back({"blk.1.ple_conv1d.weight", Ep2WeightKind::PleF16});
+    }
+    out.push_back({"output_hc_norm.weight", Ep2WeightKind::F32});
+    out.push_back({"output_hc_down.weight", Ep2WeightKind::HcProj});
+    out.push_back({"output_hc_up.weight", Ep2WeightKind::HcProj});
+    return out;
+}
+
+inline std::string ep2_format_missing_weights(const std::vector<std::string>& problems) {
+    if (problems.empty()) return {};
+    std::string msg = "ep2: weight self-check failed (" + std::to_string(problems.size()) + " issue";
+    if (problems.size() != 1) msg += "s";
+    msg += "):";
+    for (const auto& item : problems) {
+        msg += "\n  - ";
+        msg += item;
+    }
+    return msg;
+}
+
 }  // namespace strata::core

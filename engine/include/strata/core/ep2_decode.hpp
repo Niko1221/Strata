@@ -259,6 +259,8 @@ private:
         cudaGraphExec_t commit_exec = nullptr;
     };
 
+    bool validate_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0,
+                          std::string& err) const;
     bool init_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0, std::string& err);
     bool init_mailbox(std::string& err);
     bool probe_p2p(std::string& err);
