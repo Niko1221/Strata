@@ -1320,10 +1320,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded()) {
+        if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
             R_anchor_ = b.take<float>(T * HC * N);
             R_mprev_ = b.take<float>(T * HC * N);
-            R_m0_ = b.take<float>(T * HC * N);
+            R_m0_ = la.needs_separate_m0() ? b.take<float>(T * HC * N) : (la.dual_coda ? nullptr : R_mprev_);
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
             cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
@@ -3849,11 +3849,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 cudaMemcpyDeviceToDevice, cs);
             }
             if (stp.save_mprev_after) {
-                if (pass == 0) {
+                if (pass == 0 && R_m0_ != nullptr && R_m0_ != R_mprev_) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
                 }
-                if (cd_here)
+                if (cd_here && R_m0_ != nullptr)
                     loop_cd_hidden_per_tok(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), cd_omega_ + tb, n, cs);
                 cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs);
