@@ -151,6 +151,15 @@ bool ple_batch_enabled() {
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 #if !defined(STRATA_PREFILL_MMQ) && !defined(STRATA_PREFILL_FUSED)
 // A build without the llama.cpp sources (no STRATA_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.  (P4-SPLIT: a build with
@@ -383,14 +392,22 @@ inline bool force_pageable() {
     static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
+inline bool cpu_governor_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_CPU_GOVERNOR");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
 // #1057: the Stager threads wait by sleeping (atomic wait, blocking-sync events) instead of a yield spin.  On Linux the
 // spinners starved a pinned host thread (DGX Spark IQ3_S 8K prompt 91 -> 1,222 tok/s with sleeping waits); on Windows
 // the 5070 read an 8K Q2_0 prompt 1.2% slower with them (1,469.5 -> 1,452 tok/s, 10 pairs), so they stay spinning
-// there.  Same output either way.  STRATA_STAGER_SLEEP=1/0 forces either.
+// there unless STRATA_CPU_GOVERNOR=1 is set.  Same output either way.  STRATA_STAGER_SLEEP=1/0 forces either.
 inline bool stager_sleep() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_STAGER_SLEEP");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        if (cpu_governor_on()) return true;
 #if defined(_WIN32)
         return false;
 #else
@@ -1247,11 +1264,19 @@ struct Stager {
                                                                       : cudaEventDisableTiming) != cudaSuccess) return false;
         }
         cudaGetDevice(&device);
+        const bool gov = cpu_governor_on();
+        if (gov) {
+            std::fprintf(stderr, "strata prefill: CPU governor enabled on stager (%d threads, BelowNormal, %s)\n",
+                         nthreads, stager_sleep() ? "sleeping waits" : "spin waits");
+        }
         for (int t = 0; t < nthreads; ++t)
-            threads.emplace_back([this] {
+            threads.emplace_back([this, gov] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
                 strata::platform::name_this_thread("strata-stage");
+#if defined(_WIN32)
+                if (gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
                 if (keep) strata::aux_cpus::note_owned_thread();
                 else strata::aux_cpus::pin_current_thread();
@@ -1285,7 +1310,14 @@ struct Stager {
                 // never waits for a buffer of its own)
                 int k = 1;
                 const int j = claim(seen, batch, k);
-                if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
+                if (j < 0) {
+                    if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if defined(STRATA_ATOMIC_WAIT)
+                        if (stager_sleep()) active.notify_all();
+#endif
+                    }
+                    break;
+                }
                 for (int i = j; i < j + k; ++i) {
                     // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
                     // (atomic wait, and a blocking-sync event below), not a yield spin - 32 spinners took every core
@@ -1300,7 +1332,13 @@ struct Stager {
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+#if defined(STRATA_ATOMIC_WAIT)
+                        if (stager_sleep())
+                            while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire))
+                                ready[(size_t) (i - kRing)].wait(0);
+                        else
+#endif
+                            while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
@@ -1322,8 +1360,17 @@ struct Stager {
                     std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
                     std::abort();
                 }
-                for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
-                active.fetch_sub(1, std::memory_order_acq_rel);
+                for (int i = j; i < j + k; ++i) {
+                    ready[(size_t) i].store(1, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT)
+                    if (stager_sleep()) ready[(size_t) i].notify_all();
+#endif
+                }
+                if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+#if defined(STRATA_ATOMIC_WAIT)
+                    if (stager_sleep()) active.notify_all();
+#endif
+                }
             }
         }
     }
@@ -1373,7 +1420,12 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+#if defined(STRATA_ATOMIC_WAIT)
+        if (stager_sleep())
+            while (!ready[(size_t) j].load(std::memory_order_acquire)) ready[(size_t) j].wait(0);
+        else
+#endif
+            while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -1390,8 +1442,11 @@ struct Stager {
         issued.store(1 << 30, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
+        if (stager_sleep())
+            for (int a; (a = active.load(std::memory_order_acquire)) != 0;) active.wait(a);
+        else
 #endif
-        while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+            while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }
 };
 
@@ -2702,7 +2757,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 std::fprintf(stderr, "prefill: the GGUF experts are %.0f%% in the page cache; the stager takes the RAM profile\n", warm * 100.0);
             }
         }
-        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32) : files ? 32 : std::max(2, std::min(4, hw / 4));
+        const int gov_ssd_threads = std::clamp(hw / 2, 4, 16);
+        const int threads = stv ? std::clamp(std::atoi(stv), 1, 32)
+                                : files ? (cpu_governor_on() ? gov_ssd_threads : 32)
+                                        : std::max(2, std::min(4, hw / 4));
         if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
         // pp-opt: with files, each thread claims runs of neighbouring blobs and reads them as one request (copy_blobs);
         // STRATA_STAGER_BATCH=1 is the A/B arm (one blob per request, as before)
