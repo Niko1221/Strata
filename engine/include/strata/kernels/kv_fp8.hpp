@@ -16,7 +16,12 @@
 #include <cstdint>
 #include <cstring>
 
+// In gfx906 HIP-compat builds this header is reached before the engine's CUDA
+// compatibility header, so clang already defines __HIPCC__ but has not yet
+// loaded HIP's __host__/__device__/__forceinline__ definitions. Include the
+// runtime here to keep the host/device annotation valid in every include order.
 #if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
 #define STRATA_KVF8_MEMCPY __builtin_memcpy   // clang HIP with the MSVC STL (Windows): std::memcpy is host-only inside a __host__ __device__ function
 #else
 #define STRATA_KVF8_MEMCPY std::memcpy
