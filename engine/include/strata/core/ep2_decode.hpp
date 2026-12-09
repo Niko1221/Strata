@@ -4,6 +4,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -37,7 +38,8 @@ public:
     };
 
     bool init(const Config& cfg,
-              const WeightTable& wt0,
+              WeightTable& wt0,
+              NativeDense* native_dense0,
               const ModelGeometry& g,
               SessionState& ss0,
               const NativeHead& head0,
@@ -48,6 +50,8 @@ public:
 
     void close();
     bool active() const { return active_; }
+    bool dropped_native_dense() const { return dropped_native_dense_; }
+    uint64_t native_dense_freed_bytes() const { return vram_native_freed_; }
     int dev0() const { return r_[0].dev; }
     int max_t() const { return max_t_; }
     int64_t vocab() const { return n_vocab_; }
@@ -85,15 +89,6 @@ private:
         uint64_t bytes = 0;
     };
 
-    struct NativeRowSlices {
-        static constexpr int kMaxSlices = 4;
-        int type = -1;
-        int n_slices = 0;
-        const void* data[kMaxSlices] = {};
-        int out_off[kMaxSlices] = {};
-        int rows[kMaxSlices] = {};
-    };
-
     struct LayerShard {
         // Duplicated HC / router weights on rank 1 (rank 0 aliases wt0_)
         const float* hc_norm[2] = {};
@@ -116,8 +111,6 @@ private:
         // GDN half-head weights (HK=8, HV=16, C=4096, ZV=2048)
         NativeSlice gdn_qkv;
         NativeSlice gdn_gate;
-        NativeRowSlices gdn_qkv_alias;
-        NativeRowSlices gdn_gate_alias;
         NativeSlice gdn_out;
         const float* gdn_conv = nullptr;
         const uint16_t* gdn_alpha = nullptr;
@@ -158,6 +151,7 @@ private:
     struct RankState {
         int dev = -1;
         cudaStream_t cs = nullptr;
+        void* wt_arena = nullptr;
         std::vector<void*> owned_allocs;
         std::vector<LayerShard> layers;
         HeadShard head;
@@ -206,7 +200,6 @@ private:
         float* h_L = nullptr;
         float* gate_L = nullptr;
         float* beta_L = nullptr;
-        float* slice_tmp = nullptr;
         float* z = nullptr;
         float* y = nullptr;
         float* qfull = nullptr;
@@ -291,7 +284,9 @@ private:
 
     bool validate_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0,
                           std::string& err) const;
-    bool init_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0, std::string& err);
+    bool init_weights(WeightTable& wt0, NativeDense* native_dense0, const NativeHead& head0,
+                      const SessionState& ss0, std::string& err);
+    bool verify_split_prefill_parity(const WeightTable& wt0, std::string& err);
     bool init_mailbox(std::string& err);
     bool probe_p2p(std::string& err);
     bool init_decode_state(const SessionState& ss0, std::string& err);
@@ -329,6 +324,8 @@ private:
     bool gdn_grouped_ = false;
     bool ple_enabled_ = false;
     bool hc_q8_active_ = false;
+    bool dropped_native_dense_ = false;
+    uint64_t vram_native_freed_ = 0;
     int check_mode_ = 0;
     bool check_done_ = false;
     bool check_multi_done_ = false;
@@ -355,9 +352,11 @@ private:
 
     ModelGeometry g_{};
     ModelGeometry g_half_{};
-    const WeightTable* wt0_ = nullptr;
+    WeightTable* wt0_ = nullptr;
     const NativeHead* head0_ = nullptr;
     SessionState* ss0_ = nullptr;
+    std::vector<Ep2WeightSplit> split_specs_;
+    std::vector<std::string> split_names_;
     ExpertCache cache1_;
     RankState r_[2];
     std::vector<int32_t> host_res_[2];

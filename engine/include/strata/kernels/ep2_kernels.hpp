@@ -39,4 +39,7 @@ void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, i
 void ep2_scatter_rows_f32(const float* src, float* dst, int dst_off, int slice_rows, int dst_stride, int T,
                           void* stream);
 
+void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_stride, int dst_stride,
+                          int src_col_off, int dst_col_off, int cols, void* stream);
+
 }  // namespace strata::kernels

@@ -219,6 +219,7 @@ bool arena_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out) {
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
+    std::string name;
     WeightRef* ref;
     int type;
     uint64_t bytes;
@@ -360,9 +361,60 @@ void NativeDense::release() {
     weights_.clear();
     packed_keys_.clear();
     hc_soa_keys_.clear();
+    owned_matrices_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
     tensor_count_ = 0;
+    allocated_ = 0;
+}
+
+uint64_t NativeDense::release_matrices(const std::set<std::string>& names, WeightTable& table, uint64_t* alloc_freed) {
+    if (alloc_freed) *alloc_freed = 0;
+    if (names.empty() || owned_matrices_.empty()) return 0;
+    uint64_t freed_payload = 0;
+    uint64_t freed_alloc = 0;
+    // An arena slice is not its own cudaMalloc. Free only pointers this object allocated one by one.
+    auto free_ptr = [&](void* p) {
+        if (!p) return;
+        auto pk = std::find(packed_keys_.begin(), packed_keys_.end(), static_cast<const void*>(p));
+        if (pk != packed_keys_.end()) {
+            strata::kernels::native_q8_0_packed_unregister(p);
+            packed_keys_.erase(pk);
+        }
+        auto hk = std::find(hc_soa_keys_.begin(), hc_soa_keys_.end(), static_cast<const void*>(p));
+        if (hk != hc_soa_keys_.end()) {
+            strata::kernels::fused_gr_hc_soa128_unregister(p);
+            hc_soa_keys_.erase(hk);
+        }
+        auto it = std::find(weights_.begin(), weights_.end(), p);
+        if (it == weights_.end()) return;
+        weights_.erase(it);
+        cudaFree(p);
+    };
+    std::vector<OwnedMatrix> kept;
+    kept.reserve(owned_matrices_.size());
+    for (auto& m : owned_matrices_) {
+        if (!names.count(m.name)) {
+            kept.push_back(std::move(m));
+            continue;
+        }
+        if (m.ref != nullptr && m.ref->native_data == m.data) {
+            m.ref->native_data = nullptr;
+            m.ref->native_bytes = 0;
+        } else if (WeightRef* r = table.find_mut(m.name); r != nullptr && r->native_data == m.data) {
+            r->native_data = nullptr;
+            r->native_bytes = 0;
+        }
+        free_ptr(m.packed);
+        free_ptr(m.data);
+        freed_payload += m.bytes;
+        freed_alloc += m.alloc_b;
+        bytes_ = bytes_ > m.bytes ? (bytes_ - m.bytes) : 0;
+        allocated_ = allocated_ > m.alloc_b ? (allocated_ - m.alloc_b) : 0;
+    }
+    owned_matrices_ = std::move(kept);
+    if (alloc_freed) *alloc_freed = freed_alloc;
+    return freed_payload;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -573,7 +625,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += arena_on ? dense_arena_align_up(q8.size()) : alloc_bytes(q8.size());
                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                                  tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), data_ptr, std::move(data), nullptr, DevicePtr()});
+                    pending.push_back(Pending{tensor.name, &ref, 8, (uint64_t) q8.size(), data_ptr, std::move(data), nullptr, DevicePtr()});
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -637,7 +689,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
+                pending.push_back(Pending{tensor.name, &ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -773,6 +825,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         } else {
             weights_.reserve(weights_.size() + pending.size());
         }
+        owned_matrices_.reserve(pending.size());
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
         for (auto& item : pending) {
@@ -795,6 +848,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (item.packed) weights_.push_back(item.packed.release());
             }
             if (item.data) weights_.push_back(item.data.release());
+            const uint64_t ab = alloc_bytes(item.bytes) + (item.packed_ptr ? alloc_bytes(item.bytes) : 0ull);
+            owned_matrices_.push_back(OwnedMatrix{item.name, item.ref, item.data_ptr, item.packed_ptr, item.bytes, ab});
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

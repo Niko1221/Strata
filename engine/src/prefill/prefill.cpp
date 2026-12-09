@@ -4465,6 +4465,12 @@ struct ColdTrace {
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
+    if (w->ep2_split != nullptr) {
+        const bool ct = g_cold.begin();
+        gm.native_split(X, *w->ep2_split, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+        if (ct) g_cold.end("native_split", name, T, w->ne1, w->ne0);
+        return true;
+    }
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);

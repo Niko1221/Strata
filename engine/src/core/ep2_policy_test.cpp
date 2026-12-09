@@ -354,6 +354,152 @@ int main() {
         check(tp0.size() == 5120 && tp1.size() == 5120, "saturation balances 50/50");
     }
 
+    // Verify 1-card NativeDense drop + Verifier skip policy gates.
+    {
+        check(!ep2_should_drop_native_dense(false, 0, false), "EP2 off never drops native dense");
+        check(ep2_should_drop_native_dense(true, 0, false), "EP2 active + check=0 drops native dense");
+        check(!ep2_should_drop_native_dense(true, 1, false), "STRATA_EP2_CHECK=1 keeps native dense");
+        check(!ep2_should_drop_native_dense(true, 2, false), "STRATA_EP2_CHECK=2 keeps native dense");
+        check(!ep2_should_drop_native_dense(true, 0, true), "STRATA_EP2_KEEP_NATIVE=1 keeps native dense");
+
+        check(!ep2_should_skip_verifier(false, 0, false), "EP2 off never skips verifier");
+        check(ep2_should_skip_verifier(true, 0, true), "EP2 active + check=0 + dropped skips verifier");
+        check(ep2_should_skip_verifier(true, 0, false), "EP2 active + check=0 skips verifier");
+        check(!ep2_should_skip_verifier(true, 1, false), "STRATA_EP2_CHECK=1 keeps verifier");
+    }
+
+    // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.
+    {
+        const ModelGeometry g = make_q4_lite();
+        const ModelGeometry gh = ep2_half_geometry(g);
+        constexpr int64_t kGemmScratchElems = 32ll << 20;
+        auto q8_bytes = [](int64_t rows, int64_t cols) -> uint64_t {
+            return (uint64_t) rows * (uint64_t) (cols / 32) * 34ull;
+        };
+
+        auto test_row_split = [&](int64_t N, int64_t K,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r0,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r1,
+                                  const char* label) {
+            Ep2WeightSplit sp{};
+            sp.split_axis = 0;
+            ep2_add_split_pieces(sp, 0, r0);
+            ep2_add_split_pieces(sp, 1, r1);
+            check(ep2_validate_split_pieces(sp, N, N / 2), label);
+            const int64_t need = ep2_split_scratch_elems_needed(0, N, K, 0, q8_bytes(N / 2, K));
+            check(need <= kGemmScratchElems, "row-split fits in 32M FP16 GEMM_SCRATCH");
+
+            // Simulate slicing + reconstruction on row indices (scaled down cols=4 for speed).
+            constexpr int64_t C = 4;
+            std::vector<uint32_t> full((size_t) (N * C));
+            for (int64_t r = 0; r < N; ++r)
+                for (int64_t c = 0; c < C; ++c) full[(size_t) (r * C + c)] = (uint32_t) (r * 13 + c + 1);
+            std::vector<uint32_t> rk_buf[2];
+            const std::vector<std::pair<int64_t, int64_t>>* rgs[2] = {&r0, &r1};
+            for (int rk = 0; rk < 2; ++rk) {
+                for (const auto& rg : *rgs[rk]) {
+                    const size_t base = (size_t) rg.first * C;
+                    rk_buf[rk].insert(rk_buf[rk].end(), full.begin() + (ptrdiff_t) base,
+                                      full.begin() + (ptrdiff_t) (base + (size_t) rg.second * C));
+                }
+            }
+            std::vector<uint32_t> rec((size_t) (N * C), 0u);
+            for (int i = 0; i < sp.n_pieces; ++i) {
+                const auto& pc = sp.pieces[i];
+                for (int r = 0; r < pc.count; ++r)
+                    for (int64_t c = 0; c < C; ++c)
+                        rec[(size_t) ((pc.dst_off + r) * C + c)] = rk_buf[pc.rank][(size_t) ((pc.src_off + r) * C + c)];
+            }
+            check(rec == full, label);
+        };
+
+        auto test_col_split = [&](int64_t N, int64_t K,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r0,
+                                  const std::vector<std::pair<int64_t, int64_t>>& r1,
+                                  const char* label) {
+            Ep2WeightSplit sp{};
+            sp.split_axis = 1;
+            sp.rank_cols = (int) (K / 2);
+            ep2_add_split_pieces(sp, 0, r0);
+            ep2_add_split_pieces(sp, 1, r1);
+            check(ep2_validate_split_pieces(sp, K, K / 2), label);
+            const int64_t need = ep2_split_scratch_elems_needed(1, N, K, K / 2, q8_bytes(N, K / 2));
+            check(need <= kGemmScratchElems, "col-split fits in 32M FP16 GEMM_SCRATCH");
+
+            // Simulate slicing + reconstruction on 4 rows across all K columns.
+            constexpr int64_t R = 4;
+            std::vector<uint32_t> full((size_t) (R * K));
+            for (int64_t r = 0; r < R; ++r)
+                for (int64_t c = 0; c < K; ++c) full[(size_t) (r * K + c)] = (uint32_t) (r * 9973 + c + 7);
+            std::vector<uint32_t> rk_buf[2];
+            const std::vector<std::pair<int64_t, int64_t>>* rgs[2] = {&r0, &r1};
+            for (int rk = 0; rk < 2; ++rk) {
+                rk_buf[rk].resize((size_t) (R * (K / 2)));
+                for (int64_t r = 0; r < R; ++r) {
+                    int64_t dst_c = 0;
+                    for (const auto& rg : *rgs[rk]) {
+                        for (int64_t j = 0; j < rg.second; ++j)
+                            rk_buf[rk][(size_t) (r * (K / 2) + dst_c + j)] = full[(size_t) (r * K + rg.first + j)];
+                        dst_c += rg.second;
+                    }
+                }
+            }
+            std::vector<uint32_t> rec((size_t) (R * K), 0u);
+            for (int i = 0; i < sp.n_pieces; ++i) {
+                const auto& pc = sp.pieces[i];
+                for (int64_t r = 0; r < R; ++r)
+                    for (int j = 0; j < pc.count; ++j)
+                        rec[(size_t) (r * K + pc.dst_off + j)] = rk_buf[pc.rank][(size_t) (r * (K / 2) + pc.src_off + j)];
+            }
+            check(rec == full, label);
+        };
+
+        // Shared expert (3 matrices)
+        test_row_split(g.n_ff_shexp, g.n_embd, {{0, gh.n_ff_shexp}}, {{gh.n_ff_shexp, gh.n_ff_shexp}}, "shexp_gate/up split");
+        test_col_split(g.n_embd, g.n_ff_shexp, {{0, gh.n_ff_shexp}}, {{gh.n_ff_shexp, gh.n_ff_shexp}}, "shexp_down split");
+
+        // QSA (4 matrices)
+        const int64_t qh = gh.n_head * 2 * g.head_dim;
+        const int64_t kvh = gh.n_head_kv * g.head_dim;
+        const int64_t oh = gh.n_head * g.head_dim;
+        test_row_split(g.n_head * 2 * g.head_dim, g.n_embd, {{0, qh}}, {{qh, qh}}, "qsa_q split");
+        test_row_split(g.n_head_kv * g.head_dim, g.n_embd, {{0, kvh}}, {{kvh, kvh}}, "qsa_k/v split");
+        test_col_split(g.n_embd, g.n_head * g.head_dim, {{0, oh}}, {{oh, oh}}, "qsa_o split");
+
+        // GDN (3 matrices, both tiled and grouped)
+        for (bool grouped : {false, true}) {
+            std::vector<std::pair<int64_t, int64_t>> qkv_r[2], v_r[2];
+            for (int rk = 0; rk < 2; ++rk) {
+                const Ep2GdnSlices sl = ep2_gdn_slices(rk, grouped);
+                qkv_r[rk].emplace_back(sl.q.begin * g.ssm_state_size, sl.q.count * g.ssm_state_size);
+                qkv_r[rk].emplace_back(g.ssm_k_heads * g.ssm_state_size + sl.k.begin * g.ssm_state_size,
+                                       sl.k.count * g.ssm_state_size);
+                for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                    qkv_r[rk].emplace_back(2 * g.ssm_k_heads * g.ssm_state_size + sl.v[vi].begin * g.ssm_state_size,
+                                           sl.v[vi].count * g.ssm_state_size);
+                    v_r[rk].emplace_back(sl.v[vi].begin * g.ssm_state_size, sl.v[vi].count * g.ssm_state_size);
+                }
+            }
+            test_row_split(g.ssm_conv_channels, g.n_embd, qkv_r[0], qkv_r[1], grouped ? "gdn_qkv grouped" : "gdn_qkv tiled");
+            test_row_split(g.ssm_value_dim, g.n_embd, v_r[0], v_r[1], grouped ? "gdn_gate grouped" : "gdn_gate tiled");
+            test_col_split(g.n_embd, g.ssm_value_dim, v_r[0], v_r[1], grouped ? "gdn_out grouped" : "gdn_out tiled");
+        }
+
+        // Negative validation tests: overlap and gap must fail.
+        {
+            Ep2WeightSplit bad{};
+            ep2_add_split_pieces(bad, 0, {{0, 256}});
+            ep2_add_split_pieces(bad, 1, {{128, 256}});
+            check(!ep2_validate_split_pieces(bad, 512, 256), "overlapping split rejected");
+        }
+        {
+            Ep2WeightSplit bad{};
+            ep2_add_split_pieces(bad, 0, {{0, 200}});
+            ep2_add_split_pieces(bad, 1, {{256, 256}});
+            check(!ep2_validate_split_pieces(bad, 512, 256), "gapped split rejected");
+        }
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }
