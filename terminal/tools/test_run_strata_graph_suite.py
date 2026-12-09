@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_strata_graph_suite as S
+import strata_graph_agent as A
 
 
 class SuiteRunnerTests(unittest.TestCase):
@@ -81,6 +82,26 @@ class SuiteRunnerTests(unittest.TestCase):
                 ["4129256:strata-server(port=19184)"],
             )
             self.assertEqual(S.external_benchmark_processes(19184, Path(tmp)), [])
+
+    def test_wait_for_idle_waits_for_api_to_return_after_engine_cutover(self):
+        replies = [
+            A.GraphAgentError("Strata API request failed: connection refused"),
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"data": [{"id": "strata/test"}]},
+        ]
+        def status_call(url, timeout=5):
+            value = replies.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        S.wait_for_idle(
+            "http://127.0.0.1:1234", "strata/test",
+            max_wait=1, poll_interval=0,
+            status_call=status_call,
+            process_probe=lambda target_port: [],
+            sleep=lambda _: None,
+        )
+        self.assertEqual(replies, [])
 
     def test_wait_for_idle_rejects_wrong_model(self):
         replies = [

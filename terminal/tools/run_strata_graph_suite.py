@@ -113,24 +113,32 @@ def wait_for_idle(
     deadline = time.monotonic() + max_wait
     last_state = "unknown"
     while True:
-        status = status_call(base_url.rstrip("/") + "/v1/status", timeout=5)
-        activity = status.get("activity") if isinstance(status.get("activity"), dict) else {}
-        in_flight = activity.get("in_flight")
-        if status.get("loaded") is not True:
-            raise SuiteError("target Strata model is not loaded")
-        if type(in_flight) is int and in_flight == 0:
-            listing = status_call(base_url.rstrip("/") + "/v1/models", timeout=5)
-            data = listing.get("data")
-            if not isinstance(data, list) or not any(
-                isinstance(item, dict) and item.get("id") == model for item in data
-            ):
-                raise SuiteError("target model identity is not present in the loaded model catalog")
-            external = process_probe(target_port)
-            if not external:
-                return
-            last_state = "external benchmark active: " + ",".join(external)
+        try:
+            status = status_call(base_url.rstrip("/") + "/v1/status", timeout=5)
+        except agent.GraphAgentError as exc:
+            last_state = f"target API unavailable: {exc}"
         else:
-            last_state = f"in_flight={in_flight!r}"
+            activity = status.get("activity") if isinstance(status.get("activity"), dict) else {}
+            in_flight = activity.get("in_flight")
+            if status.get("loaded") is not True:
+                last_state = "target Strata model is not loaded"
+            elif type(in_flight) is int and in_flight == 0:
+                try:
+                    listing = status_call(base_url.rstrip("/") + "/v1/models", timeout=5)
+                except agent.GraphAgentError as exc:
+                    last_state = f"target model catalog unavailable: {exc}"
+                else:
+                    data = listing.get("data")
+                    if not isinstance(data, list) or not any(
+                        isinstance(item, dict) and item.get("id") == model for item in data
+                    ):
+                        raise SuiteError("target model identity is not present in the loaded model catalog")
+                    external = process_probe(target_port)
+                    if not external:
+                        return
+                    last_state = "external benchmark active: " + ",".join(external)
+            else:
+                last_state = f"in_flight={in_flight!r}"
         if time.monotonic() >= deadline:
             raise SuiteError(f"timed out waiting for idle endpoint ({last_state})")
         sleep(poll_interval)
