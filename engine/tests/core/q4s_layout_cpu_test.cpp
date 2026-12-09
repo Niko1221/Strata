@@ -203,6 +203,27 @@ bool test_layout_v6_and_v5() {
         }
     }
 
+    // 1a'. A v6 header without any `sk` line (CRLF line ends too) is refused, as an engine without Q4S refuses v6.
+    {
+        TempDir dir("q4s_v6_nosk");
+        cpu::NativeFmt f8{};
+        std::string ferr;
+        if (!cpu::native_fmt(8, 8, cpu::H, cpu::FF, f8, ferr)) {
+            std::fprintf(stderr, "FAIL test_layout_v6_and_v5: native_fmt(Q8_0) failed: %s\n", ferr.c_str());
+            return false;
+        }
+        std::ofstream f(dir.path / "native_experts.txt", std::ios::binary);
+        f << "# strata native experts v6 (n_expert 4)\r\n";
+        f << "0 8 8 0 " << f8.bytes << "\r\n";
+        f.close();
+        std::ofstream(dir.path / "hadamard.txt").close();
+        std::string err;
+        if (cpu::expert_layout_load(dir.path.string(), 1, 4, err) || err.find("v6") == std::string::npos) {
+            std::fprintf(stderr, "FAIL test_layout_v6_and_v5: a v6 pack without sk lines was not refused (%s)\n", err.c_str());
+            return false;
+        }
+    }
+
     // 1b. Verify v6 `sk` parsing without hadamard.txt.
     const bool geom_ok = (cpu::H % 256) == 0 && (cpu::FF % 256) == 0;
     {
@@ -504,7 +525,7 @@ int main() {
     if (!test_layout_v6_and_v5()) return 1;
     if (!test_header_and_blob_parts()) return 1;
     if (!test_pool_q4s_parity()) return 1;
-    std::printf("PASS q4s_layout_cpu_test (H=%d, FF=%d, kNativeActBytes=%zu, kNativeHBytes=%zu, all 8 S_K codes 0-ULP)\n",
-                cpu::H, cpu::FF, cpu::kNativeActBytes, cpu::kNativeHBytes);
+    std::printf("PASS q4s_layout_cpu_test (H=%d, FF=%d, kNativeActBytes=%zu, kNativeHBytes=%zu, all 8 S_K codes 0-ULP, Q4S CPU ISA %s)\n",
+                cpu::H, cpu::FF, cpu::kNativeActBytes, cpu::kNativeHBytes, cpu::q4s_cpu_isa_name());
     return 0;
 }

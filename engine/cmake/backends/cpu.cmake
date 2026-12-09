@@ -314,6 +314,9 @@ endif()
 set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
 # Qwen4-35B-A3B One-Engine Q4S CPU kernels & .strata container reader: linked into strata_kernels_cpu so both
 # ExpertPool (kNativeTypeQ4s = 150) and Q4sExpertSource (StrataFileReader) share one zstd + S_K + SIMD stack.
+# The q4_lite shape of the CUDA / HIP engines only (STRATA_HAVE_Q4S_BUILD, cmake/strata_geometry.cmake): every other
+# build's strata_kernels_cpu has the sources and libraries it had before.
+if(STRATA_HAVE_Q4S_BUILD)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
   if(NOT TARGET strata_zstd_dec)
     enable_language(C)
@@ -350,21 +353,33 @@ target_sources(strata_kernels_cpu PRIVATE
 )
 # When STRATA_NATIVE_EXPERTS=ON and STRATA_OWN_CPU_QUANT=ON, strata_quant already provides strata::quant::sk::*.
 # Otherwise supply sk_codecs.cpp here so q4_file.cpp resolves dequant_sk_row without duplicate symbols.
+# Contraction off on every compiler (MSVC: /fp:precise; clang-cl / icx: /fp:precise alone allows it, so also -ffp-contract=off).
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+  set(_strata_q4s_fp "/fp:precise;/clang:-ffp-contract=off")
+elseif(MSVC)
+  set(_strata_q4s_fp "/fp:precise")
+else()
+  set(_strata_q4s_fp "-ffp-contract=off")
+endif()
 if(NOT (STRATA_NATIVE_EXPERTS AND STRATA_OWN_CPU_QUANT))
   target_sources(strata_kernels_cpu PRIVATE src/quant/sk_codecs.cpp)
-  if(STRATA_CPU_X86 AND NOT MSVC)
-    set_source_files_properties(src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-  endif()
+  set_source_files_properties(src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
 endif()
 target_include_directories(strata_kernels_cpu PRIVATE src/q4lite)
-if(MSVC)
-  set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
-else()
-  set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-  if(STRATA_CPU_X86)
-    # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags (whitelisted in tools/check_isa_guard.py, no STL/COMDAT);
-    # q4_moe_cpu.cpp, q4_moe_cpu_rdna23.cpp, and native_expert.cpp stay on baseline ISA and dispatch at runtime.
-    target_sources(strata_kernels_cpu PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
+set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
+if(STRATA_CPU_X86)
+  # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags (whitelisted in tools/check_isa_guard.py, no STL/COMDAT), on every compiler:
+  # the engine's Q4S rows (q4s_cpu.cpp) call its kernels behind their own CPU check.  q4lite's own STRATA_RDNA23 pool
+  # (q4_moe_cpu_rdna23.cpp) asks GCC / Clang's __builtin_cpu_supports for AVX-512, so only those compilers define
+  # Q4LITE_HAVE_RDNA23_AVX512 for it; on MSVC-style compilers it is compiled without its AVX-512 tier.
+  target_sources(strata_kernels_cpu PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
+  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}")
+  elseif(MSVC)
+    # (cl.exe: that file spells restrict the GCC way)
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}" COMPILE_DEFINITIONS "__restrict__=__restrict")
+  else()
     set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
       COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
       COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
@@ -372,6 +387,7 @@ else()
       COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
   endif()
 endif()
+endif()   # STRATA_HAVE_Q4S_BUILD
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 endmacro()
@@ -381,8 +397,20 @@ macro(strata_cpu_native_experts)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
-  if(STRATA_CPU_X86 AND NOT MSVC)
-    set_property(SOURCE src/kernels/cpu/native_expert.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+  if(STRATA_HAVE_Q4S_BUILD)
+    # the Q4S (.strata) expert rows (q4s_cpu.cpp: baseline ISA, the CPU check and the NEON / scalar tiers; q4s_avx2.cpp: AVX2 + FMA + F16C;
+    # the AVX-512 tier is q4lite's q4_moe_cpu_rdna23_avx512.cpp, above).  Contraction off on all of them: every multiply-add is the one
+    # written, so each tier is q4_moe_cpu.cpp's scalar expert bit for bit (q4s_layout_cpu_test).
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q4s_cpu.cpp)
+    set_source_files_properties(src/kernels/cpu/q4s_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
+    if(STRATA_CPU_X86)
+      target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q4s_avx2.cpp)
+      if(MSVC)
+        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_strata_q4s_fp}")
+      else()
+        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      endif()
+    endif()
   endif()
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
@@ -620,6 +648,8 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME tqp_cpu_test_fast COMMAND ${CMAKE_COMMAND} -E env STRATA_TQP_AVX2_FAST=1 $<TARGET_FILE:tqp_cpu_test>)
     add_test(NAME tqp_cpu_test_avx2_fast COMMAND ${CMAKE_COMMAND} -E env STRATA_TQP_AVX2_FAST=1 STRATA_FORCE_AVX2=1 $<TARGET_FILE:tqp_cpu_test>)
     set_tests_properties(tqp_cpu_test tqp_cpu_test_avx2 tqp_cpu_test_fast tqp_cpu_test_avx2_fast PROPERTIES TIMEOUT 120)
+  endif()
+  if(STRATA_NATIVE_EXPERTS AND STRATA_HAVE_Q4S_BUILD)
     # Qwen4-35B-A3B One-Engine Q4S layout v6, Q4sBlobHeader + BlobPart assembly, and ExpertPool 0-ULP CPU parity across all 8 codes
     add_executable(q4s_layout_cpu_test tests/core/q4s_layout_cpu_test.cpp)
     target_include_directories(q4s_layout_cpu_test PRIVATE include src/q4lite)

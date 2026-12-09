@@ -63,6 +63,19 @@ elseif(STRATA_HALO_Q4_BUILD)
   message(STATUS "strata: STRATA_HALO_Q4_BUILD ignored (it applies to -DSTRATA_ENABLE_HIP=ON -DSTRATA_GEOMETRY=q4_lite only)")
 endif()
 
+# Qwen4 .strata experts on the main engine (Q4S: Q4sExpertSource, the q4s_* GPU kernels, the Q4S CPU rows, layout v6, MTP.strata), the q4_lite
+# shape of the CUDA and HIP engines only (STRATA_HAVE_Q4S).  Every other build - Flash-Next and the other shapes, Metal, CPU-only - compiles the
+# text it had before: no q4lite sources, no zstd, no .strata reader, no q4s_expert.cu, and the shared files' Q4S code is compiled out.
+# engine/sycl sets the same definition from its own STRATA_SYCL_Q4S (sycl/CMakeLists.txt).  -DSTRATA_Q4S=OFF leaves it out of a q4_lite build.
+option(STRATA_Q4S "CUDA / HIP q4_lite builds: compile the Qwen4 .strata (Q4S) expert route of the main engine" ON)
+set(STRATA_HAVE_Q4S_BUILD OFF)
+if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+   (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
+  set(STRATA_HAVE_Q4S_BUILD ON)
+  add_compile_definitions(STRATA_HAVE_Q4S=1)
+  message(STATUS "strata: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
+endif()
+
 if(_strata_geo_header)
   set(_strata_geo_out "${CMAKE_BINARY_DIR}/strata_geometry")
   file(MAKE_DIRECTORY "${_strata_geo_out}/strata/core")

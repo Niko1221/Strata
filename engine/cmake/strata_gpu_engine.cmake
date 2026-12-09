@@ -99,7 +99,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/tree_verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
-                          src/kernels/cuda/q4s_expert.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu
@@ -108,6 +107,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -280,14 +282,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather and Q4S FWHT/dot parity also rely on explicit rounding.
+    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
-      src/kernels/cuda/q4s_expert.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    if(STRATA_HAVE_Q4S_BUILD)   # the Q4S FWHT / dot parity relies on explicit rounding too
+      set_source_files_properties(src/kernels/cuda/q4s_expert.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
   endif()
 
   # Qwen4-35B-A3B One-Engine Q4S (.strata S_K) GPU operator-level parity & graph-capture test (CUDA + HIP wave32)
-  if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+  if(STRATA_BUILD_TESTS AND STRATA_HAVE_Q4S_BUILD)
     add_executable(q4s_parity src/kernels/q4s_parity.cpp)
     target_include_directories(q4s_parity PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include

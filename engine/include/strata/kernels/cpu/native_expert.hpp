@@ -16,14 +16,24 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the quantized activation of a row of `n` values: the larger of Q8_K (292 bytes per 256), a 32-block
-/// format at 36 bytes per 32 (Q8_1 and friends), and float32 (Q4S FWHT-128 rotated float activations).
+/// Bytes of the quantized activation of a row of `n` values: the larger of Q8_K (292 bytes per 256) and a 32-block
+/// format at 36 bytes per 32 (Q8_1 and friends).
 constexpr size_t native_act_bytes_for(int64_t n) {
     const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
-    const size_t f32 = (size_t) n * sizeof(float);
-    const size_t q = q8k > q81 ? q8k : q81;
+    return q8k > q81 ? q8k : q81;
+}
+#if defined(STRATA_HAVE_Q4S)
+/// The builds that run Qwen4 .strata experts on the pool (STRATA_HAVE_Q4S: the q4_lite shape of the CUDA / HIP / SYCL
+/// engines): a Q4S layer's activation is the FWHT-128-rotated input as float32, n * 4 bytes (2048 values: 8192).
+constexpr size_t native_act_bytes_q4s(int64_t n) {
+    const size_t q = native_act_bytes_for(n), f32 = (size_t) n * sizeof(float);
     return f32 > q ? f32 : q;
 }
+inline constexpr size_t kNativeActBytes =
+    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) : 4096;
+inline constexpr size_t kNativeHBytes =
+    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) : 1024;
+#else
 /// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
 /// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
 inline constexpr size_t kNativeActBytes =
@@ -32,6 +42,7 @@ inline constexpr size_t kNativeActBytes =
 /// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
 inline constexpr size_t kNativeHBytes =
     native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
+#endif
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };
@@ -94,5 +105,10 @@ void q4s_gu_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, con
                  const void* const* act_rot, int nt, float* const* ff, int r0, int r1);
 void q4s_down_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, const uint8_t* body,
                    const void* const* h_rot, int nt, float* const* out, int r0, int r1);
+/// A Q4S layer's activation: the FWHT-128 rotation of x[n] as float32 (q4_moe_cpu.cpp fwht128, bit for bit).
+void q4s_rotate_act(const float* x, float* dst, int64_t n);
+/// The ISA tier the Q4S rows run on this CPU: "AVX-512", "AVX2+FMA+F16C", "NEON" or "scalar" (the same choice for
+/// the whole run; STRATA_FORCE_AVX2 / STRATA_FORCE_ISA cap it as they cap the other rows).
+const char* q4s_cpu_isa_name();
 
 }  // namespace strata::kernels::cpu

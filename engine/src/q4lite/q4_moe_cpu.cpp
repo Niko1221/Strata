@@ -336,8 +336,12 @@ int spec_detect_threads() {
 bool spec_avx2_supported() {
 #if Q4_SPECMOEOFF_HAVE_AVX2_TARGET
     static const bool ok = []() -> bool {
+#if defined(__SYCL_DEVICE_ONLY__)   // engine/sycl compiles this host-only file with -fsycl: the SPIR-V pass has no x86 CPU builtins
+        return false;
+#else
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+#endif
     }();
     return ok;
 #else

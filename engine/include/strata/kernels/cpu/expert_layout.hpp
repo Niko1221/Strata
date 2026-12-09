@@ -126,7 +126,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 /// written only when some layer's roles are in different shards (every other pack stays v3, byte for byte).
 /// v5 = v4 plus `hadamard.txt` beside it: Hadamard-folded experts (hadamard.hpp), written only for such models,
 /// so an engine that cannot rotate the activations refuses the pack instead of running it wrong.
-/// v6 = per-expert Q4S (.strata Section 4) slabs (`sk <layer> <expert> <gu_code> <dn_code> <dn_off> <body_bytes> [sxd_off]`).
+/// v6 = per-expert Q4S (.strata Section 4) slabs (`sk <layer> <expert> <gu_code> <dn_code> <dn_off> <body_bytes> [sxd_off]`),
+/// read only by the builds that compile the Qwen4 .strata route (STRATA_HAVE_Q4S); every other build reads up to v5, as before.
+#if defined(STRATA_HAVE_Q4S)
 inline constexpr int kExpertLayoutVersion = 6;
+#else
+inline constexpr int kExpertLayoutVersion = 5;
+#endif
 
 }  // namespace strata::kernels::cpu

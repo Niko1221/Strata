@@ -1353,6 +1353,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+#if defined(STRATA_HAVE_Q4S)
     if (nfmt->gu_type == strata::core::kNativeTypeQ4s) {
         strata::core::Q4sBlobHeader hdr_copy{};
         const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
@@ -1373,6 +1374,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
         }
         return;
     }
+#endif
     if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -1521,6 +1523,7 @@ void ExpertPool::dep_task(int i) {
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+#if defined(STRATA_HAVE_Q4S)
         if (nfmt->gu_type == strata::core::kNativeTypeQ4s) {
             strata::core::Q4sBlobHeader hdr_copy{};
             const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
@@ -1531,7 +1534,9 @@ void ExpertPool::dep_task(int i) {
                 body = mjobs_[e].blob + strata::core::kQ4sHeaderBytes;
             }
             q4s_gu_rows(*nfmt, *hdr, body, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        } else if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+        } else
+#endif
+        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         } else {
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
@@ -1556,6 +1561,7 @@ void ExpertPool::dep_task(int i) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+#if defined(STRATA_HAVE_Q4S)
     if (nfmt->d_type == strata::core::kNativeTypeQ4s) {
         strata::core::Q4sBlobHeader hdr_copy{};
         const strata::core::Q4sBlobHeader* hdr = mjobs_[e].q4s;
@@ -1566,7 +1572,9 @@ void ExpertPool::dep_task(int i) {
             body = mjobs_[e].blob + strata::core::kQ4sHeaderBytes;
         }
         q4s_down_rows(*nfmt, *hdr, body, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-    } else if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+    } else
+#endif
+    if (narithmetic_ == NativeArithmetic::WindowInvariant) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
@@ -1724,6 +1732,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dg_quant_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(c - b).count();
         }
     }
+#if defined(STRATA_HAVE_Q4S)
     if (f.gu_type == strata::core::kNativeTypeQ4s) {
         for (int e = 0; e < n; ++e) {
             if (jobs[e].q4s != nullptr) multi_bytes += (int64_t) jobs[e].q4s->body_bytes;
@@ -1733,7 +1742,9 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
                 multi_bytes += (int64_t) hdr.body_bytes;
             }
         }
-    } else {
+    } else
+#endif
+    {
         multi_bytes += (int64_t) n * (int64_t) f.bytes;
     }
     mode_ = 0;

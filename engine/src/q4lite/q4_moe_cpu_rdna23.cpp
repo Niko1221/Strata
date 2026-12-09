@@ -137,7 +137,7 @@ struct Align64FloatBuf {
 bool rdna23_avx512_supported() {
 #if Q4_RDNA23_USE_AVX512
     static const bool ok = []() -> bool {
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)   // (engine/sycl's -fsycl device pass: no x86 builtins)
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
