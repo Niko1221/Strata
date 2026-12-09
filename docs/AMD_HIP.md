@@ -331,6 +331,18 @@ them in the server config's `env`, or in the shell.
 | `STRATA_PLE_AUTO_RAM=0` | all | On where the RAM fits | Keep the n-gram table in RAM when `--ple-io` was not given (RDNA4: 8K prompt +22.5%, see [RDNA4](#rdna4-gfx1201)); `=0` keeps the direct reads |
 | `STRATA_TOPK_OLD=1`, `STRATA_TOPK_STREAM=0` | HIP | Off | Run the original top-k kernel, or the register kernel in the 90K-135K band |
 
+### Opt-in in-place Q8_0 packing (`STRATA_Q8_INPLACE=1`)
+
+On gfx11 the default `STRATA_Q8_PACKED=1` keeps a second, packed copy of the dense Q8_0 matrices for decode. On Qwen4-35B-A3B
+that copy is 110 matrices and 1,275 MiB of VRAM. When the experts do not all fit on the card, that memory is worth more as expert
+slots. `STRATA_Q8_INPLACE=1` packs the same matrices in place instead: the same decode kernel reads them, so the answers are the
+same bits as with `STRATA_Q8_PACKED=1`, and the start log says `+0.0 MiB VRAM`.
+
+One RX 7900 XTX under Windows 11, engine 0.1.78, nokeepai Qwen4-35B-A3B Q6_K (29.6 GiB of experts), `--kv int8`, MTP `--spec 3`,
+warm server, median of 9 answers of 128 tokens: 5,433 -> 5,923 expert slots, decode 121.2 -> 128.3 tok/s with MTP and
+93.7 -> 97.2 tok/s without, 8K prompt 2,851 -> 3,083 tok/s. A pack with few Q8_0 dense matrices has little to win back (ISTA-DASLab
+IQ3_S: 6 matrices, 51 MiB). It stays opt-in; it was measured on this one card only.
+
 ### Opt-in chunked prompt GDN on gfx11
 
 `STRATA_GDN_CHUNKED=1` runs the prompt's gated DeltaNet recurrence in 16-token chunks on the gfx11 matrix cores, with FP16
