@@ -215,6 +215,43 @@ Tuning complete on dev engine 0.1.77: all candidate knobs tested and rejected
 except the gfx1151 opt-in switch set itself. Final adopted config:
 `--expert-frac 0.8 --kv int8 --ple-io direct --parallel 4` + `STRATA_FAST=1`.
 
+## Agent-level benchmaxing (no_context suite)
+
+Ran the graph benchmark `no_context` suite (7 agent-style investigative prompts)
+against both engines. `fixed_context`/`adaptive` modes require the SSH bridge
+to x1-370 and were not run here.
+
+| metric | live 0.1.75.1 (port 1234) | dev 0.1.77 (port 19184) | delta |
+|---|---:|---:|---:|
+| cases completed | 7 / 7 | 7 / 7 | — |
+| total completion tokens | 2978 | 2856 | −4.1% |
+| total model latency | 78.05 s | 72.89 s | −6.6% |
+| aggregate decode tok/s | 38.16 | 39.18 | **+2.7%** |
+| avg latency per case | 11150 ms | 10413 ms | −6.6% |
+
+Reports: `dev/agent-bench-live-1234/results.jsonl` (live) and
+`dev/agent-bench-dev-0177-19184/results.jsonl` (dev engine), plus the
+single-stream reports in `dev/bench-live-1234/` and `dev/bench-dev-0177/`.
+
+Run the suite yourself:
+
+```sh
+# against the live qualified service (port 1234)
+python3 terminal/tools/strata_graph_benchmark.py \
+  --dataset benchmarks/strata_graph_eval_v1.jsonl \
+  --case-id <case-id> --mode no_context \
+  --output dev/agent-bench-live-1234/results.jsonl \
+  --base-url http://127.0.0.1:1234
+
+# against the dev engine (port 19184, requires stopping the qualified service first)
+STRATA_FAST=1 dev/serve-fast.sh   # starts dev engine 0.1.77 on port 19184
+python3 terminal/tools/strata_graph_benchmark.py \
+  --dataset benchmarks/strata_graph_eval_v1.jsonl \
+  --case-id <case-id> --mode no_context \
+  --output dev/agent-bench-dev-0177-19184/results.jsonl \
+  --base-url http://127.0.0.1:19184
+```
+
 ## Tuning plan (gfx1151, Linux)
 
 Defaults already on for gfx1151 are in `docs/STRIX_HALO.md` §4. Opt-in switches
