@@ -23817,6 +23817,9 @@ int main(int argc, char** argv) {
                     if (!stage_verifier(k).ar_live()) return -1;
                     mt = std::min(mt, stage_verifier(k).max_t());
                 }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (ep2.active()) mt = std::min(mt, ep2.max_t());
+#endif
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
@@ -24963,6 +24966,8 @@ int main(int argc, char** argv) {
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             if (ep2.active() && !pl_ran && !cancelled) {
+                S_mtp = std::min(S_mtp, ep2.max_t());
+                S_look = std::min(S_look, ep2.max_t());
                 ep2.set_sampling(req_sp);
                 ep2.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
                 if (!ep2.sync_from_prefill(ss, p, err)) {
@@ -25120,6 +25125,13 @@ int main(int argc, char** argv) {
                 }
                 int T_mtp = T;
                 T += chain_n;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (ep2.active() && T > ep2.max_t()) {
+                    T = ep2.max_t();
+                    T_mtp = std::min(T_mtp, T);
+                    chain_n = std::max(0, T - T_mtp);
+                }
+#endif
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
