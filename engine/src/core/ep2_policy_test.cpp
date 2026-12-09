@@ -366,6 +366,13 @@ int main() {
         check(ep2_should_skip_verifier(true, 0, true), "EP2 active + check=0 + dropped skips verifier");
         check(ep2_should_skip_verifier(true, 0, false), "EP2 active + check=0 skips verifier");
         check(!ep2_should_skip_verifier(true, 1, false), "STRATA_EP2_CHECK=1 keeps verifier");
+
+        // Serve window-size mask clamping for EP2 / STRATA_EP2_CHECK=1 (drops T=12 when max_t=8).
+        const uint64_t serve_mask = (1ull << 1) | (1ull << 2) | (1ull << 3) | (1ull << 4) | (1ull << 12);
+        const uint64_t clamped = ep2_clamp_size_mask(serve_mask, 8);
+        check(clamped == ((1ull << 1) | (1ull << 2) | (1ull << 3) | (1ull << 4)), "clamps T=12 out of serve window mask");
+        check(ep2_clamp_size_mask(serve_mask, 12) == serve_mask, "keeps T=12 when max_t=12");
+        check(ep2_clamp_size_mask(serve_mask, 0) == 0u, "max_t=0 yields empty mask");
     }
 
     // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.
