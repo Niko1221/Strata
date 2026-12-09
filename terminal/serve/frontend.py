@@ -1913,6 +1913,7 @@ class OutputParser:
         self.pending: list[list] = []
         self.rescued = 0             # calls delivered from the reasoning
         self.notes: list[str] = []   # #4427: what was repaired in the arguments of the calls (a damaged JSON array or object)
+        self.missing_required: list[dict] = []   # calls missing schema-required arguments
         self.after_think = False     # #4077: the reasoning ended at a bare `</think>` (a second one in the answer is a stray)
         self.stray_think = 0         # ... and the strays of that kind dropped from the answer
         self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
@@ -3115,6 +3116,11 @@ class OutputParser:
             return [Event("content", self._track(body if bare else CALL_START + body + CALL_END))]
         if self.scall is not None:
             call.id = self.scall.id
+        req_fields = ((self.schemas.get(call.name) or {}).get("parameters") or {}).get("required") or []
+        if req_fields and isinstance(call.arguments, dict):
+            missing = [r for r in req_fields if r not in call.arguments]
+            if missing:
+                self.missing_required.append({"name": call.name, "missing": missing})
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
