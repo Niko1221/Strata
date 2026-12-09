@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -81,6 +82,7 @@ def run_static_agent(
 
     resolved_model = model
     if model_call is None:
+        agent.fleet_admission_guard()
         resolved_model = _preflight(base_url, resolved_model, timeout)
     elif not resolved_model:
         raise BenchmarkError("tests using model_call must provide a model ID")
@@ -119,8 +121,9 @@ def run_static_agent(
             "archive_complete": False,
             "verification_claims_supported": False,
         })
-        # Retrieval can take time. Recheck immediately before model admission.
+        # Retrieval can take time. Recheck fleet and endpoint admission before inference.
         if model_call is None:
+            agent.fleet_admission_guard()
             confirmed_model = _preflight(base_url, resolved_model, timeout)
             if confirmed_model != resolved_model:
                 raise agent.GraphAgentError("Strata model identity changed during fixed-context retrieval")
@@ -148,6 +151,8 @@ def run_static_agent(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if model_call is None:
+        agent.fleet_admission_guard()
     started = time.perf_counter()
     response = model_call(body) if model_call is not None else agent.http_json(
         base_url + "/v1/chat/completions", body, timeout
@@ -295,24 +300,41 @@ def main(argv=None) -> int:
     parser.add_argument("--model")
     parser.add_argument("--max-tokens", type=int, default=768)
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument(
+        "--runs", type=int, default=None,
+        help="repeat this case (default: STRATA_RUNS environment variable or 1)",
+    )
     args = parser.parse_args(argv)
     if args.mode in ("fixed_context", "adaptive") and not args.enable_repository_context:
         parser.error("fixed_context and adaptive modes require --enable-repository-context")
     if args.mode == "no_context" and args.enable_repository_context:
         parser.error("no_context mode must not enable repository context")
     try:
+        runs = args.runs
+        if runs is None:
+            runs = int(os.environ.get("STRATA_RUNS", "1"))
+        if not 1 <= runs <= 10:
+            parser.error("--runs / STRATA_RUNS must be between 1 and 10")
         cases = load_cases(args.dataset)
         matches = [case for case in cases if case["id"] == args.case_id]
         if len(matches) != 1:
             raise BenchmarkError(f"case ID not found: {args.case_id}")
-        record = run_case(
-            matches[0], mode=args.mode, base_url=args.base_url, model=args.model,
-            max_tokens=args.max_tokens, timeout=args.timeout,
-        )
-        append_result(args.output, record)
+        records = []
+        for repeat_index in range(1, runs + 1):
+            record = run_case(
+                matches[0], mode=args.mode, base_url=args.base_url, model=args.model,
+                max_tokens=args.max_tokens, timeout=args.timeout,
+            )
+            record["repeat_index"] = repeat_index
+            record["repeat_count"] = runs
+            append_result(args.output, record)
+            records.append(record)
+            if record.get("status") != "completed":
+                break
     except (OSError, ValueError, BenchmarkError, agent.GraphAgentError) as exc:
         parser.exit(1, f"benchmark held: {exc}\n")
-    print(json.dumps(record, ensure_ascii=False, indent=2))
+    output = records[0] if runs == 1 else records
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
