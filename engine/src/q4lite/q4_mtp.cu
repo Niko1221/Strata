@@ -15,6 +15,7 @@
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
 #include "q4_mtp_q4math.hpp"
+#include "q4_mtp_reserve.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -782,6 +783,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.c = f.cfg();
     I.device = device;
     I.halo = halo_q4_mode(device);
+    I.use_q8_trunk = q4_mtp_use_q8_trunk(I.halo, bw::mtp_q8_on(device));
     I.mtp_bits = 32;
     if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
