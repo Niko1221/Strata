@@ -12,6 +12,7 @@ import sys
 import time
 
 import strata_graph_agent as agent
+import strata_graph_verifier as verifier
 
 DEFAULT_DATASET = Path(__file__).resolve().parents[2] / "benchmarks" / "strata_graph_eval_v1.jsonl"
 
@@ -245,6 +246,11 @@ def run_case(case: dict, *, mode: str, **kwargs) -> dict:
             "tool_rounds": 0,
             "tool_events": [],
         }
+    result["verification"] = verifier.audit_answer(
+        result.get("answer"),
+        case["literals"],
+        result.get("tool_events") or [],
+    )
     return {
         "case_id": case["id"],
         "mode": mode,

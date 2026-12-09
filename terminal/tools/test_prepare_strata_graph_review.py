@@ -23,6 +23,7 @@ def sample_record(case, mode="fixed_context", status="completed"):
         "model": "strata/test",
         "answer": "The graph returned one anchor.",
         "tool_events": [],
+        "verification": {"status": "flagged", "flags": [{"code": "unsupported_path_resolution"}]},
     }
     if mode != "no_context":
         snapshot = json.dumps({
@@ -72,6 +73,7 @@ class BlindedReviewTests(unittest.TestCase):
         no_context = next(p for p, k in zip(packets, key) if k["condition"] == "no_context")
         fixed = next(p for p, k in zip(packets, key) if k["condition"] == "fixed_context")
         self.assertEqual(no_context["evidence_snapshots"], [])
+        self.assertEqual(no_context["deterministic_verifier"]["status"], "flagged")
         self.assertEqual(no_context["rubric"], ["rubric captured at run time"])
         self.assertEqual(fixed["rubric"], case["rubric"])
         self.assertEqual(len(fixed["evidence_snapshots"]), 1)

@@ -315,3 +315,18 @@ v2 ledger after the X-Wing service is restored.
 
 The review exporter uses the rubric captured in each run record, not a
 subsequently edited dataset rubric, so historical reviews remain reproducible.
+
+## Deterministic provenance-claim verifier
+
+A small rule-based guard now runs after each benchmark answer. It checks for
+explicit unsupported path-resolution claims, positive anchor claims against
+no-anchor statuses, unsupported execution/modification claims, cross-path
+co-occurrence claims without path candidates, and provenance cardinality
+assertions when no graph evidence was supplied. Flags are attached to each
+benchmark result and aggregated by the summary. The review packet also carries
+the verifier output.
+
+This is deliberately not a general truth scorer. A no-flags result is not a
+correctness proof; semantic correctness, evidence sufficiency and uncertainty
+still require rubric review. The verifier's purpose is to catch a narrow set
+of high-confidence overclaims before a result is accepted.

@@ -49,6 +49,7 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "total_tokens": [], "model_latency_ms": [], "retrieval_latency_ms": [],
             "pages": [], "nodes": [], "trace_anchors": [], "tool_rounds": [],
             "literal_status_counts": {}, "literal_resolution_rows": 0,
+            "verification_flag_counts": {}, "flagged_runs": 0,
         })
         group["runs"] += 1
         status = row.get("status", "completed")
@@ -62,6 +63,14 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             case_modes.setdefault(case_id, set()).add(mode)
         if status == "held":
             continue
+        verification = result.get("verification") or {}
+        flags = verification.get("flags") or []
+        if flags:
+            group["flagged_runs"] += 1
+        for flag in flags:
+            if isinstance(flag, dict) and isinstance(flag.get("code"), str):
+                counts = group["verification_flag_counts"]
+                counts[flag["code"]] = counts.get(flag["code"], 0) + 1
         usage = result.get("usage") or {}
         for key, target in (
             ("prompt_tokens", "prompt_tokens"),
@@ -115,6 +124,8 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "tool_rounds": _stats(group["tool_rounds"]),
             "literal_resolution_rows": group["literal_resolution_rows"],
             "literal_status_counts": dict(sorted(group["literal_status_counts"].items())),
+            "flagged_runs": group["flagged_runs"],
+            "verification_flag_counts": dict(sorted(group["verification_flag_counts"].items())),
         }
     for case_id, modes in sorted(case_modes.items()):
         output["case_coverage"][case_id] = sorted(modes)
