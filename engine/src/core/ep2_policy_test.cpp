@@ -658,6 +658,12 @@ int main() {
         }
     }
 
+    // Verify STRATA_EP2_MTP_SPLIT_REDUCE default ON (0 disables).
+    check(ep2_mtp_split_reduce_of(nullptr), "mtp split reduce default ON");
+    check(ep2_mtp_split_reduce_of(""), "mtp split reduce empty ON");
+    check(ep2_mtp_split_reduce_of("1"), "mtp split reduce 1 ON");
+    check(!ep2_mtp_split_reduce_of("0"), "mtp split reduce 0 OFF");
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }

@@ -291,6 +291,198 @@ __global__ void ep2_signal_done_kernel(uint32_t* __restrict__ m_win_done) {
     *(volatile uint32_t*) m_win_done = 1u;
 }
 
+constexpr int kEp2PickBlocks = 32;
+constexpr int kEp2PickThreads = 256;
+
+struct Ep2SplitHalfScratch {
+    float v[kEp2PickBlocks];
+    int32_t idx[kEp2PickBlocks];
+    float sum[kEp2PickBlocks];
+    unsigned counter;
+    unsigned pad[3];
+};
+
+__device__ __forceinline__ void ep2_pick_scan(float x, int i, float& bv, int& bi, float& bs) {
+    if (__isnanf(x)) return;
+    const float ninf = __int_as_float(0xff800000);
+    if (x > bv) {
+        bs = (bv > ninf) ? (bs * __expf(bv - x) + 1.0f) : 1.0f;
+        bv = x;
+        bi = i;
+    } else if (x > ninf) {
+        if (x == bv) {
+            if (i < bi) bi = i;
+            bs += 1.0f;
+        } else {
+            bs += __expf(x - bv);
+        }
+    }
+}
+
+__device__ __forceinline__ void ep2_pick_merge(float& bv, int& bi, float& bs,
+                                               float ov, int oi, float os, int sentinel) {
+    if (oi >= sentinel) return;
+    if (bi >= sentinel) {
+        bv = ov;
+        bi = oi;
+        bs = os;
+        return;
+    }
+    if (ov > bv) {
+        bs = bs * __expf(bv - ov) + os;
+        bv = ov;
+        bi = oi;
+    } else if (ov == bv) {
+        if (oi < bi) bi = oi;
+        bs += os;
+    } else {
+        bs += os * __expf(ov - bv);
+    }
+}
+
+__global__ void __launch_bounds__(kEp2PickThreads)
+ep2_logits_max_sumexp_half_kernel(const float* __restrict__ logits, int n_rows, int row_offset,
+                                  Ep2SplitHalfScratch* __restrict__ sc, float* __restrict__ stat_out) {
+    const int b = (int) blockIdx.x;
+    const int t = (int) threadIdx.x;
+    const int tid = b * kEp2PickThreads + t;
+    constexpr int kStride = kEp2PickBlocks * kEp2PickThreads;
+    const int sentinel = row_offset + n_rows;
+    float bv = __int_as_float(0xff800000);
+    int bi = sentinel;
+    float bs = 0.0f;
+    for (int i = tid; i < n_rows; i += kStride) {
+        ep2_pick_scan(logits[i], row_offset + i, bv, bi, bs);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        const float os = __shfl_down_sync(0xffffffffu, bs, off);
+        ep2_pick_merge(bv, bi, bs, ov, oi, os, sentinel);
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ float ss[8];
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+        ss[warp] = bs;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sv[lane] : __int_as_float(0xff800000);
+        bi = (lane < 8) ? si[lane] : sentinel;
+        bs = (lane < 8) ? ss[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float os = __shfl_down_sync(0xffffffffu, bs, off);
+            ep2_pick_merge(bv, bi, bs, ov, oi, os, sentinel);
+        }
+    }
+    __shared__ int last;
+    if (t == 0) {
+        sc->v[b] = bv;
+        sc->idx[b] = bi;
+        sc->sum[b] = bs;
+        __threadfence();
+        last = (atomicAdd(&sc->counter, 1u) == (unsigned) (kEp2PickBlocks - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (warp == 0) {
+        bv = ((volatile const float*) sc->v)[lane];
+        bi = ((volatile const int32_t*) sc->idx)[lane];
+        bs = ((volatile const float*) sc->sum)[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float os = __shfl_down_sync(0xffffffffu, bs, off);
+            ep2_pick_merge(bv, bi, bs, ov, oi, os, sentinel);
+        }
+        if (lane == 0) {
+            sc->counter = 0u;
+            const bool valid = (bi < sentinel);
+            stat_out[0] = bv;
+            reinterpret_cast<int32_t*>(stat_out)[1] = valid ? bi : row_offset;
+            stat_out[2] = valid ? bs : 0.0f;
+            stat_out[3] = valid ? 1.0f : 0.0f;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+ep2_logits_merge_select_prob_kernel(const float* __restrict__ stat0, const float* __restrict__ stat1,
+                                    const float* __restrict__ R_src, int64_t R_stride,
+                                    const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
+                                    int32_t* __restrict__ out_ids, float* __restrict__ out_probs,
+                                    int32_t* __restrict__ tok_dst, int32_t* __restrict__ m_out,
+                                    int j, float* __restrict__ m_prob) {
+    const int t = (int) threadIdx.x;
+    if (R_src != nullptr && R_dst != nullptr && row_dev != nullptr && R_stride > 0) {
+        const int row = *row_dev;
+        const float* src_row = R_src + (size_t) row * (size_t) R_stride;
+        if ((R_stride & 3) == 0 && (((uintptr_t) src_row | (uintptr_t) R_dst) & 15u) == 0) {
+            const int64_t n4 = R_stride >> 2;
+            const float4* s4 = reinterpret_cast<const float4*>(src_row);
+            float4* d4 = reinterpret_cast<float4*>(R_dst);
+            for (int64_t i = t; i < n4; i += 256) d4[i] = s4[i];
+        } else {
+            for (int64_t i = t; i < R_stride; i += 256) R_dst[i] = src_row[i];
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        const float v0 = stat0[0];
+        const int32_t i0 = reinterpret_cast<const int32_t*>(stat0)[1];
+        const float s0 = stat0[2];
+        const bool ok0 = stat0[3] > 0.5f;
+        const float v1 = stat1[0];
+        const int32_t i1 = reinterpret_cast<const int32_t*>(stat1)[1];
+        const float s1 = stat1[2];
+        const bool ok1 = stat1[3] > 0.5f;
+
+        int32_t pick = 0;
+        float prob = 0.0f;
+        if (ok0 && ok1) {
+            float bv = v0;
+            int32_t bi = i0;
+            float bs = s0;
+            if (v1 > bv) {
+                bs = bs * __expf(bv - v1) + s1;
+                bv = v1;
+                bi = i1;
+            } else if (v1 == bv) {
+                if (i1 < bi) bi = i1;
+                bs += s1;
+            } else {
+                bs += s1 * __expf(v1 - bv);
+            }
+            pick = bi;
+            prob = (bs > 0.0f) ? (1.0f / bs) : 0.0f;
+        } else if (ok0) {
+            pick = i0;
+            prob = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+        } else if (ok1) {
+            pick = i1;
+            prob = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+        }
+
+        if (out_ids != nullptr) out_ids[0] = pick;
+        if (out_probs != nullptr) out_probs[0] = prob;
+        if (tok_dst != nullptr) *tok_dst = pick;
+        if (m_prob != nullptr) ((volatile float*) m_prob)[j] = prob;
+        __threadfence_system();
+        if (m_out != nullptr) ((volatile int32_t*) m_out)[j] = pick;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 ep2_copy_kv_head_bytes_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src,
                               int64_t head_stride_bytes, int head_idx, bool pack_to_single) {
@@ -405,6 +597,29 @@ void ep2_head_wait_merge_done(const float* v0, const int32_t* i0,
 void ep2_signal_done(uint32_t* m_win_done, void* stream) {
     ep2_signal_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(m_win_done);
     check("ep2_signal_done");
+}
+
+size_t ep2_logits_max_sumexp_half_scratch_bytes() {
+    return sizeof(Ep2SplitHalfScratch);
+}
+
+void ep2_logits_max_sumexp_half(const float* logits, int n_rows, int row_offset,
+                                void* scratch, float* stat_out, void* stream) {
+    if (n_rows <= 0 || logits == nullptr || scratch == nullptr || stat_out == nullptr) return;
+    ep2_logits_max_sumexp_half_kernel<<<kEp2PickBlocks, kEp2PickThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_rows, row_offset, static_cast<Ep2SplitHalfScratch*>(scratch), stat_out);
+    check("ep2_logits_max_sumexp_half");
+}
+
+void ep2_logits_merge_select_prob(const float* stat0, const float* stat1,
+                                  const float* R_src, int64_t R_stride,
+                                  const int32_t* row_dev, float* R_dst,
+                                  int32_t* out_ids, float* out_probs,
+                                  int32_t* tok_dst, int32_t* m_out,
+                                  int j, float* m_prob, void* stream) {
+    ep2_logits_merge_select_prob_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        stat0, stat1, R_src, R_stride, row_dev, R_dst, out_ids, out_probs, tok_dst, m_out, j, m_prob);
+    check("ep2_logits_merge_select_prob");
 }
 
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
