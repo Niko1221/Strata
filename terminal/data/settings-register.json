@@ -1069,6 +1069,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ARENA_CACHE_DROP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 50,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1285"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Linux, pinned expert arena: advise POSIX_FADV_DONTNEED behind buffered arena reads (experts.bin and --native GGUF) and once per model file after the load; STRATA_NO_ARENA_CACHE_DROP=1 wins over both; page_cache_drop_test, expert_layout_test (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARENA_COPY_REGISTER",
    "backends": [
     "sycl"
@@ -12010,7 +12040,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:326",
     "docs/AMD_HIP.md:336",
-    "docs/DETAILS.md:1286",
+    "docs/DETAILS.md:1287",
     "docs/DETAILS.md:1765",
     "docs/GDN_CONTRACT.md:66",
     "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/README.md:73"
@@ -47551,7 +47581,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/page_cache_drop.hpp",
-     "line": 49,
+     "line": 56,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47564,7 +47594,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1285"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -50483,7 +50515,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1285",
+    "docs/DETAILS.md:1286",
     "docs/DETAILS.md:1518",
     "docs/DETAILS.md:1770"
    ],
