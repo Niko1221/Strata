@@ -38,14 +38,17 @@ __global__ void ep2_window_prologue_kernel(uint32_t* d_win_gen, uint32_t* d_miss
     if (d_has_miss != nullptr) *d_has_miss = 0u;
 }
 
+template <bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_prologue_copy_kernel(uint32_t* __restrict__ d_win_gen, uint32_t* __restrict__ d_miss_seq,
                          uint32_t* __restrict__ d_has_miss,
                          int32_t* __restrict__ tok, const int32_t* __restrict__ m_tok, int n_tok,
                          int32_t* __restrict__ step, const int32_t* __restrict__ m_step, int n_step,
-                         int32_t* __restrict__ pos, const int32_t* __restrict__ m_pos, int n_pos) {
+                         int32_t* __restrict__ pos, const int32_t* __restrict__ m_pos, int n_pos,
+                         unsigned long long* __restrict__ stamp_out) {
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
+        if constexpr (Stamped) stamp_out[0] = ep2_now_ns();
         *d_win_gen = (*d_win_gen) + 1u;
         if (d_miss_seq != nullptr) *d_miss_seq = 0u;
         if (d_has_miss != nullptr) *d_has_miss = 0u;
@@ -64,15 +67,20 @@ ep2_prologue_copy_kernel(uint32_t* __restrict__ d_win_gen, uint32_t* __restrict_
     }
 }
 
+template <bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict__ peer_buf,
                          const float* __restrict__ local_buf, int stride_floats,
                          uint32_t* __restrict__ peer_flag, const uint32_t* __restrict__ local_flag,
                          uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
                          uint32_t step, int rank, unsigned long long timeout_cycles,
-                         unsigned long long* __restrict__ spin_ns) {
+                         unsigned long long* __restrict__ spin_ns,
+                         unsigned long long* __restrict__ stamp_out) {
     __shared__ int s_err;
-    if (threadIdx.x == 0) s_err = 0;
+    if (threadIdx.x == 0) {
+        if constexpr (Stamped) stamp_out[0] = ep2_now_ns();
+        s_err = 0;
+    }
     const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
     const uint32_t slot = step & 1u;
     const int n4 = n_floats >> 2;
@@ -84,7 +92,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
         __threadfence_system();
         *(volatile uint32_t*) (peer_flag + slot) = tag;
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
-        const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
+        const unsigned long long ns0 = (Stamped || spin_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
             if ((++it & 1023u) == 0u) {
@@ -100,7 +108,11 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                 }
             }
         }
-        if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
+        if (Stamped || spin_ns != nullptr) {
+            const unsigned long long w_ns = ep2_now_ns() - ns0;
+            if (spin_ns != nullptr) *spin_ns += w_ns;
+            if constexpr (Stamped) stamp_out[1] = w_ns;
+        }
     }
     __syncthreads();
     if (s_err != 0) return;
@@ -112,6 +124,10 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
         x4_out[i] = rank == 0
                         ? make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
                         : make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
+    }
+    if constexpr (Stamped) {
+        __syncthreads();
+        if (threadIdx.x == 0) stamp_out[2] = ep2_now_ns();
     }
 }
 
@@ -214,17 +230,26 @@ ep2_moe_combine_local_kernel(const float* __restrict__ hit_out, const int32_t* _
     bo_out[(size_t) t * (size_t) n_embd + col] = acc;
 }
 
+template <bool Stamped>
 __global__ void ep2_head_push_argmax_kernel(const float* __restrict__ max_val, const int32_t* __restrict__ max_idx,
                                             int n_tok, float* __restrict__ peer_val_buf,
                                             int32_t* __restrict__ peer_idx_buf, uint32_t* __restrict__ peer_flag,
-                                            const uint32_t* __restrict__ d_win_gen) {
+                                            const uint32_t* __restrict__ d_win_gen,
+                                            unsigned long long* __restrict__ stamp_out) {
     const int tid = (int) threadIdx.x;
+    if constexpr (Stamped) {
+        if (tid == 0) stamp_out[0] = ep2_now_ns();
+    }
     if (tid < n_tok) {
         peer_val_buf[tid] = max_val[tid];
         peer_idx_buf[tid] = max_idx[tid];
     }
     __syncthreads();
     if (tid == 0) {
+        if constexpr (Stamped) {
+            stamp_out[1] = 0ull;
+            stamp_out[2] = ep2_now_ns();
+        }
         __threadfence_system();
         *(volatile uint32_t*) peer_flag = (*d_win_gen) * 1024u + 900u;
     }
@@ -253,20 +278,23 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
     __threadfence_system();
 }
 
+template <bool Stamped>
 __global__ void __launch_bounds__(32)
 ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
                                 const float* __restrict__ local_v1, const int32_t* __restrict__ local_i1,
                                 int n_tok, int32_t* __restrict__ m_out, uint32_t* __restrict__ m_win_done,
                                 const uint32_t* __restrict__ local_flag, uint32_t* __restrict__ err_flag,
                                 const uint32_t* __restrict__ d_win_gen, unsigned long long timeout_cycles,
-                                unsigned long long* __restrict__ spin_ns) {
+                                unsigned long long* __restrict__ spin_ns,
+                                unsigned long long* __restrict__ stamp_out) {
     __shared__ int s_err;
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
+        if constexpr (Stamped) stamp_out[0] = ep2_now_ns();
         s_err = 0;
         const uint32_t tag = (*d_win_gen) * 1024u + 900u;
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
-        const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
+        const unsigned long long ns0 = (Stamped || spin_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) local_flag < tag) {
             if ((++it & 1023u) == 0u) {
@@ -282,7 +310,11 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
                 }
             }
         }
-        if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
+        if (Stamped || spin_ns != nullptr) {
+            const unsigned long long w_ns = ep2_now_ns() - ns0;
+            if (spin_ns != nullptr) *spin_ns += w_ns;
+            if constexpr (Stamped) stamp_out[1] = w_ns;
+        }
     }
     __syncthreads();
     if (s_err == 0 && tid < n_tok) {
@@ -297,6 +329,7 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
     }
     __syncthreads();
     if (tid == 0) {
+        if constexpr (Stamped) stamp_out[2] = ep2_now_ns();
         __threadfence_system();
         *(volatile uint32_t*) m_win_done = 1u;
     }
@@ -529,23 +562,35 @@ void ep2_window_prologue(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_
 void ep2_prologue_copy(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_has_miss,
                        int32_t* tok, const int32_t* m_tok, int n_tok,
                        int32_t* step, const int32_t* m_step, int n_step,
-                       int32_t* pos, const int32_t* m_pos, int n_pos, void* stream) {
-    ep2_prologue_copy_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        d_win_gen, d_miss_seq, d_has_miss, tok, m_tok, n_tok, step, m_step, n_step, pos, m_pos, n_pos);
+                       int32_t* pos, const int32_t* m_pos, int n_pos, void* stream,
+                       unsigned long long* stamp_out) {
+    if (stamp_out != nullptr) {
+        ep2_prologue_copy_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+            d_win_gen, d_miss_seq, d_has_miss, tok, m_tok, n_tok, step, m_step, n_step, pos, m_pos, n_pos, stamp_out);
+    } else {
+        ep2_prologue_copy_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
+            d_win_gen, d_miss_seq, d_has_miss, tok, m_tok, n_tok, step, m_step, n_step, pos, m_pos, n_pos, nullptr);
+    }
     check("ep2_prologue_copy");
 }
 
 void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* local_buf, int stride_floats,
                        uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
                        const uint32_t* d_win_gen, uint32_t step, int rank, unsigned long long timeout_cycles,
-                       void* stream, unsigned long long* spin_ns) {
+                       void* stream, unsigned long long* spin_ns, unsigned long long* stamp_out) {
     if (n_floats <= 0 || (n_floats & 3) != 0) {
         std::fprintf(stderr, "ep2_allreduce_f32: n_floats (%d) must be positive multiple of 4\n", n_floats);
         std::exit(1);
     }
-    ep2_allreduce_f32_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
-        x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
-        d_win_gen, step, rank, timeout_cycles, spin_ns);
+    if (stamp_out != nullptr) {
+        ep2_allreduce_f32_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+            x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
+            d_win_gen, step, rank, timeout_cycles, spin_ns, stamp_out);
+    } else {
+        ep2_allreduce_f32_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
+            x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
+            d_win_gen, step, rank, timeout_cycles, spin_ns, nullptr);
+    }
     check("ep2_allreduce_f32");
 }
 
@@ -584,9 +629,14 @@ void ep2_moe_combine_local(const float* hit_out, const int32_t* p_dst, const int
 
 void ep2_head_push_argmax(const float* max_val, const int32_t* max_idx, int n_tok,
                           float* peer_val_buf, int32_t* peer_idx_buf, uint32_t* peer_flag,
-                          const uint32_t* d_win_gen, void* stream) {
-    ep2_head_push_argmax_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
-        max_val, max_idx, n_tok, peer_val_buf, peer_idx_buf, peer_flag, d_win_gen);
+                          const uint32_t* d_win_gen, void* stream, unsigned long long* stamp_out) {
+    if (stamp_out != nullptr) {
+        ep2_head_push_argmax_kernel<true><<<1, 32, 0, (cudaStream_t) stream>>>(
+            max_val, max_idx, n_tok, peer_val_buf, peer_idx_buf, peer_flag, d_win_gen, stamp_out);
+    } else {
+        ep2_head_push_argmax_kernel<false><<<1, 32, 0, (cudaStream_t) stream>>>(
+            max_val, max_idx, n_tok, peer_val_buf, peer_idx_buf, peer_flag, d_win_gen, nullptr);
+    }
     check("ep2_head_push_argmax");
 }
 
@@ -603,10 +653,17 @@ void ep2_head_wait_merge_done(const float* v0, const int32_t* i0,
                               int n_tok, int32_t* m_out, uint32_t* m_win_done,
                               const uint32_t* local_flag, uint32_t* err_flag,
                               const uint32_t* d_win_gen, unsigned long long timeout_cycles,
-                              void* stream, unsigned long long* spin_ns) {
-    ep2_head_wait_merge_done_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
-        v0, i0, local_v1, local_i1, n_tok, m_out, m_win_done, local_flag, err_flag, d_win_gen,
-        timeout_cycles, spin_ns);
+                              void* stream, unsigned long long* spin_ns,
+                              unsigned long long* stamp_out) {
+    if (stamp_out != nullptr) {
+        ep2_head_wait_merge_done_kernel<true><<<1, 32, 0, (cudaStream_t) stream>>>(
+            v0, i0, local_v1, local_i1, n_tok, m_out, m_win_done, local_flag, err_flag, d_win_gen,
+            timeout_cycles, spin_ns, stamp_out);
+    } else {
+        ep2_head_wait_merge_done_kernel<false><<<1, 32, 0, (cudaStream_t) stream>>>(
+            v0, i0, local_v1, local_i1, n_tok, m_out, m_win_done, local_flag, err_flag, d_win_gen,
+            timeout_cycles, spin_ns, nullptr);
+    }
     check("ep2_head_wait_merge_done");
 }
 
@@ -747,6 +804,7 @@ void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq
     check("ep2_qsa_gate_quantize_q8_1");
 }
 
+template <bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                     float* __restrict__ weights, int n_tok,
@@ -760,7 +818,8 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
                                     uint32_t* __restrict__ d_miss_seq, uint32_t* __restrict__ d_has_miss,
                                     unsigned long long* __restrict__ d_miss_layers,
                                     int32_t* __restrict__ m_all_ids,
-                                    unsigned long long* __restrict__ d_group_count) {
+                                    unsigned long long* __restrict__ d_group_count,
+                                    unsigned long long* __restrict__ stamp_out) {
     constexpr int NE = 256;
     constexpr int K = 8;
     constexpr int V = NE / 32;
@@ -773,7 +832,10 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     const int lane = (int) threadIdx.x;
     const int warp = (int) threadIdx.y;
     const int tid = warp * 32 + lane;
-    if (tid == 0) s_tok_miss_mask = 0u;
+    if (tid == 0) {
+        if constexpr (Stamped) stamp_out[0] = ep2_now_ns();
+        s_tok_miss_mask = 0u;
+    }
 
     // 1. Top-8 router logits -> ids, weights, s_raw_ids (matches route_topk_logits<256, 8> bit-for-bit).
     if (warp < n_tok) {
@@ -942,6 +1004,10 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
             if (d_group_count != nullptr) *d_group_count = (*d_group_count) + (unsigned long long) groups;
         }
     }
+    if constexpr (Stamped) {
+        __syncthreads();
+        if (tid == 0) stamp_out[1] = ep2_now_ns();
+    }
 }
 
 void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
@@ -953,19 +1019,27 @@ void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weig
                                   uint32_t* d_miss_seq, uint32_t* d_has_miss,
                                   unsigned long long* d_miss_layers, void* stream,
                                   int32_t* m_all_ids,
-                                  unsigned long long* d_group_count) {
+                                  unsigned long long* d_group_count,
+                                  unsigned long long* stamp_out) {
     if (n_tok < 1 || n_tok > 8 || (n_embd & 3) != 0) {
         std::fprintf(stderr, "ep2_route_plan_publish_256x8: invalid n_tok=%d n_embd=%d\n", n_tok, n_embd);
         std::exit(1);
     }
-    ep2_route_plan_publish_256x8_kernel<<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
-        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
-        x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
-        d_miss_seq, d_has_miss, d_miss_layers, m_all_ids, d_group_count);
+    if (stamp_out != nullptr) {
+        ep2_route_plan_publish_256x8_kernel<true><<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
+            x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
+            d_miss_seq, d_has_miss, d_miss_layers, m_all_ids, d_group_count, stamp_out);
+    } else {
+        ep2_route_plan_publish_256x8_kernel<false><<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+            logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
+            x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
+            d_miss_seq, d_has_miss, d_miss_layers, m_all_ids, d_group_count, nullptr);
+    }
     check("ep2_route_plan_publish_256x8");
 }
 
-template <int MAX_V4>
+template <int MAX_V4, bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_t* __restrict__ p_dst,
                                  const int32_t* __restrict__ p_count_entries, const float* __restrict__ weights,
@@ -980,7 +1054,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                                  uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
                                  uint32_t step, int rank, unsigned long long timeout_cycles,
                                  unsigned long long* __restrict__ spin_miss_ns,
-                                 unsigned long long* __restrict__ spin_ar_ns) {
+                                 unsigned long long* __restrict__ spin_ar_ns,
+                                 unsigned long long* __restrict__ stamp_out) {
     __shared__ uint8_t s_hit[64];
     __shared__ uint8_t s_miss[64];
     __shared__ float s_w[64];
@@ -992,6 +1067,10 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     const int n_entries = n_tok * k;
     const int cnt = *p_count_entries;
     if (tid == 0) {
+        if constexpr (Stamped) {
+            stamp_out[0] = ep2_now_ns();
+            stamp_out[1] = 0ull;
+        }
         s_err = 0;
         s_has_miss = (d_has_miss != nullptr && *d_has_miss != 0u) ? 1 : 0;
         if (d_hit_count != nullptr) *d_hit_count = (*d_hit_count) + (unsigned long long) cnt;
@@ -1017,7 +1096,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     if (tid == 0 && s_has_miss) {
         const uint32_t want = *d_has_miss;
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
-        const unsigned long long ns0 = (spin_miss_ns != nullptr) ? ep2_now_ns() : 0ull;
+        const unsigned long long ns0 = (Stamped || spin_miss_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) m_miss_ack < want) {
             if ((++it & 1023u) == 0u) {
@@ -1033,7 +1112,11 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                 }
             }
         }
-        if (spin_miss_ns != nullptr) *spin_miss_ns += (ep2_now_ns() - ns0);
+        if (Stamped || spin_miss_ns != nullptr) {
+            const unsigned long long w_ns = ep2_now_ns() - ns0;
+            if (spin_miss_ns != nullptr) *spin_miss_ns += w_ns;
+            if constexpr (Stamped) stamp_out[1] = w_ns;
+        }
         __threadfence_system();
     }
     __syncthreads();
@@ -1090,7 +1173,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
         __threadfence_system();
         *(volatile uint32_t*) (peer_flag + slot_ar) = tag;
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
-        const unsigned long long ns0 = (spin_ar_ns != nullptr) ? ep2_now_ns() : 0ull;
+        const unsigned long long ns0 = (Stamped || spin_ar_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) (local_flag + slot_ar) < tag) {
             if ((++it & 1023u) == 0u) {
@@ -1106,7 +1189,11 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                 }
             }
         }
-        if (spin_ar_ns != nullptr) *spin_ar_ns += (ep2_now_ns() - ns0);
+        if (Stamped || spin_ar_ns != nullptr) {
+            const unsigned long long w_ns = ep2_now_ns() - ns0;
+            if (spin_ar_ns != nullptr) *spin_ar_ns += w_ns;
+            if constexpr (Stamped) stamp_out[2] = w_ns;
+        }
     }
     __syncthreads();
     if (s_err != 0) return;
@@ -1121,6 +1208,10 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                      ? make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
                      : make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
     }
+    if constexpr (Stamped) {
+        __syncthreads();
+        if (tid == 0) stamp_out[3] = ep2_now_ns();
+    }
 }
 
 void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const int32_t* p_count_entries,
@@ -1134,7 +1225,8 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
                                const uint32_t* d_win_gen, uint32_t step, int rank,
                                unsigned long long timeout_cycles, void* stream,
                                unsigned long long* spin_miss_ns,
-                               unsigned long long* spin_ar_ns) {
+                               unsigned long long* spin_ar_ns,
+                               unsigned long long* stamp_out) {
     const int n4 = (n_tok * n_embd) >> 2;
     const int iters = (n4 + 255) / 256;
     if (n_tok < 1 || n_tok > 8 || k < 1 || k > 8 || n_tok * k > 64 || (n_embd & 3) != 0 || iters > 16) {
@@ -1143,24 +1235,44 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
         std::exit(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    if (iters <= 4) {
-        ep2_moe_combine_allreduce_kernel<4><<<1, 256, 0, cs>>>(
+    if (stamp_out != nullptr) {
+        if (iters <= 4) {
+            ep2_moe_combine_allreduce_kernel<4, true><<<1, 256, 0, cs>>>(
+                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
+                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
+                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
+                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
+        } else if (iters <= 8) {
+            ep2_moe_combine_allreduce_kernel<8, true><<<1, 256, 0, cs>>>(
+                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
+                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
+                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
+                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
+        } else {
+            ep2_moe_combine_allreduce_kernel<16, true><<<1, 256, 0, cs>>>(
+                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
+                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
+                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
+                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
+        }
+    } else if (iters <= 4) {
+        ep2_moe_combine_allreduce_kernel<4, false><<<1, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
     } else if (iters <= 8) {
-        ep2_moe_combine_allreduce_kernel<8><<<1, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<8, false><<<1, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
     } else {
-        ep2_moe_combine_allreduce_kernel<16><<<1, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<16, false><<<1, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
     }
     check("ep2_moe_combine_allreduce");
 }

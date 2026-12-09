@@ -81,10 +81,11 @@ public:
     bool wait_commit(std::string& err);
     bool wait_adapt(std::string& err);
     bool copy_logits(int row, float* host_dst) const;
-    bool profile_active() const { return profile_every_ > 0; }
+    bool profile_active() const { return profile_every_ > 0 || stamps_every_ > 0; }
     void observe_commit_ms(double ms);
     void observe_draft_ms(double ms);
     void print_profile(const char* tag = "decode") const;
+    void print_stamps(const char* tag = "decode") const;
     void print_stats(const char* tag = "decode") const;
     void print_vram_budget(const char* tag = "init") const;
 
@@ -249,6 +250,7 @@ private:
         unsigned long long* d_group_count = nullptr;
         unsigned long long* d_miss_layers = nullptr;
         unsigned long long* d_prof_ns = nullptr;  // [0]=mixer_ar_wait, [1]=miss_ack_spin, [2]=ffn_ar_wait, [3]=head_wait (ns)
+        unsigned long long* d_stamps = nullptr;   // STRATA_EP2_STAMPS: %globaltimer ring written inside captured graphs
         double clock_khz = 1.0;
         std::vector<cudaEvent_t> prof_ev;
 
@@ -340,18 +342,22 @@ private:
     bool init_workspace(int rank, const SessionState& ss0, std::string& err);
     bool capture_rank(int rank, int T, std::string& err);
     bool capture_commit_rank(int rank, std::string& err);
-    void record_prologue(int rank, int T, cudaStream_t cs);
+    void record_prologue(int rank, int T, cudaStream_t cs, unsigned long long* stamps = nullptr);
     void record_layer_mixer(int rank, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
-                            bool self_commit, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+                            bool self_commit, cudaStream_t cs, const ProfileHooks* prof = nullptr,
+                            unsigned long long* stamps = nullptr);
     bool record_layer_ffn_local(int rank, int T, int64_t l, uint32_t& ar_step, cudaStream_t cs,
-                                const ProfileHooks* prof = nullptr);
+                                const ProfileHooks* prof = nullptr, unsigned long long* stamps = nullptr);
     void record_layer_ffn_ar(int rank, int T, int64_t l, uint32_t& ar_step, bool sg_deferred,
-                             cudaStream_t cs, const ProfileHooks* prof = nullptr);
-    void record_head(int rank, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+                             cudaStream_t cs, const ProfileHooks* prof = nullptr,
+                             unsigned long long* stamps = nullptr);
+    void record_head(int rank, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof = nullptr,
+                     unsigned long long* stamps = nullptr);
     bool record_rank(int rank, int T, cudaStream_t cs, std::string& err);
     bool run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu_dispatch,
                              const uint32_t* ple_rows, std::string& err);
     void accumulate_profile(int T);
+    void accumulate_stamps(int T);
     bool run_check_first_token(int32_t token, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
     bool prepare_check_window(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
     void report_check_window_forward(const int32_t* out);
@@ -383,6 +389,7 @@ private:
     uint64_t vram_native_freed_ = 0;
     int check_mode_ = 0;
     int profile_every_ = 0;
+    int stamps_every_ = 0;
     bool commit_async_ = true;
     bool commit_pending_ = false;
     bool adapt_enabled_ = false;
@@ -398,6 +405,9 @@ private:
     bool check_multi_done_ = false;
     MultiCheckState multi_chk_;
     ProfileAccum prof_acc_{};
+    Ep2StampAccum stamp_acc_{};
+    std::vector<uint8_t> layer_is_qsa_;
+    std::vector<unsigned long long> h_stamps_scratch_;
     double probe_us_ = 0.0;
     int max_t_ = 0;
     int last_t_ = 0;

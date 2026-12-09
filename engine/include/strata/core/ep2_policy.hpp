@@ -70,6 +70,117 @@ inline bool ep2_should_profile_window(int64_t window_idx, int every) {
     return window_idx == 1 || (window_idx > 1 && ((window_idx - 1) % every) == 0);
 }
 
+inline int ep2_stamps_every_of(const char* stamps, const char* every) {
+    if (stamps == nullptr || stamps[0] == '\0') return 0;
+    const int s = std::atoi(stamps);
+    if (s <= 0) return 0;
+    if (every != nullptr && every[0] != '\0') {
+        const int e = std::atoi(every);
+        if (e > 0) return e;
+    }
+    return s > 1 ? s : 8;
+}
+
+inline int ep2_stamps_every() {
+    return ep2_stamps_every_of(std::getenv("STRATA_EP2_STAMPS"), std::getenv("STRATA_EP2_STAMPS_EVERY"));
+}
+
+inline bool ep2_should_stamp_window(int64_t window_idx, int every) {
+    return ep2_should_profile_window(window_idx, every);
+}
+
+constexpr int kEp2StampHeader = 6;
+constexpr int kEp2StampWinIn = 0;
+constexpr int kEp2StampPleWaitIn = 1;
+constexpr int kEp2StampPleWaitOut = 2;
+constexpr int kEp2StampHeadSyncIn = 3;
+constexpr int kEp2StampHeadWaitNs = 4;
+constexpr int kEp2StampHeadEndOut = 5;
+
+constexpr int kEp2StampPerLayer = 9;
+constexpr int kEp2StampMixArIn = 0;
+constexpr int kEp2StampMixArWaitNs = 1;
+constexpr int kEp2StampMixArOut = 2;
+constexpr int kEp2StampRouteIn = 3;
+constexpr int kEp2StampRouteOut = 4;
+constexpr int kEp2StampCombIn = 5;
+constexpr int kEp2StampMissWaitNs = 6;
+constexpr int kEp2StampFfnArWaitNs = 7;
+constexpr int kEp2StampCombOut = 8;
+
+inline int64_t ep2_stamp_total_slots(int64_t n_layers) {
+    return (int64_t) kEp2StampHeader + std::max<int64_t>(0, n_layers) * (int64_t) kEp2StampPerLayer;
+}
+
+inline int64_t ep2_stamp_layer_off(int64_t l) {
+    return (int64_t) kEp2StampHeader + l * (int64_t) kEp2StampPerLayer;
+}
+
+struct Ep2StampAccum {
+    int64_t windows = 0;
+    int64_t tokens_t = 0;
+    double hc_ple_gdn_ms[2] = {};
+    double ple_wait_ms[2] = {};
+    double hc_qsa_ms[2] = {};
+    double mixer_ar_ms[2] = {};
+    double mixer_ar_wait_ms[2] = {};
+    double hc_ffn_router_ms[2] = {};
+    double route_plan_ms[2] = {};
+    double shexp_moe_gpu_ms[2] = {};
+    double ffn_comb_ar_ms[2] = {};
+    double miss_wait_ms[2] = {};
+    double ffn_ar_wait_ms[2] = {};
+    double head_hc_logits_ms[2] = {};
+    double head_sync_ms[2] = {};
+    double head_wait_ms[2] = {};
+    double total_gpu_ms[2] = {};
+    int64_t commit_n = 0;
+    double commit_ms = 0.0;
+    int64_t draft_n = 0;
+    double draft_ms = 0.0;
+};
+
+inline double ep2_stamp_delta_ms(unsigned long long a, unsigned long long b) {
+    return b >= a ? (double) (b - a) * 1e-6 : 0.0;
+}
+
+inline void ep2_accumulate_rank_stamps(Ep2StampAccum& acc, int rk, int64_t n_layers,
+                                       const uint8_t* is_qsa, bool ple_enabled,
+                                       const unsigned long long* s) {
+    if (rk < 0 || rk > 1 || n_layers <= 0 || is_qsa == nullptr || s == nullptr) return;
+    const unsigned long long win_in = s[kEp2StampWinIn];
+    if (ple_enabled) {
+        acc.ple_wait_ms[rk] += ep2_stamp_delta_ms(s[kEp2StampPleWaitIn], s[kEp2StampPleWaitOut]);
+    }
+    unsigned long long prev = win_in;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const unsigned long long* ls = s + ep2_stamp_layer_off(l);
+        const unsigned long long mix_in = ls[kEp2StampMixArIn];
+        const unsigned long long mix_out = ls[kEp2StampMixArOut];
+        const unsigned long long route_in = ls[kEp2StampRouteIn];
+        const unsigned long long route_out = ls[kEp2StampRouteOut];
+        const unsigned long long comb_in = ls[kEp2StampCombIn];
+        const unsigned long long comb_out = ls[kEp2StampCombOut];
+        if (!is_qsa[l]) acc.hc_ple_gdn_ms[rk] += ep2_stamp_delta_ms(prev, mix_in);
+        else acc.hc_qsa_ms[rk] += ep2_stamp_delta_ms(prev, mix_in);
+        acc.mixer_ar_ms[rk] += ep2_stamp_delta_ms(mix_in, mix_out);
+        acc.mixer_ar_wait_ms[rk] += (double) ls[kEp2StampMixArWaitNs] * 1e-6;
+        acc.hc_ffn_router_ms[rk] += ep2_stamp_delta_ms(mix_out, route_in);
+        acc.route_plan_ms[rk] += ep2_stamp_delta_ms(route_in, route_out);
+        acc.shexp_moe_gpu_ms[rk] += ep2_stamp_delta_ms(route_out, comb_in);
+        acc.ffn_comb_ar_ms[rk] += ep2_stamp_delta_ms(comb_in, comb_out);
+        acc.miss_wait_ms[rk] += (double) ls[kEp2StampMissWaitNs] * 1e-6;
+        acc.ffn_ar_wait_ms[rk] += (double) ls[kEp2StampFfnArWaitNs] * 1e-6;
+        prev = comb_out;
+    }
+    const unsigned long long head_sync_in = s[kEp2StampHeadSyncIn];
+    const unsigned long long head_end_out = s[kEp2StampHeadEndOut];
+    acc.head_hc_logits_ms[rk] += ep2_stamp_delta_ms(prev, head_sync_in);
+    acc.head_sync_ms[rk] += ep2_stamp_delta_ms(head_sync_in, head_end_out);
+    acc.head_wait_ms[rk] += (double) s[kEp2StampHeadWaitNs] * 1e-6;
+    acc.total_gpu_ms[rk] += ep2_stamp_delta_ms(win_in, head_end_out);
+}
+
 inline bool ep2_commit_async_of(const char* sync_env) {
     return sync_env == nullptr || sync_env[0] == '\0' || std::atoi(sync_env) == 0;
 }

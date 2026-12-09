@@ -454,6 +454,10 @@ void Ep2Decode::close() {
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
+    stamps_every_ = 0;
+    stamp_acc_ = Ep2StampAccum{};
+    layer_is_qsa_.clear();
+    h_stamps_scratch_.clear();
     wt0_ = nullptr;
     head0_ = nullptr;
     ss0_ = nullptr;
@@ -493,6 +497,7 @@ bool Ep2Decode::init(const Config& cfg,
     ple_enabled_ = ss0.ple.ready();
     check_mode_ = ep2_check_mode();
     profile_every_ = ep2_profile_every();
+    stamps_every_ = ep2_stamps_every();
     commit_async_ = ep2_commit_async_enabled();
     commit_pending_ = false;
     adapt_enabled_ = ep2_adapt_enabled(check_mode_);
@@ -509,6 +514,14 @@ bool Ep2Decode::init(const Config& cfg,
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
     prof_acc_ = ProfileAccum{};
+    stamp_acc_ = Ep2StampAccum{};
+    layer_is_qsa_.assign((size_t) g.n_layers, 0);
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        layer_is_qsa_[(size_t) l] = is_qsa_layer(g, l) ? 1u : 0u;
+    }
+    if (stamps_every_ > 0) {
+        h_stamps_scratch_.assign(2u * (size_t) ep2_stamp_total_slots(g.n_layers), 0ull);
+    }
     max_t_ = std::max(1, std::min(cfg.max_t, strata::kernels::kVerifyNarrowT));
     n_vocab_ = g.n_vocab;
 
@@ -760,7 +773,7 @@ bool Ep2Decode::init(const Config& cfg,
     std::fprintf(stderr,
                  "strata ep2: TP=2 + EP=2 active on CUDA%d + CUDA%d (q4_lite 40L, GDN %s 8K/16V, QSA 8Q/1KV, "
                  "shexp 256, hc=%s, head %d+%d rows%s, wt_arena %lld+%lld MiB%s, transport=%s %.1f us/AR, "
-                 "experts GPU%d=%lld GPU%d=%lld union=%lld/%lld adapt=%s in %.1f s)\n",
+                 "experts GPU%d=%lld GPU%d=%lld union=%lld/%lld adapt=%s%s in %.1f s)\n",
                  r_[0].dev, r_[1].dev, gdn_grouped_ ? "grouped" : "tiled",
                  hc_split_active_ ? "Q8_0-split" : (hc_fast_active_ ? "Q8_0-fast" : (hc_q8_active_ ? "Q8_0" : "BF16")),
                  r_[0].head.rows, r_[1].head.rows,
@@ -770,7 +783,8 @@ bool Ep2Decode::init(const Config& cfg,
                  p2p_active_ ? "P2P" : "mapped-host", probe_us_,
                  r_[0].dev, (long long) slots0_, r_[1].dev, (long long) slots1_,
                  (long long) union_resident_, (long long) total_pairs,
-                 adapt_enabled_ ? "on" : "off", fill_s);
+                 adapt_enabled_ ? "on" : "off",
+                 stamps_every_ > 0 ? " stamps=on" : "", fill_s);
     print_vram_budget("init");
     return true;
 }
@@ -1887,6 +1901,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].max_idx = b.take<int32_t>(T);
         r_[rk].one = b.take<int32_t>(4);
         r_[rk].d_prof_ns = profile_every_ > 0 ? b.take<unsigned long long>(4) : nullptr;
+        r_[rk].d_stamps = stamps_every_ > 0 ? b.take<unsigned long long>((uint64_t) ep2_stamp_total_slots(g_.n_layers)) : nullptr;
     };
 
     Bump sz{};
@@ -2215,7 +2230,7 @@ bool Ep2Decode::sync_to_prefill(SessionState& ss0, int64_t n_ctx, std::string& e
     return true;
 }
 
-void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs) {
+void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs, unsigned long long* stamps) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2225,13 +2240,15 @@ void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs) {
 
     ep2_prologue_copy(R.d_win_gen, rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
                       R.tok, R.m_tok, T, R.step, R.m_step, (int) ((int64_t) T * kStepCount),
-                      R.pos, R.m_pos, (int) ((int64_t) T * (NH + NKV + IQ)), cs);
+                      R.pos, R.m_pos, (int) ((int64_t) T * (NH + NKV + IQ)), cs,
+                      stamps ? (stamps + kEp2StampWinIn) : nullptr);
     native_embed()->gather_dev(R.tok, T, R.emb, cs);
     broadcast_streams(R.emb, R.R, N, (int) HC, T, cs);
 }
 
 void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
-                                   bool self_commit, cudaStream_t cs, const ProfileHooks* prof) {
+                                   bool self_commit, cudaStream_t cs, const ProfileHooks* prof,
+                                   unsigned long long* stamps) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2256,7 +2273,11 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
     bool pending = (l > 0);
 
     if (l == 1 && ple_enabled_) {
-        wait_flag_ge(R.m_ple_ready, 1u, cs);
+        if (stamps != nullptr) {
+            wait_flag_ge_stamped(R.m_ple_ready, 1u, stamps + kEp2StampPleWaitIn, stamps + kEp2StampPleWaitOut, cs);
+        } else {
+            wait_flag_ge(R.m_ple_ready, 1u, cs);
+        }
         copy_from_mapped(R.ple, R.m_ple, (int64_t) T * N, cs);
         float* normalized = reinterpret_cast<float*>(
             reinterpret_cast<uint8_t*>(R.ple_scratch) + ple_block_scratch_bytes());
@@ -2394,12 +2415,13 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
 
     ep2_allreduce_f32(R.bo, (int) (T * N), R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                       R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step++, rk,
-                      timeout_cycles_, cs, prof ? (prof->spin_ns ? prof->spin_ns + 0 : nullptr) : nullptr);
+                      timeout_cycles_, cs, prof ? (prof->spin_ns ? prof->spin_ns + 0 : nullptr) : nullptr,
+                      stamps ? (stamps + ep2_stamp_layer_off(l) + kEp2StampMixArIn) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[2], cs);
 }
 
 bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_step, cudaStream_t cs,
-                                       const ProfileHooks* prof) {
+                                       const ProfileHooks* prof, unsigned long long* stamps) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2466,7 +2488,8 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
                                  rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
                                  rk == 0 ? R.d_miss_layers : nullptr, cs,
                                  (rk == 0 && adapt_enabled_) ? R.m_all_ids : nullptr,
-                                 R.d_group_count);
+                                 R.d_group_count,
+                                 stamps ? (stamps + ep2_stamp_layer_off(l) + kEp2StampRouteIn) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[4], cs);
 
     if (!q8_ffn) {
@@ -2509,7 +2532,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
 }
 
 void Ep2Decode::record_layer_ffn_ar(int rk, int T, int64_t l, uint32_t& ar_step, bool sg_deferred,
-                                    cudaStream_t cs, const ProfileHooks* prof) {
+                                    cudaStream_t cs, const ProfileHooks* prof, unsigned long long* stamps) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const int64_t N = g_.n_embd, K = g_.n_expert_used, NE = g_.n_expert;
@@ -2529,11 +2552,13 @@ void Ep2Decode::record_layer_ffn_ar(int rk, int T, int64_t l, uint32_t& ar_step,
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err,
                               R.d_win_gen, ar_step++, rk, timeout_cycles_, cs,
                               (rk == 0 && prof && prof->spin_ns) ? (prof->spin_ns + 1) : nullptr,
-                              (prof && prof->spin_ns) ? (prof->spin_ns + 2) : nullptr);
+                              (prof && prof->spin_ns) ? (prof->spin_ns + 2) : nullptr,
+                              stamps ? (stamps + ep2_stamp_layer_off(l) + kEp2StampCombIn) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[8], cs);
 }
 
-void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof) {
+void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof,
+                            unsigned long long* stamps) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2586,12 +2611,14 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
                         R.max_val, R.max_idx, cs);
     if (rk == 1) {
         ep2_head_push_argmax(R.max_val, R.max_idx, T, R.head_peer_val, R.head_peer_idx,
-                             R.head_peer_flag, R.d_win_gen, cs);
+                             R.head_peer_flag, R.d_win_gen, cs,
+                             stamps ? (stamps + kEp2StampHeadSyncIn) : nullptr);
     } else {
         ep2_head_wait_merge_done(R.max_val, R.max_idx, R.head_local_val, R.head_local_idx,
                                  T, R.m_out, R.m_win_done, R.head_local_flag, R.m_err,
                                  R.d_win_gen, timeout_cycles_, cs,
-                                 prof ? (prof->spin_ns ? prof->spin_ns + 3 : nullptr) : nullptr);
+                                 prof ? (prof->spin_ns ? prof->spin_ns + 3 : nullptr) : nullptr,
+                                 stamps ? (stamps + kEp2StampHeadSyncIn) : nullptr);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 }
@@ -2599,17 +2626,18 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
 bool Ep2Decode::record_rank(int rk, int T, cudaStream_t cs, std::string& err) {
     (void) err;
     const bool self_commit = (T == 1);
-    record_prologue(rk, T, cs);
+    unsigned long long* const st = r_[rk].d_stamps;
+    record_prologue(rk, T, cs, st);
     int64_t gi = 0, qi = 0;
     uint32_t ar_step = 0;
     for (int64_t l = 0; l < g_.n_layers; ++l) {
-        record_layer_mixer(rk, T, l, gi, qi, ar_step, self_commit, cs);
+        record_layer_mixer(rk, T, l, gi, qi, ar_step, self_commit, cs, nullptr, st);
         if (!is_qsa_layer(g_, l)) ++gi;
         else ++qi;
-        const bool sg_def = record_layer_ffn_local(rk, T, l, ar_step, cs);
-        record_layer_ffn_ar(rk, T, l, ar_step, sg_def, cs);
+        const bool sg_def = record_layer_ffn_local(rk, T, l, ar_step, cs, nullptr, st);
+        record_layer_ffn_ar(rk, T, l, ar_step, sg_def, cs, nullptr, st);
     }
-    record_head(rk, T, ar_step, cs);
+    record_head(rk, T, ar_step, cs, nullptr, st);
     return true;
 }
 
@@ -3953,9 +3981,10 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
     stage_inputs(T, tokens, pos0);
 
     const bool do_prof = ep2_should_profile_window(stat_windows_, profile_every_);
+    const bool do_stamp_read = !do_prof && ep2_should_stamp_window(stat_windows_, stamps_every_);
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool need_host_sync = !commit_async_ || sampled || hist_d_ != nullptr ||
-                                sampling_.logit_bias != nullptr || multi_chk_.pending;
+                                sampling_.logit_bias != nullptr || multi_chk_.pending || do_stamp_read;
     if (do_prof) {
         if (!wait_commit(err) || !wait_adapt(err)) return false;
         if (!run_profiled_replay(T, T == 1, cpu_dispatch, ple_enabled_ ? ple_rows : nullptr, err)) return false;
@@ -4062,6 +4091,12 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
         if (err_code != 0u) {
             err = "ep2: device error/timeout code " + std::to_string(err_code);
             return false;
+        }
+        if (do_stamp_read) {
+            accumulate_stamps(T);
+            if (stamp_acc_.windows > 0 && (stamp_acc_.windows % 16) == 0) {
+                print_stamps("periodic");
+            }
         }
     }
 
@@ -4275,15 +4310,25 @@ bool Ep2Decode::copy_logits(int row, float* host_dst) const {
 }
 
 void Ep2Decode::observe_commit_ms(double ms) {
-    if (profile_every_ <= 0) return;
-    prof_acc_.commit_ms += ms;
-    ++prof_acc_.commit_n;
+    if (profile_every_ > 0) {
+        prof_acc_.commit_ms += ms;
+        ++prof_acc_.commit_n;
+    }
+    if (stamps_every_ > 0) {
+        stamp_acc_.commit_ms += ms;
+        ++stamp_acc_.commit_n;
+    }
 }
 
 void Ep2Decode::observe_draft_ms(double ms) {
-    if (profile_every_ <= 0) return;
-    prof_acc_.draft_ms += ms;
-    ++prof_acc_.draft_n;
+    if (profile_every_ > 0) {
+        prof_acc_.draft_ms += ms;
+        ++prof_acc_.draft_n;
+    }
+    if (stamps_every_ > 0) {
+        stamp_acc_.draft_ms += ms;
+        ++stamp_acc_.draft_n;
+    }
 }
 
 bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu_dispatch,
@@ -4536,6 +4581,78 @@ void Ep2Decode::print_profile(const char* tag) const {
     std::fflush(stderr);
 }
 
+void Ep2Decode::accumulate_stamps(int T) {
+    if (stamps_every_ <= 0 || h_stamps_scratch_.empty()) return;
+    const size_t n_slots = (size_t) ep2_stamp_total_slots(g_.n_layers);
+    if (h_stamps_scratch_.size() < 2 * n_slots) return;
+    const size_t bytes = n_slots * sizeof(unsigned long long);
+    for (int rk = 0; rk < 2; ++rk) {
+        if (r_[rk].d_stamps == nullptr) return;
+        OnDevice on(r_[rk].dev);
+        if (cudaMemcpy(h_stamps_scratch_.data() + (size_t) rk * n_slots, r_[rk].d_stamps, bytes,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    for (int rk = 0; rk < 2; ++rk) {
+        ep2_accumulate_rank_stamps(stamp_acc_, rk, g_.n_layers, layer_is_qsa_.data(),
+                                   ple_enabled_, h_stamps_scratch_.data() + (size_t) rk * n_slots);
+    }
+    ++stamp_acc_.windows;
+    stamp_acc_.tokens_t += T;
+}
+
+void Ep2Decode::print_stamps(const char* tag) const {
+    if (stamps_every_ <= 0 || stamp_acc_.windows == 0) return;
+    const double n = (double) stamp_acc_.windows;
+    const double avg_t = (double) stamp_acc_.tokens_t / n;
+    const double avg_commit = stamp_acc_.commit_n > 0 ? (stamp_acc_.commit_ms / (double) stamp_acc_.commit_n) : 0.0;
+    const double avg_draft = stamp_acc_.draft_n > 0 ? (stamp_acc_.draft_ms / (double) stamp_acc_.draft_n) : 0.0;
+    const long long nl = (long long) g_.n_layers;
+    const long long ng = (long long) g_.n_gdn_layers();
+    const long long nq = (long long) g_.n_qsa_layers();
+    const double ar0 = (stamp_acc_.mixer_ar_wait_ms[0] + stamp_acc_.ffn_ar_wait_ms[0]) / n;
+    const double ar1 = (stamp_acc_.mixer_ar_wait_ms[1] + stamp_acc_.ffn_ar_wait_ms[1]) / n;
+    const double miss0 = stamp_acc_.miss_wait_ms[0] / n;
+    const double hd0 = stamp_acc_.head_wait_ms[0] / n;
+    const double sum_w0 = ar0 + miss0 + hd0;
+    const double sum_w1 = ar1;
+    std::fprintf(stderr,
+                 "strata ep2 stamps (%s, %lld windows, every=%d, avg T=%.2f, in-graph %%globaltimer):\n"
+                 "  segment                 GPU%d (ms)                         GPU%d (ms)\n"
+                 "  hc/ple+gdn (%2lldL)        %7.3f (ple_wait %6.3f)         %7.3f (ple_wait %6.3f)\n"
+                 "  hc+qsa (%2lldL)            %7.3f                           %7.3f\n"
+                 "  mixer_ar (%2lldL)          %7.3f (wait %6.3f)             %7.3f (wait %6.3f)\n"
+                 "  hc_ffn+router (%2lldL)     %7.3f                           %7.3f\n"
+                 "  route_plan (%2lldL)        %7.3f                           %7.3f\n"
+                 "  shexp+moe_gpu (%2lldL)     %7.3f                           %7.3f\n"
+                 "  ffn_comb+ar (%2lldL)       %7.3f (miss %6.3f, ar %6.3f)  %7.3f (ar %6.3f)\n"
+                 "  head_hc+logits          %7.3f                           %7.3f\n"
+                 "  head_sync               %7.3f (wait %6.3f)             %7.3f\n"
+                 "  total_gpu               %7.3f                           %7.3f\n"
+                 "  sum_waits (ar+miss+hd)  %7.3f (ar %6.3f, miss %6.3f)   %7.3f (ar %6.3f)\n"
+                 "  host commit / mtp_draft %7.3f / %7.3f ms (n=%lld/%lld)\n",
+                 tag ? tag : "decode", (long long) stamp_acc_.windows, stamps_every_, avg_t,
+                 r_[0].dev, r_[1].dev,
+                 ng, stamp_acc_.hc_ple_gdn_ms[0] / n, stamp_acc_.ple_wait_ms[0] / n,
+                 stamp_acc_.hc_ple_gdn_ms[1] / n, stamp_acc_.ple_wait_ms[1] / n,
+                 nq, stamp_acc_.hc_qsa_ms[0] / n, stamp_acc_.hc_qsa_ms[1] / n,
+                 nl, stamp_acc_.mixer_ar_ms[0] / n, stamp_acc_.mixer_ar_wait_ms[0] / n,
+                 stamp_acc_.mixer_ar_ms[1] / n, stamp_acc_.mixer_ar_wait_ms[1] / n,
+                 nl, stamp_acc_.hc_ffn_router_ms[0] / n, stamp_acc_.hc_ffn_router_ms[1] / n,
+                 nl, stamp_acc_.route_plan_ms[0] / n, stamp_acc_.route_plan_ms[1] / n,
+                 nl, stamp_acc_.shexp_moe_gpu_ms[0] / n, stamp_acc_.shexp_moe_gpu_ms[1] / n,
+                 nl, stamp_acc_.ffn_comb_ar_ms[0] / n, miss0, stamp_acc_.ffn_ar_wait_ms[0] / n,
+                 stamp_acc_.ffn_comb_ar_ms[1] / n, stamp_acc_.ffn_ar_wait_ms[1] / n,
+                 stamp_acc_.head_hc_logits_ms[0] / n, stamp_acc_.head_hc_logits_ms[1] / n,
+                 stamp_acc_.head_sync_ms[0] / n, hd0, stamp_acc_.head_sync_ms[1] / n,
+                 stamp_acc_.total_gpu_ms[0] / n, stamp_acc_.total_gpu_ms[1] / n,
+                 sum_w0, ar0, miss0, sum_w1, ar1,
+                 avg_commit, avg_draft, (long long) stamp_acc_.commit_n, (long long) stamp_acc_.draft_n);
+    std::fflush(stderr);
+}
+
 void Ep2Decode::print_stats(const char* tag) const {
     if (!active_ || stat_windows_ == 0) return;
     unsigned long long h0 = 0, h1 = 0, g0 = 0, g1 = 0, ml = 0;
@@ -4549,6 +4666,7 @@ void Ep2Decode::print_stats(const char* tag) const {
                  r_[0].dev, h0, g0, r_[1].dev, h1, g1, ml, (long long) stat_adapt_swaps_, (long long) ars,
                  p2p_active_ ? "P2P" : "mapped-host");
     print_profile(tag);
+    print_stamps(tag);
 }
 
 void Ep2Decode::print_vram_budget(const char* tag) const {

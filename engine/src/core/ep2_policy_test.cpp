@@ -664,6 +664,74 @@ int main() {
     check(ep2_mtp_split_reduce_of("1"), "mtp split reduce 1 ON");
     check(!ep2_mtp_split_reduce_of("0"), "mtp split reduce 0 OFF");
 
+    // Verify STRATA_EP2_STAMPS cadence, layout, and exact telescoping accumulation.
+    check(ep2_stamps_every_of(nullptr, nullptr) == 0, "stamps unset is off");
+    check(ep2_stamps_every_of("0", nullptr) == 0, "stamps=0 is off");
+    check(ep2_stamps_every_of("1", nullptr) == 8, "stamps=1 defaults to every 8 windows");
+    check(ep2_stamps_every_of("4", nullptr) == 4, "stamps=N uses period N");
+    check(ep2_stamps_every_of("1", "3") == 3, "STRATA_EP2_STAMPS_EVERY overrides period");
+    check(!ep2_should_stamp_window(0, 0) && !ep2_should_stamp_window(1, 0), "stamps off never samples");
+    check(ep2_should_stamp_window(0, 1) && ep2_should_stamp_window(1, 1), "stamps every=1 samples all");
+    check(!ep2_should_stamp_window(0, 8) && ep2_should_stamp_window(1, 8) &&
+              !ep2_should_stamp_window(2, 8) && ep2_should_stamp_window(9, 8),
+          "stamps every=8 samples window 1, 9, ...");
+    check(ep2_stamp_total_slots(40) == 6 + 40 * 9, "40-layer stamp buffer slot count");
+    check(ep2_stamp_layer_off(0) == kEp2StampHeader, "layer 0 starts right after header");
+    check(ep2_stamp_delta_ms(2000ull, 1000ull) == 0.0, "backwards timestamp clamped to 0");
+    {
+        constexpr int64_t NL = 4;
+        const uint8_t is_qsa[NL] = {0, 0, 0, 1};
+        std::vector<unsigned long long> s((size_t) ep2_stamp_total_slots(NL), 0ull);
+        unsigned long long t = 10'000'000ull;  // 10.000 ms epoch
+        s[kEp2StampWinIn] = t;
+        s[kEp2StampPleWaitIn] = t + 100'000ull;
+        s[kEp2StampPleWaitOut] = t + 150'000ull;  // 0.050 ms PLE wait
+        for (int64_t l = 0; l < NL; ++l) {
+            unsigned long long* ls = s.data() + ep2_stamp_layer_off(l);
+            t += is_qsa[l] ? 300'000ull : 200'000ull;  // hc/ple+mixer
+            ls[kEp2StampMixArIn] = t;
+            ls[kEp2StampMixArWaitNs] = 25'000ull;
+            t += 40'000ull;
+            ls[kEp2StampMixArOut] = t;
+            t += 60'000ull;  // hc_ffn+router
+            ls[kEp2StampRouteIn] = t;
+            t += 15'000ull;  // route_plan
+            ls[kEp2StampRouteOut] = t;
+            t += 120'000ull;  // shexp+moe_gpu
+            ls[kEp2StampCombIn] = t;
+            ls[kEp2StampMissWaitNs] = (l == 1) ? 80'000ull : 0ull;
+            ls[kEp2StampFfnArWaitNs] = 30'000ull;
+            t += (l == 1) ? 130'000ull : 50'000ull;
+            ls[kEp2StampCombOut] = t;
+        }
+        t += 400'000ull;  // head_hc+logits
+        s[kEp2StampHeadSyncIn] = t;
+        s[kEp2StampHeadWaitNs] = 10'000ull;
+        t += 20'000ull;  // head_sync
+        s[kEp2StampHeadEndOut] = t;
+
+        Ep2StampAccum acc{};
+        ep2_accumulate_rank_stamps(acc, 0, NL, is_qsa, true, s.data());
+        auto near = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+        check(near(acc.hc_ple_gdn_ms[0], 0.600), "stamps hc/ple+gdn 3x0.200ms");
+        check(near(acc.ple_wait_ms[0], 0.050), "stamps ple_wait 0.050ms");
+        check(near(acc.hc_qsa_ms[0], 0.300), "stamps hc+qsa 0.300ms");
+        check(near(acc.mixer_ar_ms[0], 0.160) && near(acc.mixer_ar_wait_ms[0], 0.100), "stamps mixer_ar + wait");
+        check(near(acc.hc_ffn_router_ms[0], 0.240), "stamps hc_ffn+router");
+        check(near(acc.route_plan_ms[0], 0.060), "stamps route_plan");
+        check(near(acc.shexp_moe_gpu_ms[0], 0.480), "stamps shexp+moe_gpu");
+        check(near(acc.ffn_comb_ar_ms[0], 0.280) && near(acc.miss_wait_ms[0], 0.080) &&
+                  near(acc.ffn_ar_wait_ms[0], 0.120),
+              "stamps ffn_comb+ar + miss + ar_wait");
+        check(near(acc.head_hc_logits_ms[0], 0.400) && near(acc.head_sync_ms[0], 0.020) &&
+                  near(acc.head_wait_ms[0], 0.010),
+              "stamps head_hc+logits + head_sync + wait");
+        const double seg_sum = acc.hc_ple_gdn_ms[0] + acc.hc_qsa_ms[0] + acc.mixer_ar_ms[0] +
+                               acc.hc_ffn_router_ms[0] + acc.route_plan_ms[0] + acc.shexp_moe_gpu_ms[0] +
+                               acc.ffn_comb_ar_ms[0] + acc.head_hc_logits_ms[0] + acc.head_sync_ms[0];
+        check(near(seg_sum, acc.total_gpu_ms[0]), "stamps segments telescope exactly to total_gpu_ms");
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }
