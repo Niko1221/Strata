@@ -146,12 +146,24 @@ class DraftingFlagsReachTheEngine(unittest.TestCase):
             self.assertIn(flag, F.STRATA_SERVE_FLAGS, f"{flag} would be dropped silently")
 
     def test_lookup_survives_into_the_engine_argv(self):
+        import os
         from serve import qwen4_kind
-        out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
+        with mock.patch.dict(os.environ, {"STRATA_SERVE_DRAFT_FLAGS": "1"}):
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
         self.assertIn("--lookup", out)
         self.assertEqual(out[out.index("--lookup") + 1], "1")
         self.assertIn("--lookup-max-t", out)
         self.assertEqual(out[out.index("--lookup-max-t") + 1], "12")
+
+    def test_default_start_leaves_the_drafting_flags_out_as_upstream_does(self):
+        # `--spec-min-p 0.5` is in the default drafter arguments and STRATA_SERVE_IGNORED upstream: without the switch it must not reach the engine
+        import os
+        from serve import qwen4_kind
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_SERVE_DRAFT_FLAGS", None)
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING + ["--spec-min-p", "0.5"]), announce=False)
+        for flag in ("--lookup", "--lookup-max-t", "--spec-min-p"):
+            self.assertNotIn(flag, out)
 
 
 class Fit(unittest.TestCase):

@@ -779,6 +779,11 @@ STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1
                       "--mtp-tail": 1, "--mtp-vocab": 1, "--mtp-conf": 1,   # --mtp-screen takes no value: it is in HALO_STRATA_SERVE_FLAGS (arity 0, STRATA_HALO_Q4=1 only)
                       "--spec-min-p": 1, "--spec-eager": 1, "--spec-host": 1,
                       **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+#: The flags added to STRATA_SERVE_FLAGS above (#8469).  `--spec-min-p 0.5` is in the DEFAULT engine arguments of the GGUF build with the drafter and is in
+#: STRATA_SERVE_IGNORED upstream (left out of the start), so passing it by default would change the default drafting: these flags reach the engine only when the
+#: person set them by hand (user_args) or STRATA_SERVE_DRAFT_FLAGS=1 is set.
+STRATA_SERVE_OPT_IN_FLAGS = ("--lookup", "--lookup-max-t", "--lookup-cons", "--num-draft", "--mtp-tail", "--mtp-vocab", "--mtp-conf",
+                             "--spec-min-p", "--spec-eager", "--spec-host")
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
