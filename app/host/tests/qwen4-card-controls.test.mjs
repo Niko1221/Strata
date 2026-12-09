@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const root = join(import.meta.dirname, '..');
-const card = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
+// a Windows checkout has CRLF line ends and functionSource() looks for "\n}\n": read the file with LF
+const card = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8').replace(/\r\n/g, '\n');
 
 function functionSource(name) {
   const start = card.indexOf(`function ${name}(`);

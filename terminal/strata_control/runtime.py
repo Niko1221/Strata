@@ -1256,9 +1256,11 @@ class Host:
         except (ValueError, IndexError, TypeError):
             return False
         end = time.monotonic() + wait
+        # Windows answers a connect to a port nobody listens on only after its SYN retries (about 2 s), so a 1 s timeout would read every free port as "held"
+        connect_timeout = 3.0 if WINDOWS else 1.0
         while True:
             try:
-                with socket.create_connection((host, port), timeout=1.0):
+                with socket.create_connection((host, port), timeout=connect_timeout):
                     pass
             except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
                 pass
