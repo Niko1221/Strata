@@ -79599,6 +79599,19 @@
    }
   },
   {
+   "name": "--video on/off",
+   "kind": "launcher-flag",
+   "family": "qwen",
+   "status": "opt-in",
+   "default": "off",
+   "note": "videos through Strata's own picture reader (a strata-vision that says VIDEO_PAIR1; needs ffmpeg and ffprobe): setup writes \"video\": true in the run config's vision section and serve reads it (Vision.video). Off: a video part is a 400 that says how to turn it on, and /props, /v1/status are the release's bodies. About 231 tokens per second of 640x360 video at 2 frames a second, at most 32 frames (16 pairs) a video; a request whose videos cannot fit is refused before decoding",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--video\"",
+    "terminal/setup.py": "def with_video_choice",
+    "terminal/serve/server.py": "def has_video"
+   }
+  },
+  {
    "name": "--native FILE --ple-gguf FILE (engine)",
    "kind": "engine-flag",
    "family": "qwen4-35b-a3b",

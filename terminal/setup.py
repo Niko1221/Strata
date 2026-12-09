@@ -7987,6 +7987,19 @@ def data_folder_in_place() -> tuple:
     return dest, []
 
 
+VIDEO_CHOICE: str | None = None     # --video on | off: the vision section's "video" key in every run config written (None: as built)
+
+
+def with_video_choice(cfg: dict, choice: str | None) -> dict:
+    """The run config with the video choice in its picture reader's section (serve: Vision.video).  Only a section
+    with an mmproj, Strata's own reader, reads videos; any other config is returned unchanged."""
+    vis = cfg.get("vision")
+    if choice not in ("on", "off") or not isinstance(vis, dict) or not vis.get("mmproj"):
+        return cfg
+    vis = {k: v for k, v in vis.items() if k != "video"}
+    return {**cfg, "vision": {**vis, "video": True} if choice == "on" else vis}
+
+
 def write_config(path: Path, cfg: dict):
     """A run config, written whole or not at all (#459): to a temporary file first, then moved over the old one, so
     a setup stopped half-way (a closed window, a full disk) never leaves an empty strata-*.json behind.
@@ -7994,6 +8007,7 @@ def write_config(path: Path, cfg: dict):
     before the first run config is written (the data folder beside it is), so the very first write failed there."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = with_video_choice(cfg, VIDEO_CHOICE)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     atomic.replace(tmp, path)
@@ -14551,6 +14565,9 @@ def main() -> int:
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
                          "under 24 GB of VRAM, the GPU from 24 GB, any make; gpu / cpu = that reader; no = text only)")
+    ap.add_argument("--video", choices=["on", "off"],
+                    help="let the model read videos too, through its picture reader (Strata's own reader; needs ffmpeg). "
+                         "Off by default: a video takes many tokens (about 230 per second of 640x360 at 2 frames a second)")
     ap.add_argument("--vision-tokens", type=int, metavar="N",
                     help="the most image tokens a picture becomes (default 1024 with the encoder on the GPU, 300 on "
                          "the CPU): more reads small text and charts better, and takes longer to encode; remembered "
@@ -14725,6 +14742,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    global VIDEO_CHOICE
+    VIDEO_CHOICE = a.video
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)

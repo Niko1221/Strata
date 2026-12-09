@@ -314,6 +314,10 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     import copy
     cfg = copy.deepcopy(cfg)
     args = [str(a) for a in cfg.get("args") or []]
+    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("mmproj") and s.video:   # setup.with_video_choice
+        cfg["vision"].pop("video", None)
+        if s.video == "on":
+            cfg["vision"]["video"] = True
 
     def put(flag: str, value: str) -> None:
         if flag in args:
@@ -1641,6 +1645,8 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
+        if s.video:
+            args += ["--video", s.video]                     # setup writes the vision section's "video" key (serve: Vision.video)
         if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
