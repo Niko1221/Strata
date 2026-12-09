@@ -344,6 +344,9 @@ model (`dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json`).
 # one run per case, both engines
 dev/bench-agent-all.sh
 
+# dry-run: validate configuration without launching anything
+STRATA_VALIDATE=1 dev/bench-agent-all.sh
+
 # multi-run statistical confidence (3 runs per case)
 STRATA_RUNS=3 dev/bench-agent-all.sh
 
@@ -371,6 +374,9 @@ STRATA_FAST=1 dev/serve-fast.sh   # in one terminal, leave running
 
 # quick benchmark against it (another terminal)
 dev/bench-agent-quick.sh
+
+# dry-run: validate configuration without launching anything
+STRATA_VALIDATE=1 dev/bench-agent-quick.sh
 
 # multi-run statistical confidence
 STRATA_RUNS=3 dev/bench-agent-quick.sh
