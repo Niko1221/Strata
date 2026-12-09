@@ -5,6 +5,7 @@
 #   STRATA_RUNS=3 dev/bench-agent-all.sh      # multi-run statistical confidence
 #   STRATA_MAX_RETRIES=5 dev/bench-agent-all.sh   # retry fleet-pressure holds
 #   STRATA_ISOLATE=0 dev/bench-agent-all.sh   # don't pause Hermes gateway
+#   STRATA_VALIDATE=1 dev/bench-agent-all.sh  # dry-run: check configs only, don't run
 #
 # Consolidates inference around the abliterated Qwen4-35B-A3B-Compact model
 # (SC117/Qwen4-35B-A3B-abliterated-Strata) for the dev engine.
@@ -19,6 +20,7 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 STRATA_RUNS="${STRATA_RUNS:-1}"
 STRATA_MAX_RETRIES="${STRATA_MAX_RETRIES:-0}"
 STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
+STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
 QUALIFIED_PORT=1234
 DEV_PORT=19184
 QUALIFIED_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4.json"
@@ -35,8 +37,88 @@ SUMMARY_FILE="$REPO/dev/bench-agent-all-summary.txt"
 # Abliterated model file (consolidated inference target for the dev engine).
 ABLITERATED_MODEL_FILE="/media/scott/SSD_4TB/strata-bench/models/qwen4-35b-a3b-abliterated-strata/Qwen4-35B-A3B-Compact-abliterated.strata"
 
+STANDARD_MODEL_FILE="/home/scott/.local/state/xwing-strata-qwen4-20261207/Qwen4-35B-A3B-Compact.strata"
+
 HERMES_UNIT="hermes-gateway.service"
 hermes_was_active=0
+
+# --- helpers -----------------------------------------------------------------
+
+report_model() {
+  # Print the model ID reported by a Strata server on a given port, or "".
+  curl -sS --max-time 3 "http://127.0.0.1:$1/v1/models" 2>/dev/null \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["data"][0]["id"])' 2>/dev/null || echo ""
+}
+
+extract_status() {
+  # Parse the final result status from benchmark JSON output.
+  python3 -c "
+import sys,json
+try:
+    text=sys.stdin.read().strip()
+    if not text:
+        print('?'); sys.exit(0)
+    d=json.loads(text)
+    r=d[-1] if isinstance(d,list) else d
+    print(r.get('result',{}).get('status','?'))
+except Exception:
+    print('?')
+" 2>/dev/null || echo "?"
+}
+
+# --- validation (dry-run) ----------------------------------------------------
+
+validate_config() {
+  local errors=0
+  echo "[validate] checking benchmax configuration"
+
+  if [[ ! -f "$QUALIFIED_CONFIG" ]]; then
+    echo "  MISSING qualified config: $QUALIFIED_CONFIG"; errors=$((errors+1))
+  else
+    echo "  OK   qualified config: $QUALIFIED_CONFIG"
+  fi
+
+  if [[ ! -f "$DEV_CONFIG" ]]; then
+    echo "  MISSING dev config: $DEV_CONFIG"; errors=$((errors+1))
+  else
+    echo "  OK   dev config: $DEV_CONFIG"
+  fi
+
+  if [[ ! -f "$ABLITERATED_MODEL_FILE" ]]; then
+    echo "  MISSING abliterated model file: $ABLITERATED_MODEL_FILE"; errors=$((errors+1))
+  else
+    echo "  OK   abliterated model file: $(basename "$ABLITERATED_MODEL_FILE")"
+  fi
+
+  if [[ -n "$STANDARD_MODEL_FILE" && ! -f "$STANDARD_MODEL_FILE" ]]; then
+    echo "  MISSING standard model file: $STANDARD_MODEL_FILE"; errors=$((errors+1))
+  fi
+
+  if [[ ! -x /media/scott/data/strata-build-halo/strata-q4-lite ]]; then
+    echo "  MISSING dev engine binary: /media/scott/data/strata-build-halo/strata-q4-lite"; errors=$((errors+1))
+  else
+    echo "  OK   dev engine binary present"
+  fi
+
+  if [[ ! -f "$REPO/benchmarks/strata_graph_eval_v1.jsonl" ]]; then
+    echo "  MISSING benchmark dataset"; errors=$((errors+1))
+  else
+    echo "  OK   benchmark dataset present"
+  fi
+
+  if [[ ! -x "$REPO/terminal/tools/strata_graph_benchmark.py" ]]; then
+    echo "  MISSING benchmark tool"; errors=$((errors+1))
+  else
+    echo "  OK   benchmark tool present"
+  fi
+
+  if [[ "$errors" -gt 0 ]]; then
+    echo "[validate] $errors issue(s) found; fix before running benchmarks"
+    return 1
+  fi
+  echo "[validate] all configuration checks passed"
+  return 0
+}
 
 restore() {
   # Restore Hermes gateway if we paused it.
@@ -57,6 +139,13 @@ restore() {
   fi
 }
 trap restore EXIT
+
+# --- entry -------------------------------------------------------------------
+
+if [[ "$STRATA_VALIDATE" == 1 ]]; then
+  validate_config || exit 1
+  exit 0
+fi
 
 # --- Phase 0: pause Hermes gateway for clean measurements --------------------
 if [[ "$STRATA_ISOLATE" == 1 ]]; then
@@ -81,6 +170,13 @@ if ! curl -sS --max-time 3 http://127.0.0.1:"$QUALIFIED_PORT"/v1/models > /dev/n
   echo "   start it with: systemctl --user start xwing-strata-qwen4.service"
   exit 1
 fi
+live_model=$(report_model "$QUALIFIED_PORT")
+if [[ "$live_model" != "$QUALIFIED_MODEL" ]]; then
+  echo "error: qualified service reports model '$live_model' (expected $QUALIFIED_MODEL)"
+  echo "   Cannot compare against live qualified service with wrong model loaded."
+  exit 1
+fi
+echo "   live qualified service on port $QUALIFIED_PORT confirmed: $live_model"
 QUALIFIED_WAS_ACTIVE=1
 
 run_suite() {
@@ -107,18 +203,7 @@ run_suite() {
           --model "$model" \
           $CTX_FLAG \
           --max-tokens 768 --timeout 120 2>&1) || true
-      status=$(echo "$out" | python3 -c "
-import sys,json
-try:
-    text=sys.stdin.read().strip()
-    if not text:
-        print('?'); sys.exit(0)
-    d=json.loads(text)
-    r=d[-1] if isinstance(d,list) else d
-    print(r.get('result',{}).get('status','?'))
-except Exception:
-    print('?')
-" 2>/dev/null || echo "?")
+      status=$(echo "$out" | extract_status)
       if [[ "$status" == "completed" ]]; then
         completed=$((completed + 1))
         echo "completed"
