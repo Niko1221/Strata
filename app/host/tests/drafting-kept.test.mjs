@@ -40,3 +40,9 @@ test('both Drafting controls outlive the Models page, like the applied settings 
   assert.match(screen, /\[drafting, setDrafting\] = useKept\('models\.drafting', 'auto'\)/);
   assert.match(screen, /\[lingMtp, setLingMtp\] = useKept\('models\.lingMtp', 'auto'\)/, 'Qwen4 and Ling use the MTP control');
 });
+
+test('#8350 Loop (Qwen4) and the Ling expert skip outlive the Models page too', () => {
+  const screen = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /\[q4Loop, setQ4Loop\] = useKept\('models\.q4Loop', 'off'\)/, 'Loop was plain useState and went back to Off after leaving Models');
+  assert.match(screen, /\[lingSkip, setLingSkip\] = useKept\('models\.lingSkip', 'off'\)/);
+});
