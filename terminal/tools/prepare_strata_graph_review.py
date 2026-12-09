@@ -89,6 +89,7 @@ def build_packets(
             "prompt": case["prompt"],
             "answer": result["answer"],
             "evidence_snapshots": snapshots,
+            "deterministic_verifier": result.get("verification"),
             "rubric": row.get("rubric") if isinstance(row.get("rubric"), list) else case.get("rubric", []),
             "review_dimensions": [
                 "factual_correctness",

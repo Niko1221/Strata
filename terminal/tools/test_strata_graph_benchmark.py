@@ -36,6 +36,15 @@ def context_result():
             }],
         },
         "archive_complete": False, "verification_claims_supported": False,
+        "requested_literals": ["hermes_cli/runtime_provider.py"],
+        "resolved_seed_literal": None,
+        "literal_resolution": [{
+            "literal": "hermes_cli/runtime_provider.py",
+            "status": "session_anchor_match_without_path_attribution",
+            "pages": 1, "returned_records": 1, "scoped_file_candidates": 0,
+            "observed_worktree_path_matches": 0, "project_context_matches": 0,
+            "anchors": [],
+        }],
     }
 
 
@@ -143,16 +152,26 @@ class GraphBenchmarkTests(unittest.TestCase):
 
     def test_case_record_preserves_rubric_and_prompt_hash_without_raw_prompt(self):
         case = {
-            "id": "fixture", "prompt": "private prompt text",
+            "id": "fixture",
+            "prompt": "Investigate hermes_cli/runtime_provider.py",
             "literals": ["hermes_cli/runtime_provider.py"],
             "rubric": ["distinguish sessions from records"],
         }
-        with patch.object(B, "run_static_agent", return_value={"mode": "no_context", "answer": "ok"}):
+        with patch.object(B, "run_static_agent", return_value={
+            "mode": "no_context",
+            "answer": "hermes_cli/runtime_provider.py is a resolved exact path-scope candidate observed, but this does not prove execution.",
+            "tool_events": [],
+        }):
             record = B.run_case(case, mode="no_context", model="strata/test")
         self.assertEqual(record["rubric"], case["rubric"])
         self.assertEqual(record["literals"], case["literals"])
         self.assertNotIn("private prompt text", json.dumps(record))
         self.assertEqual(len(record["prompt_sha256"]), 64)
+        self.assertEqual(record["result"]["verification"]["status"], "flagged")
+        self.assertIn(
+            "unsupported_path_resolution",
+            {flag["code"] for flag in record["result"]["verification"]["flags"]},
+        )
 
     def test_fixed_context_retrieval_hold_is_recorded_without_inference(self):
         case = {
@@ -185,6 +204,7 @@ class GraphBenchmarkTests(unittest.TestCase):
                                      {"literal": "a.py", "status": "session_anchor_match_without_path_attribution"},
                                      {"literal": "b.py", "status": "no_anchor_match"},
                                  ]}],
+                "verification": {"status": "flagged", "flags": [{"code": "path_attribution_overclaim"}]},
             }},
         ]
         report = S.summarize(rows)
@@ -205,6 +225,11 @@ class GraphBenchmarkTests(unittest.TestCase):
             report["by_case"]["one"]["fixed_context"]["literal_status_counts"],
             {"no_anchor_match": 1, "session_anchor_match_without_path_attribution": 1},
         )
+        self.assertEqual(
+            report["by_case"]["one"]["fixed_context"]["verification_flag_counts"],
+            {"path_attribution_overclaim": 1},
+        )
+        self.assertEqual(report["by_case"]["one"]["fixed_context"]["flagged_runs"], 1)
         self.assertIn("does not score correctness", report["quality_note"])
         self.assertNotIn("accuracy", report)
 
