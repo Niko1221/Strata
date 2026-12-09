@@ -31,6 +31,7 @@
 #include "strata/kernels/native_flash_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -381,7 +382,11 @@ st_begin(layer, 15, stream);
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
     }
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;
+    // --lora: out += s B (A y), the adapter on this projection
+    try { strata::kernels::lora_apply(layer, b.y, 0, 1, out, 0, stream); }
+    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+       st_end(layer, 15, stream);    return true;}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16
@@ -1264,7 +1269,13 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
 // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
 if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+    try { strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnK, layer), x, 0, 1, b.kcur, 0, stream); }   // --lora
+    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+
+    try { strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnV, layer), x, 0, 1, b.vcur, 0, stream); }   // --lora
+    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
@@ -1304,6 +1315,9 @@ if (st.kv_q4) {
 // S4 code plane with a Q8_0 activation.  Both are "a quantized activation", both produce a plausible
 // vector, and the difference is 0.6-1.4%.
 if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+    try { strata::kernels::lora_apply(strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnQ, layer), x, 0, 1, b.q_full, 0, stream); }   // --lora
+    catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }
+
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -1371,7 +1385,10 @@ try {
 } else {
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
-}    return true;}
+}
+// --lora: out += s B (A attn32)
+try { strata::kernels::lora_apply(layer, b.attn32, 0, 1, out, 0, stream); }
+catch (const std::exception& error) { err = v.name("lora") + ": " + error.what(); return false; }    return true;}
 // ================================ THE DOORBELL ================================
 namespace {}
 // namespace

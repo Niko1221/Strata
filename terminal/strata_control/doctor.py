@@ -26,6 +26,7 @@ PATH_FLAGS = {
     "--mtp": "directory",
     "--control-vector-scaled": "file_with_scale",
     "--loop-adapter": "file",
+    "--lora": "file",
 }
 MONITOR_TEXTUAL_VERSION = "8.2.8"
 

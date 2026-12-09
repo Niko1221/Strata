@@ -27,7 +27,7 @@ WRITTEN_KEY = "args_written"
 #: option groups the engine takes more than one of, or that make sense only together: kept whole
 #: (the control vector options of the experimental speed projection and the person's own vectors, #3216)
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
-                             "--cvec-dir", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega",
+                             "--cvec-dir", "--lora", "--lora-scaled", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega",
                              "--loop-cd-thinking", "--loop-cd-think-ids"})
 
 
