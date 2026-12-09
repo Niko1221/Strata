@@ -335,11 +335,13 @@ void NativeDense::release() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa128_unregister(p);
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
+    hc_soa_keys_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
 }
@@ -607,6 +609,23 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (made && (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) {
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
+            }
+        }
+        if (hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled()) {
+            size_t soa_repacked = 0;
+            for (auto& [name, ref] : table.table_) {
+                if (ref.hc_q8 == nullptr || name.rfind("blk.", 0) != 0 || !hc_q8_name(name)) continue;
+                const bool is_down = name.ends_with("_down.weight");
+                const bool is_up = name.ends_with("_up.weight");
+                if (!is_down && !is_up) continue;
+                if (strata::kernels::fused_gr_hc_soa128_repack_inplace((uint8_t*) ref.hc_q8, ref.ne0, ref.ne1, is_up, nullptr)) {
+                    hc_soa_keys_.push_back(ref.hc_q8);
+                    ++soa_repacked;
+                }
+            }
+            if (soa_repacked > 0) {
+                std::fprintf(stderr, "strata: STRATA_HC_SOA128=1: repacked %zu HC Q8_0 matrices in-place (+0.0 MiB VRAM)\n",
+                             soa_repacked);
             }
         }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use

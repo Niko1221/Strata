@@ -72,6 +72,7 @@ public:
 private:
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<const void*> hc_soa_keys_;   // HC Q8_0 pointers repacked in-place with STRATA_HC_SOA128=1
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
