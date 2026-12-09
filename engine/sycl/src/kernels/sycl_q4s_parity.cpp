@@ -166,13 +166,16 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
         return false;
     }
     double max_abs = 0.0, l1_err = 0.0, l1_ref = 0.0;
+    size_t worst = 0, n_over = 0, n_diff = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i])) {
             std::fprintf(stderr, "FAIL [%s]: non-finite output at %zu\n", label, i);
             return false;
         }
         const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-        if (ad > max_abs) max_abs = ad;
+        if (ad > max_abs) { max_abs = ad; worst = i; }
+        if (ad > max_abs_tol) ++n_over;
+        if (ad != 0.0) ++n_diff;
         l1_err += ad;
         l1_ref += std::fabs(static_cast<double>(ref[i]));
     }
@@ -180,6 +183,15 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
     if (max_abs > max_abs_tol || rel_l1 > rel_l1_tol) {
         std::fprintf(stderr, "FAIL [%s]: max_abs=%.6g (tol %.6g), rel_l1=%.6g (tol %.6g)\n",
                      label, max_abs, max_abs_tol, rel_l1, rel_l1_tol);
+        std::fprintf(stderr, "     [%s]: %zu of %zu floats differ, %zu above tol; worst at %zu (row %zu col %zu of %d): got %.8g ref %.8g\n",
+                     label, n_diff, got.size(), n_over, worst, worst / kD, worst % kD, kD, got[worst], ref[worst]);
+        for (size_t i = 0, shown = 0; i < got.size() && shown < 8; ++i) {
+            const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+            if (ad > max_abs_tol) {
+                std::fprintf(stderr, "     [%s]: over tol at %zu (row %zu col %zu): got %.8g ref %.8g\n", label, i, i / kD, i % kD, got[i], ref[i]);
+                ++shown;
+            }
+        }
         return false;
     }
     std::printf("PASS [%s]: %zu floats, max_abs=%.3e, rel_l1=%.3e\n", label, got.size(), max_abs, rel_l1);
