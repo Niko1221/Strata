@@ -12,8 +12,8 @@ PATH_RESOLUTION = re.compile(
     re.IGNORECASE,
 )
 ANCHOR_PRESENCE = re.compile(
-    r"\b(?:native\s+trace\s+anchor\s+was\s+returned|anchors?\s+returned|"
-    r"trace\s+anchor\s+is\s+present|represented\s+in\s+(?:the\s+)?trace)\b",
+    r"\b(?:a|an|the)?\s*(?:native\s+)?trace\s+anchors?\s+(?:was|were)\s+returned\b|"
+    r"\b(?:path|literal)\s+(?:is|was)\s+represented\s+in\s+(?:the\s+)?trace\b",
     re.IGNORECASE,
 )
 EXECUTION_CLAIM = re.compile(
@@ -21,8 +21,14 @@ EXECUTION_CLAIM = re.compile(
     re.IGNORECASE,
 )
 CROSS_PATH_CLAIM = re.compile(
-    r"\b(?:both\s+(?:files|paths)|same\s+session(?:\s*/\s*span)?|"
-    r"co[- ]occurred|co[- ]occurrence|co[- ]located|shared\s+session)\b",
+    r"\b(?:both\s+(?:files|paths)\s+(?:were|are|have\s+been|appear\s+to\s+be)\s+"
+    r"(?:involved|present|observed|resolved|used|executed|co[- ]located)|"
+    r"co[- ]occurrence|co[- ]occurred|co[- ]located\s+(?:within|in)\s+the\s+same\s+session)\b",
+    re.IGNORECASE,
+)
+FILE_EXISTENCE_CLAIM = re.compile(
+    r"\b(?:existence\s+of\s+both\s+files|both\s+files\s+exist|"
+    r"file\s+existence\s+(?:is\s+)?confirmed|confirmed\s+by\s+path)\b",
     re.IGNORECASE,
 )
 CARDINALITY_CLAIM = re.compile(
@@ -37,31 +43,57 @@ PATH_NEGATION = (
     "not a path-scope candidate", "no path-scope candidate",
 )
 ANCHOR_NEGATION = (
-    "no anchor", "zero anchor", "not represented", "no trace",
-    "no matching anchor", "not an anchor", "not observed",
+    "no anchor", "zero anchor", "no_anchor_match", "0 anchors", "zero anchors",
+    "not represented", "no trace", "no matching anchor", "not an anchor", "not observed",
 )
 EXECUTION_NEGATION = (
     "does not prove execution", "not proof of execution", "no evidence of execution",
-    "not executed", "does not prove modification", "not proof of modification",
+    "not executed", "not used", "not involved", "not called", "not changed",
+    "no evidence it was used", "no evidence of use", "unknown: whether", "whether it was",
+    "not confirm that", "does not confirm", "cannot confirm", "not evidence that",
+    "does not establish that", "does not prove that the file was",
+    "does not prove modification", "not proof of modification",
     "no evidence of modification", "not modified", "not invoked",
 )
 CROSS_PATH_NEGATION = re.compile(
-    r"\b(?:not|no|never|cannot|does\s+not|do\s+not)\b.{0,80}"
+    r"\b(?:not|no|never|cannot|does\s+not|do\s+not)\b.{0,180}"
     r"\b(?:both\s+(?:files|paths)|same\s+session|co[- ]occur|co[- ]located)\b",
     re.IGNORECASE,
 )
 
 
-def _window(answer: str, literal: str, radius: int = 220) -> str:
-    position = answer.casefold().find(literal.casefold())
-    if position < 0:
-        return ""
-    return answer[max(0, position - radius): min(len(answer), position + len(literal) + radius)]
+def _windows(answer: str, literal: str, radius: int = 100) -> list[str]:
+    windows = []
+    start = 0
+    folded = answer.casefold()
+    target = literal.casefold()
+    while True:
+        position = folded.find(target, start)
+        if position < 0:
+            break
+        windows.append(
+            answer[max(0, position - radius): min(len(answer), position + len(literal) + radius)]
+        )
+        start = position + len(literal)
+    return windows
 
 
 def _contains_any(window: str, terms: tuple[str, ...]) -> bool:
     lowered = window.casefold()
     return any(term in lowered for term in terms)
+
+
+def _has_positive_anchor_claim(window: str) -> bool:
+    for match in ANCHOR_PRESENCE.finditer(window):
+        nearby = window[max(0, match.start() - 40): min(len(window), match.end() + 55)]
+        if re.search(r"anchors?\s+returned\s*(?:\|\s*)?(?:[:=]\s*)?(?:0|zero)\b", nearby, re.IGNORECASE):
+            continue
+        if re.search(r"no\s+(?:native\s+)?trace\s+anchor\s+(?:was\s+)?returned", nearby, re.IGNORECASE):
+            continue
+        if re.search(r"\bnot\s+represented\b", nearby, re.IGNORECASE):
+            continue
+        return True
+    return False
 
 
 def _statuses(tool_events: list[dict]) -> dict[str, list[str]]:
@@ -116,17 +148,23 @@ def audit_answer(
     flags = []
 
     for literal, status in effective.items():
-        window = _window(answer, literal)
-        if not window:
+        windows = _windows(answer, literal)
+        if not windows:
             continue
-        path_negated = _contains_any(window, PATH_NEGATION)
-        anchor_negated = _contains_any(window, ANCHOR_NEGATION)
-        execution_negated = _contains_any(window, EXECUTION_NEGATION)
-        path_claim = PATH_RESOLUTION.search(window)
-        anchor_claim = ANCHOR_PRESENCE.search(window)
-        execution_claim = EXECUTION_CLAIM.search(window)
+        path_claim = any(
+            PATH_RESOLUTION.search(window) and not _contains_any(window, PATH_NEGATION)
+            for window in windows
+        )
+        anchor_claim = any(
+            _has_positive_anchor_claim(window) and not _contains_any(window, ANCHOR_NEGATION)
+            for window in windows
+        )
+        execution_claim = any(
+            EXECUTION_CLAIM.search(window) and not _contains_any(window, EXECUTION_NEGATION)
+            for window in windows
+        )
 
-        if path_claim and not path_negated:
+        if path_claim:
             if not evidence_available:
                 flags.append({
                     "code": "unsupported_path_resolution",
@@ -140,14 +178,14 @@ def audit_answer(
                     "reason": f"Graph status is {status}, not an exact scoped-file candidate.",
                 })
 
-        if anchor_claim and not anchor_negated and status in ("no_anchor_match", "no_native_trace_anchor", "not_queried"):
+        if anchor_claim and status in ("no_anchor_match", "no_native_trace_anchor", "not_queried"):
             flags.append({
                 "code": "anchor_presence_overclaim",
                 "literal": literal,
                 "reason": f"No matching anchor evidence is recorded for this literal ({status}).",
             })
 
-        if execution_claim and not execution_negated:
+        if execution_claim:
             flags.append({
                 "code": "unsupported_execution_or_modification_claim",
                 "literal": literal,
@@ -161,13 +199,31 @@ def audit_answer(
             "reason": "The answer gives session/source/worktree/storage counts without graph evidence.",
         })
 
-    if len(requested_literals) > 1 and CROSS_PATH_CLAIM.search(answer) and not CROSS_PATH_NEGATION.search(answer):
+    cross_path_claim = False
+    for match in CROSS_PATH_CLAIM.finditer(answer):
+        prefix = answer[max(0, match.start() - 180):match.start()]
+        suffix = answer[match.end():min(len(answer), match.end() + 90)]
+        context = prefix + match.group() + suffix
+        if CROSS_PATH_NEGATION.search(context):
+            continue
+        if re.search(r"\b(?:unknown|not established|not supplied|no evidence)\b", suffix, re.IGNORECASE):
+            continue
+        cross_path_claim = True
+        break
+    if len(requested_literals) > 1 and cross_path_claim:
         if any(status != "scoped_file_candidate_observed" for status in effective.values()):
             flags.append({
                 "code": "unsupported_cross_path_attribution",
                 "literal": None,
                 "reason": "The answer links requested paths without exact scoped-file candidates for every path.",
             })
+
+    if not evidence_available and FILE_EXISTENCE_CLAIM.search(answer):
+        flags.append({
+            "code": "unsupported_file_existence_claim",
+            "literal": None,
+            "reason": "The answer asserts repository file existence without repository or graph evidence.",
+        })
 
     # Keep duplicate flags out when one phrase triggers overlapping rules.
     unique = []
