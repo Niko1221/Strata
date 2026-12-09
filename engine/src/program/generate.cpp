@@ -1409,8 +1409,9 @@ void usage() {
                  "                       (head/all need the draft head's subset: --mtp-draft-vocab / rt/draft_vocab.bin)\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
 #if defined(STRATA_GPU_METAL)  // loop-metal
-                 "  --loop-adapter FILE  opt-in, Metal: a Looped Qwen3.8-Flash-Next adapter (ckpt_final.safetensors + .json): the core layers\n"
-                 "                       16..31 run --loop-passes times (default 2); no --batch, no conversation cache, prompts read in windows\n"
+                 "  --loop-adapter FILE  opt-in, Metal: a Looped Qwen3.8-Flash-Next adapter (ckpt_final.safetensors + .json, core 16..31) or a\n"
+                 "                       Looped-Qwen4-35B-A3B one (alesha-v3, q4_lite build): the core layers run --loop-passes times (default 2);\n"
+                 "                       no --batch, no conversation cache, prompts read in windows\n"
                  "  --loop-passes T      the core's passes with --loop-adapter (2..8)\n"
                  "  --loop-pullback C    opt-in, Metal, --loop-passes 2: R = h_2 + c_s (h_2 - h_1) per hc stream at the coda's entry: b2plus or c0,c1,c2,c3\n"
 #endif
@@ -5797,6 +5798,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv %s: the Metal engine stores the KV cache as int8 only (10,560 B per Qwen4 token); running int8\n", o.kv.c_str());
     strata::metal_engine::set_batch_slots(o.batch);
 #if defined(STRATA_GPU_METAL)  // loop-metal
+    if (o.loop_adapter.empty() && !o.loop_pullback.empty()) { std::fprintf(stderr, "strata generate: --loop-pullback needs --loop-adapter\n"); return 2; }
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) { std::fprintf(stderr, "strata generate: --loop-adapter does not run --batch slots yet\n"); return 2; }
         // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
