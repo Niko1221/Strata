@@ -239,6 +239,27 @@ Reports: `dev/agent-bench-live-1234/` and `dev/agent-bench-dev-0177-19184/`
 `results_adaptive.jsonl`), plus single-stream reports in `dev/bench-live-1234/`
 and `dev/bench-dev-0177/`.
 
+### Abliterated Compact model (SC117/Qwen4-35B-A3B-abliterated-Strata)
+
+Ran the same `no_context` agent suite (7 cases) against dev engine 0.1.77 with
+the abliterated Compact model (`Qwen4-35B-A3B-Compact-abliterated.strata`,
+SSD_4TB), which has refusal guardrails removed via the locked P3 recipe:
+
+| metric | live 0.1.75.1 Compact | dev 0.1.77 abliterated Compact | delta |
+|--------|---|---|---|
+| cases completed | 7 / 7 | 7 / 7 | — |
+| total completion tokens | 2978 | 3200 | +7.5% |
+| total model latency | 78.05 s | 81.30 s | +4.2% |
+| aggregate decode tok/s | 38.16 | 39.36 | **+3.1%** |
+| avg latency per case | 11150 ms | 11615 ms | +4.2% |
+
+The abliterated model generates ~7.5% more tokens (less refusal/hedging), so
+absolute latency is slightly higher despite marginally faster decode speed.
+Config: `dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json`
+(parallel 4, frac 0.8, our adopted tuning). Report:
+`dev/agent-bench-abliterated-19184/results.jsonl`.
+
+
 Run the suite yourself:
 
 ```sh
