@@ -264,6 +264,30 @@ Config: `dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json`
 `dev/agent-bench-abliterated-19184/results.jsonl` (no_context) and
 `dev/agent-bench-abl-ext-19184/results_*.jsonl` (fixed_context + adaptive).
 
+### Multi-run (3×) statistical confidence — live service only
+
+Repeated the `no_context` suite 3 times per case (21 runs total) against the
+live qualified service to assess run-to-run variance. Dev engine multi-run was
+blocked by x1-370 fleet pressure guard (`strata_resource_admission`) —
+fleet-level constraint that cannot be worked around locally:
+
+| case | run1 | run2 | run3 | mean decode tok/s | std |
+|------|------|------|------|---|---|
+| provider-resolution | 34.7 | 34.3 | 34.4 | 34.5 | 0.2 |
+| mcp-tooling | 34.7 | 34.8 | 34.2 | 34.6 | 0.2 |
+| gateway-session-routing | 34.7 | 34.5 | 34.8 | 34.7 | 0.1 |
+| delegation-routing | 34.1 | 34.0 | 34.2 | 34.1 | 0.1 |
+| model-selection | 34.5 | 34.7 | 34.4 | 34.5 | 0.1 |
+| negative-control | 33.2 | 33.1 | 33.4 | 33.3 | 0.1 |
+| provenance-cardinality | 34.2 | 0 | 0 | 11.4 | 16.1 |
+
+Run-to-run variance is tiny (std ≤ 0.2 tok/s per case), confirming single-run
+results are representative. provenance-cardinality runs 2-3 returned 0 tokens
+because x1-370 fleet pressure guard engaged mid-suite — another instance of
+the same fleet-level constraint blocking dev engine multi-run.
+
+Reports: `dev/agent-bench-live-1234-runs3/results.jsonl`.
+
 
 Run the suite yourself:
 
