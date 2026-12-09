@@ -593,9 +593,10 @@ bool Ep2Decode::init(const Config& cfg,
     const int64_t cap1_slots = cfg.max_slots_gpu1 > 0 ? cfg.max_slots_gpu1 : -1;
     std::vector<std::pair<int32_t, int32_t>> p0, p1;
     uint64_t planned0_b = 0, planned1_b = 0;
+    const double load_share0 = ep2_load_share0();
     ep2_partition_experts_bytes(ranked, g.n_layers, g.n_expert, layer_slot_bytes,
                                 budget0, budget1, cap0_slots, cap1_slots,
-                                p0, p1, planned0_b, planned1_b);
+                                p0, p1, planned0_b, planned1_b, load_share0);
 
     auto open_and_fill = [&](int rank, ExpertCache& ec, const std::vector<std::pair<int32_t, int32_t>>& pairs) -> bool {
         OnDevice on(r_[rank].dev);

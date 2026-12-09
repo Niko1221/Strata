@@ -4,6 +4,7 @@
 #include "strata/core/weights.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -313,6 +314,22 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
     }
 }
 
+inline double ep2_expert_rank_weight(int layer_rank) {
+    const int r = layer_rank > 0 ? layer_rank : 0;
+    return std::pow((double) r + 8.0, -0.75);
+}
+
+inline double ep2_load_share0_of(const char* env) {
+    if (env == nullptr || env[0] == '\0') return 0.49;
+    const double v = std::atof(env);
+    if (!(v > 0.0)) return 0.49;
+    return std::max(0.10, std::min(0.90, v));
+}
+
+inline double ep2_load_share0() {
+    return ep2_load_share0_of(std::getenv("STRATA_EP2_LOAD_RATIO"));
+}
+
 inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int32_t>>& ranked,
                                         int64_t n_layers, int64_t n_expert,
                                         const std::vector<uint64_t>& layer_slot_bytes,
@@ -320,7 +337,8 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
                                         int64_t cap0_slots, int64_t cap1_slots,
                                         std::vector<std::pair<int32_t, int32_t>>& out0,
                                         std::vector<std::pair<int32_t, int32_t>>& out1,
-                                        uint64_t& used0_bytes, uint64_t& used1_bytes) {
+                                        uint64_t& used0_bytes, uint64_t& used1_bytes,
+                                        double target_load_share0 = 0.50) {
     out0.clear();
     out1.clear();
     used0_bytes = 0;
@@ -329,57 +347,142 @@ inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int
     if ((budget0_bytes == 0 || cap0_slots == 0) && (budget1_bytes == 0 || cap1_slots == 0)) return;
 
     uint64_t min_slot_b = UINT64_MAX;
+    double sum_sb = 0.0;
+    int valid_layers = 0;
     for (int64_t l = 0; l < n_layers; ++l) {
-        if (layer_slot_bytes[(size_t) l] > 0 && layer_slot_bytes[(size_t) l] < min_slot_b) {
-            min_slot_b = layer_slot_bytes[(size_t) l];
+        if (layer_slot_bytes[(size_t) l] > 0) {
+            if (layer_slot_bytes[(size_t) l] < min_slot_b) min_slot_b = layer_slot_bytes[(size_t) l];
+            sum_sb += (double) layer_slot_bytes[(size_t) l];
+            ++valid_layers;
         }
     }
-    if (min_slot_b == UINT64_MAX) return;
+    if (min_slot_b == UINT64_MAX || valid_layers == 0) return;
+    const double avg_sb = sum_sb / (double) valid_layers;
+    const double eff_b0 = (cap0_slots >= 0)
+                              ? std::min((double) budget0_bytes, (double) cap0_slots * avg_sb)
+                              : (double) budget0_bytes;
+    const double eff_b1 = (cap1_slots >= 0)
+                              ? std::min((double) budget1_bytes, (double) cap1_slots * avg_sb)
+                              : (double) budget1_bytes;
 
     std::vector<uint8_t> seen((size_t) (n_layers * n_expert), 0);
-    std::vector<int> layer_parity((size_t) n_layers, 0);
+    std::vector<int64_t> n0((size_t) n_layers, 0);
+    std::vector<int64_t> n1((size_t) n_layers, 0);
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> layer_union((size_t) n_layers);
+    int64_t cnt0 = 0, cnt1 = 0;
+    int32_t global_ord = 0;
 
     auto any_room = [&]() -> bool {
-        const bool r0 = (cap0_slots < 0 || (int64_t) out0.size() < cap0_slots) && (used0_bytes + min_slot_b <= budget0_bytes);
-        const bool r1 = (cap1_slots < 0 || (int64_t) out1.size() < cap1_slots) && (used1_bytes + min_slot_b <= budget1_bytes);
+        const bool r0 = (cap0_slots < 0 || cnt0 < cap0_slots) && (used0_bytes + min_slot_b <= budget0_bytes);
+        const bool r1 = (cap1_slots < 0 || cnt1 < cap1_slots) && (used1_bytes + min_slot_b <= budget1_bytes);
         return r0 || r1;
     };
 
-    auto emit = [&](int32_t l, int32_t e) {
+    auto admit_union = [&](int32_t l, int32_t e) {
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) return;
         const uint64_t sb = layer_slot_bytes[(size_t) l];
         if (sb == 0) return;
         const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
         if (seen[idx]) return;
-        const bool can0 = (cap0_slots < 0 || (int64_t) out0.size() < cap0_slots) && (used0_bytes + sb <= budget0_bytes);
-        const bool can1 = (cap1_slots < 0 || (int64_t) out1.size() < cap1_slots) && (used1_bytes + sb <= budget1_bytes);
+        const bool can0 = (cap0_slots < 0 || cnt0 < cap0_slots) && (used0_bytes + sb <= budget0_bytes);
+        const bool can1 = (cap1_slots < 0 || cnt1 < cap1_slots) && (used1_bytes + sb <= budget1_bytes);
         if (!can0 && !can1) return;
         seen[idx] = 1;
+        layer_union[(size_t) l].emplace_back(e, global_ord++);
         int target = 0;
         if (can0 && can1) {
-            target = layer_parity[(size_t) l] & 1;
-            layer_parity[(size_t) l] ^= 1;
+            const double lhs = (double) n0[(size_t) l] * eff_b1;
+            const double rhs = (double) n1[(size_t) l] * eff_b0;
+            target = (lhs <= rhs) ? 0 : 1;
         } else {
             target = can0 ? 0 : 1;
         }
         if (target == 0) {
-            out0.emplace_back(l, e);
+            ++n0[(size_t) l];
+            ++cnt0;
             used0_bytes += sb;
         } else {
-            out1.emplace_back(l, e);
+            ++n1[(size_t) l];
+            ++cnt1;
             used1_bytes += sb;
         }
     };
 
     for (const auto& pr : ranked) {
         if (!any_room()) break;
-        emit(pr.first, pr.second);
+        admit_union(pr.first, pr.second);
     }
     for (int32_t e = 0; e < n_expert && any_room(); ++e) {
         for (int32_t l = 0; l < n_layers && any_room(); ++l) {
-            emit(l, e);
+            admit_union(l, e);
         }
     }
+
+    // Pass 2: balance each layer's expected hit load across rank 0 and rank 1 while honoring exact (n0[l], n1[l]).
+    // Assign the excess |n1[l] - n0[l]| coldest tail experts to the larger-capacity rank first, then distribute the
+    // remaining paired hottest experts to equalize weighted load while keeping the top ranks interleaved (low variance).
+    const double share0 = std::max(0.05, std::min(0.95, target_load_share0));
+    const double share1 = 1.0 - share0;
+    struct RankedPair {
+        int32_t ord;
+        int32_t l;
+        int32_t e;
+    };
+    std::vector<RankedPair> r0, r1;
+    r0.reserve((size_t) cnt0);
+    r1.reserve((size_t) cnt1);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const auto& u = layer_union[(size_t) l];
+        if (u.empty()) continue;
+        const int64_t m = std::min(n0[(size_t) l], n1[(size_t) l]);
+        const int64_t head_n = 2 * m;
+        int64_t rem0 = m;
+        int64_t rem1 = m;
+        double tail_w0 = 0.0, tail_w1 = 0.0;
+        const bool extra_on_0 = n0[(size_t) l] > n1[(size_t) l];
+        for (size_t i = (size_t) head_n; i < u.size(); ++i) {
+            const double wi = ep2_expert_rank_weight((int) i);
+            if (extra_on_0) {
+                r0.push_back({u[i].second, (int32_t) l, u[i].first});
+                tail_w0 += wi;
+            } else {
+                r1.push_back({u[i].second, (int32_t) l, u[i].first});
+                tail_w1 += wi;
+            }
+        }
+        double load0 = 0.0, load1 = 0.0;
+        const double ramp_n = std::max(1.0, std::min(16.0, (double) head_n));
+        for (int64_t i = 0; i < head_n; ++i) {
+            const double wi = ep2_expert_rank_weight((int) i);
+            int target = 0;
+            if (rem0 <= 0) {
+                target = 1;
+            } else if (rem1 <= 0) {
+                target = 0;
+            } else {
+                const double prog = std::min(1.0, (double) (i + 1) / ramp_n);
+                const double eff0 = (load0 + tail_w0 * prog) / share0;
+                const double eff1 = (load1 + tail_w1 * prog) / share1;
+                target = (eff0 <= eff1) ? 0 : 1;
+            }
+            if (target == 0) {
+                r0.push_back({u[(size_t) i].second, (int32_t) l, u[(size_t) i].first});
+                --rem0;
+                load0 += wi;
+            } else {
+                r1.push_back({u[(size_t) i].second, (int32_t) l, u[(size_t) i].first});
+                --rem1;
+                load1 += wi;
+            }
+        }
+    }
+    auto by_ord = [](const RankedPair& a, const RankedPair& b) { return a.ord < b.ord; };
+    std::sort(r0.begin(), r0.end(), by_ord);
+    std::sort(r1.begin(), r1.end(), by_ord);
+    out0.reserve(r0.size());
+    out1.reserve(r1.size());
+    for (const auto& p : r0) out0.emplace_back(p.l, p.e);
+    for (const auto& p : r1) out1.emplace_back(p.l, p.e);
 }
 
 enum class Ep2WeightKind {

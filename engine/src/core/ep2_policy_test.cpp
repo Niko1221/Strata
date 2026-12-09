@@ -331,10 +331,31 @@ int main() {
         check(check_u0 == u0 && check_u1 == u1, "reported byte totals match exact slot sums");
         check(bu.size() == bp0.size() + bp1.size() && bu.size() > 8000 && bu.size() <= 10240, "realistic 2x1080Ti union > 8000");
 
-        int h0 = 0, h1 = 0;
-        for (const auto& pr : bp0) if (pr.first == 0 && pr.second < 100) ++h0;
-        for (const auto& pr : bp1) if (pr.first == 0 && pr.second < 100) ++h1;
-        check(h0 == 50 && h1 == 50, "byte-budgeted hot layer-0 experts balanced 50/50");
+        // Load-balanced placement: GPU0 has fewer slots (5700 vs 8150 MiB), so it holds MORE of the hottest experts
+        // on layer 0 to equalize expected hit load (~50/50) instead of giving GPU1 extra hits.
+        int h0 = 0, h1 = 0, t10_0 = 0, t10_1 = 0;
+        double w0 = 0.0, w1 = 0.0;
+        for (const auto& pr : bp0) {
+            if (pr.first == 0) {
+                if (pr.second < 100) ++h0;
+                if (pr.second < 10) ++t10_0;
+                w0 += ep2_expert_rank_weight(pr.second);
+            }
+        }
+        for (const auto& pr : bp1) {
+            if (pr.first == 0) {
+                if (pr.second < 100) ++h1;
+                if (pr.second < 10) ++t10_1;
+                w1 += ep2_expert_rank_weight(pr.second);
+            }
+        }
+        const double share0 = w0 / (w0 + w1);
+        check(h0 > h1, "smaller-budget GPU0 holds more top-100 hot experts on layer 0");
+        check(t10_0 >= 4 && t10_0 <= 7 && t10_0 + t10_1 == 10, "top-10 experts interleaved across both GPUs (low variance)");
+        check(share0 > 0.48 && share0 < 0.52, "layer-0 expected hit load balanced within +/-2% of 50/50");
+        check(ep2_load_share0_of(nullptr) == 0.49, "default EP2 GPU0 load share is 0.49");
+        check(ep2_load_share0_of("0.45") == 0.45, "custom EP2 GPU0 load share parsed");
+        check(ep2_load_share0_of("2.0") == 0.90, "EP2 GPU0 load share clamped high");
 
         // Tight remainder packing: when GPU0 has room for one 1.7 MB slot but not a 2.0 MB slot, it still packs a 1.7 MB slot.
         std::vector<std::pair<int32_t, int32_t>> small_ranked = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
