@@ -1254,6 +1254,22 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#ifdef STRATA_USE_HIP
+// STRATA_WMMA_GEMM=auto (opt-in; unset, empty or 0 = off as upstream, any other value = the #313 WMMA GEMM for every T as
+// upstream): the WMMA dense GEMM for 16 <= T <= 256 only, hipBLASLt / hipBLAS above.  LOSSY against hipBLASLt (another
+// summation order).  One line per process when chosen.
+static bool wmma_gemm_auto() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        const bool a = v != nullptr && std::strcmp(v, "auto") == 0;
+        if (a)
+            std::fprintf(stderr, "[strata] STRATA_WMMA_GEMM=auto: WMMA dense GEMM for 16<=T<=256 before hipBLASLt (LOSSY: "
+                                 "another summation order than hipBLASLt)\n");
+        return a;
+    }();
+    return on;
+}
+#endif
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
@@ -1262,14 +1278,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const int wmma_mode = [] {
-        const char* v = std::getenv("STRATA_WMMA_GEMM");
-        if (!v || v[0] == 0) return -1;
-        return v[0] != '0' ? 1 : 0;
-    }();
+    // (STRATA_WMMA_GEMM=auto, opt-in: the WMMA GEMM for 16 <= T <= 256 only, hipBLASLt above; see wmma_gemm_auto)
+    static const bool wmma_auto = wmma_gemm_auto();
+    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }() && !wmma_auto;
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    const bool wmma_use = (wmma_mode == 1) || (wmma_mode < 0 && T <= 256);
-    if (wmma_use && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if ((wmma_on || (wmma_auto && T <= 256)) && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -1415,16 +1428,12 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
-    static const int wmma_mode = [] {
-        const char* v = std::getenv("STRATA_WMMA_GEMM");
-        if (!v || v[0] == 0) return -1;
-        return v[0] != '0' ? 1 : 0;
-    }();
+    static const bool wmma_auto = wmma_gemm_auto();   // STRATA_WMMA_GEMM=auto (opt-in): 16 <= T <= 256 only
+    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }() && !wmma_auto;
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    const bool wmma_use = (wmma_mode == 1) || (wmma_mode < 0 && T <= 256);
-    if (wmma_use && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if ((wmma_on || (wmma_auto && T <= 256)) && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }

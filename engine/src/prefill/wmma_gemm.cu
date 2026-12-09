@@ -29,6 +29,7 @@
 #endif
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 // STRATA_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
@@ -66,6 +67,30 @@ bool strata_pf_padded_gemm_available() {
 #else
     return strata_wmma_gfx11_device();
 #endif
+}
+
+// Opt-in tile switches (unset or 0 = off: the upstream dispatch).  One line per process when on.
+// STRATA_PF_BK64_SMALL_TILES=1: strata_pf_gemm_f16_ld takes N >= 128 (upstream N >= 512); with STRATA_PF_BK64 on and
+// K % 64 == 0 the 128-wide BK64 tile serves 1024 <= N < 4096 and the 64x64 BK64 tile 128 <= N < 1024 (another k split
+// per tile than the upstream kernels: LOSSY); a non-gfx11 device forwards N 128..511 to the gfx12 WMMA GEMM too.
+static bool strata_pf_bk64_small_tiles() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_BK64_SMALL_TILES");
+        const bool o = v && v[0] != 0 && v[0] != '0';
+        if (o) std::fprintf(stderr, "[strata] STRATA_PF_BK64_SMALL_TILES=1: prompt f16 GEMM 128x128 / 64x64 BK64 tiles for N < 4096, N >= 128 taken (LOSSY)\n");
+        return o;
+    }();
+    return on;
+}
+// STRATA_PF_HCDOWN_64=1: strata_pf_hcdown_bf16 runs the 64x64 tile for T <= 4096 and nd + ni <= 384 (LOSSY).
+static bool strata_pf_hcdown_64() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_HCDOWN_64");
+        const bool o = v && v[0] != 0 && v[0] != '0';
+        if (o) std::fprintf(stderr, "[strata] STRATA_PF_HCDOWN_64=1: HC down 64x64 tile for T<=4096, nd+ni<=384 (LOSSY)\n");
+        return o;
+    }();
+    return on;
 }
 
 template <typename ElemT>
@@ -1270,17 +1295,17 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
     if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
-    if (T <= 4096 && nd + ni <= 384) {
+    if (T <= 4096 && nd + ni <= 384 && strata_pf_hcdown_64()) {   // STRATA_PF_HCDOWN_64 (opt-in)
         const int64_t mt64 = (T + 63) / 64;
         const unsigned grid64 = (unsigned) (mt64 * ((nd + ni + 63) / 64));
         pfg::kernel_hcdown_64<<<grid64, 128, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
                                                                                     lo, inj, (int) T, (int) K);
-    } else {
-        const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-        const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
-        pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
-                                                                                lo, inj, (int) T, (int) K);
+        return hipGetLastError() == hipSuccess;
     }
+    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+    const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
+    pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
+                                                                            lo, inj, (int) T, (int) K);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1302,7 +1327,8 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
-    if (!X || !W || !Y || T < 64 || N < 128 || K % pfg::BK != 0 || K < pfg::BK) return false;
+    const bool small_tiles = strata_pf_bk64_small_tiles();   // STRATA_PF_BK64_SMALL_TILES (opt-in; off: upstream N >= 512)
+    if (!X || !W || !Y || T < 64 || N < (small_tiles ? 128 : 512) || K % pfg::BK != 0 || K < pfg::BK) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldx % 8 != 0 || ldw % 8 != 0 || ldx > (1LL << 30) || ldw > (1LL << 30)) return false;
@@ -1319,15 +1345,15 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
     // STRATA_PF_BK64=0: the BK 32 kernel for the wide shapes too (the A/B; the same bits)
     static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
-    if (N >= 4096 && bk64 && K % 64 == 0) {
+    if (N >= 1024 && bk64 && K % 64 == 0 && (!small_tiles || N >= 4096)) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         pfg::kernel_bk64<<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                               (int) ldy, acc, (int) ldx, (int) ldw);
-    } else if (N >= 1024 && bk64 && K % 64 == 0) {
+    } else if (small_tiles && N >= 1024 && bk64 && K % 64 == 0) {   // STRATA_PF_BK64_SMALL_TILES
         const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
         pfg::kernel_bk64_128<<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                                   (int) ldy, acc, (int) ldx, (int) ldw);
-    } else if (N >= 128 && bk64 && K % 64 == 0) {
+    } else if (small_tiles && N >= 128 && bk64 && K % 64 == 0) {   // STRATA_PF_BK64_SMALL_TILES
         const int64_t mt64 = (T + 63) / 64;
         const unsigned grid = (unsigned) (mt64 * ((N + 63) / 64));
         pfg::kernel_bk64_64<<<grid, 128, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
