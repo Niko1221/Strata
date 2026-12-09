@@ -28,6 +28,11 @@ namespace strata::q4lite {
 using ling32::DevMat;
 using ling32::ExpertDesc;
 
+// "This matrix has data on the device".  ling32::DevMat's own conversion to bool is `p != nullptr` (the Ling engine's meaning, untouched); a Qwen4
+// stream-packed matrix (STRATA_Q4_PACK_S8) keeps only the packed copy (qp, ep) and no p, so every Qwen4 test for "is there such a matrix"
+// asks this instead.
+inline bool has_data(const DevMat& m) { return m.p != nullptr || m.qp != nullptr; }
+
 // GatedResidual (hyper-connection) of one sub-layer: hc_norm weight is the RAW checkpoint weight (the kernels apply 1 + w).
 struct HcWeights {
     const float* norm = nullptr;     // F32 [hc * D]

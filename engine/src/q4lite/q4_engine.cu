@@ -1165,8 +1165,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
-            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject ? hw.inject.qp : nullptr, hw.inject ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
+        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!has_data(hw.inject) || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
+            gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, has_data(hw.inject) ? hw.inject.qp : nullptr, has_data(hw.inject) ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
             bool fast_hc_done = false;
@@ -1174,7 +1174,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
-                hw.down && hw.down.code == 8 && hw.up && hw.up.code == 8 && (!hw.inject || hw.inject.code == 8)) {
+                has_data(hw.down) && hw.down.code == 8 && has_data(hw.up) && hw.up.code == 8 && (!has_data(hw.inject) || hw.inject.code == 8)) {
                 gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
                 if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
@@ -1193,7 +1193,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         if (!gpu::bw_verify_dense_use_x(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, hw.down.qp, hw.down.ep, N, I.t, c.hc_rank, opt.device, st)) {
                             gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                         }
-                        if (hw.inject && !gpu::bw_verify_dense_use_x(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, hw.inject.qp, hw.inject.ep, N, I.raw, c.hc, opt.device, st)) {
+                        if (has_data(hw.inject) && !gpu::bw_verify_dense_use_x(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, hw.inject.qp, hw.inject.ep, N, I.raw, c.hc, opt.device, st)) {
                             gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                         }
                     }
@@ -1202,7 +1202,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
                     gemv_dense(hw.up, I.trot, N, I.u, HD, st);
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-                    if (!rot_q && hw.inject) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+                    if (!rot_q && has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 } else {
                     gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
                     L::fwht128(I.hn, I.rot, N, HD, st);
@@ -1211,7 +1211,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     L::fwht128(I.t, I.trot, N, c.hc_rank, st);
                     gemv_dense(hw.up, I.trot, N, I.u, HD, st);
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-                    if (hw.inject) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+                    if (has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 }
             }
         }
@@ -1871,7 +1871,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
                 if (opt.profile) sec("hc_pre");
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
+                if (bw::enabled(opt.device) && has_data(Ly.hc_mlp.inject)) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -2046,7 +2046,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             f_inject(st);
             f_hc_read(Ly.hc_mlp, false, st);
             if (opt.profile) sec("hc_pre");
-            if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
+            if (bw::enabled(opt.device) && has_data(Ly.hc_mlp.inject)) {
                 f_moe(il, st, true);
                 if (!stage_err.empty()) { err = stage_err; return false; }
             } else {
@@ -2280,7 +2280,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     }
                     f_hc_read(Ly.hc_mlp, false, st);
                     static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
-                    if (mi && Ly.hc_mlp.inject) {   // moe_merge + hc_inject in one launch
+                    if (mi && has_data(Ly.hc_mlp.inject)) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
                     } else {
                         f_moe(l, st);
@@ -2355,7 +2355,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!okm) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
+                if (bw::enabled(opt.device) && has_data(Ly.hc_mlp.inject)) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -2431,7 +2431,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
         gemv_dense(hw.up, I.trot, N, I.u, HD, st);
         gpu::hc_mix_bf16(I.u, I.h_bf16, hw.norm, I.hc_rstd, c.hc, D, N, I.x, st);
-        if (hw.inject) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        if (has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     if (use_hc_bf16) {
@@ -2490,7 +2490,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && static_cast<bool>(Ly.hc_mlp.inject);
+        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && has_data(Ly.hc_mlp.inject);
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output

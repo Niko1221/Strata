@@ -290,11 +290,13 @@ struct PleTable::Impl {
     strata::ngram::PleReader reader;
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
     // SpecMoEOff++ async raw-bytes batch ticket (STRATA_Q4_PLE_SPEC_BATCH)
     strata::ngram::PleReader::Ticket batch_ticket;
     bool batch_pending = false;
     std::vector<uint32_t> batch_rows;
     uint8_t* batch_out_raw = nullptr;
+#endif
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
@@ -589,6 +591,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 
 void PleTable::close() {
     wait_prefetches();
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
     if (impl_->batch_pending && impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         std::string ignored;
         (void) impl_->reader.collect(impl_->batch_ticket, ignored);
@@ -596,6 +599,7 @@ void PleTable::close() {
     impl_->batch_pending = false;
     impl_->batch_rows.clear();
     impl_->batch_out_raw = nullptr;
+#endif
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
@@ -965,6 +969,7 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
 bool PleTable::is_iq4nl() const {
     return impl_ && impl_->fmt && impl_->fmt->id == PleFormat::IQ4_NL && impl_->rb == PLE_ROW_BYTES;
 }
@@ -1050,6 +1055,7 @@ bool PleTable::collect_batch_raw(std::string& err) {
     impl_->bytes_read += (uint64_t) n * rb;
     return true;
 }
+#endif
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
