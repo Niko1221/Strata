@@ -67,6 +67,12 @@ class TestVideoFrontend(unittest.TestCase):
             {"type": "video", "source": {"type": "base64", "media_type": "video/webm", "data": "AAAA"}}]}]})
         self.assertEqual(frontend.videos_of(msgs)[0]["source"], "data:video/webm;base64,AAAA")
 
+    def test_a_bad_fps_is_a_400_naming_the_field(self):
+        for fps in ("abc", float("nan"), -1, 0, float("inf"), [2]):
+            with self.assertRaisesRegex(ValueError, "fps"):
+                frontend.openai_to_messages({"messages": [{"role": "user", "content": [
+                    {"type": "video_url", "video_url": {"url": "/tmp/a.mp4", "fps": fps}}]}]})
+
 
 class TestVideoSampling(unittest.TestCase):
     def test_rejects_network_path_and_missing_file(self):

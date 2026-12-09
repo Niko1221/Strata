@@ -314,23 +314,32 @@ def _image_source(part: dict) -> str:
 def _video_source(part: dict) -> tuple[str, float | None]:
     """A video part's (source, optional_fps): data: URL, http(s) URL, or local file path.
     Supports OpenAI/vLLM {"type": "video_url", "video_url": {"url": ..., "fps": ...}} (or string),
-    {"type": "input_video", "video_url": ...}, and {"type": "video", "video": ... | "source": ...}."""
+    {"type": "input_video", "video_url": ...}, and {"type": "video", "video": ... | "source": ...}.
+    An fps that is not a finite number above 0 is a 400 naming the field."""
     fps = part.get("fps")
+    v = part.get("video_url")
+    if isinstance(v, dict) and fps is None:
+        fps = v.get("fps")
+    if fps is not None:
+        raw = fps
+        try:
+            fps = float(fps) if not isinstance(fps, bool) else None
+        except (TypeError, ValueError):
+            fps = None
+        if fps is None or not math.isfinite(fps) or fps <= 0:
+            raise ValueError(f"a video part's fps must be a number above 0, not {raw!r}")
     if part.get("type") == "video":
         if isinstance(part.get("video"), str):
-            return part["video"], float(fps) if fps is not None else None
+            return part["video"], fps
         src = part.get("source") or {}
         if isinstance(src, str):
-            return src, float(fps) if fps is not None else None
+            return src, fps
         if src.get("type") == "base64":
-            return f"data:{src.get('media_type', 'video/mp4')};base64,{src.get('data', '')}", float(fps) if fps is not None else None
-        return (src.get("url") or src.get("path") or ""), float(fps) if fps is not None else None
-    v = part.get("video_url")
+            return f"data:{src.get('media_type', 'video/mp4')};base64,{src.get('data', '')}", fps
+        return (src.get("url") or src.get("path") or ""), fps
     if isinstance(v, dict):
-        if fps is None and v.get("fps") is not None:
-            fps = v.get("fps")
         v = v.get("url")
-    return (v or ""), (float(fps) if fps is not None else None)
+    return (v or ""), fps
 
 
 def _parts_of(content):
