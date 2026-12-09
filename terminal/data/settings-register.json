@@ -47469,6 +47469,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NATIVE_DENSE_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 250,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 376,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "introduced": "",
+   "pr": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (off by default): =1 packs all NativeDense projection matrices and STRATA_HC_Q8 copies into one contiguous 256-byte-aligned cudaMalloc arena instead of one cudaMalloc per matrix, eliminating per-matrix 2 MiB CUDA driver granule fragmentation across all models and batch sizes (0-ULP; unset preserves legacy per-matrix allocations).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
