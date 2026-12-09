@@ -2242,6 +2242,7 @@ const MmqPlan& mmq_plan() {
                 g_own_line.plan(layers, big, small, peer_off);
             }
             own_only_line_flush();
+#if !defined(STRATA_DENSE_MMQ_BUILD)   // a -DSTRATA_MMQ=ON build has the dense MMQ kernels: Gemm::native_mmq says what it does (gemm.cu)
             {   // #6269: a STRATA_DENSE_MMQ left on in a config does nothing here (no MMQ kernels): said once, not left to be tuned
                 static const bool dense_mmq_said = [] {
                     const std::string t = strata::prefill::dense_mmq_notice(std::getenv("STRATA_DENSE_MMQ"));
@@ -2250,6 +2251,7 @@ const MmqPlan& mmq_plan() {
                 }();
                 (void) dense_mmq_said;
             }
+#endif
             std::string sw;
             for (const std::string& k : own_only_switches()) sw += (sw.empty() ? "" : " ") + k;
             if (mf) strata::core::manifest::instance().path("prefill", "own-only-build", true,
@@ -5461,12 +5463,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // it (the write after the attention half normed it with this layer's FFN weights).
                     normed = false;
                     inj_ready = false;
+                    if (stream_all) {   // seq_start is filled only on the full streaming path (upstream PR #5273; ..)
 #ifdef STRATA_WITH_LOOP
-                    consumed = std::max(consumed, seq_start[sidx + 1]);
+                        consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
-                    consumed = std::max(consumed, seq_start[(size_t) l + 1]);
+                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
 #endif
-                    give_back(consumed);
+                        give_back(consumed);
+                    }
                     break;
                 }
                 // ---- the hyper-connection read of this half
@@ -5688,12 +5692,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
                         // thread fills the ring and the next fully computed layer waits for a copy that never comes
+                        if (stream_all) {   // seq_start is filled only on the full streaming path (upstream PR #5273; ..)
 #ifdef STRATA_WITH_LOOP
-                        consumed = std::max(consumed, seq_start[sidx + 1]);
+                            consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
-                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
+                            consumed = std::max(consumed, seq_start[(size_t) l + 1]);
 #endif
-                        give_back(consumed);
+                            give_back(consumed);
+                        }
                         break;   // state advanced: no gated residual write, no MoE half of this layer
                     }
                 } else if (half == 0) {
@@ -5838,12 +5844,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
+                        if (stream_all) {   // seq_start is filled only on the full streaming path (upstream PR #5273; ..)
 #ifdef STRATA_WITH_LOOP
-                        consumed = std::max(consumed, seq_start[sidx + 1]);
+                            consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
-                        consumed = std::max(consumed, seq_start[(size_t) l + 1]);
+                            consumed = std::max(consumed, seq_start[(size_t) l + 1]);
 #endif
-                        give_back(consumed);
+                            give_back(consumed);
+                        }
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);

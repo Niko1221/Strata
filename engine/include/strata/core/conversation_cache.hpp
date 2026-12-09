@@ -777,8 +777,15 @@ public:
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
         if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+        // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
+        // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
+        // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
+        // in serials_.push_back after entries_.push_back left entries_ and serials_ out of step (find / index_of / guard then
+        // read the wrong entry) with the image already moved.  Same state as before on success.
+        serials_.push_back(next_serial_);
+        try { entries_.push_back(std::move(image)); }
+        catch (...) { serials_.pop_back(); throw; }
+        ++next_serial_;
         bytes_ += n;
         return true;
     }

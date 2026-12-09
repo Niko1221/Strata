@@ -107,7 +107,10 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                // bounded (kllmagn e3056ec81b): more misses than slots would write past miss_block (n_slots long); the claim
+                // is undone (the block stays unresident) and ctl[3] reports the overflow below
+                const int miss = atomicAdd(&s_nmiss, 1);
+                if (miss < (int) m.n_slots) m.miss_block[miss] = b; else m.page_table[b] = -1;
             }
         }
     }
@@ -115,15 +118,17 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
+    //    Only the misses step 1 recorded (at most n, `rec`) get a victim, so miss_slot is never written past n either.
     const int need = s_nmiss, n = (int) m.n_slots;
+    const int rec = need < n ? need : n;
     int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+    for (int scanned = 0; got < rec && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
-        const int want = need - got;
+        const int want = rec - got;
         if (threadIdx.x == 0) s_cut = RT;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
@@ -140,8 +145,8 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
-    const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
+    const int placed = got < rec ? got : rec;
+    for (int k = threadIdx.x; k < rec; k += RT) {   // (misses past n were never recorded: step 1 undid their claim)
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];

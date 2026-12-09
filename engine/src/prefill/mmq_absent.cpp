@@ -19,6 +19,8 @@ namespace {
 bool built() { return false; }
 bool supported(int) { return false; }
 bool fits(int, int64_t) { return false; }
+bool dense_built() { return false; }
+bool dense_fits(int, int64_t) { return false; }
 Nvfp4Mode nvfp4_mode() { return Nvfp4Mode::FP16; }
 bool fp4_activations(int) { return false; }
 void quantize(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*, float*) { absent("mmq::quantize"); }

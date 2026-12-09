@@ -122,7 +122,8 @@ bool native_supported_ext(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     // gfx12: native_w11_kernel's K-quant gate/up (native_supported(gu, Q5_1): STRATA_PF_FUSED not 0, STRATA_PF_FUSED_KQ=1 as the engine sets it, the card's kernels set up) and, for the
     // K-quant downs, native_w11_kernel<Q5_K / Q6_K, false> (KQD256); no per-format set-up (the instances are the copy's own and the same kernel body as the gate/up's)
-    if (is_kq_down_pair(gu_type, d_type)) return native_supported(gu_type, T_Q5_1) && dev_info().w12;
+    // gfx11 (STRATA_Q36_FUSED_W11=1): the same kernel in its gfx11 form (native_supported's own clause above the gfx12 return)
+    if (is_kq_down_pair(gu_type, d_type)) return native_supported(gu_type, T_Q5_1) && (dev_info().w12 || (dev_info().g11_wmma && q36_w11_on()));
 #else
     if (is_kq_down_pair(gu_type, d_type)) return native_supported(gu_type, T_Q5_1) && kqdown_info().ok;
 #endif
@@ -137,9 +138,10 @@ bool native_layer_ext(int gu_type, int d_type) {
     if (env == 0 || !native_supported_ext(gu_type, d_type)) return false;
     const DevInfo& d = dev_info();
 #if defined(__HIPCC__)
-    // HIP: gfx12 only, and only with STRATA_PF_FUSED=1, which strata-q36 sets itself in a build without MMQ (fused_tile::q36_start_env); a build with MMQ keeps its route unless the user sets it
+    // HIP: gfx12, and only with STRATA_PF_FUSED=1, which strata-q36 sets itself in a build without MMQ (fused_tile::q36_start_env); a build with MMQ keeps its route unless the user sets it.
+    // gfx11 (RDNA3 / 3.5) additionally with STRATA_Q36_FUSED_W11=1 (default off, fused_tile::q36_takes_w11)
     (void) sm40_env;
-    return strata::prefill::fused_tile::q36_takes_gfx12(env, d.w12, true);
+    return strata::prefill::fused_tile::q36_takes_any(env, q36_w11_on() ? 1 : 0, d.g11_wmma, d.w12, true);
 #else
     const bool down_ok = sw_on(d_type, false) || d_type == T_IQ4_NL || d_type == T_Q2_0;
     return strata::prefill::fused_tile::q36_takes(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env, sw_on(gu_type, true), down_ok, true);
@@ -158,11 +160,11 @@ void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64
     g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
-    if (!d.ok || !d.w12 || !gu_covered(g.gu_type)) {
+    if (!d.ok || !(d.w12 || (d.g11_wmma && q36_w11_on())) || !gu_covered(g.gu_type)) {
         std::fprintf(stderr, "prefill fused experts (Qwen3.6): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
-    if ((reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
+    if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane (gfx11 stores one float per row)
         std::fprintf(stderr, "prefill fused experts (Qwen3.6): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
         std::exit(1);
     }

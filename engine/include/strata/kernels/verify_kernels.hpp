@@ -162,6 +162,9 @@ void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned 
 /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream);
+/// STRATA_WAIT_FUSE: wait_flag_ge then copy_i32_from_mapped(dst, src, n) in one launch, every wave taking the
+/// system-scope acquire (wait_copy_i32_from_mapped's one thread does not)
+void wait_flag_copy_i32(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// the GPU's %globaltimer (ns) into buf[i] (a one-thread kernel: the verify window's stage profiler).  Inside a PDL
 /// stretch (pdl.hpp) the stamp passes the early launch on, so a profiled window keeps the chain it measures.
 void gpu_stamp(unsigned long long* buf, int i, void* stream);
@@ -216,6 +219,22 @@ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, 
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
+/// STRATA_VERIFY_DEFER_CPU (verify.cpp): a layer's CPU expert rows added to the residual late.  For token t < n_tok, column d:
+/// s = sum_j w[t*k + j] * parts[(t*k + j)*n_embd + d] (the combine's order: the first product rounded, then one FMA per expert),
+/// then for every stream c < hc  R[(t*hc + c)*n_embd + d] = fma(s, 2*sigmoid(inject[t*hc + c] / hc), R[...])  (the fused read's pending write).
+/// Graph-capturable.  With `fin` (STRATA_VERIFY_DEFER_CHECK=1) it first scans the weights, the rows and, after the add, the residual
+/// for a non-finite value and records the first one (core/defer_fold.hpp: kFin* words; `layer` is stored as given).
+void defer_add_rows(const float* parts, const float* w, const float* inject, float* R, int64_t n_embd, int k, int hc,
+                    int n_tok, int32_t* fin, int layer, void* stream);
+/// n floats of +0.0 (n a multiple of 4, 16-byte aligned): a kernel node where a memset node would break the window's
+/// kernel-to-kernel chain (pdl.hpp).  Graph-capturable.
+void fill_zero(float* dst, long long n, void* stream);
+/// STRATA_VERIFY_DEFER_CPU_BELOW: copy_rows_from_mapped's CPU rows split by routing weight - row i (rows = tokens * k) is copied when it is
+/// not one of the plan's GPU rows hit_rows[0, *count) and (heavy(i)) == take_heavy, and is +0.0 otherwise, where heavy(i) = w[i] >= heavy or,
+/// with top > 0 (STRATA_VERIFY_DEFER_CPU_TOP, k entries per token), the entry is among its token's top `top` by weight (core/defer_rank.hpp).
+/// width a multiple of 4, both pointers 16-byte aligned.  Graph-capturable.
+void copy_rows_by_weight(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
+                         const int32_t* count, const float* w, float heavy, bool take_heavy, void* stream, int k = 0, int top = 0);
 
 /// Rows of the S2/S4/S8 embedding for T token ids read from DEVICE memory; out (T, n).  Bitwise `embedding_gather`.
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,

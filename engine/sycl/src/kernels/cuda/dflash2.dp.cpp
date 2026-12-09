@@ -1101,7 +1101,10 @@ inline float df2_q4row_at(const uint8_t* row, int idx) {
 }  // namespace
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
+    (void) anchor_pos;     // coupled (Gumbel-max) sampling is a HIP/CUDA path; the SYCL selector stays greedy
+    (void) sample_meta;
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     sycl::queue* q = strata::q_of(stream);
     const size_t q4_row_bytes = static_cast<size_t>(rank / 32) * 18;
@@ -1159,9 +1162,10 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
     (void) pair_scratch;
-    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4);
+    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, anchor_pos, sample_meta);
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {

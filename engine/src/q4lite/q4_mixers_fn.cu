@@ -65,7 +65,11 @@ public:
         if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
         }
-        if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }
+        if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"
+#if defined(STRATA_KV_FP8_OFF)
+                                                     " (--kv fp8 is not compiled into this build: cmake -DSTRATA_KV_FP8_BUILD=ON; RDNA3 has no FP8 matrix cores)"
+#endif
+                                                     ; return false; }
         if (!attn_global_init(as_, max_ctx_, err)) return false;
         global_ = true;
         gdn_.assign(nl * T_ * S_, {});

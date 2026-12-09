@@ -38,6 +38,11 @@ bool native_mmvq_multi_exact();
 // Set before graph capture.
 void native_mmvq_set_b6_rows(int mode);
 int native_mmvq_b6_rows();
+// STRATA_RDNA_MMVQ_WAVE=3 (opt-in, wave32 HIP builds only; a no-op elsewhere): the decode GEMVs that the packed
+// layouts and the RDNA kernels (rdna_mmvq.cu) leave run one wave a row, bitwise the exact layout above for every column
+// count. 3 = on, anything else off; the setter overrides the variable (tests). Set before graph capture.
+void native_mmvq_set_rdna_wave(int mode);
+int native_mmvq_rdna_wave();
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does

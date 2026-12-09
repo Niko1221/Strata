@@ -31,7 +31,14 @@ inline Q36Route q36_layer_route(bool fused_takes, int raw_i8_state, bool mmq_fre
 
 /// Can the whole prompt path (the streamed layers of the hybrid layout, the big chunks) run: every layer has a route faster than the grouped kernels.
 /// One layer on the grouped kernels sends every prompt chunk to them (the engine has one prompt path per model, not per layer).
-inline bool q36_prompt_path_ok(int n_layers, int n_grouped) { return n_layers > 0 && n_grouped == 0; }
+/// STRATA_Q36_PF_GROUPED=1 (default off; ): `grouped_ok` lets a layer with no faster route stay inside the prompt path (the streamed hybrid prompt chunks, the
+/// big batches): its prompt chunks then run on the native grouped kernels (the same kernels the few-rows route of an int8 layer already uses), instead of sending EVERY
+/// layer's chunks there.  Ornith-1.5-35B Q4_K_M has a Q4_K down tensor in 20 of its 41 layers, which no fast prompt kernel covers (i8_d_type has no type 12), so
+/// n_grouped = 20 and, with the switch unset, the whole prompt path is off (64K prefill ~170 tok/s measured, tfa-ornq4).
+inline bool q36_prompt_path_ok(int n_layers, int n_grouped, bool grouped_ok = false) { return n_layers > 0 && (n_grouped == 0 || grouped_ok); }
+
+/// STRATA_Q36_PF_GROUPED: "1" = on; unset, empty or anything else = off.
+inline bool q36_pf_grouped_parse(const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; }
 
 /// A prompt chunk of `rows` tokens (T * top_k routed entries over `experts` experts) on an int8 layer: the few-rows route (i8_fewrows_takes) hands a chunk whose experts average
 /// fewer rows than the crossing to the grouped kernels, which do not decode a tile for so few rows.  `limit` = native_expert_i8_few_rows_limit() (0: no route).

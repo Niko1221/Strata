@@ -3754,6 +3754,13 @@ const DevInfo& dev_info() {
 
 // opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
 // expert path's at rounding level; KL-gated, see aurora_s23.md)
+#if defined(__HIPCC__) && defined(STRATA_FUSED_GEO_N_EMBD)
+// STRATA_Q36_FUSED_W11 (fused_tile::q36_w11_env): the Qwen3.6 copy's gfx11 route, read once; the Flash-Next copy has no such function
+[[maybe_unused]] bool q36_w11_on() {
+    static const bool on = strata::prefill::fused_tile::q36_w11_env(std::getenv("STRATA_Q36_FUSED_W11")) > 0;
+    return on;
+}
+#endif
 bool kq_on() {
     // The explicit switch is process-wide; the default depends on the current device and must not be
     // frozen by whichever GPU happened to call first.
@@ -4384,6 +4391,13 @@ bool native_supported(int gu_type, int d_type) {
     if (!d.ok || !d_covered_on(d_type, d)) return false;
 #if !defined(__HIPCC__)
     if (d.t75 && !t75_pair_ok(d, gu_type, d_type)) return false;
+#endif
+#if defined(__HIPCC__) && defined(STRATA_FUSED_GEO_N_EMBD)
+    // STRATA_Q36_FUSED_W11=1 (the Qwen3.6 copy only, gfx11 only, default off): native_w11_kernel's gfx11 form takes the K-quant gate/up (Q4_K / Q5_K, behind the Q5_1 stand-in of
+    // moe_fused_iq_q36.cu's K-quant downs) and the i-quant gate/up pairs with an IQ4_NL / Q2_0 down.  Not the Q8_0 / Q6_K gate/up (gfx12's opt-ins) and not a Q8_0 down behind an i-quant.
+    if (d.g11_wmma && !d.w12 && q36_w11_on() &&
+        ((gu_type == T_Q4_K || gu_type == T_Q5_K) ? d_type == T_Q5_1 : (d_type == T_IQ4_NL || d_type == T_Q2_0)))
+        return true;
 #endif
     if (env < 0) return d.w12;
     return requested() || d.w12;

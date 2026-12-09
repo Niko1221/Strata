@@ -4,7 +4,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -64,6 +64,7 @@
 #include <hipblaslt/hipblaslt.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 #endif
@@ -208,6 +209,51 @@ struct HipLtCachedAlgo {
     size_t workspace_bytes = 0;
 };
 
+struct HipLtDescriptors;
+struct HipLtCachedDesc;
+
+// STRATA_HIPBLASLT_DESC_CACHE (opt-in, exact; fork ca2f1eecc, plan section 3 item 80): the launch descriptors
+// (op + the A/B/C layouts) of one call shape, kept instead of created and destroyed on every hipBLASLt GEMM (four creates,
+// two attribute sets and four destroys per call, on the host).  The key is everything the descriptors encode: dtype, T, N,
+// K, ldy and the activation stride ldb (max(ldx, K), as HipLtDescriptors::init takes it); beta is a launch scalar, not part
+// of a descriptor.  The algorithm still comes from resolve_hipblaslt_algo, unchanged, so a cached set runs the same solution
+// with the same descriptor contents as the per-call set it replaces.  Unset: the per-call descriptors, as upstream.
+struct HipLtDescKey {
+    strata::prefill::hipblaslt::InputType type;
+    int t;
+    int n;
+    int k;
+    int ldy;
+    int ldb;
+
+    bool operator<(const HipLtDescKey& other) const {
+        return std::tie(type, n, k, ldy, ldb, t) < std::tie(other.type, other.n, other.k, other.ldy, other.ldb, other.t);
+    }
+};
+
+struct HipLtDescEntry {
+    std::shared_ptr<HipLtCachedDesc> desc;   // shared: an entry evicted while a launch still holds it stays alive
+    uint64_t last_use = 0;
+};
+
+// STRATA_HIPBLASLT_DESC_CACHE: unset, empty, 0, off, false or no = off (the per-call descriptors); 1, on, true or yes = on
+// with kHipLtDescCacheDefault shapes; N >= 2 = on with at most N shapes (capped at 65536).  Anything else: off, said once.
+constexpr size_t kHipLtDescCacheDefault = 256;
+size_t hipblaslt_desc_cache_cap() {
+    const char* v = std::getenv("STRATA_HIPBLASLT_DESC_CACHE");
+    if (v == nullptr || *v == 0) return 0;
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "no") == 0) return 0;
+    if (std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "yes") == 0) return kHipLtDescCacheDefault;
+    char* end = nullptr;
+    const long long n = std::strtoll(v, &end, 10);
+    if (end == v || *end != 0 || n < 0) {
+        std::fprintf(stderr, "prefill gemm: STRATA_HIPBLASLT_DESC_CACHE=%s is not a number or on/off; the cache stays off\n", v);
+        return 0;
+    }
+    if (n == 1) return kHipLtDescCacheDefault;
+    return (size_t) std::min<long long>(n, 1 << 16);
+}
+
 struct HipLtState {
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
@@ -217,11 +263,22 @@ struct HipLtState {
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
+    // STRATA_HIPBLASLT_DESC_CACHE (0: off).  desc_mu guards the descriptor cache and its counters: a Gemm may be
+    // reached from more than one host thread.  The launch itself runs outside it.
+    size_t desc_cap = 0;
+    std::mutex desc_mu;
+    std::map<HipLtDescKey, HipLtDescEntry> desc_cache;
+    uint64_t desc_tick = 0, desc_hits = 0, desc_misses = 0, desc_evictions = 0;
 
     ~HipLtState() {
         if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
             std::fprintf(stderr, "prefill gemm: hipBLASLt summary launches=%llu fallbacks=%llu unique_fallback_shapes=%zu\n",
                          (unsigned long long) lt_launches, (unsigned long long) fallbacks, fallback_shapes.size());
+            if (desc_cap > 0)
+                std::fprintf(stderr,
+                             "prefill gemm: hipBLASLt descriptor cache cap=%zu shapes=%zu hits=%llu misses=%llu evictions=%llu\n",
+                             desc_cap, desc_cache.size(), (unsigned long long) desc_hits, (unsigned long long) desc_misses,
+                             (unsigned long long) desc_evictions);
             for (const auto& shape : fallback_shapes) {
                 const auto type = std::get<0>(shape);
                 std::fprintf(stderr, "prefill gemm: fallback shape dtype=%s T=%d N=%d K=%d ldy=%d\n",
@@ -229,6 +286,7 @@ struct HipLtState {
                              std::get<1>(shape), std::get<2>(shape), std::get<3>(shape), std::get<4>(shape));
             }
         }
+        desc_cache.clear();   // () the cached descriptors go before the handle
         if (handle) hipblasLtDestroy(handle);
     }
 };
@@ -262,6 +320,40 @@ struct HipLtDescriptors {
         return true;
     }
 };
+
+// STRATA_HIPBLASLT_DESC_CACHE: one cached descriptor set, shared by the calls of its shape
+struct HipLtCachedDesc {
+    HipLtDescriptors d;
+    std::mutex launch_mu;   // a cached set is shared: one hipblasLtMatmul at a time on it (uncontended in practice)
+};
+
+// The cached set for this call shape (made on first use), or nullptr when hipBLASLt refuses to create it (not cached:
+// the next call tries again and falls back the same way).  `ldx` as try_hipblaslt casts it for the per-call set.
+std::shared_ptr<HipLtCachedDesc> hipblaslt_cached_descriptors(HipLtState& state, strata::prefill::hipblaslt::InputType type,
+                                                              int t, int n, int k, int ldy, int ldx) {
+    const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
+    const int ldb = ldx > k ? ldx : k;   // what init does with its ldb: the key holds the stride the layout gets
+    const HipLtDescKey key{type, t, n, k, ldy, ldb};
+    std::lock_guard<std::mutex> lock(state.desc_mu);
+    const uint64_t now = ++state.desc_tick;
+    if (const auto it = state.desc_cache.find(key); it != state.desc_cache.end()) {
+        it->second.last_use = now;
+        ++state.desc_hits;
+        return it->second.desc;
+    }
+    ++state.desc_misses;
+    auto d = std::make_shared<HipLtCachedDesc>();
+    if (!d->d.init(input_type, t, n, k, ldy, ldb)) return nullptr;
+    if (state.desc_cache.size() >= state.desc_cap) {   // bounded: drop the least recently used shape (a scan, misses only)
+        auto victim = state.desc_cache.begin();
+        for (auto it = state.desc_cache.begin(); it != state.desc_cache.end(); ++it)
+            if (it->second.last_use < victim->second.last_use) victim = it;
+        state.desc_cache.erase(victim);
+        ++state.desc_evictions;
+    }
+    state.desc_cache.emplace(key, HipLtDescEntry{d, now});
+    return d;
+}
 
 // The engine package's own tuning folder (<engine folder>/tuning), for a start that did not come through the launcher (a hand-made
 // config, a CLI run): without a table the prompt GEMMs fall back to plain hipBLAS and a Strix Halo reads prompts at half speed
@@ -397,6 +489,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     }
     std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
                  state->table.rows().size(), arch.c_str(), version);
+    state->desc_cap = hipblaslt_desc_cache_cap();   // STRATA_HIPBLASLT_DESC_CACHE (unset: 0, off)
+    if (state->desc_cap > 0)
+        std::fprintf(stderr, "prefill gemm: hipBLASLt descriptor cache on, at most %zu shapes (STRATA_HIPBLASLT_DESC_CACHE)\n",
+                     state->desc_cap);
     return state;
 }
 
@@ -510,13 +606,23 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
         return false;
     }
 
+    const float alpha = 1.0f;
+    hipblasStatus_t status;
+    if (state->desc_cap > 0) {   // STRATA_HIPBLASLT_DESC_CACHE: the shape's cached set, the same contents as below
+        const std::shared_ptr<HipLtCachedDesc> cd =
+            hipblaslt_cached_descriptors(*state, type, (int) t, (int) n, (int) k, (int) ldy, (int) ldx);
+        if (!cd) return false;
+        std::lock_guard<std::mutex> launch(cd->launch_mu);
+        status = hipblasLtMatmul(state->handle, cd->d.op, &alpha, w, cd->d.a, x, cd->d.b, &beta, y, cd->d.c, y, cd->d.c,
+                                 &resolved.algo, state->workspace, state->workspace_bytes, (hipStream_t) stream);
+    } else {
     HipLtDescriptors desc;
     const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
     if (!desc.init(input_type, (int) t, (int) n, (int) k, (int) ldy, (int) ldx)) return false;
-    const float alpha = 1.0f;
-    const hipblasStatus_t status = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta, y,
-                                                   desc.c, y, desc.c, &resolved.algo, state->workspace,
-                                                   state->workspace_bytes, (hipStream_t) stream);
+    status = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta, y,
+                             desc.c, y, desc.c, &resolved.algo, state->workspace,
+                             state->workspace_bytes, (hipStream_t) stream);
+    }
     if (status == HIPBLAS_STATUS_SUCCESS) {
         ++state->lt_launches;
         return true;
@@ -747,7 +853,7 @@ Gemm::~Gemm() {
     for (void* e : side_free_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
 #endif
@@ -1395,7 +1501,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
                       int64_t ldy) {
     namespace mmq = strata::prefill::mmq;
@@ -1404,7 +1510,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         const char* e = std::getenv("STRATA_DENSE_MMQ");
         return e && e[0] == '1';
     }();
-    if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    if (!enabled || mmq_failed_ || !mmq::dense_built() || !mmq::dense_fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1434,6 +1540,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         mmq_ctx_ = new mmq::Context();
         mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), (int64_t) ids_rows, stream_);
         std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
+        // LOSSY: the activations are rounded to int8 (q8_1) before the product, so the text differs from the default (measured on Qwen3.6: cold prefill +32.8% at 32K, +17.9% at 64K, decode -1.7%)
+        std::fprintf(stderr, "prefill gemm: STRATA_DENSE_MMQ is LOSSY: the dense prompt projections take int8 (q8_1) activations; the generated text can differ from the default\n");
     }
     void* xq = mmq_buf_;
     const int32_t* ident = (const int32_t*) ((uint8_t*) mmq_buf_ + ident_off);
@@ -1600,7 +1708,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
