@@ -34,3 +34,9 @@ test('after an app restart the Models screen shows the saved Drafting choice: th
   const deps = screen.slice(screen.indexOf('}, [', at), screen.indexOf(']);', at));
   assert.match(deps, /installed\?\.drafting/, 'a saved choice that arrives after the page opened is shown (otherwise the next Load sends Auto)');
 });
+
+test('both Drafting controls outlive the Models page, like the applied settings signature', () => {
+  const screen = readFileSync(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /\[drafting, setDrafting\] = useKept\('models\.drafting', 'auto'\)/);
+  assert.match(screen, /\[lingMtp, setLingMtp\] = useKept\('models\.lingMtp', 'auto'\)/, 'Qwen4 and Ling use the MTP control');
+});
