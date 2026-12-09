@@ -584,6 +584,47 @@ class Install(FakeRoot):
         self.assertIsNone(self.strata.install_job())
 
 
+# ------------------------------------------------------------------------------------------------ install result records
+class InstallJobResult(unittest.TestCase):
+    def test_a_completed_install_result_wins_over_a_reused_pid_but_live_jobs_stay_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            strata = M.Strata(directory)
+            record = {"job": "job-1", "pid": 1967, "ident": "pid", "model": "Q2_0", "log": ""}
+            strata.save_state("install", record)
+            strata.save_state("install-result", {"job": "job-1", "exit_code": 0, "ended": "2026-11-30 12:00:00"})
+            # Simulate the old macOS liveness test: the recorded PID now belongs to
+            # another process, so pid-only identity says it is still alive.
+            with mock.patch.object(M, "proc_alive", return_value=True) as alive:
+                finished = strata.install_job()
+            self.assertFalse(finished["running"])
+            self.assertEqual(finished["result"], "installed")
+            self.assertEqual(finished["exit_code"], 0)
+            alive.assert_not_called()
+
+            with mock.patch.object(M, "proc_alive", return_value=True), \
+                 mock.patch.object(M, "proc_tree_snapshot", return_value=[]), \
+                 mock.patch.object(M.os, "killpg", create=True) as kill_group, \
+                 mock.patch.object(M, "proc_kill_tree") as kill_tree, \
+                 mock.patch.object(M, "wait_gone"):
+                result = M.Tools(strata).strata_install(cancel=True)
+            self.assertEqual(result["summary"], "no install is running")
+            kill_group.assert_not_called()
+            kill_tree.assert_not_called()
+
+            strata.save_state("install-result", {"job": "another-job", "exit_code": 0})
+            with mock.patch.object(M, "proc_alive", return_value=True):
+                running = strata.install_job()
+            self.assertTrue(running["running"])
+            self.assertEqual(running["result"], "running")
+
+            strata.save_state("install-result", {"job": "job-1", "exit_code": 1})
+            with mock.patch.object(M, "proc_alive", return_value=True):
+                failed = strata.install_job()
+            self.assertFalse(failed["running"])
+            self.assertEqual(failed["result"], "failed")
+            self.assertEqual(failed["exit_code"], 1)
+
+
 # ------------------------------------------------------------------------------------------------ start / stop / status
 class StartStop(FakeRoot):
     def test_start_status_bench_stop(self):
