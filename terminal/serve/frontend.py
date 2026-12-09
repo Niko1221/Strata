@@ -359,7 +359,7 @@ def _parts_of(content):
 # redacted_thinking is allowed only to be dropped without an error: another server's encrypted reasoning, which
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
 # encrypted_content.
-ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
+ANTHROPIC_BLOCKS = ("text",) + MEDIA_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
                                                "tool_addition")
 
 
@@ -973,7 +973,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
+        if m.get("role") == "user" and _has_media(content) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
@@ -985,7 +985,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if kind == "text":
                 text.append(block.get("text", ""))
                 parts.append(block)
-            elif kind in IMAGE_PARTS:
+            elif kind in MEDIA_PARTS:
                 parts.append(block)
             elif kind == "thinking":
                 thinking = block.get("thinking", "")
@@ -1017,8 +1017,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
-            # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            # an image or a video sent beside tool results stays in this turn instead of being dropped
+            out = {"role": m["role"], "content": _parts_of(parts) if _has_media(parts) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:

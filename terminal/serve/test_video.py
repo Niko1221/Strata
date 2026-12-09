@@ -53,6 +53,20 @@ class TestVideoFrontend(unittest.TestCase):
         self.assertNotIn("fps", vids[0])
         self.assertAlmostEqual(vids[1]["fps"], 3.0)
 
+    def test_anthropic_video_block_reaches_the_prompt(self):
+        # it was left out of the prompt like an unknown block: a 200 answered as if no video had been sent
+        for blocks in ([{"type": "video", "source": {"type": "base64", "media_type": "video/webm", "data": "AAAA"}},
+                        {"type": "text", "text": "what happens?"}],
+                       [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                        {"type": "video", "source": {"type": "url", "url": "https://example.com/v.mp4"}}]):
+            msgs, _, _ = frontend.anthropic_to_messages({"max_tokens": 8, "messages": [{"role": "user", "content": blocks}]})
+            vids = frontend.videos_of(msgs)
+            self.assertEqual(len(vids), 1)
+        self.assertEqual(vids[0]["source"], "https://example.com/v.mp4")
+        msgs, _, _ = frontend.anthropic_to_messages({"max_tokens": 8, "messages": [{"role": "user", "content": [
+            {"type": "video", "source": {"type": "base64", "media_type": "video/webm", "data": "AAAA"}}]}]})
+        self.assertEqual(frontend.videos_of(msgs)[0]["source"], "data:video/webm;base64,AAAA")
+
 
 class TestVideoSampling(unittest.TestCase):
     def test_rejects_network_path_and_missing_file(self):
