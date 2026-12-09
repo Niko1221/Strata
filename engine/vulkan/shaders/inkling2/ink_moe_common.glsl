@@ -14,6 +14,9 @@ layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
 #define topk_w xb2
 // buffer(8): h_act (written by gu_situ, read by moe_dn).
 layout(set=0, binding=8) buffer B8 { float h_act[]; };
+// vec4 views of x_in and h_act: one 16-byte load per 4 activations.
+layout(set=0, binding=2) readonly buffer B2v { vec4 x4[]; };
+layout(set=0, binding=8) readonly buffer B8v { vec4 h4[]; };
 
 #define LDU32(b, i) (uint(b[i]) | (uint(b[i + 1]) << 8) | (uint(b[i + 2]) << 16) | (uint(b[i + 3]) << 24))
 #define SEC4U32(c, i) LDU32(S4C(c).d, i)
@@ -94,10 +97,10 @@ void sf4_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = tk[i] * 2304 + col;
-            const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
-            const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
-            const vec4 x2 = vec4(x_in[xb+8], x_in[xb+9], x_in[xb+10], x_in[xb+11]);
-            const vec4 x3 = vec4(x_in[xb+12], x_in[xb+13], x_in[xb+14], x_in[xb+15]);
+            const vec4 x0 = x4[(xb >> 2)];
+            const vec4 x1 = x4[(xb >> 2) + 1u];
+            const vec4 x2 = x4[(xb >> 2) + 2u];
+            const vec4 x3 = x4[(xb >> 2) + 3u];
             const float dg = dot(wg0, x0) + dot(wg1, x1) + dot(wg2, x2) + dot(wg3, x3);
             const float du = dot(wu0, x0) + dot(wu1, x1) + dot(wu2, x2) + dot(wu3, x3);
             ag[i] = fma(scg, dg, ag[i]);
@@ -133,8 +136,8 @@ void mx8_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = tk[i] * 2304 + col;
-            const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
-            const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
+            const vec4 x0 = x4[(xb >> 2)];
+            const vec4 x1 = x4[(xb >> 2) + 1u];
             const float dg = dot(g0, x0) + dot(g1, x1);
             const float du = dot(u0, x0) + dot(u1, x1);
             ag[i] = fma(scg, dg, ag[i]);
@@ -165,8 +168,8 @@ void sk_w13(int c, uint body, int r, int F, uint tk[MOE_TB], int mm, int lane,
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = tk[i] * 2304 + col;
-            const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
-            const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
+            const vec4 x0 = x4[(xb >> 2)];
+            const vec4 x1 = x4[(xb >> 2) + 1u];
             const float dg = dot(wg0, x0) + dot(wg1, x1);
             const float du = dot(wu0, x0) + dot(wu1, x1);
             ag[i] = fma(effg, dg, ag[i]);
@@ -199,10 +202,10 @@ void sf4_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = pid[i] * 1152 + col;
-            const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
-            const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
-            const vec4 x2 = vec4(h_act[xb+8], h_act[xb+9], h_act[xb+10], h_act[xb+11]);
-            const vec4 x3 = vec4(h_act[xb+12], h_act[xb+13], h_act[xb+14], h_act[xb+15]);
+            const vec4 x0 = h4[(xb >> 2)];
+            const vec4 x1 = h4[(xb >> 2) + 1u];
+            const vec4 x2 = h4[(xb >> 2) + 2u];
+            const vec4 x3 = h4[(xb >> 2) + 3u];
             const float d0 = dot(w00, x0) + dot(w01, x1) + dot(w02, x2) + dot(w03, x3);
             const float d1 = dot(w10, x0) + dot(w11, x1) + dot(w12, x2) + dot(w13, x3);
             a0[i] = fma(sc0, d0, a0[i]);
@@ -237,8 +240,8 @@ void mx8_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = pid[i] * 1152 + col;
-            const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
-            const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
+            const vec4 x0 = h4[(xb >> 2)];
+            const vec4 x1 = h4[(xb >> 2) + 1u];
             const float d0 = dot(u0, x0) + dot(u1, x1);
             const float d1 = dot(v0, x0) + dot(v1, x1);
             a0[i] = fma(sc0, d0, a0[i]);
@@ -263,8 +266,8 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int m
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
             const uint xb = pid[i] * 1152 + col;
-            const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
-            const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
+            const vec4 x0 = h4[(xb >> 2)];
+            const vec4 x1 = h4[(xb >> 2) + 1u];
             const float val = eff * (dot(w0, x0) + dot(w1, x1));
             if (is_r1) a1[i] += val;
             else a0[i] += val;
