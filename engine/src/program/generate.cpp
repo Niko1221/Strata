@@ -18634,7 +18634,8 @@ int main(int argc, char** argv) {
             return end != v && *end == '\0' && n > 0 ? (int) std::min<long>(n, std::numeric_limits<int>::max()) : 0;
         }();
         const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
-        const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
+        const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0' &&
+                                 !kv_pool_mgr.initialized();   // (--kv-pool: idle slots own no KV to pad through)
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;

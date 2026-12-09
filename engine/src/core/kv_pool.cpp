@@ -761,6 +761,10 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
                 strata::kernels::kv_stream_shared_invalidate_owner(layers_[(size_t) qi].map, ow, stream);
             }
             O.resident_dirty = false;
+            if (O.d_slab_buf != nullptr && !O.h_slab_buf.empty()) {   // (no device table may point at the freed slabs)
+                (void) cudaMemsetAsync(O.d_slab_buf, 0, O.h_slab_buf.size() * sizeof(strata::kernels::KvHostSlab),
+                                       (cudaStream_t) stream);
+            }
         }
         cudaStreamSynchronize((cudaStream_t) stream);
         for (int ow : {from_owner, to_owner}) {

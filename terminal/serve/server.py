@@ -1108,8 +1108,6 @@ class StrataEngine:
         self.batch = int(self.info.get("batch_slots") or 0)
         self.kv_pool = bool(int(self.info.get("kv_pool") or 0))
         self.kv_pool_preemptions = 0
-        self.kvpool_cv = threading.Condition()
-        self.kvpool_release_epoch = 0
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1152,6 +1150,8 @@ class StrataEngine:
         # new lists.
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
+            self.kvpool_cv = threading.Condition()      # --kv-pool: release wakeups (made once, as slot_cv)
+            self.kvpool_release_epoch = 0
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
@@ -2069,6 +2069,7 @@ class StrataEngine:
             pass
         self._kvpool_notify()
 
+    KVPOOL_IDLE_RETRIES_MAX = 3   # --kv-pool: paced retries when the pool stays full with no other slot busy, then GpuBusy (503)
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
 
@@ -2431,6 +2432,7 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused, preempt_count = 0, 0, 0, 0
+        kvpool_idle_retries = 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -2615,6 +2617,8 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
+                    with self.kvpool_cv:                    # --kv-pool: a release during the BGEN must not be missed
+                        bgen_epoch0 = getattr(self, "kvpool_release_epoch", 0)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2676,19 +2680,33 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             phase = "none"
                             self._ctl_erred = False
-                            with self.kvpool_cv:
-                                epoch0 = getattr(self, "kvpool_release_epoch", 0)
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
+                                others_busy = any(self.slot_busy)
                                 self.slot_cv.notify_all()
                             slot = None
                             if holding:
                                 self.ctl.release()
                                 holding = False
-                            if orig_deadline is not None:
-                                cancel._strata_queue_deadline = orig_deadline
-                            yield from self._kvpool_wait_for_release(epoch0, born, cancel)
+                            if orig_deadline is not None:   # (a request that already streamed tokens gets a fresh wait, as a preempt does)
+                                cancel._strata_queue_deadline = (time.monotonic() + queue_timeout_s) if (preempt_count or out) else orig_deadline
+                            with self.kvpool_cv:
+                                released = getattr(self, "kvpool_release_epoch", 0) != bgen_epoch0
+                            if others_busy or released:
+                                kvpool_idle_retries = 0
+                                yield from self._kvpool_wait_for_release(bgen_epoch0, born, cancel)
+                            else:
+                                # nothing else holds pool memory and nothing was released: a tight retry cannot help
+                                kvpool_idle_retries += 1
+                                if kvpool_idle_retries > self.KVPOOL_IDLE_RETRIES_MAX:
+                                    raise GpuBusy("the engine's shared KV pool is full right now; try again in a moment",
+                                                  retry_after=5) from e
+                                dl = getattr(cancel, "_strata_queue_deadline", None)
+                                if dl is not None and time.monotonic() >= dl:
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                with self.kvpool_cv:
+                                    self.kvpool_cv.wait(timeout=0.25 if dl is None else min(0.25, max(0.0, dl - time.monotonic())))
                             yield None
                             if cancel.is_set():
                                 return
@@ -2717,6 +2735,7 @@ class StrataEngine:
                         slot = None
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
+                    kvpool_idle_retries = 0                 # (--kv-pool: the cap counts consecutive idle-full BGENs only)
                     admission_pending = cont
                     phase = "slot" if cont else "none"
                     while pending:
@@ -2819,6 +2838,8 @@ class StrataEngine:
                                 cancel._strata_queue_deadline = time.monotonic() + queue_timeout_s
                             yield from self._kvpool_wait_for_release(epoch0, born, cancel)
                             yield None
+                            if cancel.is_set():
+                                return
                             break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
