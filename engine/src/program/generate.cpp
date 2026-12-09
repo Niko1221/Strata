@@ -15362,6 +15362,16 @@ int main(int argc, char** argv) {
             // a capped figure would under-evict and overfill the budget.
             bool disk_only = src.to_disk && spill_direct;   // the snapshot goes straight to the persistent SSD tier, not into RAM
             if (src.to_disk && !disk_only) return true;      // (no persistent SSD tier: nothing to write it to)
+            if (src.to_disk) {   // the cost rule before the capture: a short conversation is read again faster than written and read back
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                if (!spill_cost.worth((int64_t) src.ids.size(), (uint64_t) estimate)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: not writing %zu tokens%s to the SSD tier: reading them "
+                                         "again (about %.0f ms here) costs less than the SSD round trip of %zu MiB (about %.0f ms)\n",
+                                 src.ids.size(), src.what.c_str(), spill_cost.reread_ms((int64_t) src.ids.size()), estimate >> 20,
+                                 spill_cost.round_trip_ms((uint64_t) estimate));
+                    return true;
+                }
+            }
             if (!disk_only && !conversations.make_room(estimate, held)) {
                 if (!spill_direct) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
@@ -15521,9 +15531,9 @@ int main(int argc, char** argv) {
                     return true;
                 }
                 if (disk_only) {   // write it to the persistent SSD tier now, then free it (not parked in RAM)
-                    const bool ok = spill_direct(image);
-                    std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s to the SSD tier in %.1f ms (not parked in RAM)\n",
-                                 ok ? "wrote" : "could not write", src.ids.size(), src.what.c_str(),
+                    const bool ok = spill_direct(image);   // (when it is not written, spill_ready or spill_write said why)
+                    std::fprintf(stderr, "strata serve: conversation cache: %zu tokens%s %s the SSD tier in %.1f ms (not parked in RAM)\n",
+                                 src.ids.size(), src.what.c_str(), ok ? "written to" : "not written to",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     return true;
                 }
