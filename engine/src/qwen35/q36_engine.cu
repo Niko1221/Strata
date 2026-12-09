@@ -39,6 +39,7 @@
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
+#include "strata/qwen35/loop_adapter.hpp"
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -259,6 +260,123 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
 __global__ void k_add(float* x, const float* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
+}
+__global__ void k_copy_f32(float* dst, const float* src, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+__global__ void k_loop_we_prep(const float* anchor, const float* s_prev, const float* norm_s_w, const float* norm_a_w,
+                               const float* gs_eff, float* cat, float* out, int n) {
+    __shared__ float sh[kThreads];
+    const size_t r0 = (size_t) blockIdx.x * n;
+    const float* ar = anchor + r0;
+    const float* sr = s_prev + r0;
+    float* cr = cat + (size_t) blockIdx.x * 2 * n;
+    float* orow = out + r0;
+    float s_sq = 0.f, a_sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float sv = sr[i], av = ar[i];
+        s_sq += sv * sv;
+        a_sq += av * av;
+    }
+    const float s_ms = block_sum(s_sq, sh) / (float) n;
+    const float a_ms = block_sum(a_sq, sh) / (float) n;
+    const float rs = rsqrtf(s_ms + 1e-5f);
+    const float ra = rsqrtf(a_ms + 1e-5f);
+    float ns_sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float ns = sr[i] * rs * norm_s_w[i];
+        const float na = ar[i] * ra * norm_a_w[i];
+        cr[i] = ns;
+        cr[n + i] = na;
+        ns_sq += ns * ns;
+    }
+    const float ns_ms = block_sum(ns_sq, sh) / (float) n;
+    const float rms_scale = sqrtf(a_ms + 1e-6f) * rsqrtf(ns_ms + 1e-6f);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float av = ar[i];
+        orow[i] = av + gs_eff[i] * (cr[i] * rms_scale - av);
+    }
+}
+__global__ void k_loop_scale_add(float* out, const float* delta, const float* scale, int n, int T) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t) T * n) return;
+    out[idx] += scale[idx % n] * delta[idx];
+}
+__global__ void k_loop_mixer_rms(float* x, const float* delta, const float* dk_eff, const float* g_eff,
+                                 const float* attn_norm, float* h, int n, float eps) {
+    __shared__ float sh[kThreads];
+    float* xr = x + (size_t) blockIdx.x * n;
+    const float* dr = delta + (size_t) blockIdx.x * n;
+    float* hr = h + (size_t) blockIdx.x * n;
+    float sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float xv = xr[i];
+        const float v = xv + dk_eff[i] * xv + g_eff[i] * dr[i];
+        xr[i] = v;
+        sq += v * v;
+    }
+    const float r = rsqrtf(block_sum(sq, sh) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) hr[i] = xr[i] * r * attn_norm[i];
+}
+__global__ void k_loop_cd_hidden(const float* m_prev, const float* m_ref, float* out, int n, float omega,
+                                 bool rms_match, float outlier_thresh) {
+    __shared__ float sh[kThreads];
+    const size_t r0 = (size_t) blockIdx.x * n;
+    const float* mf = m_prev + r0;
+    const float* rf = m_ref + r0;
+    float* orow = out + r0;
+    float m_sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = mf[i];
+        m_sq += v * v;
+    }
+    const float m_ms = block_sum(m_sq, sh) / (float) n;
+    const float m_rms = sqrtf(m_ms + 1e-6f);
+    if (outlier_thresh <= 0.0f) {
+        float src_sq = 0.f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float mv = mf[i];
+            const float h_cd = mv + omega * (mv - rf[i]);
+            orow[i] = h_cd;
+            src_sq += h_cd * h_cd;
+        }
+        if (rms_match) {
+            const float src_ms = block_sum(src_sq, sh) / (float) n;
+            const float scale = m_rms * rsqrtf(src_ms + 1e-6f);
+            for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] *= scale;
+        }
+        return;
+    }
+    const float lim = outlier_thresh * m_rms;
+    float cnt_part = 0.f, src_sq = 0.f, ref_sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float mv = mf[i];
+        const bool keep = fabsf(mv) <= lim;
+        const float h_cd = keep ? (mv + omega * (mv - rf[i])) : mv;
+        orow[i] = h_cd;
+        if (keep) {
+            cnt_part += 1.0f;
+            src_sq += h_cd * h_cd;
+            ref_sq += mv * mv;
+        }
+    }
+    if (rms_match) {
+        const float cnt = block_sum(cnt_part, sh);
+        const float src_sum = block_sum(src_sq, sh);
+        const float ref_sum = block_sum(ref_sq, sh);
+        if (cnt > 0.0f) {
+            const float inv_cnt = 1.0f / cnt;
+            const float scale = sqrtf(ref_sum * inv_cnt + 1e-6f) * rsqrtf(src_sum * inv_cnt + 1e-6f);
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const float mv = mf[i];
+                if (fabsf(mv) <= lim) orow[i] *= scale;
+                else orow[i] = mv;
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = mf[i];
+        }
+    }
 }
 __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1278,6 +1396,35 @@ struct Layer {
     int n_slots = 0;            // hybrid mode: the experts resident in VRAM
 };
 
+struct GpuLoRA {
+    float* a = nullptr;
+    float* b_eff = nullptr;
+    int rank = 0, n_in = 0, n_out = 0;
+    bool present() const { return rank > 0 && a != nullptr && b_eff != nullptr; }
+};
+
+struct GpuLayerLoRA {
+    const float* alpha_eff = nullptr;
+    const float* beta_eff = nullptr;
+    GpuLoRA in_proj_qkv, out_proj;
+    GpuLoRA q_proj, k_proj, v_proj, o_proj;
+    GpuLoRA gate_proj, up_proj, down_proj;
+};
+
+struct GpuWorkspaceEntry {
+    int hidden = 0, rank = 0;
+    float *norm_s_w = nullptr, *norm_a_w = nullptr;
+    float *entry_a = nullptr, *entry_b = nullptr;
+    float *gs_eff = nullptr, *gm_eff = nullptr;
+};
+
+struct GpuCrossPassMixer {
+    int hidden = 0, rank = 0;
+    float* norm_w = nullptr;
+    float *mix_a = nullptr, *mix_b = nullptr;
+    float *g_eff = nullptr, *dk_eff = nullptr;
+};
+
 struct Model {
     strata::core::ModelGeometry g;
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
@@ -1299,6 +1446,24 @@ struct Model {
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
+    strata::qwen35::LoopAdapter loop;
+    std::vector<int> state_layers;
+    std::vector<GpuWorkspaceEntry> loop_we;
+    std::vector<std::vector<GpuCrossPassMixer>> loop_mixers;
+    std::vector<std::vector<GpuLayerLoRA>> loop_pass_loras;
+    std::vector<GpuLayerLoRA> loop_coda_loras;
+
+    void build_state_layers() {
+        state_layers.clear();
+        for (int l = 0; l < (int) layers.size(); ++l) state_layers.push_back(l);
+        if (loop.active()) {
+            for (int p = 1; p < loop.cfg.num_passes; ++p)
+                for (int l = loop.cfg.core_start; l < loop.cfg.core_end; ++l)
+                    state_layers.push_back(l);
+        }
+    }
+    size_t n_trunk_states() const { return state_layers.empty() ? layers.size() : state_layers.size(); }
+    size_t mtp_state_slot() const { return n_trunk_states(); }
 };
 
 constexpr size_t kMmqTail = 4096;
@@ -1389,8 +1554,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
+    if (m.g.family != strata::ModelFamily::Qwen35Moe && m.g.family != strata::ModelFamily::Qwen35) {
+        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3.5 / Qwen3.8 (qwen35) files only";
         return false;
     }
     size_t checked = 0;
@@ -1400,7 +1565,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const bool dense = strata::model_family_dense_ffn(g.family);
+    const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1480,6 +1646,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
         }
+        if (dense) {
+            y.sh_gate = mat(L(l, "ffn_gate.weight"));
+            y.sh_up = mat(L(l, "ffn_up.weight"));
+            y.sh_down = mat(L(l, "ffn_down.weight"));
+            continue;
+        }
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
@@ -1523,8 +1695,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
-    {
+    if (dense && !gm.find("output.weight")) {
+        m.head = mat("token_embd.weight");
+        m.embd = m.head.d;
+        m.embd_type = m.head.type;
+        m.embd_row = row_bytes(m.embd_type, m.head.n_in);
+    } else {
+        m.head = mat("output.weight");
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
@@ -1536,10 +1713,112 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.embd = d;
         bytes += nb;
     }
-    std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
-                 "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
-                 ms_since(t0) / 1000.0);
+    m.build_state_layers();
+    std::fprintf(stderr, "strata-q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s%s\n", path.c_str(),
+                 checked, (double) bytes / (1 << 30), ms_since(t0) / 1000.0,
+                 dense ? "" : " (the routed experts are placed after the engine's buffers)");
     return true;
+}
+
+void upload_loop_gpu(Model& m) {
+    m.build_state_layers();
+    if (!m.loop.active()) return;
+    const auto t0 = Clock::now();
+    size_t bytes = 0;
+    auto up_vec = [&](const std::vector<float>& h) -> float* {
+        if (h.empty()) return nullptr;
+        float* d = nullptr;
+        const size_t nb = h.size() * sizeof(float);
+        CK(cudaMalloc(&d, nb));
+        CK(cudaMemcpy(d, h.data(), nb, cudaMemcpyHostToDevice));
+        bytes += nb;
+        return d;
+    };
+    auto up_lora = [&](const strata::qwen35::LoRAPairHost& s, GpuLoRA& d) {
+        if (!s.present()) return;
+        d.rank = s.rank;
+        d.n_in = s.n_in;
+        d.n_out = s.n_out;
+        d.a = up_vec(s.a);
+        d.b_eff = up_vec(s.b_eff);
+    };
+    auto fold_f32_proj = [&](const float* base_d, const strata::qwen35::LoRAPairHost& lr, int n_in, int n_out) -> const float* {
+        if (!lr.present()) return base_d;
+        std::vector<float> w((size_t) n_out * (size_t) n_in);
+        CK(cudaMemcpy(w.data(), base_d, w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const int r = lr.rank;
+        for (int o = 0; o < n_out; ++o) {
+            for (int c = 0; c < n_in; ++c) {
+                double acc = 0.0;
+                for (int k = 0; k < r; ++k)
+                    acc += (double) lr.b_eff[(size_t) o * r + k] * (double) lr.a[(size_t) k * n_in + c];
+                w[(size_t) o * n_in + c] = (float) ((double) w[(size_t) o * n_in + c] + acc);
+            }
+        }
+        return up_vec(w);
+    };
+    const int N = (int) m.g.n_embd;
+    const int HV = (int) m.g.ssm_v_heads;
+    auto up_layer_lora = [&](int phys_l, const strata::qwen35::LayerLoRAHost& s, GpuLayerLoRA& d) {
+        const Layer& L = m.layers[(size_t) phys_l];
+        if (!L.attn) {
+            d.alpha_eff = fold_f32_proj(L.alpha, s.in_proj_a, N, HV);
+            d.beta_eff = fold_f32_proj(L.beta, s.in_proj_b, N, HV);
+            up_lora(s.in_proj_qkv, d.in_proj_qkv);
+            up_lora(s.out_proj, d.out_proj);
+        } else {
+            up_lora(s.q_proj, d.q_proj);
+            up_lora(s.k_proj, d.k_proj);
+            up_lora(s.v_proj, d.v_proj);
+            up_lora(s.o_proj, d.o_proj);
+        }
+        up_lora(s.gate_proj, d.gate_proj);
+        up_lora(s.up_proj, d.up_proj);
+        up_lora(s.down_proj, d.down_proj);
+    };
+
+    const size_t np = m.loop.workspace_entries.size();
+    const size_t cl = (size_t) m.loop.cfg.core_len();
+    m.loop_we.resize(np);
+    m.loop_mixers.resize(np);
+    m.loop_pass_loras.resize(np);
+    for (size_t p = 0; p < np; ++p) {
+        const auto& hs = m.loop.workspace_entries[p];
+        GpuWorkspaceEntry& dw = m.loop_we[p];
+        dw.hidden = hs.hidden;
+        dw.rank = hs.rank;
+        dw.norm_s_w = up_vec(hs.norm_s_w);
+        dw.norm_a_w = up_vec(hs.norm_a_w);
+        dw.entry_a = up_vec(hs.entry_a);
+        dw.entry_b = up_vec(hs.entry_b);
+        dw.gs_eff = up_vec(hs.gs_eff);
+        dw.gm_eff = up_vec(hs.gm_eff);
+
+        m.loop_mixers[p].resize(cl);
+        m.loop_pass_loras[p].resize(cl);
+        for (size_t i = 0; i < cl; ++i) {
+            const auto& hm = m.loop.cross_pass_mixers[p][i];
+            GpuCrossPassMixer& dm = m.loop_mixers[p][i];
+            dm.hidden = hm.hidden;
+            dm.rank = hm.rank;
+            dm.norm_w = up_vec(hm.norm_w);
+            dm.mix_a = up_vec(hm.mix_a);
+            dm.mix_b = up_vec(hm.mix_b);
+            dm.g_eff = up_vec(hm.g_eff);
+            dm.dk_eff = up_vec(hm.dk_eff);
+            up_layer_lora(m.loop.cfg.core_start + (int) i, m.loop.pass_loras[p][i], m.loop_pass_loras[p][i]);
+        }
+    }
+    m.loop_coda_loras.resize(m.loop.coda_loras.size());
+    for (size_t j = 0; j < m.loop.coda_loras.size(); ++j)
+        up_layer_lora(m.loop.cfg.core_end + (int) j, m.loop.coda_loras[j], m.loop_coda_loras[j]);
+
+    std::fprintf(stderr, "strata-q36: loop adapter uploaded: T=%d passes (core L%d..%d -> %zu trunk state slots), "
+                 "%zu LoRA hooks, LoopCD omega=%.3f ref=%s rms_match=%d outlier_thresh=%.1f (%.1f MiB in %.1f ms)\n",
+                 m.loop.cfg.num_passes, m.loop.cfg.core_start, m.loop.cfg.core_end, m.n_trunk_states(),
+                 m.loop.total_lora_hooks, (double) m.loop.cfg.loop_cd_omega, m.loop.cfg.loop_cd_ref.c_str(),
+                 m.loop.cfg.loop_cd_rms_match ? 1 : 0, (double) m.loop.cfg.loop_cd_outlier_thresh,
+                 (double) bytes / 1048576.0, ms_since(t0));
 }
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
@@ -1639,6 +1918,8 @@ struct Engine {
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
+    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr;
+    float *loop_cat = nullptr, *loop_u = nullptr, *loop_delta = nullptr, *lora_tmp = nullptr;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
@@ -1810,7 +2091,7 @@ struct Engine {
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
         if (!m->hybrid) return false;
-        const Layer& L = li < m->layers.size() ? m->layers[li] : m->mtp;
+        const Layer& L = layer_at((int) li);
         return L.n_slots < (int) m->g.n_expert;
     }
 #if defined(STRATA_Q36_CPU_POOL)
@@ -1906,7 +2187,8 @@ struct Engine {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
         const size_t kvn = (size_t) g.n_head_kv * ctx * g.head_dim;
-        for (const Layer& L : m->layers) {
+        for (int phys : m->state_layers) {
+            const Layer& L = m->layers[(size_t) phys];
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
@@ -1966,6 +2248,7 @@ struct Engine {
         vision = vision_;
         tmax = std::max(tmax_, kVerify);
         const auto& g = m->g;
+        const bool dense = strata::model_family_dense_ffn(g.family);
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -1975,10 +2258,15 @@ struct Engine {
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
         vx = dalloc(T * g.n_head_kv * g.head_dim); q = dalloc(T * g.n_head * g.head_dim);
         gate = dalloc(T * g.n_head * g.head_dim); att = dalloc(T * g.n_head * g.head_dim);
-        logits_r = dalloc(T * (g.n_expert + 1));
-        eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
+        moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
-        sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
+        logits = dalloc((size_t) kVerify * g.n_vocab);
+        if (!dense) {
+            logits_r = dalloc(T * (g.n_expert + 1));
+            eparts = dalloc(T * Kp * N);
+            sgate = dalloc(T);
+            ewts = dalloc(T * Kp);
+        }
         const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp});
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
@@ -1988,17 +2276,21 @@ struct Engine {
             std::exit(1);
         }
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        sk_part = dalloc((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, g.ssm_v_heads));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        if (dense) {
+            use_pf = false;
+            use_mmq = false;
+        } else {
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
                    MMQ::fits(L.L.d_type, g.n_embd);
         };
-        const size_t n_state = m->layers.size() + (m->has_mtp ? 1 : 0);
+        const size_t n_state = m->n_trunk_states() + (m->has_mtp ? 1 : 0);
         fused_on.assign(n_state, 0);
         // (HIP: gfx12 only, STRATA_PF_FUSED=1, which this engine sets itself in a build without MMQ: fused_tile::q36_takes_gfx12)
         // Strata's fused kernels where they cover the layer's pair on this card: the default on the cards the Flash-Next engine's rule takes (sm_86-class and sm_120 cards
@@ -2084,6 +2376,7 @@ struct Engine {
                          n_fused, n_state);
         else
             std::fprintf(stderr, "strata-q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        }
         {
             std::string gerr;
             int64_t big = 0;
@@ -2101,13 +2394,15 @@ struct Engine {
                 std::exit(1);
             }
         }
-        CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
-        ids = dalloc_t<int32_t>(T * Kp);
-        grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
-        grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
-        n_groups = dalloc_t<int32_t>(1);
-        ent_dst = dalloc_t<int32_t>(T * Kp);
-        ent_tok = dalloc_t<int32_t>(T * Kp);
+        if (!dense) {
+            CK(cudaMalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
+            ids = dalloc_t<int32_t>(T * Kp);
+            grp_ptr = dalloc_t<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+            grp_start = dalloc_t<int32_t>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
+            n_groups = dalloc_t<int32_t>(1);
+            ent_dst = dalloc_t<int32_t>(T * Kp);
+            ent_tok = dalloc_t<int32_t>(T * Kp);
+        }
         tok = dalloc_t<int32_t>(T);
         pos0 = dalloc_t<int32_t>(1);
         pick = dalloc_t<int32_t>(kVerify);
@@ -2119,7 +2414,28 @@ struct Engine {
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
-        for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
+        if (m->loop.active()) {
+            loop_anchor = dalloc(T * N);
+            loop_m0 = dalloc(T * N);
+            loop_m_prev = dalloc(T * N);
+            loop_m_penult = dalloc(T * N);
+            loop_cat = dalloc(T * 2 * N);
+            loop_u = dalloc(T * N);
+            loop_delta = dalloc(T * N);
+            int max_r = std::max({16, m->loop.cfg.entry_rank, m->loop.cfg.mixer_rank, m->loop.cfg.lora_rank,
+                                  m->loop.cfg.coda_lora_rank});
+            auto bump_r = [&](const GpuLayerLoRA& ll) {
+                for (const GpuLoRA* p : {&ll.in_proj_qkv, &ll.out_proj, &ll.q_proj, &ll.k_proj, &ll.v_proj, &ll.o_proj,
+                                         &ll.gate_proj, &ll.up_proj, &ll.down_proj})
+                    max_r = std::max(max_r, p->rank);
+            };
+            for (const auto& vp : m->loop_pass_loras)
+                for (const auto& ll : vp) bump_r(ll);
+            for (const auto& ll : m->loop_coda_loras) bump_r(ll);
+            lora_tmp = dalloc(T * (size_t) max_r);
+        }
+        for (int phys : m->state_layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
+            const Layer& L = m->layers[(size_t) phys];
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
             } else {
@@ -2142,7 +2458,7 @@ struct Engine {
         {   // the sessions' caches: said before they fail (a slot's K / V at the context, at the --kv width, for the attention
             // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
-            for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
+            for (int phys : m->state_layers) (m->layers[(size_t) phys].attn ? n_attn : n_gdn) += 1;
             const size_t kv_tok_1 = kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode);
             const size_t per = kv_tok_1 * (size_t) ctx +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
@@ -2163,11 +2479,13 @@ struct Engine {
                 const size_t kv_tok = kv_tok_1;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
-                for (const Layer& L : m->layers) {
-                    total_main += L.stride * ne + kMmqTail;
-                    max_layer = std::max(max_layer, L.stride * ne);
+                if (ne > 0) {
+                    for (const Layer& L : m->layers) {
+                        total_main += L.stride * ne + kMmqTail;
+                        max_layer = std::max(max_layer, L.stride * ne);
+                    }
+                    if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 }
-                if (m->has_mtp) max_layer = std::max(max_layer, m->mtp.stride * ne);
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const size_t peer_headroom = peer_device >= 1 ? ((size_t) 192 << 20) : 0;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
@@ -2236,8 +2554,8 @@ struct Engine {
                 ckpt_S_bytes = (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * (size_t) g.ssm_state_size * 4;
                 ckpt_h_bytes = (size_t) g.n_embd * 4;
                 ckpt_layers = 0;
-                for (const Layer& L : m->layers)
-                    if (!L.attn) ++ckpt_layers;
+                for (int phys : m->state_layers)
+                    if (!m->layers[(size_t) phys].attn) ++ckpt_layers;
                 ckpt_bytes = ckpt_layers > 0 ? (size_t) ckpt_layers * (ckpt_conv_bytes + ckpt_S_bytes) + ckpt_h_bytes : 0;
                 if (ckpt_bytes > 0)
                     std::fprintf(stderr, "strata-q36: GDN checkpoints: %d per session x %.2f MiB pinned host (%.2f MiB in all "
@@ -2381,12 +2699,20 @@ struct Engine {
                 k_sum_splits<<<grid1((int64_t) T * n_out), kThreads, 0, st>>>(sk_part, out, (int64_t) T * n_out, splits);
             return;
         }
-        const float one = 1.0f, zero = 0.0f;
-        if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, xin, n_in, &zero, out, n_out) !=
+        sgemm_nt(W, xin, out, n_in, n_out, T, 0.0f);
+    }
+    void sgemm_nt(const float* W, const float* xin, float* out, int n_in, int n_out, int T, float beta = 0.0f) {
+        const float one = 1.0f;
+        if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, xin, n_in, &beta, out, n_out) !=
             CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "strata-q36: cublasSgemm failed\n");
             std::exit(1);
         }
+    }
+    void add_lora(const GpuLoRA& lr, const float* xin, float* out, int T) {
+        if (!lr.present()) return;
+        sgemm_nt(lr.a, xin, lora_tmp, lr.n_in, lr.rank, T, 0.0f);
+        sgemm_nt(lr.b_eff, lora_tmp, out, lr.rank, lr.n_out, T, 1.0f);
     }
 
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections as GEMMs (prefill::Gemm::native: the GGUF
@@ -2508,8 +2834,9 @@ struct Engine {
         if (fast_k && T <= kGemmT) {
             if (verify_k) {
                 if (!vx_) {
-                    CK(cudaMalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                    CK(cudaMalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
+                    const size_t vn = (size_t) 8 * std::max(N, 2048) * 4;
+                    CK(cudaMalloc((void**) &vx_, vn));
+                    CK(cudaMalloc((void**) &vh_, vn));
                 }
                 CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                 k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
@@ -2694,6 +3021,21 @@ struct Engine {
         xq_ready = false;
         k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps);
     }
+    void dense_end(int T, const float* shared, const float* wn, float* hout) {
+        const int N = (int) m->g.n_embd;
+        if (wn == nullptr) {
+            xq_ready = false;
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, shared, (int64_t) T * N);
+            return;
+        }
+        if (fast_k && T <= kGemmT && hout == h) {
+            q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, shared, wn, hout, (q36k::QB*) xq, N, m->eps);
+            xq_ready = true;
+            return;
+        }
+        xq_ready = false;
+        k_add_rms<<<T, kThreads, 0, st>>>(x, shared, wn, hout, N, m->eps);
+    }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* q, float* out, int T) {
         if (q8_small(w, q, out, T)) return;
@@ -2709,7 +3051,7 @@ struct Engine {
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
-               const float* wn, float* hout) {
+               const float* wn, float* hout, const GpuLayerLoRA* lr = nullptr) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
@@ -2720,15 +3062,17 @@ struct Engine {
             float* hc_b = verify ? v_hc[li] : hc;
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
+            const float* wa = (lr && lr->alpha_eff) ? lr->alpha_eff : L.alpha;
+            const float* wb = (lr && lr->beta_eff) ? lr->beta_eff : L.beta;
             prep_in(T);
             apply(L.qkv, xq, qkv_b, T);
+            if (lr) add_lora(lr->in_proj_qkv, h, qkv_b, T);
             apply(L.zg, xq, z, T);
             if (T <= kGemmT) {
-                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
-                                                                      HV);
+                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(wa, wb, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
             } else {
-                f32mm(L.alpha, h, al_b, N, HV, T);
-                f32mm(L.beta, h, be_b, N, HV, T);
+                f32mm(wa, h, al_b, N, HV, T);
+                f32mm(wb, h, be_b, N, HV, T);
                 k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
             }
             if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
@@ -2756,11 +3100,17 @@ struct Engine {
                 }
             }
             mm(L.ssm_out, gdn_y, y, T);
+            if (lr) add_lora(lr->out_proj, gdn_y, y, T);
         } else {
             prep_in(T);
             apply(L.wq, xq, qg, T);
             apply(L.wk, xq, kx, T);
             apply(L.wv, xq, vx, T);
+            if (lr) {
+                add_lora(lr->q_proj, h, qg, T);
+                add_lora(lr->k_proj, h, kx, T);
+                add_lora(lr->v_proj, h, vx, T);
+            }
             RowSel rs;
             if (rows_mode) {
                 rs.cell = d_rcell;
@@ -2890,8 +3240,46 @@ struct Engine {
                 }
             }
             mm(L.wo, att, y, T);
+            if (lr) add_lora(lr->o_proj, att, y, T);
         }
         add_rms_post(L, T);
+        if (strata::model_family_dense_ffn(g.family)) {
+            const bool has_mlp_lora =
+                lr && (lr->gate_proj.present() || lr->up_proj.present() || lr->down_proj.present());
+            if (T > kGemmT) {
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+                apply(L.sh_gate, xq, sg, T);
+                apply(L.sh_up, xq, su, T);
+                if (lr) {
+                    add_lora(lr->gate_proj, h, sg, T);
+                    add_lora(lr->up_proj, h, su, T);
+                }
+                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                mm(L.sh_down, shh, sy, T);
+                if (lr) add_lora(lr->down_proj, shh, sy, T);
+            } else {
+                if (!xq_post) quant(h, N, T, xq);
+                if (has_mlp_lora) {
+                    apply(L.sh_gate, xq, sg, T);
+                    apply(L.sh_up, xq, su, T);
+                    add_lora(lr->gate_proj, h, sg, T);
+                    add_lora(lr->up_proj, h, su, T);
+                    k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+                    quant(shh, FS, T, q8);
+                    mmq(L.sh_down, q8, sy, T);
+                    add_lora(lr->down_proj, shh, sy, T);
+                } else {
+                    if (!shared_gu(L, T)) {
+                        apply(L.sh_gate, xq, sg, T);
+                        apply(L.sh_up, xq, su, T);
+                        K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);
+                    }
+                    mmq(L.sh_down, q8, sy, T);
+                }
+            }
+            dense_end(T, sy, wn, hout);
+            return;
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -3035,11 +3423,73 @@ struct Engine {
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+        xq_ready = false;
         k_rms<<<T, kThreads, 0, st>>>(x, m->layers[0].attn_norm, h, N, m->eps);   // later layers: from k_moe_out
-        for (size_t l = 0; l < m->layers.size(); ++l) {
-            const bool last = l + 1 == m->layers.size();
-            layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
-                  last ? hmain : h);
+        if (!m->loop.active()) {
+            for (size_t l = 0; l < m->layers.size(); ++l) {
+                const bool last = l + 1 == m->layers.size();
+                layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
+                      last ? hmain : h);
+            }
+        } else {
+            const int cs = m->loop.cfg.core_start, ce = m->loop.cfg.core_end, core_len = ce - cs;
+            const int nl = (int) m->layers.size(), n_passes = m->loop.cfg.num_passes;
+            const int64_t tn = (int64_t) T * N;
+            for (int l = 0; l < cs; ++l)
+                layer(m->layers[(size_t) l], (size_t) l, T, p0, pos0, graph_mode, verify,
+                      m->layers[(size_t) (l + 1)].attn_norm, h);
+            k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_anchor, x, tn);
+            for (int l = cs; l < ce; ++l) {
+                const bool end_core = (l + 1 == ce);
+                layer(m->layers[(size_t) l], (size_t) l, T, p0, pos0, graph_mode, verify,
+                      end_core ? nullptr : m->layers[(size_t) (l + 1)].attn_norm, end_core ? nullptr : h);
+            }
+            k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_m0, x, tn);
+            k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_m_prev, x, tn);
+            k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_m_penult, x, tn);
+            for (int p = 1; p < n_passes; ++p) {
+                k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_m_penult, loop_m_prev, tn);
+                const GpuWorkspaceEntry& we = m->loop_we[(size_t) (p - 1)];
+                k_loop_we_prep<<<T, kThreads, 0, st>>>(loop_anchor, loop_m_prev, we.norm_s_w, we.norm_a_w, we.gs_eff,
+                                                       loop_cat, x, N);
+                sgemm_nt(we.entry_a, loop_cat, lora_tmp, 2 * N, we.rank, T, 0.0f);
+                sgemm_nt(we.entry_b, lora_tmp, loop_delta, we.rank, N, T, 0.0f);
+                k_loop_scale_add<<<grid1(tn), kThreads, 0, st>>>(x, loop_delta, we.gm_eff, N, T);
+                for (int i = 0; i < core_len; ++i) {
+                    const int phys = cs + i;
+                    const size_t slot = (size_t) nl + (size_t) (p - 1) * (size_t) core_len + (size_t) i;
+                    const GpuCrossPassMixer& mx = m->loop_mixers[(size_t) (p - 1)][(size_t) i];
+                    k_rms<<<T, kThreads, 0, st>>>(loop_m_prev, mx.norm_w, loop_u, N, 1e-5f);
+                    sgemm_nt(mx.mix_a, loop_u, lora_tmp, N, mx.rank, T, 0.0f);
+                    sgemm_nt(mx.mix_b, lora_tmp, loop_delta, mx.rank, N, T, 0.0f);
+                    k_loop_mixer_rms<<<T, kThreads, 0, st>>>(x, loop_delta, mx.dk_eff, mx.g_eff,
+                                                             m->layers[(size_t) phys].attn_norm, h, N, m->eps);
+                    xq_ready = false;
+                    layer(m->layers[(size_t) phys], slot, T, p0, pos0, graph_mode, verify, nullptr, nullptr,
+                          &m->loop_pass_loras[(size_t) (p - 1)][(size_t) i]);
+                }
+                k_copy_f32<<<grid1(tn), kThreads, 0, st>>>(loop_m_prev, x, tn);
+            }
+            if (m->loop.cfg.loop_cd_omega != 0.0f) {
+                const float* m_ref = (m->loop.cfg.loop_cd_ref == "first") ? loop_m0 : loop_m_penult;
+                k_loop_cd_hidden<<<T, kThreads, 0, st>>>(loop_m_prev, m_ref, x, N, m->loop.cfg.loop_cd_omega,
+                                                         m->loop.cfg.loop_cd_rms_match,
+                                                         m->loop.cfg.loop_cd_outlier_thresh);
+            }
+            xq_ready = false;
+            if (ce < nl) {
+                k_rms<<<T, kThreads, 0, st>>>(x, m->layers[(size_t) ce].attn_norm, h, N, m->eps);
+                for (int l = ce; l < nl; ++l) {
+                    const bool last = (l + 1 == nl);
+                    const int cj = l - ce;
+                    const GpuLayerLoRA* clr =
+                        (cj < (int) m->loop_coda_loras.size()) ? &m->loop_coda_loras[(size_t) cj] : nullptr;
+                    layer(m->layers[(size_t) l], (size_t) l, T, p0, pos0, graph_mode, verify,
+                          last ? m->out_norm : m->layers[(size_t) (l + 1)].attn_norm, last ? hmain : h, clr);
+                }
+            } else {
+                k_rms<<<T, kThreads, 0, st>>>(x, m->out_norm, hmain, N, m->eps);
+            }
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
@@ -3083,14 +3533,16 @@ struct Engine {
     void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
-        if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_pf) stream_begin({(int) m->layers.size()});
+        const size_t mtp_slot = m->mtp_state_slot();
+        if (main_hybrid && lhy(mtp_slot) && T > hybrid_t && use_pf) stream_begin({(int) mtp_slot});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
         k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);      // [... | h]
         mm(m->eh_proj, mtp_cat, x, T);
+        xq_ready = false;
         k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
-        layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, m->mtp_shnorm, hmtp);
+        layer(m->mtp, mtp_slot, T, p0, pos0_m, graph_mode, false, m->mtp_shnorm, hmtp);
         if (draft) head_draft(hmtp + (size_t) (T - 1) * N);
     }
 
@@ -3099,17 +3551,19 @@ struct Engine {
     void commit(int n_keep) {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
-        for (size_t l = 0; l < m->layers.size(); ++l) {
-            const Layer& L = m->layers[l];
+        for (size_t sl = 0; sl < m->n_trunk_states(); ++sl) {
+            const Layer& L = m->layers[(size_t) m->state_layers[sl]];
             if (L.attn) continue;
-            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[l], v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, n_keep, true);
-            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[l], v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps,
+            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[sl], v_qkv[sl], L.conv, hc, C, 2 * HK, m->eps, n_keep, true);
+            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[sl], v_hc[sl], C, v_alpha[sl], v_beta[sl], z, L.ssm_norm, m->eps,
                                                    nullptr, HK, HV, n_keep, true);
         }
     }
 
     // ---- the hybrid mode
-    const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
+    const Layer& layer_at(int li) const {
+        return (size_t) li < m->n_trunk_states() ? m->layers[(size_t) m->state_layers[(size_t) li]] : m->mtp;
+    }
 
     /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
     void stream_begin(const std::vector<int>& seq) {
@@ -3830,14 +4284,14 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         run_graph_key(2000 + G, [&] {
-            for (size_t l = 0; l < m->layers.size(); ++l) {
-                const Layer& L = m->layers[l];
+            for (size_t sl = 0; sl < m->n_trunk_states(); ++sl) {
+                const Layer& L = m->layers[(size_t) m->state_layers[sl]];
                 if (L.attn) continue;
-                k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
-                                                             d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
-                k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm,
-                                                                m->eps, nullptr, HK, HV, 1, true, d_S_tab + l * n_sess,
-                                                                d_gslot, d_grow0, d_gcnt);
+                k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[sl], L.conv, hc, C, 2 * HK, m->eps, 1, true,
+                                                             d_conv_tab + sl * n_sess, d_gslot, d_grow0, d_gcnt);
+                k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[sl], C, v_alpha[sl], v_beta[sl], z,
+                                                                L.ssm_norm, m->eps, nullptr, HK, HV, 1, true,
+                                                                d_S_tab + sl * n_sess, d_gslot, d_grow0, d_gcnt);
             }
         });
         rows_mode = false;
@@ -3885,8 +4339,9 @@ struct Engine {
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
             k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
             mm(m->eh_proj, mtp_cat, x, T);
+            xq_ready = false;
             k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
-            layer(m->mtp, m->layers.size(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
+            layer(m->mtp, m->mtp_state_slot(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
             mm(m->head, hmtp, logits_mr, T);
             k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
             k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
@@ -4250,6 +4705,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     const auto t0 = Clock::now();
     const auto& g = m.g;
     const int64_t ne = g.n_expert;
+    if (ne <= 0) {
+        if (E.peer_device >= 1) {
+            err = "--peer-device: this model has no routed experts to place";
+            return false;
+        }
+        return true;
+    }
     std::vector<Layer*> all;
     for (Layer& L : m.layers) all.push_back(&L);
     if (m.has_mtp) all.push_back(&m.mtp);
@@ -5345,6 +5807,10 @@ int strata::qwen35::run(int argc, char** argv) {
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
+    std::string loop_adapter, loop_ref;
+    int loop_passes = -1;
+    bool loop_omega_set = false, loop_ref_set = false, loop_outlier_set = false;
+    float loop_omega = 0.0f, loop_outlier = 0.0f;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -5390,6 +5856,11 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = std::atoi(next().c_str());  // left free on the peer
         else if (a == "--expert-profile") expert_profile = next();                    // STRP v1 ranked pairs
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--loop-adapter") loop_adapter = next();
+        else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
+        else if (a == "--loop-cd-omega") { loop_omega = (float) std::atof(next().c_str()); loop_omega_set = true; }
+        else if (a == "--loop-cd-ref") { loop_ref = next(); loop_ref_set = true; }
+        else if (a == "--loop-outlier-thresh") { loop_outlier = (float) std::atof(next().c_str()); loop_outlier_set = true; }
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -5459,6 +5930,34 @@ int strata::qwen35::run(int argc, char** argv) {
     std::string err;
     try {
         if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!loop_adapter.empty()) {
+            if (!strata::model_family_dense_ffn(m.g.family)) {
+                std::fprintf(stderr, "strata-q36: --loop-adapter requires a dense qwen35 model\n");
+                return 2;
+            }
+            const int eff_passes = loop_passes >= 1 ? loop_passes : 3;
+            if (!strata::qwen35::load_loop_adapter(loop_adapter, m.g, eff_passes, m.loop, err)) {
+                std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+                return 1;
+            }
+            if (loop_omega_set) m.loop.cfg.loop_cd_omega = loop_omega;
+            if (loop_ref_set) m.loop.cfg.loop_cd_ref = loop_ref;
+            if (loop_outlier_set) m.loop.cfg.loop_cd_outlier_thresh = loop_outlier;
+            if (!std::isfinite(m.loop.cfg.loop_cd_omega) || !std::isfinite(m.loop.cfg.loop_cd_outlier_thresh) ||
+                m.loop.cfg.loop_cd_outlier_thresh < 0.0f) {
+                std::fprintf(stderr, "strata-q36: invalid --loop-cd-omega / --loop-outlier-thresh\n");
+                return 2;
+            }
+            if (m.loop.cfg.loop_cd_ref != "prev" && m.loop.cfg.loop_cd_ref != "first") {
+                std::fprintf(stderr, "strata-q36: --loop-cd-ref takes prev or first (not %s)\n",
+                             m.loop.cfg.loop_cd_ref.c_str());
+                return 2;
+            }
+            upload_loop_gpu(m);
+        } else if (loop_passes > 1) {
+            std::fprintf(stderr, "strata-q36: --loop-passes %d requires --loop-adapter <ckpt.safetensors>\n", loop_passes);
+            return 2;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
@@ -5498,7 +5997,7 @@ int strata::qwen35::run(int argc, char** argv) {
             // every expert and the 0.77 GiB reserve, or place_experts gives the packed decode copies back - slower decode - or goes hybrid)
             const int ns = std::max(1, batch);
             size_t n_attn = m.has_mtp ? 1 : 0;
-            for (const Layer& L : m.layers) if (L.attn) ++n_attn;
+            for (int phys : m.state_layers) if (m.layers[(size_t) phys].attn) ++n_attn;
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
             const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
