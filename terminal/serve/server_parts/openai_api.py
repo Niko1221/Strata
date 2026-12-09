@@ -162,12 +162,15 @@ def _is_json(text: str) -> bool:
 
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
+    hidden = None
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
+        if c.get("strata_hidden_state") is not None:
+            hidden = c["strata_hidden_state"]
         for k, v in (c["choices"][0].get("logprobs") or {}).items():
             lps.setdefault(k, []).extend(v)
         d = c["choices"][0]["delta"]
@@ -207,6 +210,8 @@ def openai_collect(chunks) -> dict:
         out["strata_rejected_tool_calls"] = last["strata_rejected_tool_calls"]
     if last.get("strata_unread_tool_markup"):
         out["strata_unread_tool_markup"] = last["strata_unread_tool_markup"]
+    if hidden is not None:
+        out["strata_hidden_state"] = hidden
     return out
 
 

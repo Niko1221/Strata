@@ -336,6 +336,91 @@ class Serve(unittest.TestCase):
         self.assertEqual(out["choices"][0]["message"]["content"], "ok")
         self.assertLess(time.time() - t0, 10.0)                         # not after the 200 tokens' delay: the first answer was cut short
 
+    def _events(self, h, body):
+        req = urllib.request.Request(h.base + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        out = []
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
+                    out.append(json.loads(line[5:]))
+        return out
+
+    def test_no_field_adds_nothing(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",), env={"Q4S_MOCK_HIDDEN": "1"})
+        evs = self._events(h, {"model": "qwen4-35b-a3b", "stream": True, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertFalse(any("strata_hidden_state" in e for e in evs))
+        self.assertFalse(any(word.startswith("hidden=") for keys, _text in h.gens() for word in keys))
+        text = "".join((c.get("delta") or {}).get("content") or "" for e in evs for c in e.get("choices", []))
+        self.assertEqual(text, "ok")
+
+    def test_an_older_engine_reports_unavailable_and_still_answers(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",))          # INFO has no hidden=r39: the key must not be sent
+        body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16,
+                "return_hidden_states": "last_prompt_token"}
+        out = post_json(h.base + "/v1/chat/completions", body)
+        state = out["strata_hidden_state"]
+        self.assertEqual(state["status"], "unavailable")
+        self.assertEqual(state["code"], "not_supported")
+        self.assertNotIn("data", state)
+        self.assertEqual(out["choices"][0]["message"]["content"], "ok")
+        self.assertNotIn("9.0", out["choices"][0]["message"]["content"])
+        self.assertFalse(any(k.startswith("hidden=") for k in h.gens()[-1][0]))
+
+    def test_a_bad_value_is_rejected(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",), env={"Q4S_MOCK_HIDDEN": "1"})
+        code, err = post_error(h.base + "/v1/chat/completions", {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}],
+                                                                "return_hidden_states": "logits"})
+        self.assertEqual(code, 400)
+        self.assertIn("return_hidden_states", json.dumps(err))
+        self.assertEqual(h.gens(), [])                                    # nothing was sent to the engine
+
+    def test_the_vector_arrives_before_the_answer(self):
+        h = self.run_harness(scripts=("</think>ok<|im_end|>",), env={"Q4S_MOCK_HIDDEN": "1"})
+        evs = self._events(h, {"model": "qwen4-35b-a3b", "stream": True, "max_tokens": 16,
+                               "messages": [{"role": "user", "content": "Say hi."}], "return_hidden_states": "last_prompt_token"})
+        hidden = [e for e in evs if "strata_hidden_state" in e]
+        self.assertEqual(len(hidden), 1)
+        state = hidden[0]["strata_hidden_state"]
+        self.assertEqual(state["status"], "ok")
+        self.assertEqual(state["representation"], "r39")
+        self.assertEqual(state["point"], "residual_streams_after_last_layer")
+        self.assertEqual(state["shape"], [1, 4])
+        self.assertEqual(state["dtype"], "float32")
+        self.assertEqual(state["order"], "stream_major")
+        self.assertEqual(state["format"], "float32_le_base64")
+        self.assertEqual(state["row"], 2)
+        self.assertEqual(state["rows"], 3)
+        self.assertTrue(state.get("request_id"))
+        from serve.hidden_state import decode_vector
+        self.assertEqual(decode_vector(state), [9.0, 10.0, 11.0, 12.0])
+        self.assertEqual((hidden[0]["choices"][0].get("delta") or {}).get("content") or "", "")
+        content_at = next(i for i, e in enumerate(evs) if any((c.get("delta") or {}).get("content") for c in e.get("choices", [])))
+        self.assertLess(evs.index(hidden[0]), content_at)
+        text = "".join((c.get("delta") or {}).get("content") or "" for e in evs for c in e.get("choices", []))
+        self.assertEqual(text, "ok")
+        self.assertNotIn(state["data"], text)
+        self.assertIn("hidden=last_prompt_token", h.gens()[-1][0])
+
+    def test_a_cancelled_request_does_not_hand_its_vector_to_the_next(self):
+        h = self.run_harness(scripts=("</think>" + ("a" * 80) + "<|im_end|>", "</think>ok<|im_end|>"), env={"Q4S_MOCK_HIDDEN": "1", "Q4S_MOCK_DELAY": "0.05"})
+        req = urllib.request.Request(h.base + "/v1/chat/completions", data=json.dumps({
+            "model": "qwen4-35b-a3b", "stream": True, "max_tokens": 200, "return_hidden_states": "last_prompt_token",
+            "messages": [{"role": "user", "content": "first"}]}).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+        resp = urllib.request.urlopen(req, timeout=30)
+        seen = False
+        for raw in resp:
+            if b"strata_hidden_state" in raw:
+                seen = True
+                break
+        resp.close()
+        self.assertTrue(seen)
+        out = ask(h, "again")
+        self.assertNotIn("strata_hidden_state", out)
+        self.assertEqual(out["choices"][0]["message"]["content"], "ok")
+        self.assertFalse(any(k.startswith("hidden=") for k in h.gens()[-1][0]))
+
 
 class ParallelRequests(Serve):
     """Parallel requests on a .strata build (0.2.27): the engine takes the flag; nothing is passed when STRATA_BUILD_FLAG_READY["parallel"] is False; ready, `--parallel N` reaches the engine and the engine's INFO batch_slots is read."""

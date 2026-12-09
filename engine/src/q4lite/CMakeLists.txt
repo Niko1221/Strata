@@ -217,3 +217,8 @@ add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
 add_executable(q4_mtp_q4math_test ${engine_root}/tests/q4lite/q4_mtp_q4math_test.cpp)
 target_include_directories(q4_mtp_q4math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
+
+# the last token of a multi-row residual buffer is the last row (header only, no GPU)
+add_executable(q4_stream_row_test ${engine_root}/tests/q4lite/q4_stream_row_test.cpp)
+target_include_directories(q4_stream_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_stream_row_test COMMAND q4_stream_row_test)

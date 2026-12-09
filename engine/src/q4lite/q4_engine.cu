@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_stream_row.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
@@ -844,7 +845,28 @@ std::string Q4Engine::profile_report(bool reset) {
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
     const size_t HD = m_->cfg.hcD();
     out.resize(static_cast<size_t>(rows) * HD);
+    // row 0. The last token of a multi-row forward is not here; copy_residual_row takes it by index.
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
+}
+
+bool Q4Engine::residual_shape(int& layer, int& streams, int& dim) const {
+    if (!m_) return false;
+    layer = m_->cfg.n_layers - 1;
+    streams = m_->cfg.hc;
+    dim = m_->cfg.D;
+    return streams > 0 && dim > 0 && m_->cfg.n_layers > 0;
+}
+
+bool Q4Engine::copy_residual_row(std::vector<float>& out, int row, int nrows, std::string& err) {
+    if (!p_ || !m_) { err = "stream row: no engine"; return false; }
+    const size_t width = static_cast<size_t>(m_->cfg.hcD());
+    if (row < 0 || row >= nrows || width == 0 || static_cast<size_t>(m_->cfg.hc) * static_cast<size_t>(m_->cfg.D) != width) {
+        err = "stream row out of range";
+        return false;
+    }
+    out.resize(width);
+    // Same index as copy_host_stream_row: row r starts at r * (hc*D), not at the front of a multi-row buffer.
+    return cu_ok(cudaMemcpy(out.data(), p_->h + stream_row_offset(row, width), width * sizeof(float), cudaMemcpyDeviceToHost), "stream row D2H", err);
 }
 
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
