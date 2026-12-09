@@ -458,6 +458,16 @@ python3 dev/bench-agent-summary.py --trend-delta \
 # trend delta with custom regression threshold (e.g. 3%)
 python3 dev/bench-agent-summary.py --trend-delta \
   --trend-file dev/bench-agent-trend.jsonl --regression-threshold 3.0
+
+# compare two result directories case-by-case (A/B testing)
+python3 dev/bench-agent-compare.py \
+  --label-a "run-a" --label-b "run-b" \
+  dev/agent-bench-run-a/ dev/agent-bench-run-b/
+
+# same, as CSV sorted by tok/s delta magnitude
+python3 dev/bench-agent-compare.py --csv --sort-delta \
+  --label-a "baseline" --label-b "fast" \
+  dev/agent-bench-baseline/ dev/agent-bench-fast/
 ```
 
 `dev/bench-agent-all.sh` runs this summary automatically at the end of a full
