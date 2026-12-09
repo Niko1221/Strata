@@ -6130,7 +6130,7 @@ int main(int argc, char** argv) {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_len = 0;
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -6153,6 +6153,8 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length"))
+                    gguf_ctx_len = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -6213,7 +6215,9 @@ int main(int argc, char** argv) {
             const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
                                o.yarn_attn_factor != 1.0;
             const double base = rope_cfg.freq_base;
-            const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
+            const double trained = (o.yarn_orig_ctx <= 0 && gguf_rope_orig_ctx <= 0 && gguf_ctx_len >= 1)
+                                       ? gguf_ctx_len
+                                       : rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
             rope_cfg = strata::kernels::RopeScaling{};
             rope_cfg.freq_base = base;
             if (knobs)
@@ -8417,14 +8421,29 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const bool ep2_split_ss0_kv = strata::core::ep2_should_split_ss0_kv(
+            strata::core::ep2_requested(), strata::core::ep2_check_mode(), multi_gpu);
+        if (ep2_split_ss0_kv) {
+            if (o.serve && o.conversation_cache_mib != 0) {
+                std::fprintf(stderr, "strata generate: STRATA_EP2=1 (split-KV): conversation cache parking off "
+                                     "(prompt checkpoints remain active)\n");
+            }
+            o.conversation_cache_mib = 0;
+        }
+        strata::core::qsa_set_kv_external(ep2_split_ss0_kv);
+#endif
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+            strata::core::qsa_set_kv_external(false);
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            strata::core::qsa_set_kv_external(false);
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+        strata::core::qsa_set_kv_external(false);
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
@@ -10548,7 +10567,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
         ep2_in.loop_on = strata::kernels::loop_adapter().loaded();
 #endif
-        ep2_in.kv_streamed = ss.qsa_states != nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode != 0;
+        ep2_in.kv_streamed = (ss.qsa_states != nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode != 0) ||
+                             (strata::core::qsa_kv_resident() > 0 && strata::core::qsa_kv_resident() < o.max_context);
         ep2_in.kv_elastic = strata::core::qsa_kv_elastic();
         ep2_in.has_mtp = !o.mtp.empty();
         ep2_in.has_dflash2 = use_df2;

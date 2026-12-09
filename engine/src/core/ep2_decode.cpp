@@ -345,11 +345,201 @@ inline bool ep2_mmvq_il_on() {
     return on;
 }
 
+bool ep2_kv_pack_plane(int d0, int d1, bool p2p, cudaStream_t cs,
+                       void* dst0, void* dst1, const void* src_dual,
+                       int64_t page_begin, int64_t n_pages, int64_t head_stride_b, std::string& err) {
+    if (!src_dual || !dst0 || !dst1 || n_pages <= 0) return true;
+    const uint8_t* s_base = static_cast<const uint8_t*>(src_dual) + (size_t) page_begin * 2u * (size_t) head_stride_b;
+    uint8_t* d0_base = static_cast<uint8_t*>(dst0) + (size_t) page_begin * (size_t) head_stride_b;
+    uint8_t* d1_base = static_cast<uint8_t*>(dst1) + (size_t) page_begin * (size_t) head_stride_b;
+    {
+        OnDevice on0(d0);
+        strata::kernels::ep2_copy_kv_head_bytes(d0_base, s_base, n_pages, head_stride_b, 0, true, cs);
+    }
+    if (p2p) {
+        OnDevice on0(d0);
+        strata::kernels::ep2_copy_kv_head_bytes(d1_base, s_base, n_pages, head_stride_b, 1, true, cs);
+    } else {
+        const int64_t chunk_pages = std::min(n_pages, ep2_kv_sync_chunk_pages(head_stride_b));
+        const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
+        uint8_t* tmp = nullptr;
+        {
+            OnDevice on0(d0);
+            if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp", err)) return false;
+        }
+        struct TmpFree {
+            int dev;
+            uint8_t* p;
+            ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
+        } tmp_guard{d0, tmp};
+        std::vector<uint8_t> h(chunk_b);
+        for (int64_t p0 = 0; p0 < n_pages; p0 += chunk_pages) {
+            const int64_t np = std::min(chunk_pages, n_pages - p0);
+            const size_t nb = (size_t) np * (size_t) head_stride_b;
+            {
+                OnDevice on0(d0);
+                strata::kernels::ep2_copy_kv_head_bytes(
+                    tmp, s_base + (size_t) p0 * 2u * (size_t) head_stride_b, np, head_stride_b, 1, true, cs);
+                if (!ck(cudaStreamSynchronize(cs), "sync kv tmp", err) ||
+                    !ck(cudaMemcpy(h.data(), tmp, nb, cudaMemcpyDeviceToHost), "kv d2h0", err))
+                    return false;
+            }
+            {
+                OnDevice on1(d1);
+                if (!ck(cudaMemcpy(d1_base + (size_t) p0 * (size_t) head_stride_b, h.data(), nb, cudaMemcpyHostToDevice),
+                        "kv h2d1", err))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ep2_kv_unpack_plane(int d0, int d1, bool p2p, cudaStream_t cs,
+                         void* dst_dual, const void* src0, const void* src1,
+                         int64_t page_begin, int64_t n_pages, int64_t head_stride_b, std::string& err) {
+    if (!dst_dual || !src0 || !src1 || n_pages <= 0) return true;
+    uint8_t* d_base = static_cast<uint8_t*>(dst_dual) + (size_t) page_begin * 2u * (size_t) head_stride_b;
+    const uint8_t* s0_base = static_cast<const uint8_t*>(src0) + (size_t) page_begin * (size_t) head_stride_b;
+    const uint8_t* s1_base = static_cast<const uint8_t*>(src1) + (size_t) page_begin * (size_t) head_stride_b;
+    OnDevice on0(d0);
+    strata::kernels::ep2_copy_kv_head_bytes(d_base, s0_base, n_pages, head_stride_b, 0, false, cs);
+    if (p2p) {
+        strata::kernels::ep2_copy_kv_head_bytes(d_base, s1_base, n_pages, head_stride_b, 1, false, cs);
+    } else {
+        const int64_t chunk_pages = std::min(n_pages, ep2_kv_sync_chunk_pages(head_stride_b));
+        const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
+        uint8_t* tmp = nullptr;
+        if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp back", err)) return false;
+        struct TmpFree {
+            int dev;
+            uint8_t* p;
+            ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
+        } tmp_guard{d0, tmp};
+        std::vector<uint8_t> h(chunk_b);
+        for (int64_t p0 = 0; p0 < n_pages; p0 += chunk_pages) {
+            const int64_t np = std::min(chunk_pages, n_pages - p0);
+            const size_t nb = (size_t) np * (size_t) head_stride_b;
+            {
+                OnDevice on1(d1);
+                if (!ck(cudaMemcpy(h.data(), s1_base + (size_t) p0 * (size_t) head_stride_b, nb, cudaMemcpyDeviceToHost),
+                        "kv d2h1", err))
+                    return false;
+            }
+            if (!ck(cudaMemcpy(tmp, h.data(), nb, cudaMemcpyHostToDevice), "kv h2d0 back", err)) return false;
+            strata::kernels::ep2_copy_kv_head_bytes(
+                d_base + (size_t) p0 * 2u * (size_t) head_stride_b, tmp, np, head_stride_b, 1, false, cs);
+            if (!ck(cudaStreamSynchronize(cs), "sync kv tmp back", err)) return false;
+        }
+    }
+    return true;
+}
+
+bool ep2_kv_stage_in_cb(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,
+                        const ModelGeometry& g, int64_t n_pages, void* stream, std::string& err) {
+    if (n_pages <= 0) return true;
+    if (!kv.rank[0] || !kv.rank[1]) {
+        err = "ep2: split-KV stage_in missing rank state";
+        return false;
+    }
+    const QsaState& s0 = *kv.rank[0];
+    const QsaState& s1 = *kv.rank[1];
+    if (n_pages > s0.n_pages || n_pages > s1.n_pages) {
+        err = "ep2: split-KV stage_in page count exceeds rank capacity";
+        return false;
+    }
+    const strata::kernels::QsaShapes sh = qsa_shapes(ep2_half_geometry(g));
+    const int64_t ps = sh.page_size, hd = sh.head_dim;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (s0.kv_hybrid) {
+        return ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_q, s0.k_q, s1.k_q, 0, n_pages, ps * hd, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_scale, s0.k_scale, s1.k_scale, 0, n_pages, ps * (hd / 64) * 2, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.v_q4, s0.v_q4, s1.v_q4, 0, n_pages, ps * (hd / 32) * 18, err);
+    }
+    if (s0.kv_q4) {
+        const int64_t hb = ps * (hd / 32) * 18;
+        return ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_q4, s0.k_q4, s1.k_q4, 0, n_pages, hb, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.v_q4, s0.v_q4, s1.v_q4, 0, n_pages, hb, err);
+    }
+    if (s0.kv_int8) {
+        const int64_t hb = ps * hd;
+        const int64_t sb = ps * (hd / 64) * 2;
+        return ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_q, s0.k_q, s1.k_q, 0, n_pages, hb, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.v_q, s0.v_q, s1.v_q, 0, n_pages, hb, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_scale, s0.k_scale, s1.k_scale, 0, n_pages, sb, err) &&
+               ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.v_scale, s0.v_scale, s1.v_scale, 0, n_pages, sb, err);
+    }
+    const int64_t hb = ps * hd * 2;
+    return ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.k_pool, s0.k_pool, s1.k_pool, 0, n_pages, hb, err) &&
+           ep2_kv_unpack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, stage.v_pool, s0.v_pool, s1.v_pool, 0, n_pages, hb, err);
+}
+
+bool ep2_kv_stage_out_cb(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,
+                         const ModelGeometry& g, int64_t page_begin, int64_t page_end,
+                         void* stream, std::string& err) {
+    const int64_t n_pages = page_end - page_begin;
+    if (n_pages <= 0) return true;
+    if (!kv.rank[0] || !kv.rank[1]) {
+        err = "ep2: split-KV stage_out missing rank state";
+        return false;
+    }
+    QsaState& d0_st = *kv.rank[0];
+    QsaState& d1_st = *kv.rank[1];
+    if (page_begin < 0 || page_end > d0_st.n_pages || page_end > d1_st.n_pages) {
+        err = "ep2: split-KV stage_out page range out of bounds";
+        return false;
+    }
+    const strata::kernels::QsaShapes sh = qsa_shapes(ep2_half_geometry(g));
+    const int64_t ps = sh.page_size, hd = sh.head_dim;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (d0_st.kv_hybrid) {
+        return ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_q, d1_st.k_q, stage.k_q, page_begin, n_pages, ps * hd, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_scale, d1_st.k_scale, stage.k_scale, page_begin, n_pages, ps * (hd / 64) * 2, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.v_q4, d1_st.v_q4, stage.v_q4, page_begin, n_pages, ps * (hd / 32) * 18, err);
+    }
+    if (d0_st.kv_q4) {
+        const int64_t hb = ps * (hd / 32) * 18;
+        return ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_q4, d1_st.k_q4, stage.k_q4, page_begin, n_pages, hb, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.v_q4, d1_st.v_q4, stage.v_q4, page_begin, n_pages, hb, err);
+    }
+    if (d0_st.kv_int8) {
+        const int64_t hb = ps * hd;
+        const int64_t sb = ps * (hd / 64) * 2;
+        return ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_q, d1_st.k_q, stage.k_q, page_begin, n_pages, hb, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.v_q, d1_st.v_q, stage.v_q, page_begin, n_pages, hb, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_scale, d1_st.k_scale, stage.k_scale, page_begin, n_pages, sb, err) &&
+               ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.v_scale, d1_st.v_scale, stage.v_scale, page_begin, n_pages, sb, err);
+    }
+    const int64_t hb = ps * hd * 2;
+    return ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.k_pool, d1_st.k_pool, stage.k_pool, page_begin, n_pages, hb, err) &&
+           ep2_kv_pack_plane(kv.dev[0], kv.dev[1], kv.p2p, cs, d0_st.v_pool, d1_st.v_pool, stage.v_pool, page_begin, n_pages, hb, err);
+}
+
+void ep2_kv_zero_ranks_cb(const Ep2KvSplit& kv, const ModelGeometry& g, void* stream) {
+    const ModelGeometry gh = ep2_half_geometry(g);
+    if (kv.rank[0] != nullptr) {
+        OnDevice on0(kv.dev[0]);
+        qsa_state_zero(*kv.rank[0], gh, stream);
+    }
+    if (kv.rank[1] != nullptr) {
+        OnDevice on1(kv.dev[1]);
+        qsa_state_zero(*kv.rank[1], gh, nullptr);
+        (void) cudaDeviceSynchronize();
+    }
+}
+
 }  // namespace
 
 Ep2Decode::~Ep2Decode() { close(); }
 
 void Ep2Decode::close() {
+    if (ss0_ != nullptr && ss0_->qsa_states != nullptr) {
+        for (int64_t j = 0; j < ss0_->qsa_alloc; ++j) {
+            ss0_->qsa_states[ss0_->qsa_ord0 + j].ep2_kv = nullptr;
+        }
+    }
+    kv_splits_.clear();
+    ss0_split_kv_ = false;
     if (wt0_ != nullptr) {
         for (const std::string& name : split_names_) {
             if (WeightRef* r = wt0_->find_mut(name)) r->ep2_split = nullptr;
@@ -1993,22 +2183,28 @@ bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string&
     return true;
 }
 
-bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
+bool Ep2Decode::init_decode_state(SessionState& ss0, std::string& err) {
     const int64_t nG = g_half_.n_gdn_layers();
     const int64_t nQ = g_half_.n_qsa_layers();
     max_cells_ = ss0.max_cells;
+    ss0_split_kv_ = (ss0.qsa_states != nullptr && nQ > 0 && ss0.qsa_states[ss0.qsa_primary()].kv_external);
     if (ss0.qsa_states != nullptr && nQ > 0) {
         const QsaState& st0 = ss0.qsa_states[ss0.qsa_primary()];
         kv_fmt_ = ep2_kv_format_name(st0.kv_hybrid, st0.kv_q4, st0.kv_int8, strata::kernels::kv_fp8_enabled());
     } else {
         kv_fmt_ = "none";
     }
-    uint64_t ss0_qsa = 0;
-    for (int64_t qi = 0; qi < g_.n_qsa_layers(); ++qi) {
-        ss0_qsa = (ss0_qsa + kAlign - 1) & ~(kAlign - 1);
-        ss0_qsa += qsa_state_bytes(g_, ss0.max_cells, qi == 0);
+    {
+        const bool prev_ext = qsa_kv_external();
+        qsa_set_kv_external(ss0_split_kv_);
+        uint64_t ss0_qsa = 0;
+        for (int64_t qi = 0; qi < g_.n_qsa_layers(); ++qi) {
+            ss0_qsa = (ss0_qsa + kAlign - 1) & ~(kAlign - 1);
+            ss0_qsa += qsa_state_bytes(g_, ss0.max_cells, qi == 0);
+        }
+        qsa_set_kv_external(prev_ext);
+        vram_ss0_qsa_ = ss0_qsa;
     }
-    vram_ss0_qsa_ = ss0_qsa;
     const uint64_t gdn_floats =
         (uint64_t) g_half_.ssm_state_size * g_half_.ssm_v_heads * g_half_.ssm_state_size +
         (uint64_t) g_half_.ssm_conv_channels * (g_half_.ssm_d_conv - 1);
@@ -2033,12 +2229,13 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
             r_[rk].ple_scratch = reinterpret_cast<float*>(b.take<uint8_t>(ple_scr_bytes));
         }
 
-        // Rank 0 shares ss0's RoPE table (same device, avoids overwriting rope_tab[dev0] and saves VRAM).
+        // Rank 0 shares ss0's RoPE table (and idx_pooled when split-KV is active) so GPU0 holds one copy.
         const bool own_rope0 = (rk != 0);
+        const bool share_idx0 = (rk == 0 && ss0_split_kv_);
         uint64_t qsa_total = 0;
         for (int64_t qi = 0; qi < nQ; ++qi) {
             qsa_total = (qsa_total + kAlign - 1) & ~(kAlign - 1);
-            qsa_total += qsa_state_bytes(g_half_, ss0.max_cells, own_rope0 && qi == 0);
+            qsa_total += qsa_state_bytes(g_half_, ss0.max_cells, own_rope0 && qi == 0, 0, !share_idx0);
         }
         if (!ck(cudaMalloc(&r_[rk].qsa_arena, (size_t) qsa_total), "qsa_arena", err) ||
             !ck(cudaMemset(r_[rk].qsa_arena, 0, (size_t) qsa_total), "zero qsa_arena", err))
@@ -2050,10 +2247,11 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
             const QsaState* share_rope =
                 (rk == 0) ? &ss0.qsa_states[ss0.qsa_primary()]
                           : (qi == 0 ? nullptr : &r_[rk].qsa_states[0]);
+            const QsaState* share_idx = share_idx0 ? &ss0.qsa_states[(size_t) qi] : nullptr;
             const uint64_t used = qsa_state_init(g_half_, ss0.max_cells,
                                                  static_cast<uint8_t*>(r_[rk].qsa_arena) + qoff,
                                                  r_[rk].qsa_states[(size_t) qi],
-                                                 share_rope);
+                                                 share_rope, 0, share_idx);
             if (used == 0 || qoff + used > qsa_total) {
                 err = "ep2: qsa_state_init failed on GPU" + std::to_string(r_[rk].dev) +
                       " layer " + std::to_string(qi);
@@ -2066,6 +2264,23 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
         r_[rk].vram_gdn = sz.off;
         r_[rk].vram_qsa = qsa_total;
         r_[rk].vram_state = sz.off + qsa_total;
+    }
+
+    kv_splits_.clear();
+    if (ss0_split_kv_) {
+        kv_splits_.resize((size_t) nQ);
+        for (int64_t qi = 0; qi < nQ; ++qi) {
+            Ep2KvSplit& sp = kv_splits_[(size_t) qi];
+            sp.rank[0] = &r_[0].qsa_states[(size_t) qi];
+            sp.rank[1] = &r_[1].qsa_states[(size_t) qi];
+            sp.dev[0] = r_[0].dev;
+            sp.dev[1] = r_[1].dev;
+            sp.p2p = p2p_active_;
+            sp.stage_in = &ep2_kv_stage_in_cb;
+            sp.stage_out = &ep2_kv_stage_out_cb;
+            sp.zero_ranks = &ep2_kv_zero_ranks_cb;
+            ss0.qsa_states[(size_t) qi].ep2_kv = &sp;
+        }
     }
     return true;
 }
@@ -2258,80 +2473,36 @@ bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::s
         QsaState& d0_st = r_[0].qsa_states[(size_t) qi];
         QsaState& d1_st = r_[1].qsa_states[(size_t) qi];
 
-        auto sync_plane = [&](void* dst0, void* dst1, const void* src_dual, int64_t head_stride_b) -> bool {
-            if (!src_dual || !dst0 || !dst1 || used_pages <= 0) return true;
-            {
-                OnDevice on0(d0);
-                strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst0), static_cast<const uint8_t*>(src_dual),
-                                                        used_pages, head_stride_b, 0, true, r_[0].cs);
-            }
-            // Pack head 1 on GPU 0 using a temporary slice (or directly into dst1 over P2P).
-            if (p2p_active_) {
-                OnDevice on0(d0);
-                strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst1), static_cast<const uint8_t*>(src_dual),
-                                                        used_pages, head_stride_b, 1, true, r_[0].cs);
+        if (!src.kv_external) {
+            auto sync_plane = [&](void* dst0, void* dst1, const void* src_dual, int64_t head_stride_b) -> bool {
+                return ep2_kv_pack_plane(d0, d1, p2p_active_, r_[0].cs, dst0, dst1, src_dual, 0, used_pages,
+                                         head_stride_b, err);
+            };
+            const int64_t ps = sh.page_size, hd = sh.head_dim;
+            if (src.kv_hybrid) {
+                if (!sync_plane(d0_st.k_q, d1_st.k_q, src.k_q, ps * hd) ||
+                    !sync_plane(d0_st.k_scale, d1_st.k_scale, src.k_scale, ps * (hd / 64) * 2) ||
+                    !sync_plane(d0_st.v_q4, d1_st.v_q4, src.v_q4, ps * (hd / 32) * 18))
+                    return false;
+            } else if (src.kv_q4) {
+                const int64_t hb = ps * (hd / 32) * 18;
+                if (!sync_plane(d0_st.k_q4, d1_st.k_q4, src.k_q4, hb) ||
+                    !sync_plane(d0_st.v_q4, d1_st.v_q4, src.v_q4, hb))
+                    return false;
+            } else if (src.kv_int8) {
+                const int64_t hb = ps * hd;
+                const int64_t sb = ps * (hd / 64) * 2;
+                if (!sync_plane(d0_st.k_q, d1_st.k_q, src.k_q, hb) ||
+                    !sync_plane(d0_st.v_q, d1_st.v_q, src.v_q, hb) ||
+                    !sync_plane(d0_st.k_scale, d1_st.k_scale, src.k_scale, sb) ||
+                    !sync_plane(d0_st.v_scale, d1_st.v_scale, src.v_scale, sb))
+                    return false;
             } else {
-                const int64_t chunk_pages = std::min(used_pages, ep2_kv_sync_chunk_pages(head_stride_b));
-                const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
-                uint8_t* tmp = nullptr;
-                {
-                    OnDevice on0(d0);
-                    if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp", err)) return false;
-                }
-                struct TmpFree {
-                    int dev;
-                    uint8_t* p;
-                    ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
-                } tmp_guard{d0, tmp};
-                std::vector<uint8_t> h(chunk_b);
-                const uint8_t* s_base = static_cast<const uint8_t*>(src_dual);
-                uint8_t* d1_base = static_cast<uint8_t*>(dst1);
-                for (int64_t p0 = 0; p0 < used_pages; p0 += chunk_pages) {
-                    const int64_t np = std::min(chunk_pages, used_pages - p0);
-                    const size_t nb = (size_t) np * (size_t) head_stride_b;
-                    {
-                        OnDevice on0(d0);
-                        strata::kernels::ep2_copy_kv_head_bytes(
-                            tmp, s_base + (size_t) p0 * 2u * (size_t) head_stride_b, np, head_stride_b, 1, true, r_[0].cs);
-                        if (!ck(cudaStreamSynchronize(r_[0].cs), "sync kv tmp", err) ||
-                            !ck(cudaMemcpy(h.data(), tmp, nb, cudaMemcpyDeviceToHost), "kv d2h0", err))
-                            return false;
-                    }
-                    {
-                        OnDevice on1(d1);
-                        if (!ck(cudaMemcpy(d1_base + (size_t) p0 * (size_t) head_stride_b, h.data(), nb, cudaMemcpyHostToDevice),
-                                "kv h2d1", err))
-                            return false;
-                    }
-                }
+                const int64_t hb = ps * hd * 2;
+                if (!sync_plane(d0_st.k_pool, d1_st.k_pool, src.k_pool, hb) ||
+                    !sync_plane(d0_st.v_pool, d1_st.v_pool, src.v_pool, hb))
+                    return false;
             }
-            return true;
-        };
-
-        const int64_t ps = sh.page_size, hd = sh.head_dim;
-        if (src.kv_hybrid) {
-            if (!sync_plane(d0_st.k_q, d1_st.k_q, src.k_q, ps * hd) ||
-                !sync_plane(d0_st.k_scale, d1_st.k_scale, src.k_scale, ps * (hd / 64) * 2) ||
-                !sync_plane(d0_st.v_q4, d1_st.v_q4, src.v_q4, ps * (hd / 32) * 18))
-                return false;
-        } else if (src.kv_q4) {
-            const int64_t hb = ps * (hd / 32) * 18;
-            if (!sync_plane(d0_st.k_q4, d1_st.k_q4, src.k_q4, hb) ||
-                !sync_plane(d0_st.v_q4, d1_st.v_q4, src.v_q4, hb))
-                return false;
-        } else if (src.kv_int8) {
-            const int64_t hb = ps * hd;
-            const int64_t sb = ps * (hd / 64) * 2;
-            if (!sync_plane(d0_st.k_q, d1_st.k_q, src.k_q, hb) ||
-                !sync_plane(d0_st.v_q, d1_st.v_q, src.v_q, hb) ||
-                !sync_plane(d0_st.k_scale, d1_st.k_scale, src.k_scale, sb) ||
-                !sync_plane(d0_st.v_scale, d1_st.v_scale, src.v_scale, sb))
-                return false;
-        } else {
-            const int64_t hb = ps * hd * 2;
-            if (!sync_plane(d0_st.k_pool, d1_st.k_pool, src.k_pool, hb) ||
-                !sync_plane(d0_st.v_pool, d1_st.v_pool, src.v_pool, hb))
-                return false;
         }
 
         for (int rk = 0; rk < 2; ++rk) {
@@ -2340,7 +2511,7 @@ bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::s
             OnDevice on(r_[rk].dev);
             if (!ck(cudaMemcpyAsync(dst.idx_tail, src.idx_tail, (size_t) tail_floats * sizeof(float), mk, r_[rk].cs), "idx_tail", err) ||
                 !ck(cudaMemcpyAsync(dst.idx_dead, src.idx_dead, (size_t) sh.idx_dim * sizeof(float), mk, r_[rk].cs), "idx_dead", err) ||
-                (used_blocks > 0 &&
+                (used_blocks > 0 && dst.idx_pooled != src.idx_pooled &&
                  !ck(cudaMemcpyAsync(dst.idx_pooled, src.idx_pooled, (size_t) used_blocks * (size_t) sh.idx_dim * sizeof(float), mk, r_[rk].cs), "idx_pooled", err)) ||
                 !ck(cudaMemcpyAsync(dst.idx_block_pos, src.idx_block_pos, qsc.idx_block_pos_bytes, mk, r_[rk].cs), "idx_bpos", err))
                 return false;
@@ -2430,75 +2601,42 @@ bool Ep2Decode::sync_to_prefill(SessionState& ss0, int64_t n_ctx, std::string& e
         const QsaState& s0 = r_[0].qsa_states[(size_t) qi];
         const QsaState& s1 = r_[1].qsa_states[(size_t) qi];
 
-        auto unpack_plane = [&](void* dst_dual, const void* src0, const void* src1, int64_t head_stride_b) -> bool {
-            if (!dst_dual || !src0 || !src1 || used_pages <= 0) return true;
-            OnDevice on0(d0);
-            strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst_dual), static_cast<const uint8_t*>(src0),
-                                                    used_pages, head_stride_b, 0, false, r_[0].cs);
-            if (p2p_active_) {
-                strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst_dual), static_cast<const uint8_t*>(src1),
-                                                        used_pages, head_stride_b, 1, false, r_[0].cs);
+        if (!dst.kv_external) {
+            auto unpack_plane = [&](void* dst_dual, const void* src0, const void* src1, int64_t head_stride_b) -> bool {
+                return ep2_kv_unpack_plane(d0, d1, p2p_active_, r_[0].cs, dst_dual, src0, src1, 0, used_pages,
+                                           head_stride_b, err);
+            };
+            const int64_t ps = sh.page_size, hd = sh.head_dim;
+            if (dst.kv_hybrid) {
+                if (!unpack_plane(dst.k_q, s0.k_q, s1.k_q, ps * hd) ||
+                    !unpack_plane(dst.k_scale, s0.k_scale, s1.k_scale, ps * (hd / 64) * 2) ||
+                    !unpack_plane(dst.v_q4, s0.v_q4, s1.v_q4, ps * (hd / 32) * 18))
+                    return false;
+            } else if (dst.kv_q4) {
+                const int64_t hb = ps * (hd / 32) * 18;
+                if (!unpack_plane(dst.k_q4, s0.k_q4, s1.k_q4, hb) ||
+                    !unpack_plane(dst.v_q4, s0.v_q4, s1.v_q4, hb))
+                    return false;
+            } else if (dst.kv_int8) {
+                const int64_t hb = ps * hd;
+                const int64_t sb = ps * (hd / 64) * 2;
+                if (!unpack_plane(dst.k_q, s0.k_q, s1.k_q, hb) ||
+                    !unpack_plane(dst.v_q, s0.v_q, s1.v_q, hb) ||
+                    !unpack_plane(dst.k_scale, s0.k_scale, s1.k_scale, sb) ||
+                    !unpack_plane(dst.v_scale, s0.v_scale, s1.v_scale, sb))
+                    return false;
             } else {
-                const int64_t chunk_pages = std::min(used_pages, ep2_kv_sync_chunk_pages(head_stride_b));
-                const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
-                uint8_t* tmp = nullptr;
-                if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp back", err)) return false;
-                struct TmpFree {
-                    int dev;
-                    uint8_t* p;
-                    ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
-                } tmp_guard{d0, tmp};
-                std::vector<uint8_t> h(chunk_b);
-                const uint8_t* s1_base = static_cast<const uint8_t*>(src1);
-                uint8_t* d_base = static_cast<uint8_t*>(dst_dual);
-                for (int64_t p0 = 0; p0 < used_pages; p0 += chunk_pages) {
-                    const int64_t np = std::min(chunk_pages, used_pages - p0);
-                    const size_t nb = (size_t) np * (size_t) head_stride_b;
-                    {
-                        OnDevice on1(d1);
-                        if (!ck(cudaMemcpy(h.data(), s1_base + (size_t) p0 * (size_t) head_stride_b, nb, cudaMemcpyDeviceToHost),
-                                "kv d2h1", err))
-                            return false;
-                    }
-                    if (!ck(cudaMemcpy(tmp, h.data(), nb, cudaMemcpyHostToDevice), "kv h2d0 back", err)) return false;
-                    strata::kernels::ep2_copy_kv_head_bytes(
-                        d_base + (size_t) p0 * 2u * (size_t) head_stride_b, tmp, np, head_stride_b, 1, false, r_[0].cs);
-                    if (!ck(cudaStreamSynchronize(r_[0].cs), "sync kv tmp back", err)) return false;
-                }
+                const int64_t hb = ps * hd * 2;
+                if (!unpack_plane(dst.k_pool, s0.k_pool, s1.k_pool, hb) ||
+                    !unpack_plane(dst.v_pool, s0.v_pool, s1.v_pool, hb))
+                    return false;
             }
-            return true;
-        };
-
-        const int64_t ps = sh.page_size, hd = sh.head_dim;
-        if (dst.kv_hybrid) {
-            if (!unpack_plane(dst.k_q, s0.k_q, s1.k_q, ps * hd) ||
-                !unpack_plane(dst.k_scale, s0.k_scale, s1.k_scale, ps * (hd / 64) * 2) ||
-                !unpack_plane(dst.v_q4, s0.v_q4, s1.v_q4, ps * (hd / 32) * 18))
-                return false;
-        } else if (dst.kv_q4) {
-            const int64_t hb = ps * (hd / 32) * 18;
-            if (!unpack_plane(dst.k_q4, s0.k_q4, s1.k_q4, hb) ||
-                !unpack_plane(dst.v_q4, s0.v_q4, s1.v_q4, hb))
-                return false;
-        } else if (dst.kv_int8) {
-            const int64_t hb = ps * hd;
-            const int64_t sb = ps * (hd / 64) * 2;
-            if (!unpack_plane(dst.k_q, s0.k_q, s1.k_q, hb) ||
-                !unpack_plane(dst.v_q, s0.v_q, s1.v_q, hb) ||
-                !unpack_plane(dst.k_scale, s0.k_scale, s1.k_scale, sb) ||
-                !unpack_plane(dst.v_scale, s0.v_scale, s1.v_scale, sb))
-                return false;
-        } else {
-            const int64_t hb = ps * hd * 2;
-            if (!unpack_plane(dst.k_pool, s0.k_pool, s1.k_pool, hb) ||
-                !unpack_plane(dst.v_pool, s0.v_pool, s1.v_pool, hb))
-                return false;
         }
 
         OnDevice on0(d0);
         if (!ck(cudaMemcpyAsync(dst.idx_tail, s0.idx_tail, (size_t) tail_floats * sizeof(float), cudaMemcpyDeviceToDevice, r_[0].cs), "back idx_tail", err) ||
             !ck(cudaMemcpyAsync(dst.idx_dead, s0.idx_dead, (size_t) sh.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, r_[0].cs), "back idx_dead", err) ||
-            (used_blocks > 0 &&
+            (used_blocks > 0 && dst.idx_pooled != s0.idx_pooled &&
              !ck(cudaMemcpyAsync(dst.idx_pooled, s0.idx_pooled, (size_t) used_blocks * (size_t) sh.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, r_[0].cs), "back idx_pooled", err)) ||
             !ck(cudaMemcpyAsync(dst.idx_block_pos, s0.idx_block_pos, qsc.idx_block_pos_bytes, cudaMemcpyDeviceToDevice, r_[0].cs), "back idx_bpos", err))
             return false;
@@ -5013,11 +5151,12 @@ void Ep2Decode::print_vram_budget(const char* tag) const {
     const uint64_t kv0_tot = vram_ss0_qsa_ + r_[0].vram_qsa;
     const uint64_t kv1_tot = r_[1].vram_qsa;
     std::fprintf(stderr,
-                 "strata ep2: VRAM (%s, ctx=%lld kv=%s) GPU%d: total=%lld MiB pre=%lld (ss0_kv=%lld) ep2_wt=%lld "
+                 "strata ep2: VRAM (%s, ctx=%lld kv=%s%s) GPU%d: total=%lld MiB pre=%lld (ss0_qsa=%lld) ep2_wt=%lld "
                  "state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
                  "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld (gdn=%lld ep2_kv=%lld) kv_total=%lld ws=%lld "
                  "cache=%lld (%lld slots) free=%lld (keep=%lld) | union=%lld/%lld dup=%lld%s\n",
                  tag ? tag : "init", (long long) max_cells_, kv_fmt_ ? kv_fmt_ : "fp16",
+                 ss0_split_kv_ ? " split-kv" : "",
                  r_[0].dev, mib(tb[0]), mib(pre0), mib(vram_ss0_qsa_), mib(r_[0].vram_weights),
                  mib(r_[0].vram_state), mib(r_[0].vram_gdn), mib(r_[0].vram_qsa), mib(kv0_tot),
                  mib(r_[0].vram_ws), mib(r_[0].vram_cache), (long long) slots0_, mib(fb[0]), mib(r_[0].vram_keep),
