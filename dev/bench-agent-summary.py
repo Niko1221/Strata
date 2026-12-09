@@ -24,6 +24,10 @@ Usage:
     python3 dev/bench-agent-summary.py --per-case \
         dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
 
+    # per-case as CSV, sorted by delta magnitude
+    python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
+        dev/agent-bench-live-1234/ dev/agent-bench-dev-0177-19184/
+
 Each results file is JSONL with one record per case/run. Records have:
 
     {
@@ -209,15 +213,17 @@ def print_json(agg: dict[str, dict[str, dict[str, Any]]]) -> None:
     print(json.dumps(out, indent=2))
 
 
-def print_per_case(records: list[dict[str, Any]]) -> None:
+def print_per_case(records: list[dict[str, Any]], csv: bool = False,
+                   sort_delta: bool = False) -> None:
     """Print a per-case completed/held comparison across engines.
 
-    Groups records by (case_id, mode) and shows status for live vs dev.
+    Groups records by (case_id, mode) and shows status, decode tok/s,
+    and total model latency for live vs dev.
     """
     from collections import defaultdict
 
-    # key: (case_id, mode) -> {engine: status}
-    by_case: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
+    # key: (case_id, mode) -> {engine: {status, completion_tokens, model_ms}}
+    by_case: dict[tuple[str, str], dict[str, dict[str, Any]]] = defaultdict(dict)
     for rec in records:
         case_id = rec.get("case_id")
         mode = rec.get("mode")
@@ -227,7 +233,16 @@ def print_per_case(records: list[dict[str, Any]]) -> None:
         engine = engine_of(model)
         if engine == "unknown" or not case_id or not mode:
             continue
-        by_case[(case_id, mode)][engine] = status
+        entry = by_case[(case_id, mode)].setdefault(
+            engine, {"status": status, "completion_tokens": 0, "model_ms": 0.0}
+        )
+        if status == "completed":
+            usage = result.get("usage") or {}
+            ct = usage.get("completion_tokens", 0) or 0
+            entry["completion_tokens"] += int(ct)
+            for rnd in result.get("model_rounds") or []:
+                entry["model_ms"] += float(rnd.get("latency_ms", 0) or 0)
+        entry["status"] = status
 
     if not by_case:
         print("no per-case data available")
@@ -236,25 +251,77 @@ def print_per_case(records: list[dict[str, Any]]) -> None:
     live_engine = "live-0.1.75.1"
     dev_engine = "dev-0.1.77-abliterated"
     pairs = sorted(by_case.keys())
-    header = ["case_id", "mode", "live", "dev_0.1.77_abliterated", "match"]
     rows = []
     for case_id, mode in pairs:
         statuses = by_case[(case_id, mode)]
-        l = statuses.get(live_engine, "—")
-        d = statuses.get(dev_engine, "—")
-        match = "✓" if l == d and l != "—" else "✗"
-        rows.append([case_id, mode, l, d, match])
+        l = statuses.get(live_engine, {})
+        d = statuses.get(dev_engine, {})
+        l_status = l.get("status", "—")
+        d_status = d.get("status", "—")
+        match = "✓" if l_status == d_status and l_status != "—" else "✗"
 
-    widths = [max(len(str(r[i])) for r in [header] + rows) for i in range(len(header))]
+        l_tok = None
+        d_tok = None
+        l_lat = None
+        d_lat = None
+        if l_status == "completed" and l.get("model_ms", 0) > 0:
+            l_tok = round(l["completion_tokens"] / (l["model_ms"] / 1000.0), 2)
+            l_lat = round(l["model_ms"] / 1000.0, 2)
+        if d_status == "completed" and d.get("model_ms", 0) > 0:
+            d_tok = round(d["completion_tokens"] / (d["model_ms"] / 1000.0), 2)
+            d_lat = round(d["model_ms"] / 1000.0, 2)
+
+        delta_val = None
+        delta = ""
+        if l_tok is not None and d_tok is not None and l_tok > 0:
+            delta_val = round((d_tok - l_tok) / l_tok * 100, 1)
+            delta = f"{delta_val}%"
+
+        rows.append({
+            "case_id": case_id,
+            "mode": mode,
+            "live_tok_s": l_tok,
+            "dev_tok_s": d_tok,
+            "delta": delta_val if delta_val is not None else "",
+            "live_lat_s": l_lat,
+            "dev_lat_s": d_lat,
+            "match": match,
+        })
+
+    if sort_delta:
+        rows.sort(key=lambda r: abs(r["delta"]) if r["delta"] != "" else -1, reverse=True)
+
+    if csv:
+        print("case_id,mode,live_tok_s,dev_tok_s,dev_delta_percent,live_lat_s,dev_lat_s,match")
+        for r in rows:
+            print(f"{r['case_id']},{r['mode']},{r['live_tok_s']},{r['dev_tok_s']},"
+                  f"{r['delta']},{r['live_lat_s']},{r['dev_lat_s']},{r['match']}")
+        return
+
+    header = ["case_id", "mode", "live_tok/s", "dev_tok/s", "dev Δ%", "live_lat_s", "dev_lat_s", "match"]
+    row_list = []
+    for r in rows:
+        row_list.append([
+            r["case_id"], r["mode"],
+            str(r["live_tok_s"]) if r["live_tok_s"] is not None else "—",
+            str(r["dev_tok_s"]) if r["dev_tok_s"] is not None else "—",
+            f"{r['delta']}%" if r["delta"] != "" else "—",
+            str(r["live_lat_s"]) if r["live_lat_s"] is not None else "—",
+            str(r["dev_lat_s"]) if r["dev_lat_s"] is not None else "—",
+            r["match"],
+        ])
+
+    widths = [max(len(str(x[i])) for x in [header] + row_list) for i in range(len(header))]
     def fmt(row):
         return " | ".join(str(v).ljust(w) for v, w in zip(row, widths))
-    print("Per-case status (live vs dev abliterated):")
+    print("Per-case comparison (live vs dev abliterated):")
     print(fmt(header))
     print("-+-".join("-" * w for w in widths))
-    for row in rows:
+    for row in row_list:
         print(fmt(row))
     print()
-    print("Legend: ✓ = same status on both engines; ✗ = differ (e.g. held on dev due to fleet pressure)")
+    print("Legend: tok/s = decode tokens per second; lat_s = total model latency s;")
+    print("  dev Δ% = (dev − live) / live × 100 on tok/s; ✓ = same status on both engines; ✗ = differ")
 
 
 def main(argv=None) -> int:
@@ -268,6 +335,14 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--per-case", action="store_true",
         help="also print a per-case completed/held comparison across engines",
+    )
+    parser.add_argument(
+        "--csv", action="store_true",
+        help="print per-case table as CSV (machine-readable)",
+    )
+    parser.add_argument(
+        "--sort-delta", action="store_true",
+        help="sort per-case rows by dev delta magnitude (most improved first)",
     )
     args = parser.parse_args(argv)
     # Expand directories into their results_*.jsonl files.
@@ -294,7 +369,7 @@ def main(argv=None) -> int:
         print_table(agg)
         if args.per_case:
             print()
-            print_per_case(all_records)
+            print_per_case(all_records, csv=args.csv, sort_delta=args.sort_delta)
     return 0
 
 

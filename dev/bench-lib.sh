@@ -6,6 +6,9 @@
 #   report_model <port>      -> prints model ID reported by Strata server, or ""
 #   extract_status           -> reads benchmark JSON from stdin, prints status
 #   validate_config          -> checks configs, model files, engine binary, etc.
+#   verify_live_model        -> confirms qualified service reports the standard model
+#   verify_dev_model         -> confirms dev engine reports the abliterated model
+#   check_fleet_pressure     -> probes x1-370 fleet pressure before dev suite launch
 #
 # Variables expected to be set by the sourcing script before sourcing:
 #   REPO, QUALIFIED_PORT, DEV_PORT, QUALIFIED_CONFIG, DEV_CONFIG,
@@ -142,4 +145,42 @@ verify_dev_model() {
   fi
   echo "   dev engine on port $port confirmed loaded: $actual"
   return 0
+}
+
+# --- fleet pressure pre-check ------------------------------------------------
+
+check_fleet_pressure() {
+  # Probe x1-370 fleet pressure guard before launching the dev suite.
+  # Returns 0 if fleet is clear, 1 if under pressure (adaptive/fixed_context
+  # modes on the dev engine will likely be held).
+  local ssh_target="${SSH_TARGET:-scott@192.168.1.237}"
+  local known_hosts="${KNOWN_HOSTS:-/home/scott/.ssh/fleet-known-hosts}"
+  local remote_guard="${REMOTE_GUARD:-/home/scott/.local/libexec/fleet-launch-pressure-guard-v1.py}"
+
+  if [[ ! -f "$known_hosts" ]]; then
+    echo "[fleet] warning: known_hosts file not found ($known_hosts); skipping fleet pressure check"
+    return 0
+  fi
+
+  command=(
+    "/usr/bin/ssh", "-F", "/dev/null", "-o", "HostKeyAlias=x1-370",
+    "-o", "UserKnownHostsFile=$known_hosts", "-o", "BatchMode=yes", "-o",
+    "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=4", "-T", "$ssh_target",
+    "/usr/bin/python3", "$remote_guard",
+  )
+  local output rc
+  output=$(ssh -F /dev/null -o HostKeyAlias=x1-370 \
+    -o "UserKnownHostsFile=$known_hosts" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o ConnectTimeout=4 -T "$ssh_target" "/usr/bin/python3 $remote_guard" 2>&1)
+  rc=$?
+
+  if [[ $rc -eq 0 ]]; then
+    echo "[fleet] x1-370 fleet pressure: clear"
+    return 0
+  else
+    echo "[fleet] x1-370 fleet pressure: HELD — $output"
+    echo "[fleet]   fixed_context and adaptive modes on the dev engine will likely be held."
+    echo "[fleet]   Use STRATA_MAX_RETRIES to retry, or wait for x1-370 to recover."
+    return 1
+  fi
 }

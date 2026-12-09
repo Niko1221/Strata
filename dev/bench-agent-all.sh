@@ -113,14 +113,12 @@ run_suite() {
   for mode in $MODES; do
     for case_id in $CASES; do
       total=$((total + 1))
-      # Resume: skip cases already completed in the output file.
-      if [[ -f "$outdir/results_${mode}.jsonl" ]] && \
-         grep -q "\"case_id\": \"$case_id\"" "$outdir/results_${mode}.jsonl" 2>/dev/null && \
-         grep -q '"status": "completed"' "$outdir/results_${mode}.jsonl" 2>/dev/null; then
-        # Verify the completed record matches this mode by checking the last record for this case.
+      # Resume: skip cases only if ALL runs are already completed.
+      if [[ -f "$outdir/results_${mode}.jsonl" ]]; then
         if python3 -c "
 import json,sys
-found=False
+runs=$STRATA_RUNS
+found=0
 with open('$outdir/results_${mode}.jsonl') as f:
     for line in f:
         line=line.strip()
@@ -130,12 +128,12 @@ with open('$outdir/results_${mode}.jsonl') as f:
         except ValueError:
             continue
         if r.get('case_id')=='$case_id' and r.get('mode')=='$mode' and (r.get('result') or {}).get('status')=='completed':
-            found=True; break
-print('skip' if found else 'run')
+            found+=1
+print('skip' if found >= runs else 'run')
 " 2>/dev/null | grep -q skip; then
-          echo "skipped (already completed)"
+          echo "skipped (all $STRATA_RUNS runs completed)"
           completed=$((completed + 1))
-          echo "   $label / $mode / $case_id = skipped (already completed)" >> "$SUMMARY_FILE"
+          echo "   $label / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
           continue
         fi
       fi
@@ -177,6 +175,10 @@ echo "==> stop qualified service"
 QUALIFIED_WAS_ACTIVE=0
 systemctl --user stop xwing-strata-qwen4.service 2>/dev/null || true
 sleep 3
+
+# Fleet pressure pre-check: warn if x1-370 is under pressure, since
+# fixed_context and adaptive modes on the dev engine will likely be held.
+check_fleet_pressure || true
 
 # Pre-flight: verify the abliterated model file exists before launching.
 if [[ ! -f "$ABLITERATED_MODEL_FILE" ]]; then

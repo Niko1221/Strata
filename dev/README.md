@@ -370,6 +370,12 @@ abliterated model is launched on port 19184 via `dev/serve-fast.sh`; finally the
 dev suite runs and the qualified service is restored. Hermes gateway is paused
 for clean measurements and restored on exit (trap).
 
+Before launching the dev engine, `bench-agent-all.sh` probes x1-370 fleet
+pressure via `check_fleet_pressure()`. If x1-370 is under memory/swap pressure,
+a warning is printed — `fixed_context` and `adaptive` modes on the dev engine
+will likely be held until x1-370 recovers. Use `STRATA_MAX_RETRIES` to retry
+held cases, or wait for fleet pressure to clear.
+
 ### Quick dev-engine-only abliterated benchmark
 
 For fast iteration on the abliterated model without touching the qualified
@@ -424,6 +430,10 @@ python3 dev/bench-agent-summary.py --format json \
 
 # per-case completed/held comparison across engines
 python3 dev/bench-agent-summary.py --per-case \
+  dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
+
+# per-case as CSV, sorted by delta magnitude (most improved first)
+python3 dev/bench-agent-summary.py --per-case --csv --sort-delta \
   dev/agent-bench-live-1234-final/ dev/agent-bench-dev-0177-19184-final/
 ```
 

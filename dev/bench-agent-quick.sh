@@ -88,11 +88,12 @@ total=0
 for mode in $MODES; do
   for case_id in $CASES; do
     total=$((total + 1))
-    # Resume: skip cases already completed in the output file.
+    # Resume: skip cases only if ALL runs are already completed.
     if [[ -f "$OUTDIR/results_${mode}.jsonl" ]]; then
       if python3 -c "
 import json,sys
-found=False
+runs=$STRATA_RUNS
+found=0
 with open('$OUTDIR/results_${mode}.jsonl') as f:
     for line in f:
         line=line.strip()
@@ -102,12 +103,12 @@ with open('$OUTDIR/results_${mode}.jsonl') as f:
         except ValueError:
             continue
         if r.get('case_id')=='$case_id' and r.get('mode')=='$mode' and (r.get('result') or {}).get('status')=='completed':
-            found=True; break
-print('skip' if found else 'run')
+            found+=1
+print('skip' if found >= runs else 'run')
 " 2>/dev/null | grep -q skip; then
-        echo "skipped (already completed)"
+        echo "skipped (all $STRATA_RUNS runs completed)"
         completed=$((completed + 1))
-        echo "   dev-0.1.77-abliterated / $mode / $case_id = skipped (already completed)" >> "$SUMMARY_FILE"
+        echo "   dev-0.1.77-abliterated / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
         continue
       fi
     fi
