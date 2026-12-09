@@ -130,6 +130,7 @@ struct InkVulkanRunner {
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
     bool is_radv = false;                 // AMD RADV: INK_Q8ROW_VEC build of ink_linear_q8row_mv measured faster
+    bool is_nvidia = false;               // NVIDIA: decode overlap on by default (overlap_ok)
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -278,6 +279,18 @@ struct InkVulkanRunner {
     vk::Buffer w_dsp_g_f16[3], w_dsp_u_f16[3], w_dsp_d_f16[3];
     std::vector<vk::FlatDispatch> flat_ds_;
 
+    // Outputs a forward_batch call asks for; they select the unembed tail of the tape.
+    struct OutShape {
+        bool logits = false, argmax = false;
+        int cand_k = 0;
+        bool operator==(const OutShape&) const = default;
+    };
+    // Tape recorded for the predicted next decode step (see overlap_ok).
+    vk::Context::Recorded pending_;
+    InkBatchStep pending_step_;
+    OutShape pending_shape_;
+    int pending_n_lg_ = 0;
+
     struct Top128Out {
         int K = 128;
         int n_rows = 0;
@@ -301,6 +314,7 @@ struct InkVulkanRunner {
         }
         is_apple10 = cx->has_family_apple(10);
         is_radv = cx->device_name().find("RADV") != std::string::npos;
+        is_nvidia = cx->device_name().find("NVIDIA") != std::string::npos;
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_vulkan4(), cx->gpu_core_count(), cx->physical_memory_bytes());
@@ -1408,55 +1422,68 @@ struct InkVulkanRunner {
         push_linear(ds, ti, mod->dw(name), x_arg, y_arg, (int)ti.rows(), (int)ti.cols(), M, barrier);
     }
 
-    // Execute ONE complete 48-visit Inkling-2-Mini forward pass for batch `step` in a SINGLE Vulkan command buffer!
-    bool forward_batch(const InkBatchStep& step, float* logits_out, int32_t* argmax_out, std::string& err,
-                       Top128Out* cand_out = nullptr) {
+    // Slot -> token grouping for race-free multi-slot ShortConv (ascending time order within each slot).
+    struct SlotGroups { std::vector<int> slots, off, cnt, idx; };
+    static SlotGroups group_slots(const InkBatchStep& step) {
+        std::unordered_map<int, std::vector<int>> by_slot;
+        for (int m = 0; m < step.M; ++m) by_slot[step.slot_ids[m]].push_back(m);
+        SlotGroups g;
+        for (const auto& kv : by_slot) {
+            g.slots.push_back(kv.first);
+            g.off.push_back((int)g.idx.size());
+            g.cnt.push_back((int)kv.second.size());
+            for (int m : kv.second) g.idx.push_back(m);
+        }
+        return g;
+    }
+
+    // Host-visible inputs of a step. Kernels of the tape in flight read them: write only between tapes.
+    void upload_meta(const InkBatchStep& step) {
         const int M = step.M;
-        if (M <= 0 || M > max_batch) { err = "invalid batch M=" + std::to_string(M); return false; }
-        const bool is_tree = step.is_tree;
-        if (is_tree) {
-            if (M > 32 || (int)step.tree_parent.size() != M || (int)step.tree_anc_mask.size() != M) {
-                err = "invalid tree batch M=" + std::to_string(M);
-                return false;
-            }
+        if (step.is_tree) {
             std::memcpy(b_tree_parent.ptr, step.tree_parent.data(), (size_t)M * sizeof(int32_t));
             std::memcpy(b_tree_anc_mask.ptr, step.tree_anc_mask.data(), (size_t)M * sizeof(uint32_t));
         }
-        const auto& c = mod->man.c;
-        const int D = c.hidden;
-        const int block_stride = max_batch * D;
-        const int M_stride = M * D;
-
-        // Upload batch metadata + build per-slot token index lists for race-free multi-slot ShortConv
         std::memcpy(b_slot_ids.ptr, step.slot_ids.data(), (size_t)M * 4);
         std::memcpy(b_pos.ptr, step.pos.data(), (size_t)M * 4);
         std::memcpy(b_tok_ids.ptr, step.tok_ids.data(), (size_t)M * 4);
         if (!step.is_img.empty()) {
             std::memcpy(b_is_img.ptr, step.is_img.data(), (size_t)M);
             if (!step.img_embeds.empty()) {
-                std::memcpy(b_img_emb.ptr, step.img_embeds.data(), (size_t)M * D * 4);
+                std::memcpy(b_img_emb.ptr, step.img_embeds.data(), (size_t)M * mod->man.c.hidden * 4);
             }
         } else {
             std::memset(b_is_img.ptr, 0, (size_t)M);
         }
+        const SlotGroups g = group_slots(step);
+        std::memcpy(b_active_slots.ptr, g.slots.data(), g.slots.size() * 4);
+        std::memcpy(b_slot_tok_off.ptr, g.off.data(), g.off.size() * 4);
+        std::memcpy(b_slot_tok_cnt.ptr, g.cnt.data(), g.cnt.size() * 4);
+        std::memcpy(b_slot_tok_idx.ptr, g.idx.data(), g.idx.size() * 4);
+    }
 
-        // Group batch token indices by slot (preserving ascending time order within each slot)
-        std::unordered_map<int, std::vector<int>> by_slot;
-        for (int m = 0; m < M; ++m) by_slot[step.slot_ids[m]].push_back(m);
-        int n_active_slots = 0, tok_cursor = 0;
-        int* as_p = b_active_slots.as<int>();
-        int* off_p = b_slot_tok_off.as<int>();
-        int* cnt_p = b_slot_tok_cnt.as<int>();
-        int* idx_p = b_slot_tok_idx.as<int>();
-        for (const auto& kv : by_slot) {
-            as_p[n_active_slots] = kv.first;
-            off_p[n_active_slots] = tok_cursor;
-            cnt_p[n_active_slots] = (int)kv.second.size();
-            for (int m : kv.second) idx_p[tok_cursor++] = m;
-            ++n_active_slots;
+    // Build the dispatch list of ONE complete 48-visit Inkling-2-Mini forward pass for batch `step`.
+    // Reads only `step` and load-time state, never buffer contents, so it can run while an earlier tape is in flight.
+    // The output pointers are only tested for null (and cand_out->K read): they pick the unembed tail.
+    bool encode_step(const InkBatchStep& step, float* logits_out, int32_t* argmax_out, Top128Out* cand_out,
+                     std::vector<vk::Dispatch>& ds, std::vector<size_t>& visit_marks, int& n_lg, std::string& err) {
+        const int M = step.M;
+        if (M <= 0 || M > max_batch) { err = "invalid batch M=" + std::to_string(M); return false; }
+        const bool is_tree = step.is_tree;
+        if (is_tree && (M > 32 || (int)step.tree_parent.size() != M || (int)step.tree_anc_mask.size() != M)) {
+            err = "invalid tree batch M=" + std::to_string(M);
+            return false;
         }
+        const auto& c = mod->man.c;
+        const int D = c.hidden;
+        const int block_stride = max_batch * D;
+        const int M_stride = M * D;
 
-        std::vector<vk::Dispatch> ds;
+        const SlotGroups groups = group_slots(step);
+        const int n_active_slots = (int)groups.slots.size();
+        const int* as_p = groups.slots.data();
+
+        ds.clear();
         ds.reserve(2400);
 
         auto copy_buf = [&](const vk::Buffer& src, size_t src_off, const vk::Buffer& dst, size_t dst_off, int n_floats) {
@@ -2527,7 +2554,7 @@ struct InkVulkanRunner {
 
         // 2. Prelude: physical layers 0..5 (visits 0..5)
         int visit = 0;
-        std::vector<size_t> visit_marks;
+        visit_marks.clear();
         for (int ip = 0; ip < c.core_start; ++ip) {
             run_visit(ip, visit++, 0, false);
             visit_marks.push_back(ds.size());
@@ -2635,7 +2662,7 @@ struct InkVulkanRunner {
         }
 
         // 7. Unembed + softcap(30.0) + argmax (fused unembed+argmax when logits_out == nullptr & n_lg == 1!)
-        int n_lg = 0;
+        n_lg = 0;
         if (step.compute_logits) {
             const auto& uti = mod->man.get("model.llm.unembed.weight");
             if (step.logits_last_only_idx >= 0) {
@@ -2860,6 +2887,57 @@ struct InkVulkanRunner {
                 }
             }
         }
+        return true;
+    }
+
+    // Single-slot decode may overlap: while token N runs, the tape for N+1 (same slot, pos+1) is recorded.
+    // A call that matches the prediction submits that tape; any other call discards it.
+    // STRATA_VK_OVERLAP=1 / 0 forces it on / off. Unset, it is on where it was measured faster (NVIDIA) only.
+    bool overlap_ok(const InkBatchStep& step) const {
+        static const int forced = [] {
+            const char* e = std::getenv("STRATA_VK_OVERLAP");
+            return (e && e[0]) ? (e[0] == '0' ? 0 : 1) : -1;
+        }();
+        static const bool debug_env = [] {
+            const char* pe = std::getenv("STRATA_INK_M5MAX_PROF");
+            return (pe && pe[0] == '1') || std::getenv("INK_VK_DSLIST") || std::getenv("INK_VK_STEPDUMP") ||
+                   std::getenv("INK_VK_VISIT_DUMP") || std::getenv("INK_VK_PREFIX");
+        }();
+        const bool on = forced >= 0 ? forced == 1 : is_nvidia;
+        return on && !debug_env && step.M == 1 && !step.is_tree && !step.capture_taps && step.is_img.empty() &&
+               !(m5.active && m5.use_flat_tape);
+    }
+
+    bool pending_matches(const InkBatchStep& s, const OutShape& o) const {
+        const InkBatchStep& p = pending_step_;
+        return cx->fresh(pending_) && o == pending_shape_ && s.M == p.M && s.slot_ids == p.slot_ids &&
+               s.pos == p.pos && s.compute_logits == p.compute_logits &&
+               s.logits_last_only_idx == p.logits_last_only_idx && s.logits_rows == p.logits_rows &&
+               s.record_verify_ring == p.record_verify_ring;
+    }
+
+    bool forward_batch(const InkBatchStep& step, float* logits_out, int32_t* argmax_out, std::string& err,
+                       Top128Out* cand_out = nullptr) {
+        const auto& c = mod->man.c;
+        const int M = step.M;
+        const int D = c.hidden;
+        const int M_stride = M * D;
+        const bool is_tree = step.is_tree;
+        const bool overlap = overlap_ok(step);
+        const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
+        std::vector<vk::Dispatch> ds;
+        std::vector<size_t> visit_marks;
+        int n_lg = 0;
+        vk::Context::Recorded tape;
+        if (overlap && pending_matches(step, shape)) {
+            tape = std::move(pending_);
+            pending_ = {};
+            n_lg = pending_n_lg_;
+        } else {
+            cx->discard(pending_);
+            if (!encode_step(step, logits_out, argmax_out, cand_out, ds, visit_marks, n_lg, err)) return false;
+        }
+        upload_meta(step);
 
         // Execute ALL 48 visits in ONE Vulkan command buffer!
         if (std::getenv("INK_VK_DSLIST")) {   // debug: host-side dispatch list (no GPU submit)
@@ -2949,7 +3027,21 @@ struct InkVulkanRunner {
             fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
             return true;
         }
-        last_gpu_ms = exec_dispatches(ds) * 1e3;
+        if (overlap) {
+            if (!tape.cb) tape = cx->record_graph(ds);
+            cx->submit(tape);
+            InkBatchStep next = step;
+            next.pos[0] += 1;
+            std::string next_err;
+            if (encode_step(next, logits_out, argmax_out, cand_out, ds, visit_marks, pending_n_lg_, next_err)) {
+                pending_ = cx->record_graph(ds);
+                pending_step_ = std::move(next);
+                pending_shape_ = shape;
+            }
+            last_gpu_ms = cx->wait(tape) * 1e3;
+        } else {
+            last_gpu_ms = exec_dispatches(ds) * 1e3;
+        }
         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {
             static int prof_seen[4] = {0, 0, 0, 0};
             const int bk = (M == 1) ? 0 : (M == 8) ? 1 : (M == 16) ? 2 : (M >= 1024 ? 3 : -1);

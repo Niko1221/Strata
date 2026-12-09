@@ -120,12 +120,15 @@ struct Context::Impl {
     std::vector<VkDescriptorPool> dset_pools;
     size_t dset_pool_at = 0;      // pool the next set comes from
     uint32_t dset_pool_left = 0;  // sets left in dset_pools[dset_pool_at]
+    int tapes_in_flight = 0;      // submitted, not yet waited
+    uint64_t bind_epoch = 0;      // bumped by every descriptor-cache drop; stales recorded tapes
 };
 
 static constexpr uint32_t kSetsPerPool = 1024, kDescsPerSet = 128, kMaxCachedSets = 16 * kSetsPerPool;
 
 static void drop_dset_cache(auto& i) {
     i.dset_cache.clear();
+    ++i.bind_epoch;
     for (VkDescriptorPool dp : i.dset_pools) vkResetDescriptorPool(i.dev, dp, 0);
     i.dset_pool_at = 0;
     i.dset_pool_left = i.dset_pools.empty() ? 0 : kSetsPerPool;
@@ -1820,6 +1823,7 @@ size_t Buffer::span_at(size_t off) const {
 void Context::free(Buffer& b) {
     if (!b.handle) return;
     Impl& i = *impl_;
+    if (i.tapes_in_flight) fatal("free", "a submitted tape has not been waited");
     drop_dset_cache(i);
     BufferImpl* bi = (BufferImpl*)b.handle;
     for (BufferImpl* sub : bi->subs) {
@@ -2307,9 +2311,16 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
 }
 
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+    Recorded r = record_graph(ds, count);
+    submit(r);
+    return wait(r);
+}
+
+Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t count) {
     Impl& i = *impl_;
     if (count == (size_t)-1 || count > ds.size()) count = ds.size();
-    if (!count) return 0;
+    Recorded rec;
+    if (!count) return rec;
 
     VkCommandBuffer cb;
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -2338,7 +2349,8 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
     }
 
-    if (i.dset_cache.size() >= kMaxCachedSets) drop_dset_cache(i);   // a long run of distinct bindings
+    // A long run of distinct bindings; never while another tape holds sets from these pools.
+    if (i.dset_cache.size() >= kMaxCachedSets && !i.tapes_in_flight) drop_dset_cache(i);
     static const bool dbg = getenv("VK_RT_DEBUG") != nullptr, filltest = getenv("VK_RT_FILLTEST") != nullptr;
     // Per-dispatch scratch, reused across dispatches so a tape allocates nothing per dispatch.
     std::vector<VkWriteDescriptorSet> wrs;
@@ -2499,34 +2511,66 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                                 (uint32_t)k + 1);
     }
     vkEndCommandBuffer(cb);
+    rec.cb = cb;
+    rec.qpool = qpool;
+    if (time_graph)
+        for (size_t k = 0; k < count; ++k) rec.names.push_back(ds[k].p ? ds[k].p->name : std::string("(null)"));
+    rec.epoch = i.bind_epoch;
+    return rec;
+}
 
+bool Context::fresh(const Recorded& r) const { return r.cb && r.epoch == impl_->bind_epoch; }
+
+void Context::submit(Recorded& r) {
+    if (!r.cb) return;
+    if (!fresh(r)) fatal("submit", "tape is stale: a buffer was freed after it was recorded");
+    Impl& i = *impl_;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
-    vkCreateFence(i.dev, &fci, nullptr, &fence);
+    vk_check(vkCreateFence(i.dev, &fci, nullptr, &fence), "vkCreateFence");
+    VkCommandBuffer cb = (VkCommandBuffer)r.cb;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    double t0 = now_s();
-    vkQueueSubmit(i.queue, 1, &si, fence);
+    r.t_submit = now_s();
+    vk_check(vkQueueSubmit(i.queue, 1, &si, fence), "vkQueueSubmit");
+    r.fence = fence;
+    ++i.tapes_in_flight;
+}
+
+double Context::wait(Recorded& r) {
+    if (!r.cb) return 0;
+    Impl& i = *impl_;
+    VkFence fence = (VkFence)r.fence;
     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
-    double gpu = now_s() - t0;  // wall-time stand-in until timestamp queries land
-    if (time_graph) {
-        std::vector<uint64_t> ts(count + 1, 0);
+    --i.tapes_in_flight;
+    const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
+    if (r.qpool) {
+        VkQueryPool qpool = (VkQueryPool)r.qpool;
+        std::vector<uint64_t> ts(r.names.size() + 1, 0);
         vkGetQueryPoolResults(i.dev, qpool, 0, (uint32_t)ts.size(),
                               ts.size() * sizeof(uint64_t), ts.data(),
                               sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         const double period = i.props.limits.timestampPeriod;
-        for (size_t k = 0; k < count; ++k) {
-            const std::string nm =
-                ds[k].p ? ds[k].p->name : std::string("(null)");
-            g_dispatch_ns[nm] += (double)(ts[k + 1] - ts[k]) * period;
-            g_dispatch_n[nm] += 1;
+        for (size_t k = 0; k < r.names.size(); ++k) {
+            g_dispatch_ns[r.names[k]] += (double)(ts[k + 1] - ts[k]) * period;
+            g_dispatch_n[r.names[k]] += 1;
         }
-        vkDestroyQueryPool(i.dev, qpool, nullptr);
     }
     vkDestroyFence(i.dev, fence, nullptr);
-    vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    r.fence = nullptr;
+    discard(r);
     return gpu;
+}
+
+void Context::discard(Recorded& r) {
+    if (!r.cb) return;
+    Impl& i = *impl_;
+    if (r.fence) fatal("discard", "tape was submitted; wait() it instead");
+    if (r.qpool) vkDestroyQueryPool(i.dev, (VkQueryPool)r.qpool, nullptr);
+    VkCommandBuffer cb = (VkCommandBuffer)r.cb;
+    vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    r = Recorded{};
 }
 
 double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {

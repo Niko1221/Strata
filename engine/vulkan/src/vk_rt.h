@@ -238,6 +238,24 @@ public:
     double run(const std::vector<Dispatch>& ds, int reps = 1, bool concurrent = false,
                bool barrier_between = false);
     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
+    // run_graph in three steps, so a tape can be recorded while an earlier one runs:
+    // record_graph builds the command buffer; submit starts it; wait blocks until it is done and frees it
+    // (returns submit-to-done wall seconds). discard frees a recorded tape that will not run.
+    // free() (or any descriptor-cache drop) makes recorded tapes stale: check fresh() before submit.
+    // free() fails while a submitted tape has not been waited.
+    struct Recorded {
+        void* cb = nullptr;
+        void* fence = nullptr;
+        void* qpool = nullptr;
+        std::vector<std::string> names;   // pipeline per dispatch, for STRATA_VK_TIME_GRAPH
+        double t_submit = 0;
+        uint64_t epoch = 0;
+    };
+    bool fresh(const Recorded& r) const;
+    Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
+    void submit(Recorded& r);
+    double wait(Recorded& r);
+    void discard(Recorded& r);
     double run_graph_flat(const FlatDispatch* ds, size_t count);
     // Second-queue async graph: same guarantee as run_graph_async.
     void* run_graph_async(const std::vector<Dispatch>& ds);

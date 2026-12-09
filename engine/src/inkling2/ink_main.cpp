@@ -244,6 +244,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     }
 
     double t_dec0 = now_s();
+    // FNV-1a over the greedy ids of the plain decode loop: a build that changes no token keeps the fingerprint.
+    uint64_t ids_fp = 1469598103934665603ull;
+    int ids_n = 0;
+    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; };
     int total_gen = 0;
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
@@ -363,6 +367,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 }
                 for (int s = 0; s < P; ++s) {
                     next_tok[s] = cand.idx[static_cast<size_t>(s) * InkBackend::kInkCandidates];
+                    fp_tok(next_tok[s]);
                     ++total_gen;
                 }
                 continue;
@@ -376,6 +381,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 int32_t best = 0;
                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                 next_tok[s] = best;
+                fp_tok(best);
                 ++total_gen;
             }
         }
@@ -386,6 +392,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    if (ids_n) printf("[bench] decode ids fingerprint %016llx (%d ids)\n", static_cast<unsigned long long>(ids_fp), ids_n);
     return 0;
 }
 
