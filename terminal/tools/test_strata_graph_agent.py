@@ -235,6 +235,61 @@ class GraphAgentTests(unittest.TestCase):
                 A.run_agent("Investigate src/main.rs", enable_repository_context=True,
                             model="strata/test", bridge_call=lambda args: graph_result())
 
+    def test_agent_translates_resource_admission_hold_to_graph_agent_error(self):
+        with patch.object(A.resource_admission, "guard",
+                          side_effect=A.resource_admission.AdmissionError("local reserve hold")):
+            with self.assertRaisesRegex(A.GraphAgentError, "local reserve"):
+                A.fleet_admission_guard()
+
+    def test_live_agent_fleet_guard_holds_before_first_model_request(self):
+        calls = []
+        def http_json(url, body=None, timeout=10.0):
+            calls.append(url)
+            if url.endswith("/v1/status"):
+                return {"loaded": True, "activity": {"in_flight": 0}}
+            raise AssertionError("model dispatch must be blocked before this request")
+        with patch.object(A, "fleet_admission_guard", side_effect=A.GraphAgentError("local reserve hold")), \
+             patch.object(A, "http_json", side_effect=http_json):
+            with self.assertRaisesRegex(A.GraphAgentError, "local reserve"):
+                A.run_agent(
+                    "Investigate src/main.rs", enable_repository_context=True,
+                    model="strata/test", bridge_call=lambda args: graph_result(),
+                )
+        self.assertEqual(calls, ["http://127.0.0.1:1234/v1/status"])
+
+    def test_live_agent_fleet_guard_rechecks_before_every_adaptive_model_round(self):
+        calls = {"status": 0, "models": 0, "completion": 0, "bridge": 0}
+        def http_json(url, body=None, timeout=10.0):
+            if url.endswith("/v1/status"):
+                calls["status"] += 1
+                return {"loaded": True, "activity": {"in_flight": 0}}
+            if url.endswith("/v1/models"):
+                calls["models"] += 1
+                return {"data": [{"id": "strata/test"}]}
+            if url.endswith("/v1/chat/completions"):
+                calls["completion"] += 1
+                return {"choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": None, "tool_calls": [{
+                        "id": "guarded-adaptive-call", "type": "function",
+                        "function": {"name": "repository_context",
+                                     "arguments": json.dumps({"literals": ["src/main.rs"]})}
+                    }]
+                }}]}
+            raise AssertionError(url)
+        def bridge(args):
+            calls["bridge"] += 1
+            return graph_result()
+        with patch.object(A, "fleet_admission_guard", side_effect=[
+                None, A.GraphAgentError("local reserve fell below floor")]), \
+             patch.object(A, "http_json", side_effect=http_json):
+            with self.assertRaisesRegex(A.GraphAgentError, "fell below floor"):
+                A.run_agent(
+                    "Investigate src/main.rs", enable_repository_context=True,
+                    model="strata/test", bridge_call=bridge,
+                )
+        self.assertEqual(calls["completion"], 1)
+        self.assertEqual(calls["bridge"], 1)
+
     def test_adaptive_agent_rechecks_admission_before_second_model_round(self):
         calls = {"status": 0, "models": 0, "completion": 0, "bridge": 0}
 
@@ -261,7 +316,7 @@ class GraphAgentTests(unittest.TestCase):
             calls["bridge"] += 1
             return graph_result()
 
-        with patch.object(A, "http_json", side_effect=http_json):
+        with patch.object(A, "fleet_admission_guard"), patch.object(A, "http_json", side_effect=http_json):
             with self.assertRaisesRegex(A.GraphAgentError, "became busy"):
                 A.run_agent(
                     "Investigate src/main.rs",
@@ -317,12 +372,13 @@ class GraphAgentTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            result = A.run_agent(
-                "Investigate src/main.rs",
-                base_url=f"http://127.0.0.1:{server.server_address[1]}",
-                enable_repository_context=True,
-                bridge_call=lambda args: graph_result(),
-            )
+            with patch.object(A, "fleet_admission_guard"):
+                result = A.run_agent(
+                    "Investigate src/main.rs",
+                    base_url=f"http://127.0.0.1:{server.server_address[1]}",
+                    enable_repository_context=True,
+                    bridge_call=lambda args: graph_result(),
+                )
         finally:
             server.shutdown()
             server.server_close()

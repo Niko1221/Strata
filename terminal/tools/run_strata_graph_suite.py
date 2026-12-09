@@ -66,24 +66,60 @@ def external_benchmark_processes(
     target_port: int | None = None,
     proc_root: Path = Path("/proc"),
 ) -> list[str]:
-    """Find benchmark runners and competing Strata servers on other ports."""
+    """Find unrelated benchmark runners and competing Strata servers."""
     found = []
     current_pid = os.getpid()
+    benchmark_names = (
+        "strata_bench.py",
+        "strata_graph_benchmark.py",
+        "run_strata_graph_suite.py",
+        "run_strata_selective_suite.py",
+        "run_strata_compact_semantic_suite.py",
+    )
+
+    # A suite and its child benchmark are one workflow, not competitors.
+    ancestors = set()
+    parent = current_pid
+    while parent > 1:
+        try:
+            raw = (proc_root / str(parent) / "stat").read_text()
+            fields = raw.rsplit(")", 1)[1].split()
+            parent = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if parent <= 1 or parent in ancestors:
+            break
+        ancestors.add(parent)
+
     for cmdline_path in proc_root.glob("[0-9]*/cmdline"):
         try:
             pid = int(cmdline_path.parent.name)
-            if pid == current_pid:
+            if pid == current_pid or pid in ancestors:
                 continue
             argv = [
                 part.decode("utf-8", errors="replace")
-                for part in cmdline_path.read_bytes().split(b"\\0")
+                for part in cmdline_path.read_bytes().split(b"\0")
                 if part
             ]
+            comm = (cmdline_path.parent / "comm").read_text().strip()
         except (OSError, ValueError):
             continue
-        if any(Path(arg).name == "strata_bench.py" for arg in argv):
-            found.append(f"{pid}:strata_bench.py")
+
+        matched = None
+        if comm in ("python", "python3", "python3.12", "pypy3"):
+            matched = next(
+                (name for name in benchmark_names if any(Path(arg).name == name for arg in argv)),
+                None,
+            )
+        elif comm in ("bash", "sh", "dash") and "-c" in argv:
+            command_text = " ".join(argv)
+            if "python" not in command_text:
+                command_text = ""
+            matched = next((name for name in benchmark_names if name in command_text), None)
+        if matched:
+            found.append(f"{pid}:{matched}")
             continue
+
         is_server = any(arg.endswith("/terminal/serve/server.py") for arg in argv)
         if is_server and "--engine" in argv and "--port" in argv:
             try:
@@ -184,6 +220,7 @@ def run_suite(
                 "--model", model,
                 "--max-tokens", str(max_tokens),
                 "--timeout", str(timeout),
+                "--runs", "1",
             ]
             if mode in ("fixed_context", "adaptive"):
                 command.append("--enable-repository-context")

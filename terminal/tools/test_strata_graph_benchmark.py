@@ -1,4 +1,7 @@
+import io
 import json
+import os
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
@@ -121,7 +124,7 @@ class GraphBenchmarkTests(unittest.TestCase):
             {"loaded": True, "activity": {"in_flight": 1}},
         ]
         bridge_calls = []
-        with patch.object(A, "http_json", side_effect=statuses) as http:
+        with patch.object(A, "fleet_admission_guard"), patch.object(A, "http_json", side_effect=statuses) as http:
             with self.assertRaisesRegex(A.GraphAgentError, "busy"):
                 B.run_static_agent(
                     "Investigate provider routing", mode="fixed_context", model="strata/test",
@@ -133,6 +136,106 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual(http.call_count, 2)
         self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in http.call_args_list],
                          ["status", "status"])
+
+    def test_live_no_context_refuses_before_model_preflight_when_fleet_guard_holds(self):
+        with patch.object(A, "fleet_admission_guard", side_effect=A.GraphAgentError("fleet reserve hold")), \
+             patch.object(A, "http_json") as http:
+            with self.assertRaisesRegex(A.GraphAgentError, "fleet reserve"):
+                B.run_static_agent(
+                    "Explain the issue", mode="no_context", model="strata/test",
+                )
+            http.assert_not_called()
+
+    def test_live_no_context_rechecks_fleet_guard_before_model_dispatch(self):
+        with patch.object(A, "fleet_admission_guard", side_effect=[
+                None, A.GraphAgentError("X1 swap reserve became low")]) as guard, \
+             patch.object(B, "_preflight", return_value="strata/test"), \
+             patch.object(A, "http_json") as http:
+            with self.assertRaisesRegex(A.GraphAgentError, "became low"):
+                B.run_static_agent(
+                    "Explain the issue", mode="no_context", model="strata/test",
+                )
+            self.assertEqual(guard.call_count, 2)
+            http.assert_not_called()
+
+    def test_live_fixed_context_rechecks_fleet_guard_after_graph_retrieval(self):
+        with patch.object(A, "fleet_admission_guard", side_effect=[
+                None, A.GraphAgentError("local reserve fell during retrieval")]) as guard, \
+             patch.object(B, "_preflight", return_value="strata/test"), \
+             patch.object(A, "http_json") as http:
+            with self.assertRaisesRegex(A.GraphAgentError, "fell during retrieval"):
+                B.run_static_agent(
+                    "Investigate provider routing", mode="fixed_context",
+                    model="strata/test",
+                    context_args={"literals": ["hermes_cli/runtime_provider.py"], "page_budget": 1},
+                    enable_repository_context=True,
+                    bridge_call=lambda args: context_result(),
+                )
+            self.assertEqual(guard.call_count, 2)
+            http.assert_not_called()
+
+    def test_adaptive_benchmark_records_fleet_admission_hold_without_inference(self):
+        case = {
+            "id": "guarded", "prompt": "Investigate src/main.rs",
+            "literals": ["src/main.rs"],
+        }
+        with patch.object(A, "fleet_admission_guard", side_effect=A.GraphAgentError("X1 swap reserve hold")), \
+             patch.object(A, "http_json", return_value={
+                 "loaded": True, "activity": {"in_flight": 0},
+             }) as http:
+            record = B.run_case(case, mode="adaptive", model="strata/test")
+            http.assert_called_once()
+        self.assertEqual(record["status"], "held")
+        self.assertEqual(record["result"]["hold_reason"], "X1 swap reserve hold")
+        self.assertIsNone(record["result"]["answer"])
+        self.assertEqual(record["result"]["model_rounds"], [])
+
+    def test_main_honors_strata_runs_environment_variable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "runs.jsonl"
+            records = []
+            def fake_run_case(case, **kwargs):
+                records.append(kwargs)
+                return {"case_id": case["id"], "mode": kwargs["mode"], "status": "completed",
+                        "result": {"model": "strata/test"}}
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {"STRATA_RUNS": "3"}), \
+                 patch.object(B, "run_case", side_effect=fake_run_case), \
+                 redirect_stdout(stdout):
+                self.assertEqual(B.main([
+                    "--case-id", "provider-resolution", "--mode", "no_context",
+                    "--output", str(output), "--model", "strata/test",
+                ]), 0)
+            rows = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual(len(records), 3)
+            self.assertEqual([row["repeat_index"] for row in rows], [1, 2, 3])
+            self.assertEqual([row["repeat_count"] for row in rows], [3, 3, 3])
+            self.assertEqual(len(json.loads(stdout.getvalue())), 3)
+
+    def test_explicit_runs_override_environment_and_stop_after_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "runs.jsonl"
+            results = [
+                {"case_id": "provider-resolution", "mode": "no_context",
+                 "status": "completed", "result": {"model": "strata/test"}},
+                {"case_id": "provider-resolution", "mode": "no_context",
+                 "status": "held", "result": {"model": "strata/test"}},
+                {"case_id": "provider-resolution", "mode": "no_context",
+                 "status": "completed", "result": {"model": "strata/test"}},
+            ]
+            stdout = io.StringIO()
+            with patch.dict(os.environ, {"STRATA_RUNS": "5"}), \
+                 patch.object(B, "run_case", side_effect=results) as run_case, \
+                 redirect_stdout(stdout):
+                self.assertEqual(B.main([
+                    "--case-id", "provider-resolution", "--mode", "no_context",
+                    "--output", str(output), "--model", "strata/test", "--runs", "3",
+                ]), 0)
+            rows = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual(run_case.call_count, 2)
+            self.assertEqual([row["status"] for row in rows], ["completed", "held"])
+            self.assertEqual([row["repeat_index"] for row in rows], [1, 2])
+            self.assertEqual(len(json.loads(stdout.getvalue())), 2)
 
     def test_case_loader_rejects_duplicate_ids(self):
         with tempfile.TemporaryDirectory() as tmp:

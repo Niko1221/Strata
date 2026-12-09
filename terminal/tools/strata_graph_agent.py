@@ -5,6 +5,7 @@ import argparse, hashlib, json, re, subprocess, sys, time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import strata_graph_verifier as verifier
+import strata_resource_admission as resource_admission
 
 DEFAULT_BASE = "http://127.0.0.1:1234"
 SSH_TARGET = "scott@192.168.1.237"
@@ -17,6 +18,14 @@ FILE_LITERAL = re.compile(r"[A-Za-z0-9_./@-]{1,120}\Z")
 
 class GraphAgentError(RuntimeError):
     pass
+
+
+def fleet_admission_guard():
+    """Fail closed unless both X-Wing and X1-370 satisfy launch pressure gates."""
+    try:
+        return resource_admission.guard(ssh_target=SSH_TARGET, known_hosts=KNOWN_HOSTS)
+    except resource_admission.AdmissionError as exc:
+        raise GraphAgentError(str(exc)) from exc
 
 
 def validate_local_base(base_url: str) -> str:
@@ -300,6 +309,8 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     usage_seen = False
     for _ in range(max_rounds + 1):
+        if model_call is None:
+            fleet_admission_guard()
         # Adaptive retrieval may spend time outside the inference server. Recheck
         # admission before every model round so another agent cannot make this
         # session overlap a shared endpoint while graph retrieval is in flight.
