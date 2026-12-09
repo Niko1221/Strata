@@ -7,7 +7,10 @@ temporal Conv3D patch embedding (`ENCV`).
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import json
+import math
 import os
 import re
 import shutil
@@ -108,22 +111,77 @@ def _probe_duration(path: Path) -> float | None:
         return None
 
 
-def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int | None = None,
-                       offline: bool = False) -> list[VideoPair]:
-    """Decode a video into temporal pairs [(frame0_bytes, frame1_bytes, midpoint_s), ...]."""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
+def _probe_size(path: Path) -> tuple[int, int] | None:
+    """The width and height of the first video stream, None when ffprobe cannot tell."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        out = subprocess.check_output(
+            [ffprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "json", str(path)],
+            stderr=subprocess.DEVNULL, text=True, timeout=30,
+        )
+        st = (json.loads(out).get("streams") or [{}])[0]
+        w, h = int(st["width"]), int(st["height"])
+        return (w, h) if w > 0 and h > 0 else None
+    except Exception:
+        return None
+
+
+def pair_tokens_at_least(width: int, height: int, max_tokens: int, align: int = 32) -> int:
+    """The fewest tokens the picture reader can make of one pair of width x height frames: its smart_resize
+    (tools/vision/own/image_resize.cpp) with the reader's --max-tokens, and without the minimum, which only
+    makes a picture larger.  align 32 is Qwen3-VL's patch 16 x merge 2; a smaller patch gives more tokens."""
+    if width <= 0 or height <= 0 or max_tokens <= 0:
+        return 1
+    eps = 1e-3                                          # the reader rounds in float32: a value on a boundary counts low
+    w_bar = max(align, math.floor(width / align + 0.5 - eps) * align)
+    h_bar = max(align, math.floor(height / align + 0.5 - eps) * align)
+    max_px = max_tokens * align * align
+    if w_bar * h_bar > max_px:
+        beta = math.sqrt(width * height / max_px)
+        w_bar = max(align, math.floor(width / beta / align - eps) * align)
+        h_bar = max(align, math.floor(height / beta / align - eps) * align)
+    return max(1, (w_bar // align) * (h_bar // align))
+
+
+@dataclasses.dataclass
+class OpenedVideo:
+    """A video on disk, probed but not decoded: what is known of it before its frames cost anything."""
+    path: Path
+    duration: float | None
+    size: tuple[int, int] | None
+    eff_fps: float
+    cap_frames: int
+
+    def pairs_at_least(self) -> int:
+        """The fewest temporal pairs sampling will give (one frame of margin on the fps filter's rounding)."""
+        if not self.duration:
+            return 1
+        frames = min(self.cap_frames, max(2, math.floor(self.duration * self.eff_fps) - 1))
+        return (frames + 1) // 2
+
+    def tokens_at_least(self, max_tokens: int, marker_tokens: int = 0) -> int:
+        """The fewest prompt tokens this video becomes: its pairs, each with its image tokens and marker_tokens
+        (the timestamp and the start / end markers)."""
+        per_pair = pair_tokens_at_least(*self.size, max_tokens) if self.size else 1
+        return self.pairs_at_least() * (per_pair + marker_tokens)
+
+
+@contextlib.contextmanager
+def opened_video(source: str, *, fps: float | None = None, max_frames: int | None = None, offline: bool = False):
+    """The video copied or found on disk and probed (duration, frame size), not yet decoded: its token count can be
+    checked before decoding.  The copy is removed when the block ends."""
+    if not shutil.which("ffmpeg"):
         raise ValueError("native video support requires ffmpeg on PATH")
     target_fps = float(fps) if (fps is not None and fps > 0) else DEFAULT_VIDEO_FPS
     cap_frames = max(2, int(max_frames) if (max_frames is not None and max_frames > 0) else DEFAULT_VIDEO_MAX_FRAMES)
     if cap_frames % 2 == 1:
         cap_frames += 1
-
     with tempfile.TemporaryDirectory(prefix="strata-video-") as td:
-        tmpdir = Path(td)
-        video_path = _materialize_video(source, tmpdir, offline=offline)
+        video_path = _materialize_video(source, Path(td), offline=offline)
         duration = _probe_duration(video_path)
-
         # Choose an effective fps that keeps decoded frame count <= cap_frames across the whole clip.
         eff_fps = target_fps
         if duration is not None and duration > 0:
@@ -132,19 +190,26 @@ def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int
                 eff_fps = max(0.05, cap_frames / duration)
             elif est < 2.0:
                 eff_fps = max(target_fps, 2.0 / max(duration, 0.1))
+        yield OpenedVideo(video_path, duration, _probe_size(video_path), eff_fps, cap_frames)
 
-        frames_dir = tmpdir / "frames"
-        frames_dir.mkdir()
+
+def sample_opened(v: OpenedVideo) -> list[VideoPair]:
+    """Decode an opened video into temporal pairs [(frame0_bytes, frame1_bytes, timestamp_s), ...]."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ValueError("native video support requires ffmpeg on PATH")
+    with tempfile.TemporaryDirectory(prefix="strata-frames-") as td:
+        frames_dir = Path(td)
         pattern = str(frames_dir / "f_%05d.jpg")
         cmd = [
             ffmpeg, "-hide_banner", "-loglevel", "error",
             # the input is always a local file (the client's path, or the copy of a download or a data: URL): a playlist
             # inside it (HLS, ffconcat) cannot make ffmpeg open a URL, offline mode included
             "-protocol_whitelist", "file",
-            "-i", str(video_path),
-            "-vf", f"fps={eff_fps:.6f}",
+            "-i", str(v.path),
+            "-vf", f"fps={v.eff_fps:.6f}",
             "-q:v", "2",
-            "-frames:v", str(cap_frames + 4),
+            "-frames:v", str(v.cap_frames + 4),
             pattern,
         ]
         try:
@@ -163,11 +228,18 @@ def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int
         # The fps filter's output frame k is the input frame nearest to k / eff_fps: that is its time in the video.
         idxs = list(range(len(files)))
         # Uniformly subsample if ffmpeg produced more than cap_frames (e.g. missing container duration).
-        if len(files) > cap_frames:
+        if len(files) > v.cap_frames:
             n = len(files)
-            idxs = [round(i * (n - 1) / (cap_frames - 1)) for i in range(cap_frames)]
+            idxs = [round(i * (n - 1) / (v.cap_frames - 1)) for i in range(v.cap_frames)]
             files = [files[i] for i in idxs]
-        return pairs_of([p.read_bytes() for p in files], [k / eff_fps for k in idxs])
+        return pairs_of([p.read_bytes() for p in files], [k / v.eff_fps for k in idxs])
+
+
+def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int | None = None,
+                       offline: bool = False) -> list[VideoPair]:
+    """Decode a video (data: URL, http(s) URL or local path) into temporal pairs."""
+    with opened_video(source, fps=fps, max_frames=max_frames, offline=offline) as v:
+        return sample_opened(v)
 
 
 def pairs_of(frames: list[bytes], times: list[float]) -> list[VideoPair]:

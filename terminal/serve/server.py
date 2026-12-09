@@ -5124,6 +5124,24 @@ class Service:
         """Whether this server supports native 2-tap temporal Conv3D video encoding."""
         return bool(self.vision is not None and getattr(self.vision, "supports_video_pair", False))
 
+    def _refuse_videos_that_cannot_fit(self, ids: list[int], opened: list, encoded_ids) -> None:
+        """A ContextOverflow before any video is decoded or encoded, when the fewest tokens the videos can make
+        (video.OpenedVideo.tokens_at_least: the frame size, the reader's --max-tokens, the pairs sampling gives at
+        least) leave no room to answer.  Pictures count one token each here: the full check after encoding stays."""
+        ctx = self.engine.max_context if self.engine.max_context > 0 else getattr(self.engine, "known_ctx", 0)
+        if ctx <= 0:
+            return
+        limit = getattr(self.vision, "max_tokens", 0) or 0
+        marker = len(self.tok.encode("<0.0 seconds>", parse_special=False)) + 2      # the timestamp, start and end
+        # each video's <|vision_start|><|video_pad|><|vision_end|> in the prompt becomes its pairs
+        at_least = len(ids) + sum(v.tokens_at_least(limit, marker) - 3 for v in opened)
+        if ctx - CTX_SLACK - at_least < 1:
+            self.forget_prompt(encoded_ids)
+            raise ContextOverflow("request exceeds the context window: "
+                                  f"prompt (at least {at_least} tokens, {len(opened)} video(s) counted before decoding) "
+                                  f"leaves no room to answer in the context ({ctx}); requests are never truncated; "
+                                  f"send a shorter or smaller video, or a lower fps", prompt=at_least, context=ctx)
+
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
         for every level (0: none); else the level's own (INKLING_BUDGET_BY_EFFORT)."""
@@ -6206,15 +6224,27 @@ class Service:
                 gguf_images = True
             else:
                 from serve import video as video_mod
-                for item in media_of(messages):
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGone()
-                    if item["type"] == "image":
-                        media_plan.append(("image", fetch(item["source"])))
-                    elif item["type"] == "video":
-                        pairs = video_mod.sample_video_pairs(
-                            item["source"], fps=item.get("fps"), offline=self.offline)
-                        media_plan.append(("video", pairs))
+                items = list(media_of(messages))
+                with contextlib.ExitStack() as videos_open:
+                    # every video is copied and probed first, and none is decoded or encoded when even the fewest
+                    # tokens they can make do not fit: a 400 in a moment, not after a minute of decoding
+                    opened = []
+                    for item in items:
+                        if item["type"] == "video":
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            opened.append(videos_open.enter_context(video_mod.opened_video(
+                                item["source"], fps=item.get("fps"), offline=self.offline)))
+                    if opened:
+                        self._refuse_videos_that_cannot_fit(ids, opened, encoded_ids)
+                    still = iter(opened)
+                    for item in items:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        if item["type"] == "image":
+                            media_plan.append(("image", fetch(item["source"])))
+                        elif item["type"] == "video":
+                            media_plan.append(("video", video_mod.sample_opened(next(still))))
         if media_plan:
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
             vpad = self.tok.encode(VIDEO_PAD, parse_special=True)[0] if videos else None

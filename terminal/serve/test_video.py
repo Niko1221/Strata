@@ -191,6 +191,8 @@ class _StubVision:
     def __init__(self, tmpdir: Path):
         self.dir = tmpdir
         self.supports_video_pair = True
+        self.video = True                   # the config's vision section has "video": true
+        self.max_tokens = 1024
         self.calls = []
 
     def encode(self, src, keep=()):
@@ -208,47 +210,63 @@ class _StubVision:
         return p, 6
 
 
+def _stub_service(tmpdir: Path, max_context: int = 4096):
+    svc = object.__new__(server.Service)
+    svc.tok = _StubTok()
+    svc.vision = _StubVision(tmpdir)
+    svc.engine = types.SimpleNamespace(max_context=max_context, info={}, starting=False)
+    svc.embeddings = types.SimpleNamespace(path=None, keys=None, hy4=None, inkling=None)
+    svc.fifo = server.threading.Lock()
+    svc.prompts = None
+    svc.mcp = None
+    svc.offline = False
+    svc.hy4 = False
+    svc.inkling = False
+    svc.ling32 = False
+    svc.fit_max_tokens = True
+    svc.last_image_at = 0.0
+    svc._vision_up = lambda: None
+    svc._drop_hy4_images = lambda x: None
+    svc._note_unreadable_tool_images = lambda messages, cancel=None: {}
+    svc.encode_prompt = lambda messages, tools, kwargs: svc.tok.encode(
+        f"{server.VISION_START}{server.IMAGE_PAD}{server.VISION_END}"
+        f"{server.VISION_START}{server.VIDEO_PAD}{server.VISION_END}hi",
+        parse_special=True,
+    )
+    return svc
+
+
+_MSGS = [{
+    "role": "user",
+    "content": [
+        {"type": "image", "source": "data:image/png;base64,AAAA"},
+        {"type": "video", "source": "/tmp/fake.mp4"},
+        {"type": "text", "text": "hi"},
+    ],
+}]
+
+
+def _opened(duration=1.0, size=(64, 64)):
+    """A stand-in for video.opened_video: probed, nothing on disk."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def opened(source, *, fps=None, max_frames=None, offline=False):
+        yield video.OpenedVideo(Path("fake.mp4"), duration, size, 2.0, 32)
+    return opened
+
+
 class TestVideoPromptExpansion(unittest.TestCase):
     def test_mixed_image_and_video_expansion_preserves_video_pad(self):
         with tempfile.TemporaryDirectory(prefix="strata-test-prep-") as td:
-            tmpdir = Path(td)
-            svc = object.__new__(server.Service)
-            svc.tok = _StubTok()
-            svc.vision = _StubVision(tmpdir)
-            svc.engine = types.SimpleNamespace(max_context=4096, info={}, starting=False)
-            svc.embeddings = types.SimpleNamespace(path=None, keys=None, hy4=None, inkling=None)
-            svc.fifo = server.threading.Lock()
-            svc.prompts = None
-            svc.mcp = None
-            svc.offline = False
-            svc.hy4 = False
-            svc.inkling = False
-            svc.ling32 = False
-            svc.fit_max_tokens = True
-            svc.last_image_at = 0.0
-            svc._vision_up = lambda: None
-            svc._drop_hy4_images = lambda x: None
-            svc._note_unreadable_tool_images = lambda messages, cancel=None: {}
-            svc.encode_prompt = lambda messages, tools, kwargs: svc.tok.encode(
-                f"{server.VISION_START}{server.IMAGE_PAD}{server.VISION_END}"
-                f"{server.VISION_START}{server.VIDEO_PAD}{server.VISION_END}hi",
-                parse_special=True,
-            )
-
-            msgs = [{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": "data:image/png;base64,AAAA"},
-                    {"type": "video", "source": "/tmp/fake.mp4"},
-                    {"type": "text", "text": "hi"},
-                ],
-            }]
+            svc = _stub_service(Path(td))
             fake_pairs = [
                 video.VideoPair(b"f0", b"f1", 0.5),
                 video.VideoPair(b"f2", b"f3", 1.5),
             ]
-            with mock.patch("serve.video.sample_video_pairs", return_value=fake_pairs):
-                ids, _, _ = svc.prepare(msgs, None, {}, max_new=16)
+            with mock.patch("serve.video.opened_video", _opened()), \
+                    mock.patch("serve.video.sample_opened", return_value=fake_pairs):
+                ids, _, _ = svc.prepare(_MSGS, None, {}, max_new=16)
 
             self.assertEqual(ids.count(248056), 4)
             self.assertEqual(ids.count(248057), 12)  # 2 pairs * 6 tokens
@@ -256,6 +274,64 @@ class TestVideoPromptExpansion(unittest.TestCase):
             self.assertIsNotNone(svc.embeddings.path)
             self.assertEqual(len(svc.embeddings.keys), 3)
             Path(svc.embeddings.path).unlink(missing_ok=True)
+
+    def test_a_video_that_cannot_fit_is_refused_before_decoding(self):
+        # 180 s of 1080p at 2 fps, 32 frames: at least 16 pairs of 966 tokens; a 4K context cannot hold it, and
+        # neither ffmpeg's decode nor the reader runs
+        with tempfile.TemporaryDirectory(prefix="strata-test-prep-") as td:
+            svc = _stub_service(Path(td), max_context=4096)
+            forgotten = []
+            svc.forget_prompt = forgotten.append
+            with mock.patch("serve.video.opened_video", _opened(180.0, (1920, 1080))), \
+                    mock.patch("serve.video.sample_opened") as sample:
+                with self.assertRaises(server.ContextOverflow) as cm:
+                    svc.prepare(_MSGS, None, {}, max_new=16)
+            sample.assert_not_called()
+            self.assertEqual(svc.vision.calls, [])
+            self.assertIn("before decoding", str(cm.exception))
+            self.assertIn("requests are never truncated", str(cm.exception))
+            self.assertEqual(len(forgotten), 1)
+
+    def test_a_video_that_fits_is_not_refused_early(self):
+        with tempfile.TemporaryDirectory(prefix="strata-test-prep-") as td:
+            svc = _stub_service(Path(td), max_context=65536)
+            with mock.patch("serve.video.opened_video", _opened(180.0, (1920, 1080))), \
+                    mock.patch("serve.video.sample_opened", return_value=[video.VideoPair(b"a", b"b", 0.25)]):
+                ids, _, _ = svc.prepare(_MSGS, None, {}, max_new=16)
+            self.assertEqual(ids.count(248057), 6)
+            Path(svc.embeddings.path).unlink(missing_ok=True)
+
+
+class TestVideoTokenFloor(unittest.TestCase):
+    def test_pair_tokens_follow_the_readers_smart_resize(self):
+        # measured with strata-vision (Qwen3.8-Flash-Next mmproj, --max-tokens 1024): 640x360 -> 220 tokens,
+        # 1280x720 -> 920, 1920x1080 -> 1008; the floor never counts more than the reader makes
+        self.assertEqual(video.pair_tokens_at_least(640, 360, 1024), 220)
+        self.assertLessEqual(video.pair_tokens_at_least(1280, 720, 1024), 920)
+        self.assertLessEqual(video.pair_tokens_at_least(1920, 1080, 1024), 1008)
+        self.assertGreater(video.pair_tokens_at_least(1920, 1080, 1024), 900)
+        self.assertLessEqual(video.pair_tokens_at_least(1920, 1080, 300), 300)
+        self.assertEqual(video.pair_tokens_at_least(1920, 1080, 0), 1)       # no known limit: no floor
+
+    def test_pairs_at_least_never_exceeds_what_sampling_gives(self):
+        for duration in (0.3, 1.0, 2.6, 8.0, 9.0, 33.3, 180.0):
+            v = video.OpenedVideo(Path("x"), duration, (64, 64), 2.0, 32)
+            frames = min(32, max(2, round(duration * 2.0)))
+            self.assertLessEqual(v.pairs_at_least(), (frames + 1) // 2, duration)
+        self.assertEqual(video.OpenedVideo(Path("x"), None, None, 2.0, 32).pairs_at_least(), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+    def test_opened_video_is_probed_and_its_floor_holds(self):
+        with tempfile.TemporaryDirectory(prefix="strata-test-vid-") as td:
+            mp4 = Path(td) / "clip.mp4"
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "color=c=gray:s=640x360:d=9:r=30", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+                           check=True)
+            with video.opened_video(str(mp4), fps=2.0) as v:
+                self.assertEqual(v.size, (640, 360))
+                pairs = video.sample_opened(v)
+                self.assertLessEqual(v.pairs_at_least(), len(pairs))
+                self.assertEqual(len(pairs), 9)
 
 
 if __name__ == "__main__":
