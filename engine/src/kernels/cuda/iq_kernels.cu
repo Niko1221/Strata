@@ -2003,7 +2003,9 @@ __device__ __forceinline__ void row_dot_80_sub16(const uint8_t* row, const block
 // warp_sum adds lane + 16, then + 8, then 4, 2, 1.  Here lane t of 8 keeps the four sums of the lanes t, t + 8, t + 16 and
 // t + 24 (v = 0..3) and adds them (v0 + v2) + (v1 + v3), which is what the first two steps give; 3 steps follow.  A trellis
 // block is 8 lanes, so lane t always takes lane t of block v + 4 j: its bit offsets are the same for all 20 calls.
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+// J = dots / 32 calls per lane: 5 at 160 dots (n_embd 2560), 4 at 128 (Qwen4's n_embd 2048), 1 at 32 (its n_ff 512 down
+// rows); lane t of the full warp's lanes t + 8 v takes the calls k = t + 8 v + 32 j, the same for every J.
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, int J = 5>
 __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
@@ -2015,7 +2017,7 @@ __device__ __forceinline__ void row_dot_160_sub8(const uint8_t* row, const block
 #pragma unroll
         for (int c = 0; c < NC; ++c) p[v][c] = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < J; ++j) {
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
             const int kbx = v + 4 * j, iqs = F::step * t;
@@ -2331,7 +2333,7 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
 constexpr int GRP_NC = 4;
 
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true, bool SUB8_Q4 = false>
 __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -2344,7 +2346,9 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     if constexpr (SUB16 && (TG == 144 || TG == 145)) {
-        if (nb * Fmt<TG>::ipb == 160) {   // the trellis rows (tq_sub8_on): 160 dots at n_embd 2560, 8 lanes a row
+        // the trellis rows (tq_sub8_on): 160 dots at n_embd 2560, or 128 at n_embd 2048 when launched for them (SUB8_Q4), 8 lanes a row
+        if (nb * Fmt<TG>::ipb == 160 || (SUB8_Q4 && nb * Fmt<TG>::ipb == 128)) {
+            const bool k160 = nb * Fmt<TG>::ipb == 160;
             const int subwarp = threadIdx.x >> 3, t = threadIdx.x & 7;
             const int row = blockIdx.x * 32 + subwarp;            // 0 .. 2*n_ff
             if (row >= 2 * L.n_ff) return;
@@ -2361,24 +2365,28 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
                     if (n == 1) {
-                        const int off1[1] = { ent_tok[e] * 80 };
+                        const int off1[1] = { ent_tok[e] * xb };
                         float s1[1];
-                        row_dot_160_sub8<TG, 1, true, STAGE_GRID>(wr, xq, off1, 1, t, s1, s_grid);
+                        if (k160) row_dot_160_sub8<TG, 1, true, STAGE_GRID, 5>(wr, xq, off1, 1, t, s1, s_grid);
+                        else row_dot_160_sub8<TG, 1, true, STAGE_GRID, 4>(wr, xq, off1, 1, t, s1, s_grid);
                         if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0] * sc;
                     } else if (n == 2) {
-                        const int off2[2] = { ent_tok[e] * 80, ent_tok[e + 1] * 80 };
+                        const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
                         float s2[2];
-                        row_dot_160_sub8<TG, 2, true, STAGE_GRID>(wr, xq, off2, 2, t, s2, s_grid);
+                        if (k160) row_dot_160_sub8<TG, 2, true, STAGE_GRID, 5>(wr, xq, off2, 2, t, s2, s_grid);
+                        else row_dot_160_sub8<TG, 2, true, STAGE_GRID, 4>(wr, xq, off2, 2, t, s2, s_grid);
                         if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = s2[t] * sc;
                     } else if (n == 3) {
-                        const int off3[3] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80 };
+                        const int off3[3] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb };
                         float s3[3];
-                        row_dot_160_sub8<TG, 3, true, STAGE_GRID>(wr, xq, off3, 3, t, s3, s_grid);
+                        if (k160) row_dot_160_sub8<TG, 3, true, STAGE_GRID, 5>(wr, xq, off3, 3, t, s3, s_grid);
+                        else row_dot_160_sub8<TG, 3, true, STAGE_GRID, 4>(wr, xq, off3, 3, t, s3, s_grid);
                         if (t < 3) dst[(size_t) (e + t) * L.n_ff + r] = s3[t] * sc;
                     } else {
-                        const int off4[4] = { ent_tok[e] * 80, ent_tok[e + 1] * 80, ent_tok[e + 2] * 80, ent_tok[e + 3] * 80 };
+                        const int off4[4] = { ent_tok[e] * xb, ent_tok[e + 1] * xb, ent_tok[e + 2] * xb, ent_tok[e + 3] * xb };
                         float s4[4];
-                        row_dot_160_sub8<TG, 4, true, STAGE_GRID>(wr, xq, off4, 4, t, s4, s_grid);
+                        if (k160) row_dot_160_sub8<TG, 4, true, STAGE_GRID, 5>(wr, xq, off4, 4, t, s4, s_grid);
+                        else row_dot_160_sub8<TG, 4, true, STAGE_GRID, 4>(wr, xq, off4, 4, t, s4, s_grid);
                         if (t < 4) dst[(size_t) (e + t) * L.n_ff + r] = s4[t] * sc;
                     }
                 }
@@ -4065,6 +4073,12 @@ bool tq_sub8_on() {
     }();
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
+}
+// STRATA_TQ_SUB8_Q4 (default on, 0 off): the 8-lane trellis rows at Qwen4-35B-A3B's expert shape too (gate/up at n_embd
+// 2048, down at n_ff 512), where tq_sub8_on() holds; bitwise the full-warp rows' sums
+bool tq_sub8_q4_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_TQ_SUB8_Q4"); return !(v != nullptr && v[0] == '0'); }();
+    return on && tq_sub8_on();
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {
@@ -6082,6 +6096,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 native_gu_multi_kernel<TG, true, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
                 return;
             }
+            if (tq_sub8_q4_on() && (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb == 128) {
+                dim3 g8 = grid;
+                g8.x = (unsigned) ((2 * L.n_ff + 31) / 32);
+                native_gu_multi_kernel<TG, true, true, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
         }
         if (!g_stage_grid || ((TG == 18 || TG == 21) && !stage_tables_on()) || (kTqType<TG> && !tq_stage_on())) {
             if (g_no_sub16_gu) native_gu_multi_kernel<TG, false, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -6146,6 +6166,54 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
     }
 }
 
+// The trellis down rows at n_ff 512 (K = 32 dots, Qwen4-35B-A3B): 8 lanes a row (row_dot_160_sub8 with one call per lane),
+// 32 rows a block, the activations read from global memory as the full-warp kernel reads them; the codebook staged.
+template<int TD>
+__global__ void __launch_bounds__(256) tq_down_sub8_k32_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_dst,
+                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                               float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, true>::value);
+    const uint32_t* s_grid = stage_iq_grid<TD, true>(s_grid_buf, threadIdx.x, 256);
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
+    if (r >= L.n_embd) return;
+    const size_t w_off = L.down_off + (size_t) r * L.d_row;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            const block_q8_1* x = hq + (size_t) e * 16;
+            if (n == 1) {
+                const int off1[1] = { 0 };
+                float s1[1];
+                row_dot_160_sub8<TD, 1, true, true, 1>(wr, x, off1, 1, t, s1, s_grid);
+                if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+            } else if (n == 2) {
+                const int off2[2] = { 0, 16 };
+                float s2[2];
+                row_dot_160_sub8<TD, 2, true, true, 1>(wr, x, off2, 2, t, s2, s_grid);
+                if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s2[t];
+            } else if (n == 3) {
+                const int off3[3] = { 0, 16, 32 };
+                float s3[3];
+                row_dot_160_sub8<TD, 3, true, true, 1>(wr, x, off3, 3, t, s3, s_grid);
+                if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s3[t];
+            } else {
+                const int off4[4] = { 0, 16, 32, 48 };
+                float s4[4];
+                row_dot_160_sub8<TD, 4, true, true, 1>(wr, x, off4, 4, t, s4, s_grid);
+                if (t < 4) out[(size_t) ent_dst[e + t] * L.n_embd + r] = s4[t];
+            }
+        }
+    }
+}
+
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -6171,6 +6239,12 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                     neon2_tqk7_down_kernel<<<gn, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                     return;
                 }
+            }
+            if (tq_sub8_q4_on() && L.n_ff == 512 && L.n_embd % 32 == 0) {
+                dim3 g8 = grid;
+                g8.x = (unsigned) (L.n_embd / 32);
+                tq_down_sub8_k32_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
             }
         }
         if (tq_stage_on() || tq_sub8_on()) {

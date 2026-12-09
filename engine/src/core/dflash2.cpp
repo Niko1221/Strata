@@ -51,15 +51,20 @@ Dflash2Drafter::~Dflash2Drafter() {
         if (e) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t& e : exec_tree_)
         if (e) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : exec_a_)
+        if (e) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : exec_b_)
+        if (e) cudaGraphExecDestroy(e);
+    if (ev_front_) cudaEventDestroy(ev_front_);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
-    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); if (!shared_bufs_) fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
-    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); if (!shared_bufs_) fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
@@ -640,7 +645,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, int part) {
     using namespace kernels;
     try {
         static const bool causal = [] {
@@ -648,6 +653,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             return dflash2_causal_attention(mode ? mode : "", kGeometryName);
         }();
         const int B = kRows;
+        if (part != 2) {   // part 2 (the shared head's tail) starts at the top-k
         if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
@@ -699,14 +705,20 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
-        const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
+        if (part == 1) {   // the shared head's front: the selector's projection here; the head runs once for every slot, then the tail
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
+            stamp("gemm:candidate_selector.hidden_projection");
+            return true;
+        }
+        }   // part != 2
+        const bool hs_fork = part == 0 && fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_, xdp_);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
-        if (!skip_part("head")) {
+        if (part == 0 && !skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
             if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -719,7 +731,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
+        else if (part == 0) gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
         const auto& succ_t = find("candidate_selector.successor_codebook");
@@ -764,8 +776,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
     return true;
 }
 
-bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
-    cudaGraphExec_t& slot = tree_mode_ ? exec_tree_[n] : exec_[n];
+bool Dflash2Drafter::capture(int n, const float* taps, std::string& err, int part) {
+    cudaGraphExec_t& slot = part == 1 ? exec_a_[n] : part == 2 ? exec_b_[tree_mode_ ? 1 : 0] : tree_mode_ ? exec_tree_[n] : exec_[n];
     if (slot) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     struct Df2PdlScope {
@@ -774,13 +786,16 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         ~Df2PdlScope() { kernels::pdl_scope() = prev; }
     };
     const Df2PdlScope pdl_guard(kernels::pdl_supported());
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     bool ok = true;
+    if (part == 2) {
+        ok = record_block(cs_, err, false, 2);
+    } else {
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     if (n == 0) {
         // block-only draft graph used after wide (> kRows) verify commits whose context rows were flushed via context()
         kernels::df2_rope_table_inv(d_meta_ + 8, kRows, rope_inv_, rt_blk_, cs_);
         fork_ = false;
-        ok = record_block(cs_, err, false);
+        ok = record_block(cs_, err, false, part);
     } else {
         kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
         // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
@@ -798,10 +813,11 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         }
         ok = record_context(taps, n, fork_ ? cs2_ : cs_, err, false);
         if (fork_) cudaEventRecord(ev_join_, cs2_);
-        if (ok) ok = record_block(cs_, err, false);
+        if (ok) ok = record_block(cs_, err, false, part);
         if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
         fork_ = false;
     }
+    }   // part != 2
     cudaGraph_t graph = nullptr;
     cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
@@ -910,6 +926,10 @@ void Dflash2Drafter::set_max_drafts(int n) {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_tree_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_a_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_b_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }
@@ -921,6 +941,7 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
         cudaDeviceSynchronize();
         for (auto& e : exec_tree_)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        if (exec_b_[1]) { cudaGraphExecDestroy(exec_b_[1]); exec_b_[1] = nullptr; }
     }
     tree_mode_ = on;
     tree_sink_ = tail_sink;
@@ -951,6 +972,11 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     for (int i = 0; i < 8; ++i) { h_meta_[i] = i; h_meta_[8 + i] = i; }
     for (int n = 0; n <= kRows; ++n)
         if (!capture(n, taps, err)) return false;
+    if (shared_bufs_) {
+        for (int n = 0; n <= kRows; ++n)
+            if (!capture(n, taps, err, 1)) return false;
+        if (!capture(0, taps, err, 2)) return false;
+    }
     graph_taps_ = taps;
     ms_capture = ms_since(t0);
     return true;
@@ -1401,6 +1427,118 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 }
 
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+    return draft_launch_impl(taps, n_new, pos0, anchor, false, err);
+}
+
+bool Dflash2Drafter::draft_launch_front(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+    if (!split_ready()) { err = "dflash2: draft_launch_front without shared head buffers (or with STRATA_DF2_PROFILE)"; return false; }
+    return draft_launch_impl(taps, n_new, pos0, anchor, true, err);
+}
+
+bool Dflash2Drafter::draft_launch_tail(cudaEvent_t head_done, std::string& err) {
+    if (!launched_) { err = "dflash2: draft_launch_tail without draft_launch_front"; return false; }
+    const OnDevice on_device(device_);
+    cudaGraphExec_t& ex = exec_b_[tree_mode_ ? 1 : 0];
+    if (!ex && !capture(0, nullptr, err, 2)) return false;
+    if (cudaStreamWaitEvent(cs_, head_done, 0) != cudaSuccess || cudaGraphLaunch(ex, cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft tail: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) cudaStreamQuery(cs_);
+    return true;
+}
+
+bool Dflash2Drafter::share_head_buffers(uint8_t* xq, float* logits, std::string& err) {
+    if (!bound_ || xq == nullptr || logits == nullptr) { err = "dflash2: share_head_buffers needs a bound drafter and two buffers"; return false; }
+    const OnDevice on_device(device_);
+    if (!ev_front_ && cudaEventCreateWithFlags(&ev_front_, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: shared head event"; return false; }
+    cudaDeviceSynchronize();
+    for (auto* set : {&exec_, &exec_tree_, &exec_a_})
+        for (auto& e : *set)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_b_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    graph_taps_ = nullptr;
+    if (!shared_bufs_) {
+        if (xq_) cudaFree(xq_);
+        if (logits_) cudaFree(logits_);
+    }
+    xq_ = xq;
+    logits_ = logits;
+    shared_bufs_ = true;
+    return true;
+}
+
+bool Dflash2Drafter::shared_head_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_BATCH_DF2_SHARED_HEAD"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+Dflash2SharedHead::~Dflash2SharedHead() {
+    if (device_ < 0) return;
+    const OnDevice on_device(device_);
+    cudaDeviceSynchronize();
+    if (xq_) cudaFree(xq_);
+    if (logits_) cudaFree(logits_);
+    if (ev_) cudaEventDestroy(ev_);
+    if (hs_) cudaStreamDestroy(hs_);
+}
+
+bool Dflash2SharedHead::init(const std::vector<Dflash2Drafter*>& slots, std::string& err) {
+    if (slots.empty() || slots[0] == nullptr) { err = "no slot drafters"; return false; }
+    const Dflash2Drafter& s0 = *slots[0];
+    for (const Dflash2Drafter* s : slots) {
+        if (s == nullptr || s->device() != s0.device()) { err = "the slot drafters are on different cards"; return false; }
+        if (s->head_weights() != s0.head_weights() || s->head_type() != s0.head_type() || s->n_draft_vocab() != s0.n_draft_vocab() ||
+            s->n_embd() != s0.n_embd()) { err = "the slot drafters do not share one head"; return false; }
+    }
+    if (s0.head_weights() == nullptr) { err = "the slot drafters have no head bound"; return false; }
+    const int dev = s0.device();
+    const OnDevice on_device(dev);
+    const size_t n = slots.size();
+    const size_t xq_slot = kernels::native_q8_1_bytes(s0.n_embd(), 1) * (size_t) Dflash2Drafter::kDrafts;
+    const size_t lg = (size_t) Dflash2Drafter::kDrafts * (size_t) s0.n_draft_vocab();
+    uint8_t* xq = nullptr;
+    float* logits = nullptr;
+    cudaStream_t hs = nullptr;
+    cudaEvent_t ev = nullptr;
+    if (cudaMalloc((void**) &xq, xq_slot * n + 4096) != cudaSuccess || cudaMalloc((void**) &logits, lg * n * sizeof(float)) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&hs, cudaStreamNonBlocking) != cudaSuccess || cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        if (xq) cudaFree(xq);
+        if (logits) cudaFree(logits);
+        if (hs) cudaStreamDestroy(hs);
+        (void) cudaGetLastError();
+        err = "the shared head buffers do not fit";
+        return false;
+    }
+    cudaMemset(xq, 0, xq_slot * n + 4096);
+    cudaMemset(logits, 0, lg * n * sizeof(float));
+    device_ = dev; head_w_ = s0.head_weights(); head_type_ = s0.head_type(); n_embd_ = s0.n_embd(); n_dvocab_ = s0.n_draft_vocab();
+    xq_slot_ = xq_slot; xq_ = xq; logits_ = logits; hs_ = hs; ev_ = ev;
+    for (size_t b = 0; b < n; ++b)
+        if (!slots[b]->share_head_buffers(xq_ + b * xq_slot_, logits_ + b * lg, err)) return false;
+    slots_ = slots;
+    return true;
+}
+
+bool Dflash2SharedHead::run(const std::vector<int>& launched, std::string& err) {
+    if (launched.empty()) return true;
+    const OnDevice on_device(device_);
+    int rows_slots = 0;
+    for (const int b : launched) {
+        if (b < 0 || (size_t) b >= slots_.size()) { err = "shared head: slot out of range"; return false; }
+        rows_slots = std::max(rows_slots, b + 1);
+        if (cudaStreamWaitEvent(hs_, slots_[(size_t) b]->front_event(), 0) != cudaSuccess) { err = "shared head: wait"; return false; }
+    }
+    // kDrafts rows a slot, contiguous: slot b's rows are b * kDrafts ...; a slot that did not launch has stale rows here, whose logits nobody reads
+    kernels::native_mmvq(head_type_, head_w_, xq_, logits_, n_embd_, (int) n_dvocab_, Dflash2Drafter::kDrafts * rows_slots, hs_);
+    if (cudaEventRecord(ev_, hs_) != cudaSuccess) { err = std::string("shared head: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    for (const int b : launched)
+        if (!slots_[(size_t) b]->draft_launch_tail(ev_, err)) return false;
+    return true;
+}
+
+bool Dflash2Drafter::draft_launch_impl(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool front, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
@@ -1416,11 +1554,11 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         return false;
     }
     const int g_idx = wide ? 0 : n_new;
-    cudaGraphExec_t& ex = tree_mode_ ? exec_tree_[g_idx] : exec_[g_idx];
+    cudaGraphExec_t& ex = front ? exec_a_[g_idx] : tree_mode_ ? exec_tree_[g_idx] : exec_[g_idx];
     if (!prof_ && !ex) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + i); h_meta_[8 + i] = (int32_t) (pos0 + n_new + i); }
-        if (!capture(g_idx, taps, err)) return false;
+        if (!capture(g_idx, taps, err, front ? 1 : 0)) return false;
         if (!wide) graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
@@ -1445,6 +1583,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         prof_collect();
     } else
     if (cudaGraphLaunch(ex, cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (front && cudaEventRecord(ev_front_, cs_) != cudaSuccess) { err = std::string("dflash2 draft front: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;

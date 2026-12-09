@@ -6051,7 +6051,7 @@ int main(int argc, char** argv) {
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            o.batch <= 0 && o.peer_device < 0) {
+            o.peer_device < 0) {   // (also --batch: the batch windows plan their hits on the device too)
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
@@ -8848,6 +8848,7 @@ int main(int argc, char** argv) {
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;   // STRATA_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
+    strata::core::Dflash2SharedHead df2_shared_head;   // STRATA_BATCH_DF2_SHARED_HEAD=1: the slots' drafters read the head once a window
     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
 #else
     constexpr bool use_df2 = false;
@@ -8955,7 +8956,13 @@ int main(int argc, char** argv) {
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
+        int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
+        {   // STRATA_BATCH_MTP_FUSED=1: the slots draft through the solo drafter's buffers, min(max_t, 8) slots a chunk; give it
+            // one row per slot so --batch 4 drafts in one chunk (the solo window still drafts --spec - 1, set_max_drafts)
+            const char* fv = std::getenv("STRATA_BATCH_MTP_FUSED");
+            if (fv != nullptr && fv[0] != '\0' && fv[0] != '0' && batch_mtp && o.batch > 1 && o.layer_split.empty())
+                mtp_t = std::max(mtp_t, std::min(o.batch, (int) strata::kernels::kVerifyNarrowT));
+        }
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
@@ -9147,7 +9154,8 @@ int main(int argc, char** argv) {
     auto df2_head_bytes = [&]() -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
-        if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
+        // (--mtp-q4 head|all: the MTP's subset is Q4_0-sized, but DFlash2 gathers its own in the head's format - priced as when solo)
+        if (!df2_solo && o.mtp_q4 != "head" && o.mtp_q4 != "all") return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
         int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
@@ -14815,6 +14823,19 @@ int main(int argc, char** argv) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
                 d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+            }
+            if (strata::core::Dflash2Drafter::shared_head_env()) {
+                std::vector<strata::core::Dflash2Drafter*> ptrs;
+                for (auto& d : slot_df2) ptrs.push_back(d.get());
+                if (!df2_shared_head.init(ptrs, err)) {
+                    std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2_SHARED_HEAD: %s; each slot reads the head itself\n", err.c_str());
+                    err.clear();
+                } else {
+                    std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2_SHARED_HEAD: one head read a window for %zu slot drafters\n", slot_df2.size());
+                }
+            }
+            for (size_t b = 0; b < slot_df2.size(); ++b) {
+                auto& d = *slot_df2[b];
                 if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
@@ -16316,8 +16337,13 @@ int main(int argc, char** argv) {
 #else
         constexpr bool rdna23_no_pcie = false;
 #endif
+        // STRATA_VERIFY_DEVICE_HITS=1 with --batch: the batch windows plan their hits on the device, so the share without PCIe
+        // may go on although --batch is the only reason against it; fetch admission stays off (fetch_off still names --batch)
+        const bool dh_batch_ok = !rdna23_no_pcie && o.batch > 0 && no_pcie_block != nullptr && std::strcmp(no_pcie_block, "--batch") == 0 &&
+                                 !adapt_overlap() && std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
+                                 std::atoi(std::getenv("STRATA_VERIFY_DEVICE_HITS")) != 0;
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
-                                               : (fetch_off == nullptr);
+                                               : (fetch_off == nullptr || dh_batch_ok);
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -19034,6 +19060,11 @@ int main(int argc, char** argv) {
             };
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
+            static const bool draft_overlap = [] {
+                const char* v = std::getenv("STRATA_BATCH_DRAFT_OVERLAP");
+                return v == nullptr || v[0] != '0';
+            }();
+            std::vector<int> overlap_launched;
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -19096,7 +19127,8 @@ int main(int argc, char** argv) {
                         }
                         d.clear_deferred();
                         if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
-                            !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
+                            !(df2_shared_head.active() ? d.draft_launch_front(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)
+                                                       : d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err))) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
@@ -19134,6 +19166,27 @@ int main(int argc, char** argv) {
                 if (batch_mtp && !batch_df2 && sl.active) {
                     if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b]});
+                    } else if (draft_overlap) {
+                        // STRATA_BATCH_DRAFT_OVERLAP: queue this slot's draft now, wait for all slots after the loop
+                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                        const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess) {
+                            std::printf("ERR batch MTP slot %d: %s\n", b, cudaGetErrorString(cudaGetLastError()));
+                            return false;
+                        }
+                        if (slot_mtp[(size_t) b]->draft_launch(2, outb + first[t], pos[first[t]], keep[b] - 1, err)) {
+                            overlap_launched.push_back(b);
+                        } else if (!err.empty() ||
+                                   !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                                sl.draft.data(), err)) {
+                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            return false;
+                        } else {
+                            sl.draft_ready = true;
+                        }
                     } else {
                         // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                         // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
@@ -19153,7 +19206,19 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            for (const int b : overlap_launched) {   // STRATA_BATCH_DRAFT_OVERLAP: every slot's draft was queued above
+                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                if (!slot_mtp[(size_t) b]->draft_finish(bs[(size_t) b].draft.data(), err)) {
+                    std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                    return false;
+                }
+                bs[(size_t) b].draft_ready = true;
+            }
 #if defined(STRATA_HAVE_DFLASH2)
+            if (df2_shared_head.active() && !df2_shared_head.run(df2_launched, err)) {
+                std::printf("ERR batch DFlash2 shared head: %s\n", err.c_str());
+                return false;
+            }
             for (const int b : df2_launched) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
