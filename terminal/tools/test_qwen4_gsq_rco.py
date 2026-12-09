@@ -19,7 +19,8 @@ sys.path.insert(1, str(HERE.parent))
 import setup  # noqa: E402
 from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_fit  # noqa: E402
 
-UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
+UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M")
+UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 app names (UD-Q4_K_M: app 0.2.30, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
@@ -143,13 +144,13 @@ class Offering(unittest.TestCase):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     for be in ("cuda", "hip", None):
                         self.assertEqual(F.gsq_hidden("GSQ-RCO-IQ2_S", be), "GSQ-RCO builds need Strata app 0.2.29 or newer", (app, be))
-                        self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (app, be))
+                        self.assertEqual(F.offered_builds(be), F.BUILDS + UD_029, (app, be))
                     self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))          # a Mac keeps its own reason
-                    self.assertTrue(all(F.gsq_hidden(b, "cuda") is None for b in UD))
+                    self.assertTrue(all(F.gsq_hidden(b, "cuda") is None for b in UD_029))
             for app in ("0.2.29", "0.2.29.1", "0.3.0", " 0.2.30 ", ""):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
-                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + UD + GSQ_OLD, app)
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if app.startswith("0.2.29") else UD) + GSQ_OLD, app)
             with mock.patch.dict("os.environ", {}):
                 os.environ.pop("STRATA_APP_VERSION", None)
                 self.assertIsNone(F.app_too_old("gsq_rco"))
@@ -378,7 +379,7 @@ class OwnFiles(unittest.TestCase):
         for env, version in (({"STRATA_APP_VERSION": "0.2.28"}, None), ({"STRATA_APP_VERSION": "?"}, None), ({}, "0.1.75.2")):
             got = models(env, version)
             self.assertFalse(set(GSQ_OLD) & got, (env, version))
-            self.assertTrue(set(UD) <= got, (env, version))
+            self.assertTrue(set(UD_029 if env else UD) <= got, (env, version))          # an app older than 0.2.30 is not shown UD-Q4_K_M either
 
     def test_the_intake_takes_their_expert_types_on_nvidia_amd_and_intel_sycl(self):
         import qwen4_intake as I
