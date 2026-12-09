@@ -1026,6 +1026,19 @@ def run_launch(a: argparse.Namespace) -> int:
             if info and info.get("key"):
                 _say(info["key"])
                 return 0
+            # The launches that keep their key in <launch>.env (the run config JSON no
+            # longer carries credentials): the running rows name their launch settings.
+            from .runner import launch_dir
+            for name in ([a.preset] if a.preset else []) + [str(r.get("name") or "") for r in rows]:
+                if not name:
+                    continue
+                env_file = launch_dir() / f"{name}.env"
+                if env_file.is_file():
+                    key_line = next((l.split("=", 1)[1].strip() for l in env_file.read_text(encoding="utf-8-sig").splitlines()
+                                     if l.startswith("STRATA_API_KEY=")), "")
+                    if key_line:
+                        _say(key_line)
+                        return 0
             if not a.preset:
                 # not a launch: a model set up by setup.py keeps its key in its own strata-<model>.json (#3570)
                 found = setup_config_keys(getattr(a, "model", None))
