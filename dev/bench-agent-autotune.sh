@@ -33,6 +33,8 @@ STRATA_LAT_THRESHOLD="${STRATA_LAT_THRESHOLD:-10.0}"
 STRATA_QUALITY_THRESHOLD="${STRATA_QUALITY_THRESHOLD:-10.0}"
 STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
 STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
+STRATA_ITERATE="${STRATA_ITERATE:-0}"
+STRATA_MAX_ITERATIONS="${STRATA_MAX_ITERATIONS:-3}"
 
 DEV_PORT="${STRATA_PORT:-19184}"
 QUALIFIED_PORT=1234
@@ -130,6 +132,56 @@ STRATA_QUALITY_THRESHOLD="$STRATA_QUALITY_THRESHOLD" \
   "$REPO/dev/bench-agent-all.sh"
 
 AUTOTUNE_EXIT=$?
+
+# --- Phase 4: feedback loop (iterate and adjust parameters) ------------------
+if [[ "$STRATA_ITERATE" == 1 ]]; then
+  echo "==> Phase 4: feedback loop (iterate up to $STRATA_MAX_ITERATIONS times)"
+  ITERATION=0
+  while [[ $ITERATION -lt $STRATA_MAX_ITERATIONS ]]; do
+    ITERATION=$((ITERATION + 1))
+    echo "   iteration $ITERATION/$STRATA_MAX_ITERATIONS"
+
+    # Check if the result is improving or regressing vs approved baseline.
+    BASELINE_FLAGS_FILE="$REPO/dev/bench-agent-baseline-flags.json"
+    REGRESSION_COUNT=$(python3 -c "import json; d=json.load(open('$BASELINE_FLAGS_FILE')); print(d.get('gated_regressions', 0))" 2>/dev/null || echo 0)
+
+    if [[ "$REGRESSION_COUNT" -gt 0 ]]; then
+      echo "   regression detected: $REGRESSION_COUNT gated regression(s)"
+      # Increase STRATA_RUNS to get more statistical confidence.
+      NEW_RUNS=$((STRATA_RUNS + 2))
+      if [[ "$NEW_RUNS" -gt 10 ]]; then NEW_RUNS=10; fi
+      echo "   adjusting STRATA_RUNS=$NEW_RUNS (was $STRATA_RUNS)"
+      STRATA_RUNS="$NEW_RUNS"
+    else
+      echo "   no regression: result within baseline thresholds"
+      # Decrease STRATA_RUNS (we have enough data).
+      NEW_RUNS=$((STRATA_RUNS - 1))
+      if [[ "$NEW_RUNS" -lt 1 ]]; then NEW_RUNS=1; fi
+      echo "   adjusting STRATA_RUNS=$NEW_RUNS (was $STRATA_RUNS)"
+      STRATA_RUNS="$NEW_RUNS"
+    fi
+
+    # Re-run with adjusted STRATA_RUNS.
+    echo "==> re-running full suite (STRATA_RUNS=$STRATA_RUNS)"
+    STRATA_RUNS="$STRATA_RUNS" \
+    STRATA_MAX_RETRIES=0 \
+    STRATA_ISOLATE="$STRATA_ISOLATE" \
+    STRATA_BASELINE="$STRATA_BASELINE" \
+    STRATA_BASELINE_SAVE="$STRATA_BASELINE_SAVE" \
+    STRATA_FAIL_ON_REGRESSION="$STRATA_FAIL_ON_REGRESSION" \
+    STRATA_TOK_THRESHOLD="$STRATA_TOK_THRESHOLD" \
+    STRATA_LAT_THRESHOLD="$STRATA_LAT_THRESHOLD" \
+    STRATA_QUALITY_THRESHOLD="$STRATA_QUALITY_THRESHOLD" \
+      "$REPO/dev/bench-agent-all.sh"
+
+    # Check exit code from re-run.
+    RERUN_EXIT=$?
+    if [[ "$RERUN_EXIT" -ne 0 ]]; then
+      echo "   re-run failed (exit=$RERUN_EXIT); stopping iteration"
+      break
+    fi
+  done
+fi
 
 echo ""
 echo "==> autotune complete. exit=$AUTOTUNE_EXIT"

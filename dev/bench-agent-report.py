@@ -179,6 +179,7 @@ def build_html(
     quality_records: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
     stats_data: dict[str, Any] | None = None,
     baseline_flags: dict[str, Any] | None = None,
+    baseline_history: list[dict[str, Any]] | None = None,
 ) -> str:
     parts: list[str] = []
 
@@ -372,6 +373,30 @@ def build_html(
         parts.append("</tbody></table>")
         parts.append(section_footer())
 
+    # --- Baseline history ---
+    if baseline_history:
+        parts.append(section_header("Baseline Promotion History"))
+        parts.append(f'<p class="small">{len(baseline_history)} promotion events recorded.</p>')
+        parts.append('<table><thead><tr><th>Time (UTC)</th><th>Dataset FP</th>'
+                     '<th>Gated Regression</th><th>Regression Count</th>'
+                     '<th>Comparable Entries</th></tr></thead><tbody>')
+        for e in baseline_history[-10:]:
+            gated = e.get("gated_regression", False)
+            reg_count = e.get("regression_count", 0)
+            fp = e.get("dataset_fingerprint", "")
+            flags = e.get("flags", [])
+            comparable = len(flags)
+            gated_class = "badge-reg" if gated else "badge-pass"
+            parts.append(f"<tr>"
+                         f"<td>{html_escape(e.get('timestamp_utc', ''))}</td>"
+                         f"<td>{html_escape(fp)}</td>"
+                         f"<td><span class='badge {gated_class}'>{gated}</span></td>"
+                         f"<td>{reg_count}</td>"
+                         f"<td>{comparable}</td>"
+                         f"</tr>")
+        parts.append("</tbody></table>")
+        parts.append(section_footer())
+
     # --- Footer ---
     parts.append("""
 <div class="footer">
@@ -393,6 +418,7 @@ def main(argv=None) -> int:
     parser.add_argument("--quality", type=Path, help="dev engine results directory/file for quality scoring")
     parser.add_argument("--stats", type=Path, help="statistical significance JSON file")
     parser.add_argument("--baseline-flags", type=Path, help="baseline regression flags JSON file")
+    parser.add_argument("--baseline-history", type=Path, help="baseline history JSONL file")
     parser.add_argument("--dataset", type=Path, default=Path("benchmarks/strata_graph_eval_v1.jsonl"),
                         help="benchmark dataset with rubrics (for quality scoring)")
     parser.add_argument("--out", type=Path, default=Path("dev/bench-agent-report.html"),
@@ -434,9 +460,10 @@ def main(argv=None) -> int:
 
     stats_data = load_json(args.stats)
     baseline_flags = load_json(args.baseline_flags)
+    baseline_history = load_records(args.baseline_history) if args.baseline_history and args.baseline_history.is_file() else []
 
     html = build_html(live_records, dev_records, trend_records, quality_records,
-                      stats_data, baseline_flags)
+                      stats_data, baseline_flags, baseline_history)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(html, encoding="utf-8")

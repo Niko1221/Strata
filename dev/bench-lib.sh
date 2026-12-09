@@ -45,6 +45,7 @@ except Exception:
 
 validate_config() {
   local errors=0
+  local warnings=0
   local qc="${QUALIFIED_CONFIG:-}"
   local dc="${DEV_CONFIG:-}"
   local amf="${ABLITERATED_MODEL_FILE:-}"
@@ -62,14 +63,40 @@ validate_config() {
     if [[ ! -f "$qc" ]]; then
       echo "  MISSING qualified config: $qc"; errors=$((errors+1))
     else
-      echo "  OK   qualified config: $qc"
+      # Schema validation: check JSON validity and required fields.
+      local qc_valid
+      qc_valid=$(python3 -c "import json; d=json.load(open('$qc')); print('valid')" 2>/dev/null || echo "invalid")
+      if [[ "$qc_valid" == "invalid" ]]; then
+        echo "  INVALID qualified config JSON: $qc"; errors=$((errors+1))
+      else
+        # Check for required fields (model_name, context_size).
+        local qc_fields
+        qc_fields=$(python3 -c "import json; d=json.load(open('$qc')); print(d.get('model_name',''), d.get('context_size',''))" 2>/dev/null || echo "")
+        if [[ -z "$qc_fields" ]]; then
+          echo "  WARN qualified config missing required fields"; warnings=$((warnings+1))
+        fi
+        echo "  OK   qualified config: $qc (JSON valid)"
+      fi
     fi
   fi
 
   if [[ -z "$dc" || ! -f "$dc" ]]; then
     echo "  MISSING dev config: ${dc:-(unset)}"; errors=$((errors+1))
   else
-    echo "  OK   dev config: $dc"
+    # Schema validation: check JSON validity and required fields.
+    local dc_valid
+    dc_valid=$(python3 -c "import json; d=json.load(open('$dc')); print('valid')" 2>/dev/null || echo "invalid")
+    if [[ "$dc_valid" == "invalid" ]]; then
+      echo "  INVALID dev config JSON: $dc"; errors=$((errors+1))
+    else
+      # Check for required fields (model_name, context_size).
+      local dc_fields
+      dc_fields=$(python3 -c "import json; d=json.load(open('$dc')); print(d.get('model_name',''), d.get('context_size',''))" 2>/dev/null || echo "")
+      if [[ -z "$dc_fields" ]]; then
+        echo "  WARN dev config missing required fields"; warnings=$((warnings+1))
+      fi
+      echo "  OK   dev config: $dc (JSON valid)"
+    fi
   fi
 
   if [[ -z "$amf" || ! -f "$amf" ]]; then
@@ -91,7 +118,14 @@ validate_config() {
   if [[ ! -f "$REPO/benchmarks/strata_graph_eval_v1.jsonl" ]]; then
     echo "  MISSING benchmark dataset"; errors=$((errors+1))
   else
-    echo "  OK   benchmark dataset present"
+    # Dataset schema validation: check JSONL validity.
+    local ds_valid
+    ds_valid=$(python3 -c "import json; lines=[json.loads(l) for l in open('$REPO/benchmarks/strata_graph_eval_v1.jsonl') if l.strip()]; print('valid')" 2>/dev/null || echo "invalid")
+    if [[ "$ds_valid" == "invalid" ]]; then
+      echo "  INVALID benchmark dataset JSONL"; errors=$((errors+1))
+    else
+      echo "  OK   benchmark dataset present (JSONL valid)"
+    fi
   fi
 
   if [[ ! -x "$REPO/terminal/tools/strata_graph_benchmark.py" ]]; then
@@ -105,13 +139,25 @@ validate_config() {
     local dev_model_in_cfg
     dev_model_in_cfg=$(python3 -c "import json; d=json.load(open('$dc')); print(d.get('model_name',''))" 2>/dev/null || echo "")
     if [[ "$dev_model_in_cfg" != *"abliterated"* ]]; then
-      echo "  WARN dev config model_name is '$dev_model_in_cfg' (expected abliterated)"
+      echo "  WARN dev config model_name is '$dev_model_in_cfg' (expected abliterated)"; warnings=$((warnings+1))
+    fi
+  fi
+
+  # Sanity: the qualified config must point at the standard model.
+  if [[ -f "$qc" ]]; then
+    local qual_model_in_cfg
+    qual_model_in_cfg=$(python3 -c "import json; d=json.load(open('$qc')); print(d.get('model_name',''))" 2>/dev/null || echo "")
+    if [[ "$qual_model_in_cfg" != *"compact"* ]]; then
+      echo "  WARN qualified config model_name is '$qual_model_in_cfg' (expected compact)"; warnings=$((warnings+1))
     fi
   fi
 
   if [[ "$errors" -gt 0 ]]; then
     echo "[validate] $errors issue(s) found; fix before running benchmarks"
     return 1
+  elif [[ "$warnings" -gt 0 ]]; then
+    echo "[validate] $warnings warning(s) found (non-fatal)"
+    return 0
   fi
   echo "[validate] all configuration checks passed"
   return 0

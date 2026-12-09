@@ -385,6 +385,7 @@ python3 "$REPO/dev/bench-agent-report.py" \
   --quality "$REPO/dev/agent-bench-dev-0177-19184-final/" \
   --stats "$REPO/dev/bench-agent-stats.json" \
   --baseline-flags "$REPO/dev/bench-agent-baseline-flags.json" \
+  --baseline-history "$STRATA_BASELINE_HISTORY" \
   --out "$REPO/dev/bench-agent-report.html" 2>/dev/null || \
   echo "   (HTML report could not be generated — results files may not exist yet)"
 
