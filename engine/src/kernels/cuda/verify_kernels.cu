@@ -270,17 +270,17 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
                                                      int h_k, int h_v, int n);
 
 template <bool DBG>
-__global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
-                                                                  const float* __restrict__ hbuf, int C,
-                                                                  const float* __restrict__ gate,
-                                                                  const float* __restrict__ beta,
-                                                                  int h_k, int h_v,
-                                                                  const int32_t* __restrict__ n_keep, int n_max) {
+__global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_kernel(float* __restrict__ state,
+                                                                     const float* __restrict__ hbuf, int C,
+                                                                     const float* __restrict__ gate,
+                                                                     const float* __restrict__ beta,
+                                                                     int h_k, int h_v,
+                                                                     const int32_t* __restrict__ n_keep, int n_max) {
     const int n = *n_keep;
     if (n <= 0) return;
     if (DBG && n > n_max) {
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0)
-            printf("strata DBG: gdn_step_commit: n_keep %d is past the window's %d rows: commit skipped (#937)\n", n, n_max);
+            printf("strata DBG: gdn_step_commit: n_keep is past the window's rows: commit skipped (#937)\n");
         return;
     }
     gdn_step_commit_body(state, hbuf, C, gate, beta, h_k, h_v, n);
@@ -288,7 +288,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
 
 // engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
 // layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
-__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
+__global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
                                                                          const float* __restrict__ hbuf, long long h_stride,
                                                                          int C, const float* __restrict__ gate,
                                                                          const float* __restrict__ beta, long long gb_stride,
@@ -353,6 +353,9 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
     }
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+    asm volatile("" : "+l"(base));
+#endif
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
 }
@@ -472,6 +475,9 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+        asm volatile("" : "+l"(base));
+#endif
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
@@ -768,7 +774,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
     }
 }
 
-#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 #define STRATA_GDN_PDL_RESTRICT
 #else
@@ -854,6 +860,9 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(float* state_, cons
     }
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+            asm volatile("" : "+l"(base));
+#endif
 #pragma unroll
             for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
         }
@@ -1065,6 +1074,9 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : (WARPS == 2 ? 4 :
     }
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__)
+            asm volatile("" : "+l"(base));
+#endif
 #pragma unroll
             for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
         }
@@ -1950,37 +1962,43 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
     {
-        // STRATA_GDN_W64_PIPE: 0-ULP bit-exact double-buffered cp.async.cg GDN recurrence + 128-thread norm.
-        // Default 1 on desktop sm_120 (sm_121 Spark excluded) for T>=16 (WARPS=1, 512 CTAs, 0 __syncthreads());
-        // =0 disables; =2 (256 CTAs) / =4 (128 CTAs) warp ablations for T>=16; =8 applies WARPS=1 to T>=2.
+        // STRATA_GDN_PIPE_T8=1 (opt-in, CUDA sm_80+): 0-ULP bit-exact 2-warp double-buffered cp.async.cg GDN
+        // recurrence (256 CTAs x 64t, CH=4) + 128-thread PDL output norm for T>=2 (fixes q4_lite T=7/8 knee).
+        // STRATA_GDN_W64_PIPE: default 1 on desktop sm_120 for T>=16 (wide builds); =0 disables; =2/=4 warp
+        // ablations for T>=16; =8 applies WARPS=1 to T>=2; =12 applies WARPS=2 to T>=2.
         static const int w64_pipe_mode = [] {
             cudaFuncAttributes fa{};
-            const bool bin_ok = cudaFuncGetAttributes(&fa, gdn_step_w64_pipe_kernel<1, 4, true, true>) == cudaSuccess &&
+            const bool bin_ok = cudaFuncGetAttributes(&fa, gdn_step_w64_pipe_kernel<2, 4, true, true>) == cudaSuccess &&
                                 fa.binaryVersion >= 80;
             if (!bin_ok) {
                 (void) cudaGetLastError();
                 return 0;
             }
+            if (const char* t8 = std::getenv("STRATA_GDN_PIPE_T8")) {
+                if (t8[0] == '1' && t8[1] == '\0') return 12;
+            }
             if (const char* v = std::getenv("STRATA_GDN_W64_PIPE")) {
                 if (v[0] == '\0' || v[0] == '0') return 0;
                 const int m = std::atoi(v);
-                return (m == 1 || m == 2 || m == 4 || m == 8) ? m : 1;
+                return (m == 1 || m == 2 || m == 4 || m == 8 || m == 12) ? m : 1;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
-                int dev = 0, maj = 0, mnr = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
-                    return 1;
+            if constexpr (kVerifyMaxT >= 16) {
+                if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+                    int dev = 0, maj = 0, mnr = 0;
+                    if (cudaGetDevice(&dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
+                        return 1;
+                    }
+                    (void) cudaGetLastError();
                 }
-                (void) cudaGetLastError();
             }
             return 0;
         }();
-        const int pipe_min_t = (w64_pipe_mode == 8) ? 2 : 16;
+        const int pipe_min_t = (w64_pipe_mode == 8 || w64_pipe_mode == 12) ? 2 : 16;
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
         if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
             cudaStream_t st = (cudaStream_t) stream;
@@ -2002,7 +2020,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     launch_pdl(gdn_step_w64_pipe_kernel<W, 4, false, false>, gridw, blockw, 0, st,
                                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             };
-            if (w64_pipe_mode == 2) launch_pipe(std::integral_constant<int, 2>{});
+            if (w64_pipe_mode == 2 || w64_pipe_mode == 12) launch_pipe(std::integral_constant<int, 2>{});
             else if (w64_pipe_mode == 4) launch_pipe(std::integral_constant<int, 4>{});
             else launch_pipe(std::integral_constant<int, 1>{});
             if (want_out) {
@@ -2028,15 +2046,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 const int n = std::atoi(v);
                 return n > 1 ? n : 2;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
-                int dev = 0, maj = 0, mnr = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
-                    return 2;
+            if constexpr (kVerifyMaxT >= 16) {
+                if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+                    int dev = 0, maj = 0, mnr = 0;
+                    if (cudaGetDevice(&dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
+                        return 2;
+                    }
+                    (void) cudaGetLastError();
                 }
-                (void) cudaGetLastError();
             }
             return 0;
         }();
