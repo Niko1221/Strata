@@ -118,16 +118,17 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // The fork's STRATA_Q8_INPLACE(_MIN_OUT) / STRATA_Q8_SM60_BPS defaults are NOT taken: on a 3090 with UD-IQ4_XS (Q4-OPT, 36-probe golden, K=256) they changed
         // decode by -0.4% / +0.5% (plain 180.2 vs 180.9, MTP 263.7 vs 265.1), prefill by +2%, and raised the KL against BF16 from 0.0207 to 0.0217 (+5%): the dense Q8_0 GEMVs
         // round in another order (NVIDIA_V100.md).  They stay opt-in.
-        // Prefill (0.1.77, RTX 3090 24 GB, UD-IQ4_XS 512K native, 2026-12-07 MTP): PF_HC_REGION + PF_FUSE_COMBINE_WRITE + PF_FUSE_INJECT lift 4K / 43K / 285K
-        // prefill by +5.0% / +4.3% / +2.7% (4391 -> 4613, 5431 -> 5665, 4437 -> 4558 tok/s), save ~63 KB/token of prefill scratch via PF_HC_REGION, keep decode
-        // flat and greedy output bit-identical (drop-one checked on each switch).  STRATA_SELECT_F16=1 and STRATA_HC_Q8_FAST=1 stay opt-in (FP16/Q8 rounding).
-        // STRATA_Q4_OPT=0 leaves all five defaults below out.
+        // Prefill (0.1.77, RTX 3090 24 GB, UD-IQ4_XS 512K native, 2026-12-07 MTP): PF_HC_REGION + PF_FUSE_COMBINE_WRITE are strictly
+        // bit-exact (save ~63 KB/token of prefill scratch via PF_HC_REGION; PF_FUSE_COMBINE_WRITE is already default on sm_120) and
+        // lift 4K / 43K / 285K prefill by +4.7% / +4.1% / +2.5% (4391 -> 4599, 5431 -> 5651, 4437 -> 4549 tok/s) with decode flat,
+        // greedy output bit-identical, and 2x3090 vision OCR clean (0/24 each).  STRATA_PF_FUSE_INJECT=1 (FMA reduction order
+        // differs by ~1.5e-4 from cuBLAS bf16_proj), STRATA_SELECT_F16=1, and STRATA_HC_Q8_FAST=1 stay opt-in.
+        // STRATA_Q4_OPT=0 leaves all four defaults below out.
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
             t.push_back({"STRATA_PF_HC_REGION", "1"});
             t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
-            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
