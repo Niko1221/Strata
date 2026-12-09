@@ -753,6 +753,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         err = "mtp: streams";
         return false;
     }
+    if (dual_stream_active()) {
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_DUAL_STREAM=1 active (CUDA%d side-stream overlap; single-card opt-in)\n",
+                     device_);
+    }
 #else
     // HIP keeps the shared expert on cs_, so nothing uses this branch stream, and #1240 stopped creating it and its two
     // events (an R9700 lost prompt speed with them after the first request).  On gfx103x the stream's existence alone
@@ -1181,6 +1185,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         std::fprintf(stderr, "strata mtp: --mtp-q4 head/all has no effect: it requantizes the draft head's subset, and none is installed "
                              "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
+    }
+    if (mtp_2tier_vocab_env() && !vocab_tier_.enabled()) {
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_2TIER_VOCAB=1 has no effect: %s; "
+                             "drafting runs over the %s head. Install a multi-script subset (tools/draft_vocab.py) to use it\n",
+                     dhead_ == nullptr ? "no draft_vocab.bin subset is installed (or STRATA_MTP_FULL_HEAD=1 excludes it)"
+                                       : (dhead_packed_in_place_ ? "incompatible with STRATA_MTP_Q8_SM60=1 packed draft head"
+                                                                 : "installed draft_vocab.bin is single-tier or too small to split"),
+                     dhead_ == nullptr ? "full" : "subset");
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
@@ -2184,6 +2196,10 @@ bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier
     cleanup();
     if (cudaGraphUpload(got, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) (void) cudaGetLastError();
     cond_exec_[key] = got;
+    if (cond_exec_.size() == 1) {
+        std::fprintf(stderr, "strata mtp: STRATA_MTP_COND_GRAPH=1 active (CUDA%d conditional graph chain, max_steps=%d; single-card opt-in)\n",
+                     device_, max_steps);
+    }
     out_exec = got;
     return true;
 #endif
