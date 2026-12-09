@@ -94,7 +94,7 @@ def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) ->
 
 def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
     """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
-    return str((features(exe, cfg) or {}).get("vision")) == "1"
+    return str((features(_resolve_exe_path(exe, cfg), cfg) or {}).get("vision")) == "1"       # #8834: a "component:..." engine (or none given: the config's) is resolved to its file first
 
 
 def _resolve_exe_path(exe: str | None, cfg: dict | None = None) -> str | None:
@@ -105,7 +105,10 @@ def _resolve_exe_path(exe: str | None, cfg: dict | None = None) -> str | None:
     try:
         from strata_control import engine_component as ec
         if ec.is_reference(text):
-            resolved = ec.resolve_reference(text)
+            # #8834: this called ec.resolve_reference, which does not exist; the AttributeError was swallowed below, so every
+            # "component:..." engine came back None and `--features` (pictures, DFlash2) was never asked. expand() is what the server's own
+            # start uses (serve/server_parts/http_api.py _component_exe); full=False: only the engine's file is needed here, the start verifies every hash.
+            resolved = ec.expand(text, cfg, full=False)
             return str(resolved) if resolved and Path(resolved).is_file() else None
     except Exception:                                       # noqa: BLE001
         pass

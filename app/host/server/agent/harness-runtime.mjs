@@ -19,8 +19,18 @@ const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 
 /** Environment names that carry ambient credentials and must not reach the agent unless named. */
 const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
-/** Names the agent and its shell tools need to behave like a normal user process. */
-const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH)$/i;
+/**
+ * Names the agent and its shell tools need to behave like a normal user process. The proxy names are the person's own door to the
+ * internet: without them the agent's web fetch goes direct and fails where direct access is blocked (issue #6358).
+ */
+const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)$/i;
+
+/**
+ * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
+ * can read the environment, so such an address stays out of it (the person's proxy without credentials is passed on, see KEEP).
+ */
+const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY|NODE_USE_ENV_PROXY)$/i;
+export const proxyHasCredentials = (value) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(String(value ?? ''));
 
 /** The environment the agent gets: a filtered copy of the host's, plus exactly the names passed in `extra`. */
 export function agentEnvironment(base = process.env, extra = {}) {
@@ -29,6 +39,7 @@ export function agentEnvironment(base = process.env, extra = {}) {
   // started from, never Strata's bundled libraries and GTK/GIO settings (external-env.mjs). Outside an AppImage this is `base`.
   for (const [k, v] of Object.entries(externalEnvironment(base))) {
     if (v === undefined || !KEEP.test(k) || SECRET_NAME.test(k)) continue;
+    if (PROXY_NAME.test(k) && proxyHasCredentials(v)) continue;
     out[k] = v;
   }
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a

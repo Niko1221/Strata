@@ -27,7 +27,11 @@ class SpeculationRow(unittest.TestCase):
                  "off": {"spec": 4, "lookup": 3, "drafting": "off"},
                  "mtp": {"spec": 4, "lookup": 0, "drafting": "mtp"},
                  "old": {"spec": 4, "lookup": 3},
-                 "none": {"spec": 0, "drafting": "mtp"}}
+                 "none": {"spec": 0, "drafting": "mtp"},
+                 "q4_mtp": {"spec": "mtp", "drafting": "mtp"},                 # #8052: strata-q4-lite's INFO spec=mtp is a word and it sends no mtp_max
+                 "q4_mtp_lookup": {"spec": "mtp", "lookup": 1, "drafting": "mtp"},
+                 "q4_off": {"spec": "off"},
+                 "q4_max": {"spec": "mtp", "mtp_max": 3, "drafting": "mtp"}}
         script = "const out = {};\n" + "".join(
             f"{{ const eng = {json.dumps(eng)}; out[{json.dumps(k)}] = {speculation_expression()}; }}\n" for k, eng in cases.items()) + \
             "console.log(JSON.stringify(out));\n"
@@ -40,6 +44,10 @@ class SpeculationRow(unittest.TestCase):
         self.assertEqual(got["mtp"], "MTP drafts up to 3 tokens")
         self.assertEqual(got["old"], "MTP drafts up to 3 tokens, prompt lookup on")
         self.assertIsNone(got["none"])
+        self.assertEqual(got["q4_mtp"], "MTP draft layer on", "a word in spec is never counted (it was 'MTP drafts up to NaN tokens')")
+        self.assertEqual(got["q4_mtp_lookup"], "MTP draft layer on, prompt lookup on")
+        self.assertIsNone(got["q4_off"])
+        self.assertEqual(got["q4_max"], "MTP drafts up to 2 tokens")
 
 
 if __name__ == "__main__":

@@ -612,7 +612,7 @@ class Tuner:
         args: dict[str, str] = {}
         for key, value in settings.items():
             dim = by_id.get(key)
-            if dim is None or dim.benchmark_only:
+            if dim is None or dim.benchmark_only or value is None:
                 continue
             flag = dim.flags[0]
             if isinstance(value, bool):

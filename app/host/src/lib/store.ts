@@ -2072,6 +2072,8 @@ export async function retryLast(messageId?: string) {
   const end = messageId ? source.messages.findIndex(m => m.id === messageId) : source.messages.length - 1;
   const user = source.messages.slice(0, end + 1).reverse().find(m => m.role === 'user');
   if (!user) return;
+  // Compaction runs on the current Harness session. A branch has no such session yet.
+  if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact');
   const prompt = rewindTo(user.id);
   if (prompt !== null) {
     // Retry sends immediately; only Edit should leave the prompt in the composer.
