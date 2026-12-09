@@ -1129,6 +1129,22 @@ class FlagsCommand(unittest.TestCase):
         self.assertEqual(s["model_path"], str(folder))
         self.assertEqual((s["family"], s["model"]), ("qwen", "IQ3_XXS"))      # the files say which model they are
 
+    def test_relative_model_path_is_saved_absolute(self):
+        """#9026: setup runs in the Terminal's own folder, so a relative --model-path handed to it pointed nowhere ("... is missing")."""
+        import tempfile
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "models" / "qwen4"
+            folder.mkdir(parents=True)
+            for n in ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"):
+                (folder / n).write_bytes(b"GGUF" + bytes(64))
+            os.chdir(tmp)
+            try:
+                s = self.plan("--model-path", "models/qwen4", "--family", "qwen4-35b-a3b", "--model", "gsq-rco-iq3_xxs")["settings"]
+            finally:
+                os.chdir(here)
+        self.assertEqual(s["model_path"], str(folder.absolute()))
+
     def test_no_choices_and_no_terminal_does_not_start_anything(self):
         with mock.patch.dict(os.environ, {"CI": "1"}), mock.patch.object(Runner, "run", side_effect=AssertionError("must not run")):
             code, out, err = run_cli(["launch"])
