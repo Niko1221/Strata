@@ -4408,6 +4408,26 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     return added
 
 
+def q4lite_main_card_only(cfg: dict, order: list[int]) -> int | None:
+    """C1-12 (#8339, #8540): the card a one-card start of strata-q4-lite is left with, or None to expose `order` as it is.
+
+    `ordered_gpus` (with saved card roles, `gpu_roles.engine_order`) stages a split Helper first / Main last (#1352), and
+    `CUDA_VISIBLE_DEVICES` carries that order into the engine, whose `--gpu N` counts the visible cards.  strata-q4-lite is a
+    one-card engine (it splits no layers), so its default `--gpu 0` was the Helper card: the model loaded on the card the
+    person named Helper and the Main card stayed empty (#8339, #8540).  Exposing the Main card alone makes the default device
+    the Main card, with no index to translate.  A `--gpu`/`--device` of the person's own, or `"gpu_order": "as_given"` (their
+    own layer placement), keeps the full list, because that number counts the cards they see."""
+    if len(order) < 2 or not qwen4_kind.is_strata_build(cfg) or cfg.get("gpu_order") == "as_given":
+        return None
+    args = [str(a) for a in cfg.get("args") or []]
+    mine = user_args.capture(cfg)
+    if mine:
+        args = [str(a) for a in user_args.merge(args, mine)]
+    if any(a in ("--gpu", "--device") for a in args):
+        return None
+    return order[-1]
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -4427,7 +4447,14 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
+        order = ordered_gpus(cfg)                     # Helper first .. Main last: the last stage runs the head, the draft layer and the verify
+        q4lite_card = q4lite_main_card_only(cfg, order)   # C1-12: strata-q4-lite is one card and counts --gpu over the visible list
+        if q4lite_card is not None:
+            env["CUDA_VISIBLE_DEVICES"] = str(q4lite_card)
+            print(f"[strata] strata-q4-lite runs the model on one card: the Main card (GPU {q4lite_card}) is the one it sees; "
+                  f"GPU {','.join(str(i) for i in order if i != q4lite_card)} (Helper) stays out of the process (#8339, #8540)", flush=True)
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in order)
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
