@@ -242,9 +242,10 @@ def _inputs(a) -> dict:
             "backend": backend, "archs": archs, "mtp_here": mtp_here,
             "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
             "blocked": blocked, "engine": eng,
-            "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
+            "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel, config_env=cfg.get("env")),
             "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
-                                                                          len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
+                                                                          len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1,
+                                                                          config_env=cfg.get("env"))}
 
 
 def _signals(a, want: dict) -> dict:
