@@ -159,13 +159,16 @@ bool check_exact(const char* label, const std::vector<float>& got, const std::ve
     return true;
 }
 
+// An element passes when |got - ref| <= max_abs_tol (an absolute floor for values near zero) or
+// |got - ref| <= rel_elem_tol * |ref| (a relative bound, so rows near 1e5 are judged in float steps,
+// not in absolute units). rel_l1 over the whole output must stay <= rel_l1_tol as well.
 bool check_close(const char* label, const std::vector<float>& got, const std::vector<float>& ref,
-                 double max_abs_tol, double rel_l1_tol) {
+                 double max_abs_tol, double rel_elem_tol, double rel_l1_tol) {
     if (got.size() != ref.size()) {
         std::fprintf(stderr, "FAIL [%s]: size mismatch %zu vs %zu\n", label, got.size(), ref.size());
         return false;
     }
-    double max_abs = 0.0, l1_err = 0.0, l1_ref = 0.0;
+    double max_abs = 0.0, max_rel = 0.0, l1_err = 0.0, l1_ref = 0.0;
     size_t worst = 0, n_over = 0, n_diff = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i])) {
@@ -173,28 +176,31 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
             return false;
         }
         const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-        if (ad > max_abs) { max_abs = ad; worst = i; }
-        if (ad > max_abs_tol) ++n_over;
+        const double ar = std::fabs(static_cast<double>(ref[i]));
+        const bool elem_ok = ad <= max_abs_tol || ad <= rel_elem_tol * ar;
+        if (ad > max_abs) max_abs = ad;
+        if (ar > 0.0 && ad / ar > max_rel) max_rel = ad / ar;
+        if (!elem_ok) { if (n_over == 0) worst = i; ++n_over; }
         if (ad != 0.0) ++n_diff;
         l1_err += ad;
-        l1_ref += std::fabs(static_cast<double>(ref[i]));
+        l1_ref += ar;
     }
     const double rel_l1 = l1_err / (l1_ref + 1e-30);
-    if (max_abs > max_abs_tol || rel_l1 > rel_l1_tol) {
-        std::fprintf(stderr, "FAIL [%s]: max_abs=%.6g (tol %.6g), rel_l1=%.6g (tol %.6g)\n",
-                     label, max_abs, max_abs_tol, rel_l1, rel_l1_tol);
-        std::fprintf(stderr, "     [%s]: %zu of %zu floats differ, %zu above tol; worst at %zu (row %zu col %zu of %d): got %.8g ref %.8g\n",
-                     label, n_diff, got.size(), n_over, worst, worst / kD, worst % kD, kD, got[worst], ref[worst]);
+    if (n_over != 0 || rel_l1 > rel_l1_tol) {
+        std::fprintf(stderr, "FAIL [%s]: %zu elements outside (abs %.6g or rel %.6g), max_abs=%.6g max_rel=%.6g, rel_l1=%.6g (tol %.6g)\n",
+                     label, n_over, max_abs_tol, rel_elem_tol, max_abs, max_rel, rel_l1, rel_l1_tol);
+        std::fprintf(stderr, "     [%s]: %zu of %zu floats differ; first outside at %zu (row %zu col %zu of %d): got %.8g ref %.8g\n",
+                     label, n_diff, got.size(), worst, worst / kD, worst % kD, kD, got[worst], ref[worst]);
         for (size_t i = 0, shown = 0; i < got.size() && shown < 8; ++i) {
             const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-            if (ad > max_abs_tol) {
+            if (ad > max_abs_tol && ad > rel_elem_tol * std::fabs(static_cast<double>(ref[i]))) {
                 std::fprintf(stderr, "     [%s]: over tol at %zu (row %zu col %zu): got %.8g ref %.8g\n", label, i, i / kD, i % kD, got[i], ref[i]);
                 ++shown;
             }
         }
         return false;
     }
-    std::printf("PASS [%s]: %zu floats, max_abs=%.3e, rel_l1=%.3e\n", label, got.size(), max_abs, rel_l1);
+    std::printf("PASS [%s]: %zu floats, max_abs=%.3e, max_rel=%.3e, rel_l1=%.3e\n", label, got.size(), max_abs, max_rel, rel_l1);
     return true;
 }
 
@@ -560,7 +566,7 @@ int main() {
         strata::kernels::q4s_prefill_grouped(d_ptr, d_start, d_tok, d_dst, G, E, max_rows,
                                              d_xr, d_gu, d_act, d_out, kD, kI, q, /*force_exact=*/false);
         q->memcpy(h_got.data(), d_out, h_got.size() * sizeof(float)).wait();
-        all_ok &= check_close("q4s_prefill_grouped_auto", h_got, h_ref, 5e-3, 1e-3);
+        all_ok &= check_close("q4s_prefill_grouped_auto", h_got, h_ref, 5e-3, 1e-5, 1e-3);
 
         for (uint8_t* p : d_blobs) sycl::free(p, *q);
         sycl::free(d_ptr, *q);
