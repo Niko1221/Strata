@@ -159,15 +159,21 @@ bool check_exact(const char* label, const std::vector<float>& got, const std::ve
     return true;
 }
 
-// An element passes when |got - ref| <= max_abs_tol (an absolute floor for values near zero) or
-// |got - ref| <= rel_elem_tol * |ref| (a relative bound, so rows near 1e5 are judged in float steps,
-// not in absolute units). rel_l1 over the whole output must stay <= rel_l1_tol as well.
+// The outputs are dot products: the rounding error of an element scales with the magnitude of the terms
+// that were summed (here the largest value in its row), not with the value it cancels down to. An element
+// passes when |got - ref| <= max(max_abs_tol, rel_row_tol * max|ref| over its row of kD columns); the first is
+// an absolute floor for rows of small values, the second keeps rows near 1e5 judged in float steps of their
+// own scale. rel_l1 over the whole output must stay <= rel_l1_tol as well.
 bool check_close(const char* label, const std::vector<float>& got, const std::vector<float>& ref,
-                 double max_abs_tol, double rel_elem_tol, double rel_l1_tol) {
+                 double max_abs_tol, double rel_row_tol, double rel_l1_tol) {
     if (got.size() != ref.size()) {
         std::fprintf(stderr, "FAIL [%s]: size mismatch %zu vs %zu\n", label, got.size(), ref.size());
         return false;
     }
+    std::vector<double> row_scale((ref.size() + kD - 1) / kD, 0.0);
+    for (size_t i = 0; i < ref.size(); ++i)
+        row_scale[i / kD] = std::max(row_scale[i / kD], std::fabs(static_cast<double>(ref[i])));
+    auto tol_of = [&](size_t i) { return std::max(max_abs_tol, rel_row_tol * row_scale[i / kD]); };
     double max_abs = 0.0, max_rel = 0.0, l1_err = 0.0, l1_ref = 0.0;
     size_t worst = 0, n_over = 0, n_diff = 0;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -177,7 +183,7 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
         }
         const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
         const double ar = std::fabs(static_cast<double>(ref[i]));
-        const bool elem_ok = ad <= max_abs_tol || ad <= rel_elem_tol * ar;
+        const bool elem_ok = ad <= tol_of(i);
         if (ad > max_abs) max_abs = ad;
         if (ar > 0.0 && ad / ar > max_rel) max_rel = ad / ar;
         if (!elem_ok) { if (n_over == 0) worst = i; ++n_over; }
@@ -187,13 +193,13 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
     }
     const double rel_l1 = l1_err / (l1_ref + 1e-30);
     if (n_over != 0 || rel_l1 > rel_l1_tol) {
-        std::fprintf(stderr, "FAIL [%s]: %zu elements outside (abs %.6g or rel %.6g), max_abs=%.6g max_rel=%.6g, rel_l1=%.6g (tol %.6g)\n",
-                     label, n_over, max_abs_tol, rel_elem_tol, max_abs, max_rel, rel_l1, rel_l1_tol);
+        std::fprintf(stderr, "FAIL [%s]: %zu elements outside max(abs %.6g, row-scale x %.6g), max_abs=%.6g max_rel=%.6g, rel_l1=%.6g (tol %.6g)\n",
+                     label, n_over, max_abs_tol, rel_row_tol, max_abs, max_rel, rel_l1, rel_l1_tol);
         std::fprintf(stderr, "     [%s]: %zu of %zu floats differ; first outside at %zu (row %zu col %zu of %d): got %.8g ref %.8g\n",
                      label, n_diff, got.size(), worst, worst / kD, worst % kD, kD, got[worst], ref[worst]);
         for (size_t i = 0, shown = 0; i < got.size() && shown < 8; ++i) {
             const double ad = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
-            if (ad > max_abs_tol && ad > rel_elem_tol * std::fabs(static_cast<double>(ref[i]))) {
+            if (ad > tol_of(i)) {
                 std::fprintf(stderr, "     [%s]: over tol at %zu (row %zu col %zu): got %.8g ref %.8g\n", label, i, i / kD, i % kD, got[i], ref[i]);
                 ++shown;
             }
