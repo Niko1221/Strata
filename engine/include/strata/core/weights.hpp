@@ -48,6 +48,25 @@ enum class WeightKind : int {
     F16InF32 = 3,   ///< an f16 value promoted to f32: a real f32->f16 conversion, not a truncation
 };
 
+struct Ep2WeightSplit {
+    struct Piece {
+        int rank = 0;        // 0 = dev0 (local), 1 = dev1 (peer)
+        int src_off = 0;     // starting row (row-split) or col (col-split) in that rank's packed buffer
+        int dst_off = 0;     // starting row (row-split) or col (col-split) in full [ne1, ne0]
+        int count = 0;       // rows (row-split) or cols (col-split)
+    };
+    int type = -1;
+    int split_axis = 0;      // 0 = row-split (along ne1 / N), 1 = col-split (along ne0 / K)
+    int dev0 = 0;
+    int dev1 = 1;
+    int rank_cols = 0;       // col-split: cols per row in each rank's packed buffer
+    const void* rank_data[2] = {};
+    uint64_t rank_bytes[2] = {};
+    bool p2p = false;
+    int n_pieces = 0;
+    Piece pieces[8];
+};
+
 struct WeightRef {
     const void* data = nullptr;   ///< device pointer inside the arena
     uint64_t bytes = 0;
@@ -106,6 +125,8 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// STRATA_EP2=1: when non-null, prefill reconstructs this projection from rank 0 + rank 1 TP-split arenas.
+    const Ep2WeightSplit* ep2_split = nullptr;
 };
 
 struct LoadReport {
@@ -149,6 +170,10 @@ public:
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
 
     const WeightRef* find(const std::string& name) const;
+    WeightRef* find_mut(const std::string& name) {
+        auto it = table_.find(name);
+        return it == table_.end() ? nullptr : &it->second;
+    }
     /// STRATA_HC_Q8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED
     /// are read from the pack, quantized to int8 + one fp32 scale per 32 values, and uploaded to their own device
     /// allocation (`q8_scale` set).  Returns the bytes uploaded in `bytes`.

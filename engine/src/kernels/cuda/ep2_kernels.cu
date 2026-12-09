@@ -324,4 +324,44 @@ void ep2_scatter_rows_f32(const float* src, float* dst, int dst_off, int slice_r
     check("ep2_scatter_rows_f32");
 }
 
+__global__ void ep2_scatter_cols_f16_vec4_kernel(const uint64_t* __restrict__ src, uint64_t* __restrict__ dst,
+                                                 int rows, int src_stride4, int dst_stride4,
+                                                 int src_col_off4, int dst_col_off4, int cols4) {
+    const int r = (int) blockIdx.y;
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < rows && c < cols4) {
+        dst[(size_t) r * (size_t) dst_stride4 + (size_t) (dst_col_off4 + c)] =
+            src[(size_t) r * (size_t) src_stride4 + (size_t) (src_col_off4 + c)];
+    }
+}
+
+__global__ void ep2_scatter_cols_f16_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst,
+                                            int rows, int src_stride, int dst_stride,
+                                            int src_col_off, int dst_col_off, int cols) {
+    const int r = (int) blockIdx.y;
+    const int c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < rows && c < cols) {
+        dst[(size_t) r * (size_t) dst_stride + (size_t) (dst_col_off + c)] =
+            src[(size_t) r * (size_t) src_stride + (size_t) (src_col_off + c)];
+    }
+}
+
+void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_stride, int dst_stride,
+                          int src_col_off, int dst_col_off, int cols, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((src_stride & 3) == 0 && (dst_stride & 3) == 0 &&
+        (src_col_off & 3) == 0 && (dst_col_off & 3) == 0 && (cols & 3) == 0) {
+        const int cols4 = cols >> 2;
+        const dim3 grid((unsigned) ((cols4 + 255) / 256), (unsigned) rows);
+        ep2_scatter_cols_f16_vec4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const uint64_t*>(src), reinterpret_cast<uint64_t*>(dst),
+            rows, src_stride >> 2, dst_stride >> 2, src_col_off >> 2, dst_col_off >> 2, cols4);
+    } else {
+        const dim3 grid((unsigned) ((cols + 255) / 256), (unsigned) rows);
+        ep2_scatter_cols_f16_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+            src, dst, rows, src_stride, dst_stride, src_col_off, dst_col_off, cols);
+    }
+    check("ep2_scatter_cols_f16");
+}
+
 }  // namespace strata::kernels

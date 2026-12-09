@@ -11308,17 +11308,21 @@ int main(int argc, char** argv) {
         ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
                                         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                         : 0ull;
-        ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0 && !o.short_read_set)
-                                         ? (96ull << 20)
+        ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0)
+                                         ? (64ull << 20)
                                          : (160ull << 20);
         ecfg.graph_headroom1_bytes = 64ull << 20;
-        if (!ep2.init(ecfg, wt, g, ss, native_head, xcache, *srcp, profile, err)) {
+        if (!ep2.init(ecfg, wt, &native_dense, g, ss, native_head, xcache, *srcp, profile, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
         o.adapt_every = 0;
         o.expert_cache = (int) xcache.slots();
     }
+    const bool ep2_skip_ver = strata::core::ep2_should_skip_verifier(
+        ep2.active(), strata::core::ep2_check_mode(), ep2.dropped_native_dense());
+#else
+    const bool ep2_skip_ver = false;
 #endif
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -11480,7 +11484,7 @@ int main(int argc, char** argv) {
     uint8_t* d_hit_q8 = nullptr;
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
-    if (o.expert_cache > 0 && !o.no_pool) {
+    if (o.expert_cache > 0 && !o.no_pool && !ep2_skip_ver) {
         const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -14775,13 +14779,12 @@ int main(int argc, char** argv) {
         if (peer.valid()) ver.set_peer(&peer, 0);
         int ver_max_t = batch_max_t();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (ep2.active()) {
-            ver_max_t = (!o.short_read_set && strata::core::ep2_check_mode() == 0)
-                            ? 1
-                            : std::min(ver_max_t, ep2.max_t());
+        if (ep2.active() && !ep2_skip_ver) {
+            ver_max_t = std::min(ver_max_t, ep2.max_t());
         }
 #endif
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
+        if (!ep2_skip_ver &&
+            !ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       ver_max_t, err)) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
@@ -15016,12 +15019,14 @@ int main(int argc, char** argv) {
         const strata::core::PoolMultiFn invariant_win_pool_fn = n_stages > 1 ? &drive_pool_split_invariant : &drive_pool_multi_invariant;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
         mem_mark("the verifier and the drafter's binding");
-        ver.set_split(o.spec_split);
-        // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
-        // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
-        // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
-        // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
-        ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        if (!ep2_skip_ver) {
+            ver.set_split(o.spec_split);
+            // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
+            // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
+            // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
+            // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
+            ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        }
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -15149,7 +15154,11 @@ int main(int argc, char** argv) {
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (ep2.active() && !o.short_read_set && strata::core::ep2_check_mode() == 0) o.short_read = 0;
+        if (ep2_skip_ver) {
+            if (o.short_read_set && o.short_read > 0)
+                std::fprintf(stderr, "strata serve: STRATA_EP2=1 routes short prompts through batched prefill (--short-read 0)\n");
+            o.short_read = 0;
+        }
 #endif
         std::vector<ConvCheckpoint> checks;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
@@ -22398,7 +22407,7 @@ int main(int argc, char** argv) {
             // read batched and its header still goes through the windows.  Picture rows need the batched path.
             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
             static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
-            int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+            int64_t req_short_read = ep2_skip_ver ? 0 : o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
@@ -23749,12 +23758,14 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
-                std::printf("ERR %s\n", err.c_str());
-                return 1;
+            if (!ep2_skip_ver) {
+                if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                ver.set_sampling(req_sp);
+                if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             }
-            ver.set_sampling(req_sp);
-            if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
@@ -23788,8 +23799,10 @@ int main(int argc, char** argv) {
             // The history is rebuilt from the request's prompt ids every time, so a conversation restored from the cache or a
             // saved slot seeds it exactly as a cold read does.
             static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
-            ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
-            if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+            if (!ep2_skip_ver) {
+                ver.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+                if (pipe) ver_b.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+            }
             bool cancelled = false;
             tr("prompt start", n - 1);
             // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
@@ -25084,8 +25097,13 @@ int main(int argc, char** argv) {
                 if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    const int gp_vocab = (int) (ep2.active() ? ep2.vocab() : ver.vocab());
+#else
+                    const int gp_vocab = (int) ver.vocab();
+#endif
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
-                                               first_window, room, S_mtp, (int) ver.vocab(), (float) req_spec_min_p,
+                                               first_window, room, S_mtp, gp_vocab, (float) req_spec_min_p,
                                                mtp.spec_q(), drafts.data(), dprob.data(), sbuf.data(), sfx_match, err)) {
                         std::printf("ERR %s\n", err.c_str()); return 1;
                     }
@@ -25429,12 +25447,14 @@ int main(int argc, char** argv) {
                     static const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS");
                     static int fl_n = 0;
                     if (fl != nullptr) {
-                        std::vector<float> row((size_t) ver.vocab());
-                        const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                        std::vector<float> row((size_t) (ep2.active() ? ep2.vocab() : ver.vocab()));
+                        const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         const bool copied_fl = ep2.active() ? ep2.copy_logits(merged ? T - 1 : 0, row.data())
                                                             : ver.copy_logits(merged ? T - 1 : 0, row.data());
 #else
+                        std::vector<float> row((size_t) ver.vocab());
+                        const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         const bool copied_fl = ver.copy_logits(merged ? T - 1 : 0, row.data());
 #endif
                         std::FILE* f = copied_fl ? std::fopen(path.c_str(), "wb") : nullptr;
@@ -25541,7 +25561,12 @@ int main(int argc, char** argv) {
                         if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                        const float* keep_R = ep2.active() ? ep2.final_R_all() : ver.final_R_all();
+#else
+                        const float* keep_R = ver.final_R_all();
+#endif
+                        if (!mtp.prefill(keep_R, outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -27041,11 +27066,12 @@ int main(int argc, char** argv) {
         if (peer.valid()) ver.set_peer(&peer, 0);
         int cli_ver_max_t = o.spec;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (ep2.active()) {
-            cli_ver_max_t = (strata::core::ep2_check_mode() == 0) ? 1 : std::min(cli_ver_max_t, ep2.max_t());
+        if (ep2.active() && !ep2_skip_ver) {
+            cli_ver_max_t = std::min(cli_ver_max_t, ep2.max_t());
         }
 #endif
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, cli_ver_max_t, err)) {
+        if (!ep2_skip_ver &&
+            !ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, cli_ver_max_t, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -27124,14 +27150,18 @@ int main(int argc, char** argv) {
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
-        ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        if (!ep2_skip_ver) {
+            ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        }
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-        ver.set_split(o.spec_split);
-        // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
-        // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
-        // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
-        // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
-        ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        if (!ep2_skip_ver) {
+            ver.set_split(o.spec_split);
+            // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
+            // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
+            // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
+            // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
+            ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        }
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
@@ -27791,8 +27821,13 @@ int main(int argc, char** argv) {
             int sfx_match = 0;
             if (gated_proposal) {
                 source_policy.apply_costs(p);   // held round times whose draws are all committed now
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                const int cli_gp_vocab = (int) (ep2.active() ? ep2.vocab() : ver.vocab());
+#else
+                const int cli_gp_vocab = (int) ver.vocab();
+#endif
                 if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0, first_window,
-                                          (int) std::min<int64_t>(win_cap, o.max_context - p), S_mtp, (int) ver.vocab(),
+                                          (int) std::min<int64_t>(win_cap, o.max_context - p), S_mtp, cli_gp_vocab,
                                           (float) o.spec_min_p, mtp.spec_q(), drafts.data(), dprob.data(), sbuf.data(),
                                           sfx_match, err)) {
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
@@ -28027,10 +28062,11 @@ int main(int argc, char** argv) {
                 // (keys, values, recurrent state), so its logits carry whatever that path did. A native pack never
                 // runs the per-token loop --dump-logits reads; this is where prompt paths can be compared by output.
                 if (const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS")) {
-                    std::vector<float> row((size_t) ver.vocab());
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    std::vector<float> row((size_t) (ep2.active() ? ep2.vocab() : ver.vocab()));
                     const bool copied_fl = ep2.active() ? ep2.copy_logits(0, row.data()) : ver.copy_logits(0, row.data());
 #else
+                    std::vector<float> row((size_t) ver.vocab());
                     const bool copied_fl = ver.copy_logits(0, row.data());
 #endif
                     std::FILE* f = copied_fl ? std::fopen(fl, "wb") : nullptr;

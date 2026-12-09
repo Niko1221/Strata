@@ -7,6 +7,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/ep2_kernels.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -38,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -91,13 +93,6 @@ bool alloc_owned(int dev, std::vector<void*>& list, size_t bytes, void** out, co
     return true;
 }
 
-bool copy_host_to_dev(int dev, std::vector<void*>& list, const void* src, size_t bytes, void** out,
-                      const char* what, std::string& err) {
-    if (!alloc_owned(dev, list, bytes, out, what, err)) return false;
-    OnDevice on(dev);
-    return ck(cudaMemcpy(*out, src, bytes, cudaMemcpyHostToDevice), what, err);
-}
-
 bool copy_dev0_to_host(int dev0, const void* dev_ptr, size_t bytes, std::vector<uint8_t>& host,
                        const char* what, std::string& err) {
     host.resize(bytes);
@@ -105,11 +100,49 @@ bool copy_dev0_to_host(int dev0, const void* dev_ptr, size_t bytes, std::vector<
     return ck(cudaMemcpy(host.data(), dev_ptr, bytes, cudaMemcpyDefault), what, err);
 }
 
-bool dup_dev0_to_dev1(int dev0, int dev1, std::vector<void*>& list1, const void* src0, size_t bytes,
-                      void** out1, const char* what, std::string& err) {
-    std::vector<uint8_t> tmp;
-    if (!copy_dev0_to_host(dev0, src0, bytes, tmp, what, err)) return false;
-    return copy_host_to_dev(dev1, list1, tmp.data(), bytes, out1, what, err);
+struct WeightArenaBuilder {
+    std::vector<uint8_t> host;
+    std::vector<std::pair<void**, size_t>> fixups;
+
+    size_t append(const void* data, size_t bytes) {
+        const size_t off = (host.size() + kAlign - 1) & ~(kAlign - 1);
+        host.resize(off + bytes);
+        if (bytes > 0 && data != nullptr) std::memcpy(host.data() + off, data, bytes);
+        return off;
+    }
+
+    size_t append_zero(size_t bytes) {
+        const size_t off = (host.size() + kAlign - 1) & ~(kAlign - 1);
+        host.resize(off + bytes, 0);
+        return off;
+    }
+
+    template <class T>
+    void bind(T*& dst, size_t off) {
+        fixups.emplace_back(reinterpret_cast<void**>(&dst), off);
+    }
+
+    template <class T>
+    void bind(const T*& dst, size_t off) {
+        fixups.emplace_back(reinterpret_cast<void**>(const_cast<T**>(&dst)), off);
+    }
+
+    void apply(void* base) const {
+        uint8_t* b = static_cast<uint8_t*>(base);
+        for (const auto& fx : fixups) *fx.first = b + fx.second;
+    }
+};
+
+bool stage_dev0_copy(int dev0, const void* src0, size_t bytes, WeightArenaBuilder& dst, size_t& out_off,
+                     const char* what, std::string& err) {
+    const size_t off = (dst.host.size() + kAlign - 1) & ~(kAlign - 1);
+    dst.host.resize(off + bytes);
+    if (bytes > 0) {
+        OnDevice on(dev0);
+        if (!ck(cudaMemcpy(dst.host.data() + off, src0, bytes, cudaMemcpyDefault), what, err)) return false;
+    }
+    out_off = off;
+    return true;
 }
 
 const WeightRef* need_w(const LayerView& v, const char* suffix, std::string& err) {
@@ -118,10 +151,10 @@ const WeightRef* need_w(const LayerView& v, const char* suffix, std::string& err
     return w;
 }
 
-bool slice_quant_rows_to_dev(int dev0, int dst_dev, std::vector<void*>& dst_list,
-                             const WeightRef* w, int n_in,
-                             const std::vector<std::pair<int64_t, int64_t>>& row_ranges,
-                             void** out_ptr, uint64_t* out_bytes, const char* what, std::string& err) {
+bool stage_quant_rows(int dev0, const WeightRef* w, int n_in,
+                      const std::vector<std::pair<int64_t, int64_t>>& row_ranges,
+                      WeightArenaBuilder& dst, size_t& out_off, uint64_t& out_bytes,
+                      const char* what, std::string& err) {
     if (!w || !w->native_data || w->native_type < 0) {
         err = std::string("ep2: missing native weight for ") + what;
         return false;
@@ -130,28 +163,31 @@ bool slice_quant_rows_to_dev(int dev0, int dst_dev, std::vector<void*>& dst_list
     int64_t total_rows = 0;
     for (const auto& rg : row_ranges) total_rows += rg.second;
     const size_t dst_bytes = (size_t) total_rows * rb;
-    std::vector<uint8_t> h_dst(dst_bytes);
-    size_t dst_off = 0;
+    const size_t off = (dst.host.size() + kAlign - 1) & ~(kAlign - 1);
+    dst.host.resize(off + dst_bytes);
+    size_t pos = off;
     OnDevice on0(dev0);
     for (const auto& rg : row_ranges) {
         const size_t src_off = (size_t) rg.first * rb;
         const size_t len = (size_t) rg.second * rb;
-        if (!ck(cudaMemcpy(h_dst.data() + dst_off,
+        if (!ck(cudaMemcpy(dst.host.data() + pos,
                            static_cast<const uint8_t*>(w->native_data) + src_off,
                            len, cudaMemcpyDeviceToHost), what, err))
             return false;
-        dst_off += len;
+        pos += len;
     }
-    if (!copy_host_to_dev(dst_dev, dst_list, h_dst.data(), dst_bytes, out_ptr, what, err)) return false;
-    if (out_bytes) *out_bytes = dst_bytes;
+    out_off = off;
+    out_bytes = (uint64_t) dst_bytes;
     return true;
 }
 
-// Slices contiguous column ranges (each a multiple of 256 elements) out of every row of a row-parallel quantized matrix.
-bool slice_quant_cols_to_dev(int dev0, int dst_dev, std::vector<void*>& dst_list,
-                             const WeightRef* w, int full_n_in, int n_out,
-                             const std::vector<std::pair<int64_t, int64_t>>& col_ranges,
-                             void** out_ptr, uint64_t* out_bytes, const char* what, std::string& err) {
+// Reads full row-parallel matrix once from dev0 and slices both ranks' column ranges into their respective builders.
+bool stage_quant_cols_pair(int dev0, const WeightRef* w, int full_n_in, int n_out,
+                           const std::vector<std::pair<int64_t, int64_t>>& r0_ranges,
+                           const std::vector<std::pair<int64_t, int64_t>>& r1_ranges,
+                           WeightArenaBuilder& dst0, size_t& out_off0, uint64_t& out_bytes0,
+                           WeightArenaBuilder& dst1, size_t& out_off1, uint64_t& out_bytes1,
+                           const char* what, std::string& err) {
     if (!w || !w->native_data || w->native_type < 0) {
         err = std::string("ep2: missing native weight for ") + what;
         return false;
@@ -161,52 +197,61 @@ bool slice_quant_cols_to_dev(int dev0, int dst_dev, std::vector<void*>& dst_list
     std::vector<uint8_t> h_src;
     if (!copy_dev0_to_host(dev0, w->native_data, full_bytes, h_src, what, err)) return false;
 
-    std::vector<std::pair<size_t, size_t>> byte_ranges;
-    size_t half_rb = 0;
-    for (const auto& rg : col_ranges) {
-        if ((rg.first % 256) != 0 || (rg.second % 256) != 0) {
-            err = std::string("ep2: column slice not aligned to 256 for ") + what;
-            return false;
+    auto pack_rank = [&](const std::vector<std::pair<int64_t, int64_t>>& col_ranges,
+                         WeightArenaBuilder& dst, size_t& out_off, uint64_t& out_bytes) -> bool {
+        std::vector<std::pair<size_t, size_t>> byte_ranges;
+        size_t half_rb = 0;
+        for (const auto& rg : col_ranges) {
+            if ((rg.first % 256) != 0 || (rg.second % 256) != 0) {
+                err = std::string("ep2: column slice not aligned to 256 for ") + what;
+                return false;
+            }
+            const size_t off_b = rg.first == 0 ? 0 : strata::kernels::native_mmvq_weight_bytes(w->native_type, (int) rg.first, 1);
+            const size_t len_b = strata::kernels::native_mmvq_weight_bytes(w->native_type, (int) rg.second, 1);
+            byte_ranges.emplace_back(off_b, len_b);
+            half_rb += len_b;
         }
-        const size_t off_b = rg.first == 0 ? 0 : strata::kernels::native_mmvq_weight_bytes(w->native_type, (int) rg.first, 1);
-        const size_t len_b = strata::kernels::native_mmvq_weight_bytes(w->native_type, (int) rg.second, 1);
-        byte_ranges.emplace_back(off_b, len_b);
-        half_rb += len_b;
-    }
-    const size_t dst_bytes = half_rb * (size_t) n_out;
-    std::vector<uint8_t> h_dst(dst_bytes);
-    for (int r = 0; r < n_out; ++r) {
-        const uint8_t* src_row = h_src.data() + (size_t) r * full_rb;
-        uint8_t* dst_row = h_dst.data() + (size_t) r * half_rb;
-        size_t pos = 0;
-        for (const auto& br : byte_ranges) {
-            std::memcpy(dst_row + pos, src_row + br.first, br.second);
-            pos += br.second;
+        const size_t dst_bytes = half_rb * (size_t) n_out;
+        const size_t off = (dst.host.size() + kAlign - 1) & ~(kAlign - 1);
+        dst.host.resize(off + dst_bytes);
+        uint8_t* out_base = dst.host.data() + off;
+        for (int r = 0; r < n_out; ++r) {
+            const uint8_t* src_row = h_src.data() + (size_t) r * full_rb;
+            uint8_t* dst_row = out_base + (size_t) r * half_rb;
+            size_t pos = 0;
+            for (const auto& br : byte_ranges) {
+                std::memcpy(dst_row + pos, src_row + br.first, br.second);
+                pos += br.second;
+            }
         }
-    }
-    if (!copy_host_to_dev(dst_dev, dst_list, h_dst.data(), dst_bytes, out_ptr, what, err)) return false;
-    if (out_bytes) *out_bytes = dst_bytes;
-    return true;
+        out_off = off;
+        out_bytes = (uint64_t) dst_bytes;
+        return true;
+    };
+    return pack_rank(r0_ranges, dst0, out_off0, out_bytes0) &&
+           pack_rank(r1_ranges, dst1, out_off1, out_bytes1);
 }
 
-bool slice_dense_rows_to_dev(int dev0, int dst_dev, std::vector<void*>& dst_list,
-                             const void* src0, size_t row_bytes,
-                             const std::vector<std::pair<int64_t, int64_t>>& row_ranges,
-                             void** out_ptr, const char* what, std::string& err) {
+bool stage_dense_rows(int dev0, const void* src0, size_t row_bytes,
+                      const std::vector<std::pair<int64_t, int64_t>>& row_ranges,
+                      WeightArenaBuilder& dst, size_t& out_off, const char* what, std::string& err) {
     int64_t total_rows = 0;
     for (const auto& rg : row_ranges) total_rows += rg.second;
-    std::vector<uint8_t> h_dst((size_t) total_rows * row_bytes);
-    size_t dst_off = 0;
+    const size_t dst_bytes = (size_t) total_rows * row_bytes;
+    const size_t off = (dst.host.size() + kAlign - 1) & ~(kAlign - 1);
+    dst.host.resize(off + dst_bytes);
+    size_t pos = off;
     OnDevice on0(dev0);
     for (const auto& rg : row_ranges) {
         const size_t src_off = (size_t) rg.first * row_bytes;
         const size_t len = (size_t) rg.second * row_bytes;
-        if (!ck(cudaMemcpy(h_dst.data() + dst_off, static_cast<const uint8_t*>(src0) + src_off, len,
+        if (!ck(cudaMemcpy(dst.host.data() + pos, static_cast<const uint8_t*>(src0) + src_off, len,
                            cudaMemcpyDeviceToHost), what, err))
             return false;
-        dst_off += len;
+        pos += len;
     }
-    return copy_host_to_dev(dst_dev, dst_list, h_dst.data(), h_dst.size(), out_ptr, what, err);
+    out_off = off;
+    return true;
 }
 
 bool alloc_mapped_portable(size_t bytes, int dev0, int dev1, void** h_out, void** d0_out, void** d1_out,
@@ -231,6 +276,13 @@ bool alloc_mapped_portable(size_t bytes, int dev0, int dev1, void** h_out, void*
 Ep2Decode::~Ep2Decode() { close(); }
 
 void Ep2Decode::close() {
+    if (wt0_ != nullptr) {
+        for (const std::string& name : split_names_) {
+            if (WeightRef* r = wt0_->find_mut(name)) r->ep2_split = nullptr;
+        }
+    }
+    split_specs_.clear();
+    split_names_.clear();
     for (int rk = 0; rk < 2; ++rk) {
         if (r_[rk].dev < 0) continue;
         OnDevice on(r_[rk].dev);
@@ -254,6 +306,7 @@ void Ep2Decode::close() {
         if (r_[rk].qsa_arena) { cudaFree(r_[rk].qsa_arena); r_[rk].qsa_arena = nullptr; }
         if (r_[rk].state_arena) { cudaFree(r_[rk].state_arena); r_[rk].state_arena = nullptr; }
         if (r_[rk].ws_arena) { cudaFree(r_[rk].ws_arena); r_[rk].ws_arena = nullptr; }
+        if (r_[rk].wt_arena) { cudaFree(r_[rk].wt_arena); r_[rk].wt_arena = nullptr; }
         if (r_[rk].slot_off_d) { cudaFree(r_[rk].slot_off_d); r_[rk].slot_off_d = nullptr; }
         if (r_[rk].d_res) { cudaFree(r_[rk].d_res); r_[rk].d_res = nullptr; }
         if (r_[rk].d_res_union) { cudaFree(r_[rk].d_res_union); r_[rk].d_res_union = nullptr; }
@@ -294,6 +347,8 @@ void Ep2Decode::close() {
     active_ = false;
     p2p_active_ = false;
     hc_q8_active_ = false;
+    dropped_native_dense_ = false;
+    vram_native_freed_ = 0;
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
@@ -303,7 +358,8 @@ void Ep2Decode::close() {
 }
 
 bool Ep2Decode::init(const Config& cfg,
-                     const WeightTable& wt0,
+                     WeightTable& wt0,
+                     NativeDense* native_dense0,
                      const ModelGeometry& g,
                      SessionState& ss0,
                      const NativeHead& head0,
@@ -395,14 +451,15 @@ bool Ep2Decode::init(const Config& cfg,
     for (int rk = 0; rk < 2; ++rk) {
         query_mem(r_[rk].dev, r_[rk].vram_free_before, r_[rk].vram_total);
     }
-    if (!init_weights(wt0, head0, ss0, err)) {
+    if (!init_weights(wt0, native_dense0, head0, ss0, err)) {
         close();
         return false;
     }
-    for (int rk = 0; rk < 2; ++rk) {
-        uint64_t fa = 0, ta = 0;
-        query_mem(r_[rk].dev, fa, ta);
-        r_[rk].vram_weights = r_[rk].vram_free_before > fa ? (r_[rk].vram_free_before - fa) : 0ull;
+    if (check_mode_ >= 1 && !dropped_native_dense_) {
+        if (!verify_split_prefill_parity(wt0, err)) {
+            close();
+            return false;
+        }
     }
     if (!init_decode_state(ss0, err) ||
         !init_workspace(0, ss0, err) ||
@@ -547,11 +604,14 @@ bool Ep2Decode::init(const Config& cfg,
     active_ = true;
     std::fprintf(stderr,
                  "strata ep2: TP=2 + EP=2 active on CUDA%d + CUDA%d (q4_lite 40L, GDN %s 8K/16V, QSA 8Q/1KV, "
-                 "shexp 256, hc=%s, head %d+%d rows%s, transport=%s %.1f us/AR, experts GPU%d=%lld GPU%d=%lld union=%lld/%lld in %.1f s)\n",
+                 "shexp 256, hc=%s, head %d+%d rows%s, wt_arena %lld+%lld MiB%s, transport=%s %.1f us/AR, "
+                 "experts GPU%d=%lld GPU%d=%lld union=%lld/%lld in %.1f s)\n",
                  r_[0].dev, r_[1].dev, gdn_grouped_ ? "grouped" : "tiled",
                  hc_q8_active_ ? "Q8_0" : "BF16",
                  r_[0].head.rows, r_[1].head.rows,
                  head0.is_split() ? " (split)" : "",
+                 (long long) (r_[0].vram_weights >> 20), (long long) (r_[1].vram_weights >> 20),
+                 dropped_native_dense_ ? " [1-card dense dropped]" : "",
                  p2p_active_ ? "P2P" : "mapped-host", probe_us_,
                  r_[0].dev, (long long) slots0_, r_[1].dev, (long long) slots1_,
                  (long long) union_resident_, (long long) total_pairs, fill_s);
@@ -903,11 +963,32 @@ bool Ep2Decode::validate_weights(const WeightTable& wt0, const NativeHead& head0
     return true;
 }
 
-bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, const SessionState& ss0, std::string& err) {
+bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const NativeHead& head0,
+                             const SessionState& ss0, std::string& err) {
     const int d0 = r_[0].dev, d1 = r_[1].dev;
     const int64_t N = g_.n_embd, NL = g_.n_layers, S = g_.ssm_state_size, HD = g_.head_dim;
     r_[0].layers.resize((size_t) NL);
     r_[1].layers.resize((size_t) NL);
+
+    WeightArenaBuilder b[2];
+    b[0].host.reserve(768ull << 20);
+    b[1].host.reserve(960ull << 20);
+
+    struct PendingSplit {
+        std::string name;
+        int type = -1;
+        int split_axis = 0;
+        int rank_cols = 0;
+        int64_t full_dim = 0;
+        int64_t rank_dim = 0;
+        const NativeSlice* s0 = nullptr;
+        const NativeSlice* s1 = nullptr;
+        std::vector<std::pair<int64_t, int64_t>> r0_ranges;
+        std::vector<std::pair<int64_t, int64_t>> r1_ranges;
+    };
+    std::vector<PendingSplit> pending_splits;
+    pending_splits.reserve((size_t) NL * 7);
+    std::set<std::string> split_set;
 
     auto hc_data_bytes = [](const WeightRef* w) -> size_t {
         return w->q8_scale != nullptr ? (size_t) w->elements : (size_t) w->bytes;
@@ -917,6 +998,13 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
     };
     auto hc_scale_bytes = [](const WeightRef* w) -> size_t {
         return (size_t) (w->elements / 32) * sizeof(float);
+    };
+
+    auto dup1 = [&](const void* src0, size_t bytes, auto& dst1_ptr, const char* what) -> bool {
+        size_t off = 0;
+        if (!stage_dev0_copy(d0, src0, bytes, b[1], off, what, err)) return false;
+        b[1].bind(dst1_ptr, off);
+        return true;
     };
 
     for (int64_t l = 0; l < NL; ++l) {
@@ -935,25 +1023,20 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
             const bool use_q8 = (wd->hc_q8 != nullptr && wu->hc_q8 != nullptr);
             if (l == 0 && h == 0) hc_q8_active_ = use_q8;
             ls0.hc_norm[h] = static_cast<const float*>(wn->data);
-            void* p = nullptr;
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wn->data, (size_t) wn->bytes, &p, "hc_norm", err)) return false;
-            ls1.hc_norm[h] = static_cast<const float*>(p);
+            if (!dup1(wn->data, (size_t) wn->bytes, ls1.hc_norm[h], "hc_norm")) return false;
 
             if (use_q8) {
                 ls0.hc_q8_down[h] = static_cast<const uint8_t*>(wd->hc_q8);
                 ls0.hc_q8_up[h] = static_cast<const uint8_t*>(wu->hc_q8);
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wd->hc_q8, hc_q8_bytes(wd), &p, "hc_q8_down", err)) return false;
-                ls1.hc_q8_down[h] = static_cast<const uint8_t*>(p);
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wu->hc_q8, hc_q8_bytes(wu), &p, "hc_q8_up", err)) return false;
-                ls1.hc_q8_up[h] = static_cast<const uint8_t*>(p);
+                if (!dup1(wd->hc_q8, hc_q8_bytes(wd), ls1.hc_q8_down[h], "hc_q8_down") ||
+                    !dup1(wu->hc_q8, hc_q8_bytes(wu), ls1.hc_q8_up[h], "hc_q8_up"))
+                    return false;
                 if (wi->hc_q8 != nullptr) {
                     ls0.hc_q8_inj[h] = static_cast<const uint8_t*>(wi->hc_q8);
-                    if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wi->hc_q8, hc_q8_bytes(wi), &p, "hc_q8_inj", err)) return false;
-                    ls1.hc_q8_inj[h] = static_cast<const uint8_t*>(p);
+                    if (!dup1(wi->hc_q8, hc_q8_bytes(wi), ls1.hc_q8_inj[h], "hc_q8_inj")) return false;
                 } else {
                     ls0.hc_inj[h] = static_cast<const uint16_t*>(wi->data);
-                    if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wi->data, (size_t) wi->bytes, &p, "hc_inj", err)) return false;
-                    ls1.hc_inj[h] = static_cast<const uint16_t*>(p);
+                    if (!dup1(wi->data, (size_t) wi->bytes, ls1.hc_inj[h], "hc_inj")) return false;
                 }
             } else {
                 ls0.hc_down[h] = static_cast<const uint16_t*>(wd->data);
@@ -961,20 +1044,14 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
                 ls0.hc_inj[h] = static_cast<const uint16_t*>(wi->data);
                 ls0.hc_s_down[h] = wd->q8_scale;
                 ls0.hc_s_up[h] = wu->q8_scale;
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wd->data, hc_data_bytes(wd), &p, "hc_down", err)) return false;
-                ls1.hc_down[h] = static_cast<const uint16_t*>(p);
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wu->data, hc_data_bytes(wu), &p, "hc_up", err)) return false;
-                ls1.hc_up[h] = static_cast<const uint16_t*>(p);
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wi->data, (size_t) wi->bytes, &p, "hc_inj", err)) return false;
-                ls1.hc_inj[h] = static_cast<const uint16_t*>(p);
-                if (wd->q8_scale != nullptr) {
-                    if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wd->q8_scale, hc_scale_bytes(wd), &p, "hc_s_down", err)) return false;
-                    ls1.hc_s_down[h] = static_cast<const float*>(p);
-                }
-                if (wu->q8_scale != nullptr) {
-                    if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wu->q8_scale, hc_scale_bytes(wu), &p, "hc_s_up", err)) return false;
-                    ls1.hc_s_up[h] = static_cast<const float*>(p);
-                }
+                if (!dup1(wd->data, hc_data_bytes(wd), ls1.hc_down[h], "hc_down") ||
+                    !dup1(wu->data, hc_data_bytes(wu), ls1.hc_up[h], "hc_up") ||
+                    !dup1(wi->data, (size_t) wi->bytes, ls1.hc_inj[h], "hc_inj"))
+                    return false;
+                if (wd->q8_scale != nullptr && !dup1(wd->q8_scale, hc_scale_bytes(wd), ls1.hc_s_down[h], "hc_s_down"))
+                    return false;
+                if (wu->q8_scale != nullptr && !dup1(wu->q8_scale, hc_scale_bytes(wu), ls1.hc_s_up[h], "hc_s_up"))
+                    return false;
             }
         }
 
@@ -987,34 +1064,45 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
 
         ls0.router = static_cast<const uint16_t*>(wr->data);
         ls0.shexp_gate_inp = static_cast<const uint16_t*>(wgi->data);
-        {
-            void* p = nullptr;
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wr->data, (size_t) wr->bytes, &p, "router", err)) return false;
-            ls1.router = static_cast<const uint16_t*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wgi->data, (size_t) wgi->bytes, &p, "shexp_gi", err)) return false;
-            ls1.shexp_gate_inp = static_cast<const uint16_t*>(p);
-        }
+        if (!dup1(wr->data, (size_t) wr->bytes, ls1.router, "router") ||
+            !dup1(wgi->data, (size_t) wgi->bytes, ls1.shexp_gate_inp, "shexp_gi"))
+            return false;
 
         // Shared expert TP split: n_ff_shexp 512 -> 256 per rank (column-parallel gate/up, row-parallel down).
         const int64_t ff_half = g_half_.n_ff_shexp;
         ls0.shexp_gate.type = ls1.shexp_gate.type = wsg->native_type;
         ls0.shexp_up.type = ls1.shexp_up.type = wsu->native_type;
         ls0.shexp_down.type = ls1.shexp_down.type = wsd->native_type;
-        const size_t sg_rb = strata::kernels::native_mmvq_weight_bytes(wsg->native_type, (int) N, 1);
-        const size_t su_rb = strata::kernels::native_mmvq_weight_bytes(wsu->native_type, (int) N, 1);
-        ls0.shexp_gate.data = const_cast<void*>(wsg->native_data);
-        ls0.shexp_gate.bytes = (uint64_t) ff_half * sg_rb;
-        ls0.shexp_up.data = const_cast<void*>(wsu->native_data);
-        ls0.shexp_up.bytes = (uint64_t) ff_half * su_rb;
-        if (!slice_quant_rows_to_dev(d0, d1, r_[1].owned_allocs, wsg, (int) N, {{ff_half, ff_half}},
-                                     &ls1.shexp_gate.data, &ls1.shexp_gate.bytes, "shexp_gate1", err) ||
-            !slice_quant_rows_to_dev(d0, d1, r_[1].owned_allocs, wsu, (int) N, {{ff_half, ff_half}},
-                                     &ls1.shexp_up.data, &ls1.shexp_up.bytes, "shexp_up1", err) ||
-            !slice_quant_cols_to_dev(d0, d0, r_[0].owned_allocs, wsd, (int) g_.n_ff_shexp, (int) N, {{0, ff_half}},
-                                     &ls0.shexp_down.data, &ls0.shexp_down.bytes, "shexp_down0", err) ||
-            !slice_quant_cols_to_dev(d0, d1, r_[1].owned_allocs, wsd, (int) g_.n_ff_shexp, (int) N, {{ff_half, ff_half}},
-                                     &ls1.shexp_down.data, &ls1.shexp_down.bytes, "shexp_down1", err))
+        const std::vector<std::pair<int64_t, int64_t>> ff_r0{{0, ff_half}};
+        const std::vector<std::pair<int64_t, int64_t>> ff_r1{{ff_half, ff_half}};
+        size_t o0 = 0, o1 = 0;
+        if (!stage_quant_rows(d0, wsg, (int) N, ff_r0, b[0], o0, ls0.shexp_gate.bytes, "shexp_gate0", err) ||
+            !stage_quant_rows(d0, wsg, (int) N, ff_r1, b[1], o1, ls1.shexp_gate.bytes, "shexp_gate1", err))
             return false;
+        b[0].bind(ls0.shexp_gate.data, o0);
+        b[1].bind(ls1.shexp_gate.data, o1);
+        pending_splits.push_back({v.name("ffn_gate_shexp.weight"), wsg->native_type, 0, 0, g_.n_ff_shexp, ff_half,
+                                  &ls0.shexp_gate, &ls1.shexp_gate, ff_r0, ff_r1});
+        split_set.insert(v.name("ffn_gate_shexp.weight"));
+
+        if (!stage_quant_rows(d0, wsu, (int) N, ff_r0, b[0], o0, ls0.shexp_up.bytes, "shexp_up0", err) ||
+            !stage_quant_rows(d0, wsu, (int) N, ff_r1, b[1], o1, ls1.shexp_up.bytes, "shexp_up1", err))
+            return false;
+        b[0].bind(ls0.shexp_up.data, o0);
+        b[1].bind(ls1.shexp_up.data, o1);
+        pending_splits.push_back({v.name("ffn_up_shexp.weight"), wsu->native_type, 0, 0, g_.n_ff_shexp, ff_half,
+                                  &ls0.shexp_up, &ls1.shexp_up, ff_r0, ff_r1});
+        split_set.insert(v.name("ffn_up_shexp.weight"));
+
+        if (!stage_quant_cols_pair(d0, wsd, (int) g_.n_ff_shexp, (int) N, ff_r0, ff_r1,
+                                   b[0], o0, ls0.shexp_down.bytes, b[1], o1, ls1.shexp_down.bytes,
+                                   "shexp_down", err))
+            return false;
+        b[0].bind(ls0.shexp_down.data, o0);
+        b[1].bind(ls1.shexp_down.data, o1);
+        pending_splits.push_back({v.name("ffn_down_shexp.weight"), wsd->native_type, 1, (int) ff_half, g_.n_ff_shexp,
+                                  ff_half, &ls0.shexp_down, &ls1.shexp_down, ff_r0, ff_r1});
+        split_set.insert(v.name("ffn_down_shexp.weight"));
 
         if (!is_qsa_layer(g_, l)) {
             const WeightRef* wqkv = need_w(v, "attn_qkv.weight", err);
@@ -1029,89 +1117,77 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
             if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
 
             ls0.gdn_norm = static_cast<const float*>(wnm->data);
-            {
-                void* p = nullptr;
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wnm->data, (size_t) wnm->bytes, &p, "ssm_norm", err))
-                    return false;
-                ls1.gdn_norm = static_cast<const float*>(p);
+            if (!dup1(wnm->data, (size_t) wnm->bytes, ls1.gdn_norm, "ssm_norm")) return false;
+
+            std::vector<std::pair<int64_t, int64_t>> qkv_rows[2], v_rows[2], v_heads[2];
+            for (int rk = 0; rk < 2; ++rk) {
+                const Ep2GdnSlices sl = ep2_gdn_slices(rk, gdn_grouped_);
+                qkv_rows[rk].emplace_back(sl.q.begin * S, sl.q.count * S);
+                qkv_rows[rk].emplace_back(g_.ssm_k_heads * S + sl.k.begin * S, sl.k.count * S);
+                for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                    qkv_rows[rk].emplace_back(2 * g_.ssm_k_heads * S + sl.v[vi].begin * S, sl.v[vi].count * S);
+                    v_rows[rk].emplace_back(sl.v[vi].begin * S, sl.v[vi].count * S);
+                    v_heads[rk].emplace_back(sl.v[vi].begin, sl.v[vi].count);
+                }
             }
+
+            ls0.gdn_qkv.type = ls1.gdn_qkv.type = wqkv->native_type;
+            ls0.gdn_gate.type = ls1.gdn_gate.type = wg->native_type;
+            ls0.gdn_out.type = ls1.gdn_out.type = wout->native_type;
+
+            if (!stage_quant_rows(d0, wqkv, (int) N, qkv_rows[0], b[0], o0, ls0.gdn_qkv.bytes, "gdn_qkv0", err) ||
+                !stage_quant_rows(d0, wqkv, (int) N, qkv_rows[1], b[1], o1, ls1.gdn_qkv.bytes, "gdn_qkv1", err))
+                return false;
+            b[0].bind(ls0.gdn_qkv.data, o0);
+            b[1].bind(ls1.gdn_qkv.data, o1);
+            pending_splits.push_back({v.name("attn_qkv.weight"), wqkv->native_type, 0, 0, g_.ssm_conv_channels,
+                                      g_half_.ssm_conv_channels, &ls0.gdn_qkv, &ls1.gdn_qkv, qkv_rows[0], qkv_rows[1]});
+            split_set.insert(v.name("attn_qkv.weight"));
+
+            if (!stage_quant_rows(d0, wg, (int) N, v_rows[0], b[0], o0, ls0.gdn_gate.bytes, "gdn_gate0", err) ||
+                !stage_quant_rows(d0, wg, (int) N, v_rows[1], b[1], o1, ls1.gdn_gate.bytes, "gdn_gate1", err))
+                return false;
+            b[0].bind(ls0.gdn_gate.data, o0);
+            b[1].bind(ls1.gdn_gate.data, o1);
+            pending_splits.push_back({v.name("attn_gate.weight"), wg->native_type, 0, 0, g_.ssm_value_dim,
+                                      g_half_.ssm_value_dim, &ls0.gdn_gate, &ls1.gdn_gate, v_rows[0], v_rows[1]});
+            split_set.insert(v.name("attn_gate.weight"));
+
+            if (!stage_quant_cols_pair(d0, wout, (int) g_.ssm_value_dim, (int) N, v_rows[0], v_rows[1],
+                                       b[0], o0, ls0.gdn_out.bytes, b[1], o1, ls1.gdn_out.bytes, "gdn_out", err))
+                return false;
+            b[0].bind(ls0.gdn_out.data, o0);
+            b[1].bind(ls1.gdn_out.data, o1);
+            pending_splits.push_back({v.name("ssm_out.weight"), wout->native_type, 1, (int) g_half_.ssm_value_dim,
+                                      g_.ssm_value_dim, g_half_.ssm_value_dim, &ls0.gdn_out, &ls1.gdn_out,
+                                      v_rows[0], v_rows[1]});
+            split_set.insert(v.name("ssm_out.weight"));
 
             for (int rk = 0; rk < 2; ++rk) {
                 LayerShard& ls = r_[rk].layers[(size_t) l];
-                const int dst_dev = r_[rk].dev;
-                auto& dst_list = r_[rk].owned_allocs;
                 const Ep2GdnSlices sl = ep2_gdn_slices(rk, gdn_grouped_);
-
-                std::vector<std::pair<int64_t, int64_t>> qkv_rows;
-                qkv_rows.emplace_back(sl.q.begin * S, sl.q.count * S);
-                qkv_rows.emplace_back(g_.ssm_k_heads * S + sl.k.begin * S, sl.k.count * S);
-                std::vector<std::pair<int64_t, int64_t>> v_rows, v_heads;
-                for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
-                    qkv_rows.emplace_back(2 * g_.ssm_k_heads * S + sl.v[vi].begin * S, sl.v[vi].count * S);
-                    v_rows.emplace_back(sl.v[vi].begin * S, sl.v[vi].count * S);
-                    v_heads.emplace_back(sl.v[vi].begin, sl.v[vi].count);
-                }
-
-                ls.gdn_qkv.type = wqkv->native_type;
-                ls.gdn_gate.type = wg->native_type;
-                ls.gdn_out.type = wout->native_type;
-                const bool alias_v0 = (rk == 0 && sl.n_v_ranges == 1 && sl.v[0].begin == 0);
-                void *pc = nullptr, *pa = nullptr, *pb = nullptr, *pdt = nullptr, *psa = nullptr;
-                if (rk == 0) {
-                    const size_t qkv_rb = strata::kernels::native_mmvq_weight_bytes(wqkv->native_type, (int) N, 1);
-                    const size_t gate_rb = strata::kernels::native_mmvq_weight_bytes(wg->native_type, (int) N, 1);
-                    ls.gdn_qkv_alias = NativeRowSlices{};
-                    ls.gdn_qkv_alias.type = wqkv->native_type;
-                    int off = 0;
-                    for (const auto& rg : qkv_rows) {
-                        const int s = ls.gdn_qkv_alias.n_slices++;
-                        ls.gdn_qkv_alias.data[s] = static_cast<const uint8_t*>(wqkv->native_data) + (size_t) rg.first * qkv_rb;
-                        ls.gdn_qkv_alias.out_off[s] = off;
-                        ls.gdn_qkv_alias.rows[s] = (int) rg.second;
-                        off += (int) rg.second;
-                    }
-                    ls.gdn_gate_alias = NativeRowSlices{};
-                    ls.gdn_gate_alias.type = wg->native_type;
-                    off = 0;
-                    for (const auto& rg : v_rows) {
-                        const int s = ls.gdn_gate_alias.n_slices++;
-                        ls.gdn_gate_alias.data[s] = static_cast<const uint8_t*>(wg->native_data) + (size_t) rg.first * gate_rb;
-                        ls.gdn_gate_alias.out_off[s] = off;
-                        ls.gdn_gate_alias.rows[s] = (int) rg.second;
-                        off += (int) rg.second;
-                    }
-                } else {
-                    if (!slice_quant_rows_to_dev(d0, dst_dev, dst_list, wqkv, (int) N, qkv_rows,
-                                                 &ls.gdn_qkv.data, &ls.gdn_qkv.bytes, "gdn_qkv", err))
-                        return false;
-                }
-                if (!slice_quant_cols_to_dev(d0, dst_dev, dst_list, wout, (int) g_.ssm_value_dim, (int) N, v_rows,
-                                             &ls.gdn_out.data, &ls.gdn_out.bytes, "gdn_out", err) ||
-                    !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wc->data, (size_t) g_.ssm_d_conv * sizeof(float),
-                                             qkv_rows, &pc, "gdn_conv", err))
+                size_t oc = 0;
+                if (!stage_dense_rows(d0, wc->data, (size_t) g_.ssm_d_conv * sizeof(float), qkv_rows[rk],
+                                      b[rk], oc, "gdn_conv", err))
                     return false;
-                ls.gdn_conv = static_cast<const float*>(pc);
+                b[rk].bind(ls.gdn_conv, oc);
+                const bool alias_v0 = (rk == 0 && sl.n_v_ranges == 1 && sl.v[0].begin == 0);
                 if (alias_v0) {
                     ls.gdn_alpha = static_cast<const uint16_t*>(wa->data);
                     ls.gdn_beta = static_cast<const uint16_t*>(wb->data);
                     ls.gdn_dt = static_cast<const float*>(wdt->data);
                     ls.gdn_a = static_cast<const float*>(wsa->data);
                 } else {
-                    if ((rk != 0 && !slice_quant_rows_to_dev(d0, dst_dev, dst_list, wg, (int) N, v_rows,
-                                                             &ls.gdn_gate.data, &ls.gdn_gate.bytes, "gdn_gate", err)) ||
-                        !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wa->data, (size_t) N * sizeof(uint16_t),
-                                                 v_heads, &pa, "gdn_alpha", err) ||
-                        !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wb->data, (size_t) N * sizeof(uint16_t),
-                                                 v_heads, &pb, "gdn_beta", err) ||
-                        !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wdt->data, sizeof(float),
-                                                 v_heads, &pdt, "gdn_dt", err) ||
-                        !slice_dense_rows_to_dev(d0, dst_dev, dst_list, wsa->data, sizeof(float),
-                                                 v_heads, &psa, "gdn_a", err))
+                    size_t oa = 0, ob = 0, odt = 0, osa = 0;
+                    if (!stage_dense_rows(d0, wa->data, (size_t) N * sizeof(uint16_t), v_heads[rk], b[rk], oa, "gdn_alpha", err) ||
+                        !stage_dense_rows(d0, wb->data, (size_t) N * sizeof(uint16_t), v_heads[rk], b[rk], ob, "gdn_beta", err) ||
+                        !stage_dense_rows(d0, wdt->data, sizeof(float), v_heads[rk], b[rk], odt, "gdn_dt", err) ||
+                        !stage_dense_rows(d0, wsa->data, sizeof(float), v_heads[rk], b[rk], osa, "gdn_a", err))
                         return false;
-                    ls.gdn_alpha = static_cast<const uint16_t*>(pa);
-                    ls.gdn_beta = static_cast<const uint16_t*>(pb);
-                    ls.gdn_dt = static_cast<const float*>(pdt);
-                    ls.gdn_a = static_cast<const float*>(psa);
+                    b[rk].bind(ls.gdn_alpha, oa);
+                    b[rk].bind(ls.gdn_beta, ob);
+                    b[rk].bind(ls.gdn_dt, odt);
+                    b[rk].bind(ls.gdn_a, osa);
                 }
             }
         } else {
@@ -1136,15 +1212,45 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
             ls0.qsa_v.type = ls1.qsa_v.type = wv->native_type;
             ls0.qsa_o.type = ls1.qsa_o.type = wo->native_type;
 
-            const size_t q_rb = strata::kernels::native_mmvq_weight_bytes(wq->native_type, (int) N, 1);
-            const size_t k_rb = strata::kernels::native_mmvq_weight_bytes(wk->native_type, (int) N, 1);
-            const size_t v_rb = strata::kernels::native_mmvq_weight_bytes(wv->native_type, (int) N, 1);
-            ls0.qsa_q.data = const_cast<void*>(wq->native_data);
-            ls0.qsa_q.bytes = (uint64_t) q_half_rows * q_rb;
-            ls0.qsa_k.data = const_cast<void*>(wk->native_data);
-            ls0.qsa_k.bytes = (uint64_t) kv_half_rows * k_rb;
-            ls0.qsa_v.data = const_cast<void*>(wv->native_data);
-            ls0.qsa_v.bytes = (uint64_t) kv_half_rows * v_rb;
+            const std::vector<std::pair<int64_t, int64_t>> qr0{{0, q_half_rows}}, qr1{{q_half_rows, q_half_rows}};
+            const std::vector<std::pair<int64_t, int64_t>> kvr0{{0, kv_half_rows}}, kvr1{{kv_half_rows, kv_half_rows}};
+            const std::vector<std::pair<int64_t, int64_t>> or0{{0, o_half_cols}}, or1{{o_half_cols, o_half_cols}};
+
+            if (!stage_quant_rows(d0, wq, (int) N, qr0, b[0], o0, ls0.qsa_q.bytes, "qsa_q0", err) ||
+                !stage_quant_rows(d0, wq, (int) N, qr1, b[1], o1, ls1.qsa_q.bytes, "qsa_q1", err))
+                return false;
+            b[0].bind(ls0.qsa_q.data, o0);
+            b[1].bind(ls1.qsa_q.data, o1);
+            pending_splits.push_back({v.name("attn_q.weight"), wq->native_type, 0, 0, g_.n_head * 2 * HD, q_half_rows,
+                                      &ls0.qsa_q, &ls1.qsa_q, qr0, qr1});
+            split_set.insert(v.name("attn_q.weight"));
+
+            if (!stage_quant_rows(d0, wk, (int) N, kvr0, b[0], o0, ls0.qsa_k.bytes, "qsa_k0", err) ||
+                !stage_quant_rows(d0, wk, (int) N, kvr1, b[1], o1, ls1.qsa_k.bytes, "qsa_k1", err))
+                return false;
+            b[0].bind(ls0.qsa_k.data, o0);
+            b[1].bind(ls1.qsa_k.data, o1);
+            pending_splits.push_back({v.name("attn_k.weight"), wk->native_type, 0, 0, g_.n_head_kv * HD, kv_half_rows,
+                                      &ls0.qsa_k, &ls1.qsa_k, kvr0, kvr1});
+            split_set.insert(v.name("attn_k.weight"));
+
+            if (!stage_quant_rows(d0, wv, (int) N, kvr0, b[0], o0, ls0.qsa_v.bytes, "qsa_v0", err) ||
+                !stage_quant_rows(d0, wv, (int) N, kvr1, b[1], o1, ls1.qsa_v.bytes, "qsa_v1", err))
+                return false;
+            b[0].bind(ls0.qsa_v.data, o0);
+            b[1].bind(ls1.qsa_v.data, o1);
+            pending_splits.push_back({v.name("attn_v.weight"), wv->native_type, 0, 0, g_.n_head_kv * HD, kv_half_rows,
+                                      &ls0.qsa_v, &ls1.qsa_v, kvr0, kvr1});
+            split_set.insert(v.name("attn_v.weight"));
+
+            if (!stage_quant_cols_pair(d0, wo, (int) (g_.n_head * HD), (int) N, or0, or1,
+                                       b[0], o0, ls0.qsa_o.bytes, b[1], o1, ls1.qsa_o.bytes, "qsa_o", err))
+                return false;
+            b[0].bind(ls0.qsa_o.data, o0);
+            b[1].bind(ls1.qsa_o.data, o1);
+            pending_splits.push_back({v.name("attn_output.weight"), wo->native_type, 1, (int) o_half_cols,
+                                      g_.n_head * HD, o_half_cols, &ls0.qsa_o, &ls1.qsa_o, or0, or1});
+            split_set.insert(v.name("attn_output.weight"));
 
             ls0.qsa_q_norm = static_cast<const float*>(wqn->data);
             ls0.qsa_k_norm = static_cast<const float*>(wkn->data);
@@ -1153,30 +1259,13 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
             ls0.idx_q = static_cast<const uint16_t*>(wiq->data);
             ls0.idx_q_norm = static_cast<const float*>(wiqn->data);
 
-            void* p = nullptr;
-            if (!slice_quant_rows_to_dev(d0, d1, r_[1].owned_allocs, wq, (int) N, {{q_half_rows, q_half_rows}},
-                                         &ls1.qsa_q.data, &ls1.qsa_q.bytes, "qsa_q1", err) ||
-                !slice_quant_rows_to_dev(d0, d1, r_[1].owned_allocs, wk, (int) N, {{kv_half_rows, kv_half_rows}},
-                                         &ls1.qsa_k.data, &ls1.qsa_k.bytes, "qsa_k1", err) ||
-                !slice_quant_rows_to_dev(d0, d1, r_[1].owned_allocs, wv, (int) N, {{kv_half_rows, kv_half_rows}},
-                                         &ls1.qsa_v.data, &ls1.qsa_v.bytes, "qsa_v1", err) ||
-                !slice_quant_cols_to_dev(d0, d0, r_[0].owned_allocs, wo, (int) (g_.n_head * HD), (int) N,
-                                         {{0, o_half_cols}}, &ls0.qsa_o.data, &ls0.qsa_o.bytes, "qsa_o0", err) ||
-                !slice_quant_cols_to_dev(d0, d1, r_[1].owned_allocs, wo, (int) (g_.n_head * HD), (int) N,
-                                         {{o_half_cols, o_half_cols}}, &ls1.qsa_o.data, &ls1.qsa_o.bytes, "qsa_o1", err) ||
-                !dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wqn->data, (size_t) wqn->bytes, &p, "q_norm", err))
+            if (!dup1(wqn->data, (size_t) wqn->bytes, ls1.qsa_q_norm, "q_norm") ||
+                !dup1(wkn->data, (size_t) wkn->bytes, ls1.qsa_k_norm, "k_norm") ||
+                !dup1(wik->data, (size_t) wik->bytes, ls1.idx_k, "idx_k") ||
+                !dup1(wikn->data, (size_t) wikn->bytes, ls1.idx_k_norm, "idx_k_norm") ||
+                !dup1(wiq->data, (size_t) wiq->bytes, ls1.idx_q, "idx_q") ||
+                !dup1(wiqn->data, (size_t) wiqn->bytes, ls1.idx_q_norm, "idx_q_norm"))
                 return false;
-            ls1.qsa_q_norm = static_cast<const float*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wkn->data, (size_t) wkn->bytes, &p, "k_norm", err)) return false;
-            ls1.qsa_k_norm = static_cast<const float*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wik->data, (size_t) wik->bytes, &p, "idx_k", err)) return false;
-            ls1.idx_k = static_cast<const uint16_t*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wikn->data, (size_t) wikn->bytes, &p, "idx_k_norm", err)) return false;
-            ls1.idx_k_norm = static_cast<const float*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wiq->data, (size_t) wiq->bytes, &p, "idx_q", err)) return false;
-            ls1.idx_q = static_cast<const uint16_t*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, wiqn->data, (size_t) wiqn->bytes, &p, "idx_q_norm", err)) return false;
-            ls1.idx_q_norm = static_cast<const float*>(p);
         }
     }
 
@@ -1195,33 +1284,27 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
         }
         strata::kernels::PleWeights& pw1 = r_[1].ple_w;
         pw1 = strata::kernels::PleWeights{};
-        void* p = nullptr;
         if (ss0.ple.w.key_bf16 != nullptr) {
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.key_bf16, (size_t) wk->bytes, &p, "ple_key_bf16", err)) return false;
-            pw1.key_bf16 = static_cast<const uint16_t*>(p);
+            if (!dup1(ss0.ple.w.key_bf16, (size_t) wk->bytes, pw1.key_bf16, "ple_key_bf16")) return false;
         } else if (ss0.ple.w.key_codes != nullptr) {
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.key_codes, (size_t) wk->bytes, &p, "ple_key_s2", err)) return false;
-            pw1.key_codes = static_cast<const uint8_t*>(p);
-            pw1.key_scales = reinterpret_cast<const float*>(static_cast<const uint8_t*>(p) + wk->codes_bytes);
+            size_t off = 0;
+            if (!stage_dev0_copy(d0, ss0.ple.w.key_codes, (size_t) wk->bytes, b[1], off, "ple_key_s2", err)) return false;
+            b[1].bind(pw1.key_codes, off);
+            b[1].bind(pw1.key_scales, off + (size_t) wk->codes_bytes);
         }
         if (ss0.ple.w.key_native_data != nullptr) {
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.key_native_data, (size_t) wk->native_bytes,
-                                  &p, "ple_key_native", err)) return false;
-            pw1.key_native_data = p;
+            if (!dup1(ss0.ple.w.key_native_data, (size_t) wk->native_bytes, pw1.key_native_data, "ple_key_native"))
+                return false;
             pw1.key_native_type = ss0.ple.w.key_native_type;
-            if (!alloc_owned(d1, r_[1].owned_allocs, strata::kernels::native_q8_1_bytes((int) N, 1),
-                             &pw1.key_native_q8_1, "ple_key_q8_1", err)) return false;
+            const size_t q8_off = b[1].append_zero(strata::kernels::native_q8_1_bytes((int) N, 1));
+            b[1].bind(pw1.key_native_q8_1, q8_off);
         }
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.value_bf16, (size_t) wv->bytes, &p, "ple_value", err)) return false;
-        pw1.value_bf16 = static_cast<const uint16_t*>(p);
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.norm_key, (size_t) wnk->bytes, &p, "ple_nk", err)) return false;
-        pw1.norm_key = static_cast<const float*>(p);
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.norm_query, (size_t) wnq->bytes, &p, "ple_nq", err)) return false;
-        pw1.norm_query = static_cast<const float*>(p);
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.norm_conv, (size_t) wnc->bytes, &p, "ple_nc", err)) return false;
-        pw1.norm_conv = static_cast<const float*>(p);
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, ss0.ple.w.conv1d_f16, (size_t) wc->bytes, &p, "ple_conv", err)) return false;
-        pw1.conv1d_f16 = static_cast<const uint16_t*>(p);
+        if (!dup1(ss0.ple.w.value_bf16, (size_t) wv->bytes, pw1.value_bf16, "ple_value") ||
+            !dup1(ss0.ple.w.norm_key, (size_t) wnk->bytes, pw1.norm_key, "ple_nk") ||
+            !dup1(ss0.ple.w.norm_query, (size_t) wnq->bytes, pw1.norm_query, "ple_nq") ||
+            !dup1(ss0.ple.w.norm_conv, (size_t) wnc->bytes, pw1.norm_conv, "ple_nc") ||
+            !dup1(ss0.ple.w.conv1d_f16, (size_t) wc->bytes, pw1.conv1d_f16, "ple_conv"))
+            return false;
     }
 
     // Output HC + 50/50 vocab-parallel LM head across GPU 0 and GPU 1.
@@ -1234,35 +1317,25 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
     }
     const bool out_use_q8 = (hd->hc_q8 != nullptr && hu->hc_q8 != nullptr);
     r_[0].head.hc_norm = static_cast<const float*>(hn->data);
-    {
-        void* p = nullptr;
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hn->data, (size_t) hn->bytes, &p, "out_hc_norm", err)) return false;
-        r_[1].head.hc_norm = static_cast<const float*>(p);
-        if (out_use_q8) {
-            r_[0].head.hc_q8_down = static_cast<const uint8_t*>(hd->hc_q8);
-            r_[0].head.hc_q8_up = static_cast<const uint8_t*>(hu->hc_q8);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hd->hc_q8, hc_q8_bytes(hd), &p, "out_hc_q8_down", err)) return false;
-            r_[1].head.hc_q8_down = static_cast<const uint8_t*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hu->hc_q8, hc_q8_bytes(hu), &p, "out_hc_q8_up", err)) return false;
-            r_[1].head.hc_q8_up = static_cast<const uint8_t*>(p);
-        } else {
-            r_[0].head.hc_down = static_cast<const uint16_t*>(hd->data);
-            r_[0].head.hc_up = static_cast<const uint16_t*>(hu->data);
-            r_[0].head.hc_s_down = hd->q8_scale;
-            r_[0].head.hc_s_up = hu->q8_scale;
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hd->data, hc_data_bytes(hd), &p, "out_hc_down", err)) return false;
-            r_[1].head.hc_down = static_cast<const uint16_t*>(p);
-            if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hu->data, hc_data_bytes(hu), &p, "out_hc_up", err)) return false;
-            r_[1].head.hc_up = static_cast<const uint16_t*>(p);
-            if (hd->q8_scale != nullptr) {
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hd->q8_scale, hc_scale_bytes(hd), &p, "out_hc_s_down", err)) return false;
-                r_[1].head.hc_s_down = static_cast<const float*>(p);
-            }
-            if (hu->q8_scale != nullptr) {
-                if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs, hu->q8_scale, hc_scale_bytes(hu), &p, "out_hc_s_up", err)) return false;
-                r_[1].head.hc_s_up = static_cast<const float*>(p);
-            }
-        }
+    if (!dup1(hn->data, (size_t) hn->bytes, r_[1].head.hc_norm, "out_hc_norm")) return false;
+    if (out_use_q8) {
+        r_[0].head.hc_q8_down = static_cast<const uint8_t*>(hd->hc_q8);
+        r_[0].head.hc_q8_up = static_cast<const uint8_t*>(hu->hc_q8);
+        if (!dup1(hd->hc_q8, hc_q8_bytes(hd), r_[1].head.hc_q8_down, "out_hc_q8_down") ||
+            !dup1(hu->hc_q8, hc_q8_bytes(hu), r_[1].head.hc_q8_up, "out_hc_q8_up"))
+            return false;
+    } else {
+        r_[0].head.hc_down = static_cast<const uint16_t*>(hd->data);
+        r_[0].head.hc_up = static_cast<const uint16_t*>(hu->data);
+        r_[0].head.hc_s_down = hd->q8_scale;
+        r_[0].head.hc_s_up = hu->q8_scale;
+        if (!dup1(hd->data, hc_data_bytes(hd), r_[1].head.hc_down, "out_hc_down") ||
+            !dup1(hu->data, hc_data_bytes(hu), r_[1].head.hc_up, "out_hc_up"))
+            return false;
+        if (hd->q8_scale != nullptr && !dup1(hd->q8_scale, hc_scale_bytes(hd), r_[1].head.hc_s_down, "out_hc_s_down"))
+            return false;
+        if (hu->q8_scale != nullptr && !dup1(hu->q8_scale, hc_scale_bytes(hu), r_[1].head.hc_s_up, "out_hc_s_up"))
+            return false;
     }
 
     const int rows0 = (int) (n_vocab_ / 2);
@@ -1282,14 +1355,193 @@ bool Ep2Decode::init_weights(const WeightTable& wt0, const NativeHead& head0, co
         r_[1].head.w = const_cast<void*>(head0.peer_weights());
         r_[1].head.owned = false;
     } else {
-        void* p = nullptr;
-        if (!dup_dev0_to_dev1(d0, d1, r_[1].owned_allocs,
-                              static_cast<const uint8_t*>(head0.weights()) + r_[0].head.bytes,
-                              (size_t) r_[1].head.bytes, &p, "head1_weights", err))
+        size_t off = 0;
+        if (!stage_dev0_copy(d0, static_cast<const uint8_t*>(head0.weights()) + r_[0].head.bytes,
+                             (size_t) r_[1].head.bytes, b[1], off, "head1_weights", err))
             return false;
-        r_[1].head.w = p;
-        r_[1].head.owned = true;
+        b[1].bind(r_[1].head.w, off);
+        r_[1].head.owned = false;
     }
+
+    // Release the full 1-card native dense projections on GPU 0 BEFORE allocating r_[0].wt_arena so peak VRAM drops immediately.
+    if (native_dense0 != nullptr && ep2_should_drop_native_dense(true, check_mode_, ep2_keep_native_requested())) {
+        OnDevice on0(d0);
+        size_t f_before = 0, f_after = 0, t_dev = 0;
+        (void) cudaMemGetInfo(&f_before, &t_dev);
+        uint64_t alloc_freed = 0;
+        const uint64_t payload_freed = native_dense0->release_matrices(split_set, wt0, &alloc_freed);
+        (void) cudaMemGetInfo(&f_after, &t_dev);
+        dropped_native_dense_ = true;
+        vram_native_freed_ = f_after > f_before ? (uint64_t) (f_after - f_before) : alloc_freed;
+        r_[0].vram_free_before = (uint64_t) f_after;
+        std::fprintf(stderr,
+                     "strata ep2: released %zu 1-card native dense matrices on CUDA%d (payload %.1f MiB, VRAM freed %lld MiB)\n",
+                     split_set.size(), d0, (double) payload_freed / (1024.0 * 1024.0),
+                     (long long) (vram_native_freed_ >> 20));
+    }
+
+    // Upload each rank's weights as a single contiguous 256B-aligned arena (eliminates ~2 MiB per-matrix granule waste).
+    for (int rk = 0; rk < 2; ++rk) {
+        OnDevice on(r_[rk].dev);
+        if (!b[rk].host.empty()) {
+            if (!ck(cudaMalloc(&r_[rk].wt_arena, b[rk].host.size()), rk == 0 ? "wt_arena0" : "wt_arena1", err) ||
+                !ck(cudaMemcpy(r_[rk].wt_arena, b[rk].host.data(), b[rk].host.size(), cudaMemcpyHostToDevice),
+                    rk == 0 ? "upload wt_arena0" : "upload wt_arena1", err))
+                return false;
+            b[rk].apply(r_[rk].wt_arena);
+        }
+        r_[rk].vram_weights = (uint64_t) b[rk].host.size();
+    }
+
+    // Build and attach Ep2WeightSplit descriptors so 1-card Prefill reconstructs every TP-split projection from rank 0 + rank 1.
+    split_specs_.clear();
+    split_names_.clear();
+    split_specs_.reserve(pending_splits.size());
+    split_names_.reserve(pending_splits.size());
+    for (const auto& ps : pending_splits) {
+        Ep2WeightSplit sp{};
+        sp.type = ps.type;
+        sp.split_axis = ps.split_axis;
+        sp.dev0 = d0;
+        sp.dev1 = d1;
+        sp.rank_cols = ps.rank_cols;
+        sp.rank_data[0] = ps.s0->data;
+        sp.rank_data[1] = ps.s1->data;
+        sp.rank_bytes[0] = ps.s0->bytes;
+        sp.rank_bytes[1] = ps.s1->bytes;
+        sp.p2p = p2p_active_;
+        ep2_add_split_pieces(sp, 0, ps.r0_ranges);
+        ep2_add_split_pieces(sp, 1, ps.r1_ranges);
+        if (!ep2_validate_split_pieces(sp, ps.full_dim, ps.rank_dim)) {
+            err = "ep2: invalid split descriptor for " + ps.name;
+            return false;
+        }
+        WeightRef* wr_mut = wt0.find_mut(ps.name);
+        if (wr_mut == nullptr) {
+            err = "ep2: missing WeightRef while attaching split for " + ps.name;
+            return false;
+        }
+        split_specs_.push_back(sp);
+        split_names_.push_back(ps.name);
+        wr_mut->ep2_split = &split_specs_.back();
+    }
+    return true;
+}
+
+bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string& err) {
+    OnDevice on0(r_[0].dev);
+    const std::vector<std::string> sample_names = {
+        "blk.0.attn_qkv.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.ssm_out.weight",
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_up_shexp.weight",
+        "blk.0.ffn_down_shexp.weight",
+        "blk.3.attn_q.weight",
+        "blk.3.attn_k.weight",
+        "blk.3.attn_v.weight",
+        "blk.3.attn_output.weight",
+    };
+    constexpr int64_t kScratchElems = 32ll << 20;
+    uint16_t* d_ref = nullptr;
+    uint16_t* d_rec = nullptr;
+    if (!ck(cudaMalloc((void**) &d_ref, (size_t) (16ll << 20) * sizeof(uint16_t)), "chk split ref", err) ||
+        !ck(cudaMalloc((void**) &d_rec, (size_t) kScratchElems * sizeof(uint16_t)), "chk split rec", err)) {
+        if (d_ref) cudaFree(d_ref);
+        if (d_rec) cudaFree(d_rec);
+        return false;
+    }
+
+    int checked = 0;
+    int64_t total_elems = 0;
+    for (const std::string& name : sample_names) {
+        const WeightRef* w = wt0.find(name);
+        if (!w || !w->native_data || !w->ep2_split) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            err = "ep2: split-prefill parity check missing weight/split for " + name;
+            return false;
+        }
+        const Ep2WeightSplit& sp = *w->ep2_split;
+        const int64_t N = w->ne1;
+        const int64_t K = w->ne0;
+        const int64_t need = ep2_split_scratch_elems_needed(sp.split_axis, N, K, sp.rank_cols, sp.rank_bytes[1]);
+        if (need > kScratchElems) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            err = "ep2: split-prefill scratch overflow for " + name;
+            return false;
+        }
+        // Reference: full 1-card dequant_f16
+        strata::kernels::dequant_f16(w->native_type, w->native_data, 0, N, K, d_ref, r_[0].cs);
+
+        // Split reconstruction: identical sequence to Gemm::native_split
+        auto align128 = [](int64_t e) { return (e + 127) & ~127ll; };
+        int64_t off = align128(N * K);
+        uint16_t* tmp0 = nullptr;
+        uint16_t* tmp1 = nullptr;
+        if (sp.split_axis == 1) {
+            tmp0 = d_rec + off;
+            off += align128(N * sp.rank_cols);
+            tmp1 = d_rec + off;
+            off += align128(N * sp.rank_cols);
+        }
+        uint8_t* stage1 = reinterpret_cast<uint8_t*>(d_rec + off);
+        const cudaError_t cp_err = sp.p2p
+            ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], r_[0].cs)
+            : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, r_[0].cs);
+        if (!ck(cp_err, "chk split copy rank1", err)) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            return false;
+        }
+        if (sp.split_axis == 0) {
+            for (int i = 0; i < sp.n_pieces; ++i) {
+                const auto& pc = sp.pieces[i];
+                const void* qsrc = (pc.rank == 0) ? sp.rank_data[0] : static_cast<const void*>(stage1);
+                strata::kernels::dequant_f16(sp.type, qsrc, pc.src_off, pc.count, K,
+                                             d_rec + (int64_t) pc.dst_off * K, r_[0].cs);
+            }
+        } else {
+            strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, r_[0].cs);
+            strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, r_[0].cs);
+            for (int i = 0; i < sp.n_pieces; ++i) {
+                const auto& pc = sp.pieces[i];
+                const uint16_t* fsrc = (pc.rank == 0) ? tmp0 : tmp1;
+                strata::kernels::ep2_scatter_cols_f16(fsrc, d_rec, (int) N, sp.rank_cols, (int) K,
+                                                      pc.src_off, pc.dst_off, pc.count, r_[0].cs);
+            }
+        }
+        if (!ck(cudaStreamSynchronize(r_[0].cs), "chk split sync", err)) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            return false;
+        }
+        std::vector<uint16_t> h_ref((size_t) (N * K));
+        std::vector<uint16_t> h_rec((size_t) (N * K));
+        if (!ck(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "chk d2h ref", err) ||
+            !ck(cudaMemcpy(h_rec.data(), d_rec, h_rec.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "chk d2h rec", err)) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            return false;
+        }
+        int64_t diffs = 0;
+        for (size_t idx = 0; idx < h_ref.size(); ++idx) {
+            if (h_ref[idx] != h_rec[idx]) ++diffs;
+        }
+        if (diffs != 0) {
+            cudaFree(d_ref);
+            cudaFree(d_rec);
+            err = "ep2: split-prefill parity MISMATCH on " + name + ": " + std::to_string(diffs) + " mismatched FP16 elems";
+            return false;
+        }
+        ++checked;
+        total_elems += N * K;
+    }
+    cudaFree(d_ref);
+    cudaFree(d_rec);
+    std::fprintf(stderr, "strata ep2: check[split-prefill] %d/10 matrix kinds bit-exact (0/%lld mismatched FP16 elems)\n",
+                 checked, (long long) total_elems);
     return true;
 }
 
@@ -1395,7 +1647,6 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].h_L = b.take<float>(nG * T * C);
         r_[rk].gate_L = b.take<float>(nG * T * HV);
         r_[rk].beta_L = b.take<float>(nG * T * HV);
-        r_[rk].slice_tmp = b.take<float>(T * ZV);
         r_[rk].z = b.take<float>(T * ZV);
         r_[rk].y = b.take<float>(T * ZV);
         r_[rk].qfull = b.take<float>(T * NH * 2 * HD);
@@ -1834,28 +2085,11 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         float* gate = R.gate_L + (size_t) gi * MT * HV;
         float* beta = R.beta_L + (size_t) gi * MT * HV;
 
-        auto run_row_slices = [&](const NativeRowSlices& al, const void* xq, float* dst, int total_out) {
-            if (al.n_slices == 1) {
-                native_mmvq(al.type, al.data[0], xq, dst, (int) N, al.rows[0], T, cs);
-            } else if (T == 1) {
-                for (int s = 0; s < al.n_slices; ++s) {
-                    native_mmvq(al.type, al.data[s], xq, dst + al.out_off[s], (int) N, al.rows[s], 1, cs);
-                }
-            } else {
-                for (int s = 0; s < al.n_slices; ++s) {
-                    native_mmvq(al.type, al.data[s], xq, R.slice_tmp, (int) N, al.rows[s], T, cs);
-                    ep2_scatter_rows_f32(R.slice_tmp, dst, al.out_off[s], al.rows[s], total_out, T, cs);
-                }
-            }
-        };
-
         native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
-        if (ls.gdn_qkv_alias.n_slices > 0) run_row_slices(ls.gdn_qkv_alias, R.xq, qkv, (int) C);
-        else native_mmvq(ls.gdn_qkv.type, ls.gdn_qkv.data, R.xq, qkv, (int) N, (int) C, T, cs);
+        native_mmvq(ls.gdn_qkv.type, ls.gdn_qkv.data, R.xq, qkv, (int) N, (int) C, T, cs);
         gdn_conv_l2_multi(conv, qkv, ls.gdn_conv, hb, (int) C, (int) (2 * HK), EPS, T, cs, 0, self_commit);
         gdn_ab_multi(R.mixed, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a, gate, beta, (int) N, (int) HV, T, cs);
-        if (ls.gdn_gate_alias.n_slices > 0) run_row_slices(ls.gdn_gate_alias, R.xq, R.z, (int) ZV);
-        else native_mmvq(ls.gdn_gate.type, ls.gdn_gate.data, R.xq, R.z, (int) N, (int) ZV, T, cs);
+        native_mmvq(ls.gdn_gate.type, ls.gdn_gate.data, R.xq, R.z, (int) N, (int) ZV, T, cs);
         gdn_step_norm_multi(state, hb, (int) C, gate, beta, R.z, ls.gdn_norm, EPS, R.y,
                             (int) HK, (int) HV, T, self_commit ? R.one : nullptr, cs, 0, nullptr);
         native_quantize_q8_1(R.y, R.xq, (int) ZV, T, cs);
@@ -3563,13 +3797,14 @@ void Ep2Decode::print_vram_budget(const char* tag) const {
     std::fprintf(stderr,
                  "strata ep2: VRAM (%s) GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
                  "GPU%d: total=%lld MiB pre=%lld ep2_wt=%lld state=%lld ws=%lld cache=%lld (%lld slots) free=%lld (keep=%lld) | "
-                 "union=%lld/%lld dup=%lld\n",
+                 "union=%lld/%lld dup=%lld%s\n",
                  tag ? tag : "init",
                  r_[0].dev, mib(tb[0]), mib(pre0), mib(r_[0].vram_weights), mib(r_[0].vram_state),
                  mib(r_[0].vram_ws), mib(r_[0].vram_cache), (long long) slots0_, mib(fb[0]), mib(r_[0].vram_keep),
                  r_[1].dev, mib(tb[1]), mib(pre1), mib(r_[1].vram_weights), mib(r_[1].vram_state),
                  mib(r_[1].vram_ws), mib(r_[1].vram_cache), (long long) slots1_, mib(fb[1]), mib(r_[1].vram_keep),
-                 (long long) union_resident_, (long long) (g_.n_layers * g_.n_expert), (long long) dup_resident_);
+                 (long long) union_resident_, (long long) (g_.n_layers * g_.n_expert), (long long) dup_resident_,
+                 dropped_native_dense_ ? " [1-card dense dropped]" : "");
 }
 
 }  // namespace strata::core

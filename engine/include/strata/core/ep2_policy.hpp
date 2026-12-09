@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/core/weights.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,6 +18,18 @@ inline bool ep2_env_on(const char* v) {
 
 inline bool ep2_requested() {
     return ep2_env_on(std::getenv("STRATA_EP2"));
+}
+
+inline bool ep2_keep_native_requested() {
+    return ep2_env_on(std::getenv("STRATA_EP2_KEEP_NATIVE"));
+}
+
+inline bool ep2_should_drop_native_dense(bool ep2_active, int check_mode, bool keep_native_env) {
+    return ep2_active && check_mode == 0 && !keep_native_env;
+}
+
+inline bool ep2_should_skip_verifier(bool ep2_active, int check_mode, bool dropped_native) {
+    return ep2_active && (dropped_native || check_mode == 0);
 }
 
 inline int ep2_check_mode_of(const char* v) {
@@ -362,6 +375,58 @@ inline std::string ep2_format_missing_weights(const std::vector<std::string>& pr
         msg += item;
     }
     return msg;
+}
+
+inline void ep2_add_split_pieces(Ep2WeightSplit& sp, int rank,
+                                 const std::vector<std::pair<int64_t, int64_t>>& ranges) {
+    int src_off = 0;
+    for (const auto& rg : ranges) {
+        if (sp.n_pieces < 8) {
+            sp.pieces[sp.n_pieces++] = Ep2WeightSplit::Piece{
+                rank, src_off, (int) rg.first, (int) rg.second
+            };
+        }
+        src_off += (int) rg.second;
+    }
+}
+
+// Verifies that split pieces partition [0, full_dim) with zero overlap, zero gaps, and valid rank offsets.
+inline bool ep2_validate_split_pieces(const Ep2WeightSplit& sp, int64_t full_dim, int64_t rank_dim) {
+    if (sp.n_pieces <= 0 || sp.n_pieces > 8 || full_dim <= 0 || rank_dim <= 0) return false;
+    std::vector<uint8_t> covered((size_t) full_dim, 0);
+    int64_t rank_sum[2] = {0, 0};
+    for (int i = 0; i < sp.n_pieces; ++i) {
+        const auto& pc = sp.pieces[i];
+        if (pc.rank < 0 || pc.rank > 1 || pc.count <= 0) return false;
+        if (pc.src_off < 0 || (int64_t) pc.src_off + pc.count > rank_dim) return false;
+        if (pc.dst_off < 0 || (int64_t) pc.dst_off + pc.count > full_dim) return false;
+        rank_sum[pc.rank] += pc.count;
+        for (int64_t j = 0; j < pc.count; ++j) {
+            uint8_t& c = covered[(size_t) (pc.dst_off + j)];
+            if (c) return false;
+            c = 1;
+        }
+    }
+    if (rank_sum[0] != rank_dim || rank_sum[1] != rank_dim) return false;
+    for (uint8_t c : covered) {
+        if (!c) return false;
+    }
+    return true;
+}
+
+// Required FP16 elements inside Gemm::scratch_ to reconstruct a split weight (full FP16 + col temps + rank-1 quant stage).
+inline int64_t ep2_split_scratch_elems_needed(int split_axis, int64_t N, int64_t K, int64_t rank_cols,
+                                              uint64_t rank1_quant_bytes) {
+    constexpr int64_t kAlignElems = 128;  // 256 bytes in FP16 elements
+    auto align_e = [](int64_t e) { return (e + kAlignElems - 1) & ~(kAlignElems - 1); };
+    int64_t elems = align_e(N * K);
+    if (split_axis == 1) {
+        elems += align_e(N * rank_cols);
+        elems += align_e(N * rank_cols);
+    }
+    const int64_t stage_elems = (int64_t) ((rank1_quant_bytes + 1) / 2);
+    elems += align_e(stage_elems);
+    return elems;
 }
 
 }  // namespace strata::core
