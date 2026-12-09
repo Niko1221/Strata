@@ -468,6 +468,21 @@ python3 dev/bench-agent-compare.py \
 python3 dev/bench-agent-compare.py --csv --sort-delta \
   --label-a "baseline" --label-b "fast" \
   dev/agent-bench-baseline/ dev/agent-bench-fast/
+
+# statistical significance: per-case stats (single group)
+python3 dev/bench-agent-stats.py dev/agent-bench-run-a/
+
+# statistical significance: Welch's t-test between two groups
+python3 dev/bench-agent-stats.py \
+  dev/agent-bench-run-a/ dev/agent-bench-run-b/
+
+# custom alpha level (e.g. 1%)
+python3 dev/bench-agent-stats.py --alpha 0.01 \
+  dev/agent-bench-run-a/ dev/agent-bench-run-b/
+
+# machine-readable CSV output
+python3 dev/bench-agent-stats.py --csv \
+  dev/agent-bench-run-a/ dev/agent-bench-run-b/
 ```
 
 `dev/bench-agent-all.sh` runs this summary automatically at the end of a full
