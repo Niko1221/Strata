@@ -177,9 +177,13 @@ prefill **692.9** (−9.5%), 16K prefill **679.0** (−7.2%), agent decode
 (chat 42.90, 4K 765.2, 16K 731.4, agent 37.90, 4 clients 68.74). The frac 0.8
 decision holds on 0.1.77 too. Report: `dev/bench-dev-0177-frac85/`.
 
-Remaining candidate knobs on the 0.1.77 baseline: packaged gfx1151 HIPBLASLT
-tuning table (`terminal/tools/hip/gfx1151-hipblaslt-1004xx.txt`), `--parallel`
-sweep, `STRATA_SH_STREAM=1`, `STRATA_PF_F16=1`.
+`STRATA_HIPBLASLT_TABLE=1` (packaged gfx1151 tuning table) re-tested on dev
+0.1.77: chat **40.50** (−5.6%), 4K prefill **731.5** (−4.4%), 16K prefill
+**715.2** (−2.2%), 4 clients **63.31** (−7.9%) — all worse than table OFF.
+The table-off default holds. Report: `dev/bench-dev-0177-hipblaslt/`.
+
+Remaining candidate knobs on the 0.1.77 baseline: `--parallel` sweep,
+`STRATA_SH_STREAM=1`, `STRATA_PF_F16=1`.
 
 ## Tuning plan (gfx1151, Linux)
 
