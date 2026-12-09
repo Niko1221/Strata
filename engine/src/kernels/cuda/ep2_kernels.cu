@@ -307,4 +307,21 @@ void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, i
     check("ep2_copy_kv_head_bytes");
 }
 
+__global__ void ep2_scatter_rows_f32_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                            int dst_off, int slice_rows, int dst_stride) {
+    const int t = (int) blockIdx.y;
+    const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < slice_rows) {
+        dst[(size_t) t * (size_t) dst_stride + (size_t) (dst_off + r)] = src[(size_t) t * (size_t) slice_rows + (size_t) r];
+    }
+}
+
+void ep2_scatter_rows_f32(const float* src, float* dst, int dst_off, int slice_rows, int dst_stride, int T,
+                          void* stream) {
+    if (T <= 0 || slice_rows <= 0) return;
+    const dim3 grid((unsigned) ((slice_rows + 255) / 256), (unsigned) T);
+    ep2_scatter_rows_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, dst, dst_off, slice_rows, dst_stride);
+    check("ep2_scatter_rows_f32");
+}
+
 }  // namespace strata::kernels

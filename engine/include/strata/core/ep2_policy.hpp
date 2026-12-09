@@ -215,6 +215,75 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
     }
 }
 
+inline void ep2_partition_experts_bytes(const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                        int64_t n_layers, int64_t n_expert,
+                                        const std::vector<uint64_t>& layer_slot_bytes,
+                                        uint64_t budget0_bytes, uint64_t budget1_bytes,
+                                        int64_t cap0_slots, int64_t cap1_slots,
+                                        std::vector<std::pair<int32_t, int32_t>>& out0,
+                                        std::vector<std::pair<int32_t, int32_t>>& out1,
+                                        uint64_t& used0_bytes, uint64_t& used1_bytes) {
+    out0.clear();
+    out1.clear();
+    used0_bytes = 0;
+    used1_bytes = 0;
+    if (n_layers <= 0 || n_expert <= 0 || (int64_t) layer_slot_bytes.size() < n_layers) return;
+    if ((budget0_bytes == 0 || cap0_slots == 0) && (budget1_bytes == 0 || cap1_slots == 0)) return;
+
+    uint64_t min_slot_b = UINT64_MAX;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (layer_slot_bytes[(size_t) l] > 0 && layer_slot_bytes[(size_t) l] < min_slot_b) {
+            min_slot_b = layer_slot_bytes[(size_t) l];
+        }
+    }
+    if (min_slot_b == UINT64_MAX) return;
+
+    std::vector<uint8_t> seen((size_t) (n_layers * n_expert), 0);
+    std::vector<int> layer_parity((size_t) n_layers, 0);
+
+    auto any_room = [&]() -> bool {
+        const bool r0 = (cap0_slots < 0 || (int64_t) out0.size() < cap0_slots) && (used0_bytes + min_slot_b <= budget0_bytes);
+        const bool r1 = (cap1_slots < 0 || (int64_t) out1.size() < cap1_slots) && (used1_bytes + min_slot_b <= budget1_bytes);
+        return r0 || r1;
+    };
+
+    auto emit = [&](int32_t l, int32_t e) {
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) return;
+        const uint64_t sb = layer_slot_bytes[(size_t) l];
+        if (sb == 0) return;
+        const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+        if (seen[idx]) return;
+        const bool can0 = (cap0_slots < 0 || (int64_t) out0.size() < cap0_slots) && (used0_bytes + sb <= budget0_bytes);
+        const bool can1 = (cap1_slots < 0 || (int64_t) out1.size() < cap1_slots) && (used1_bytes + sb <= budget1_bytes);
+        if (!can0 && !can1) return;
+        seen[idx] = 1;
+        int target = 0;
+        if (can0 && can1) {
+            target = layer_parity[(size_t) l] & 1;
+            layer_parity[(size_t) l] ^= 1;
+        } else {
+            target = can0 ? 0 : 1;
+        }
+        if (target == 0) {
+            out0.emplace_back(l, e);
+            used0_bytes += sb;
+        } else {
+            out1.emplace_back(l, e);
+            used1_bytes += sb;
+        }
+    };
+
+    for (const auto& pr : ranked) {
+        if (!any_room()) break;
+        emit(pr.first, pr.second);
+    }
+    for (int32_t e = 0; e < n_expert && any_room(); ++e) {
+        for (int32_t l = 0; l < n_layers && any_room(); ++l) {
+            emit(l, e);
+        }
+    }
+}
+
 enum class Ep2WeightKind {
     F32,
     Bf16,
