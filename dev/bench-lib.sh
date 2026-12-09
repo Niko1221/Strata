@@ -162,12 +162,6 @@ check_fleet_pressure() {
     return 0
   fi
 
-  command=(
-    "/usr/bin/ssh", "-F", "/dev/null", "-o", "HostKeyAlias=x1-370",
-    "-o", "UserKnownHostsFile=$known_hosts", "-o", "BatchMode=yes", "-o",
-    "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=4", "-T", "$ssh_target",
-    "/usr/bin/python3", "$remote_guard",
-  )
   local output rc
   output=$(ssh -F /dev/null -o HostKeyAlias=x1-370 \
     -o "UserKnownHostsFile=$known_hosts" -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -183,4 +177,37 @@ check_fleet_pressure() {
     echo "[fleet]   Use STRATA_MAX_RETRIES to retry, or wait for x1-370 to recover."
     return 1
   fi
+}
+
+# --- resume / skip helper ----------------------------------------------------
+
+case_already_completed() {
+  # Return 0 (true) if ALL runs for a given (case_id, mode) are already
+  # completed in the output file. Returns 1 (false) otherwise.
+  # Usage: case_already_completed <jsonl_file> <case_id> <mode> <runs>
+  local jsonl_file="$1"
+  local case_id="$2"
+  local mode="$3"
+  local runs="${4:-1}"
+
+  [[ -f "$jsonl_file" ]] || return 1
+
+  python3 -c "
+import json,sys
+runs=int(sys.argv[4])
+found=0
+with open(sys.argv[1]) as f:
+    for line in f:
+        line=line.strip()
+        if not line: continue
+        try:
+            r=json.loads(line)
+        except ValueError:
+            continue
+        result = r.get('result') or {}
+        status = result.get('status') or r.get('status')
+        if r.get('case_id')==sys.argv[2] and r.get('mode')==sys.argv[3] and status=='completed':
+            found+=1
+sys.exit(0 if found >= runs else 1)
+" "$jsonl_file" "$case_id" "$mode" "$runs" 2>/dev/null
 }

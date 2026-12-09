@@ -114,28 +114,11 @@ run_suite() {
     for case_id in $CASES; do
       total=$((total + 1))
       # Resume: skip cases only if ALL runs are already completed.
-      if [[ -f "$outdir/results_${mode}.jsonl" ]]; then
-        if python3 -c "
-import json,sys
-runs=$STRATA_RUNS
-found=0
-with open('$outdir/results_${mode}.jsonl') as f:
-    for line in f:
-        line=line.strip()
-        if not line: continue
-        try:
-            r=json.loads(line)
-        except ValueError:
-            continue
-        if r.get('case_id')=='$case_id' and r.get('mode')=='$mode' and (r.get('result') or {}).get('status')=='completed':
-            found+=1
-print('skip' if found >= runs else 'run')
-" 2>/dev/null | grep -q skip; then
-          echo "skipped (all $STRATA_RUNS runs completed)"
-          completed=$((completed + 1))
-          echo "   $label / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
-          continue
-        fi
+      if case_already_completed "$outdir/results_${mode}.jsonl" "$case_id" "$mode" "$STRATA_RUNS"; then
+        echo "skipped (all $STRATA_RUNS runs completed)"
+        completed=$((completed + 1))
+        echo "   $label / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
+        continue
       fi
       # no_context must NOT enable repository context; fixed_context/adaptive MUST.
       CTX_FLAG=""

@@ -39,6 +39,23 @@ DEV_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4-abliterated-0177-baseline.json"
 
 source "$REPO/dev/bench-lib.sh"
 
+# --- state -------------------------------------------------------------------
+
+DEV_PID=""       # PID of dev engine we launched (if STRATA_LAUNCH=1)
+DEV_LAUNCHED=0   # 1 if we started the dev engine
+
+# --- cleanup -----------------------------------------------------------------
+
+cleanup() {
+  # Stop the dev engine if we launched it.
+  if [[ "$DEV_LAUNCHED" == 1 && -n "$DEV_PID" ]]; then
+    echo "[cleanup] stopping dev engine (PID $DEV_PID)"
+    kill "$DEV_PID" 2>/dev/null || true
+    wait "$DEV_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 # --- entry -------------------------------------------------------------------
 
 if [[ "$STRATA_VALIDATE" == 1 ]]; then
@@ -53,6 +70,7 @@ if ! curl -sS --max-time 3 http://127.0.0.1:"$DEV_PORT"/v1/models > /dev/null 2>
     STRATA_FAST=1 STRATA_PORT="$DEV_PORT" STRATA_CONFIG="$DEV_CONFIG" \
       nohup "$REPO/dev/serve-dev.sh" > "$REPO/dev/serve-dev-quick.out" 2>&1 &
     DEV_PID=$!
+    DEV_LAUNCHED=1
     sleep 20
     dev_ready=0
     for i in $(seq 1 30); do
@@ -89,28 +107,11 @@ for mode in $MODES; do
   for case_id in $CASES; do
     total=$((total + 1))
     # Resume: skip cases only if ALL runs are already completed.
-    if [[ -f "$OUTDIR/results_${mode}.jsonl" ]]; then
-      if python3 -c "
-import json,sys
-runs=$STRATA_RUNS
-found=0
-with open('$OUTDIR/results_${mode}.jsonl') as f:
-    for line in f:
-        line=line.strip()
-        if not line: continue
-        try:
-            r=json.loads(line)
-        except ValueError:
-            continue
-        if r.get('case_id')=='$case_id' and r.get('mode')=='$mode' and (r.get('result') or {}).get('status')=='completed':
-            found+=1
-print('skip' if found >= runs else 'run')
-" 2>/dev/null | grep -q skip; then
-        echo "skipped (all $STRATA_RUNS runs completed)"
-        completed=$((completed + 1))
-        echo "   dev-0.1.77-abliterated / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
-        continue
-      fi
+    if case_already_completed "$OUTDIR/results_${mode}.jsonl" "$case_id" "$mode" "$STRATA_RUNS"; then
+      echo "skipped (all $STRATA_RUNS runs completed)"
+      completed=$((completed + 1))
+      echo "   dev-0.1.77-abliterated / $mode / $case_id = skipped (all runs completed)" >> "$SUMMARY_FILE"
+      continue
     fi
     # no_context must NOT enable repository context; fixed_context/adaptive MUST.
     CTX_FLAG=""
