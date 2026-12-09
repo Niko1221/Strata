@@ -1149,9 +1149,9 @@ struct Options {
     /// limit: an entry goes when the size cap needs room (least recently used first) or when a longer spill of the same conversation
     /// replaces it.  Off by default (a per-process folder, removed at the end).
     bool conversation_spill_persist = false;
-    /// --conversation-spill-idle-s N (with --conversation-spill-persist): after N seconds without a request the parked
-    /// conversations the SSD tier lacks are written (one per wait), so a restart finds them; a graceful stop (QUIT / EOF) writes
-    /// the rest, and a snapshot the RAM tier cannot take goes to the tier at once.  0: no idle writes (stop and oversized stay).
+    /// --conversation-spill-idle-s N (with --conversation-spill-persist): after N seconds without a request the live
+    /// conversation and then the parked ones the SSD tier lacks are written (one per wait), so a restart finds them; a graceful
+    /// stop (QUIT / EOF) writes the rest, and a snapshot the RAM tier cannot take goes to the tier at once.  0: no idle writes (stop and oversized stay).
     int64_t conversation_spill_idle_s = 20;
     int64_t conversation_spill_mib = -1;
     bool session_save_reclaim = false;
@@ -15173,6 +15173,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+            bool to_disk = false;                         ///< write the snapshot to the persistent SSD tier and free it, not park it in RAM
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -15359,8 +15360,9 @@ int main(int argc, char** argv) {
             // estimate must stay uncapped: it counts the retained buffers'
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
-            bool disk_only = false;   // the snapshot goes straight to the persistent SSD tier, not into RAM
-            if (!conversations.make_room(estimate, held)) {
+            bool disk_only = src.to_disk && spill_direct;   // the snapshot goes straight to the persistent SSD tier, not into RAM
+            if (src.to_disk && !disk_only) return true;      // (no persistent SSD tier: nothing to write it to)
+            if (!disk_only && !conversations.make_room(estimate, held)) {
                 if (!spill_direct) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                                  estimate >> 20);
@@ -15373,7 +15375,9 @@ int main(int argc, char** argv) {
             const auto t0 = Clock::now();
             try {
                 // a disk-only snapshot lives for the one write (about a second) and is freed: no parking floor for it
-                const uint64_t floor = disk_only ? 0 : (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                // (the live conversation's write keeps the small floor the RAM-short write below uses: it is not forced)
+                const uint64_t floor = src.to_disk ? (uint64_t) std::min<int64_t>(o.conversation_cache_min_free_mib, 512) << 20
+                                     : disk_only ? 0 : (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 const size_t retained = reuse.bytes() + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
@@ -15565,6 +15569,36 @@ int main(int argc, char** argv) {
                 return true;
             }
         };
+        // --conversation-spill-persist: the live conversation - the one the next request most likely continues, never parked
+        // while it does - written to the SSD tier as it stands (a snapshot held only for the write, then freed; the session
+        // itself is not touched), so an idle unload, a stop or a reboot does not lose it.  Once per state: a conversation
+        // that has not moved since its last write is not written again.  true: it was tried now.
+        std::function<bool(const char*)> spill_live;
+        if (spill_persist_one) {
+            spill_live = [&](const char* why) -> bool {
+                if (!conversations.enabled() || !live_ok || live.empty() || !conversations.wants((int64_t) live.size())) return false;
+                uint64_t key = 1469598103934665603ull;   // (spill_key's hash, over the live tokens)
+                for (const int32_t t : live) { key ^= (uint32_t) t; key *= 1099511628211ull; }
+                key ^= (uint64_t) live.size() ^ ((uint64_t) live_imgs.size() << 48);
+                if (spill_done.count(key)) return false;
+                const size_t n_st = stages.size();
+#ifdef STRATA_WITH_LOOP
+                ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
+#else
+                ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
+#endif
+                               (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
+                               use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
+                               std::string(" (the live conversation, ") + why + ")", true};
+                for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
+                try { (void) park_source(src, 0); }
+                catch (const std::bad_alloc&) {
+                    std::fprintf(stderr, "strata serve: conversation cache: allocation failed; the live conversation is not written\n");
+                }
+                if (!spill_done.count(key)) spill_done[key] = UINT64_MAX;   // (refused or failed: not tried again in this state)
+                return true;
+            };
+        }
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
         bool pp_tail_saved = false;
@@ -17089,12 +17123,12 @@ int main(int argc, char** argv) {
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
-            // --conversation-spill-idle-s: no request for that long - write the parked conversations the SSD tier lacks,
-            // one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
+            // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
+            // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
             while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
                    !in_cv.wait_for(lk, std::chrono::seconds(o.conversation_spill_idle_s), ready)) {
                 lk.unlock();
-                const bool more = spill_persist_one("idle");
+                const bool more = (spill_live && spill_live("idle")) || spill_persist_one("idle");
                 lk.lock();
                 if (!more) break;
             }
@@ -25670,13 +25704,14 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
-        // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, then the parked conversations -
-        // so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s) for the engine to end.  The live
-        // conversation (not parked) is not written.
+        // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
+        // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
+        // for the engine to end.
         if (spill_persist_one) {
             constexpr double kStopWriteS = 12.0;
             const auto ts = Clock::now();
             if (spill_writer) spill_writer->wait_idle();
+            if (spill_live) (void) spill_live("stop");
             size_t n = 0;
             while (std::chrono::duration<double>(Clock::now() - ts).count() < kStopWriteS && spill_persist_one("stop")) ++n;
             std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at stop in %.1f s\n",
