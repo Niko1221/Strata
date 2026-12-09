@@ -29839,6 +29839,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PREFILL_LAST512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_serve.h",
+     "line": 565,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "strata-inkling (CUDA/HIP/Metal/SYCL serve loop): with --chunk above 512, every prefill step before the tail is a multiple of 512 and the final step keeps the 512-schedule tail size (len % 512, or 512), so the tail hits the same kernels as chunk 512. Measured on RX 7900 XTX (gfx1100): bit-identical to --chunk 512 on a 10-prompt panel, needles and a 94.7K-token generation (per-row hashes, all 196 visit slots, 9 positions); prefill +27 % (4K) / +29 % (32K) / +21.5 % (97.7K); decode unchanged. Exact up to --chunk 2048 on gfx1100; 3072/4096 still differ in the tail MLP. Single prefilling slot only; batched prefill is unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PREFILL_MIN_SLOT",
    "backends": [
     "cuda-hip"
