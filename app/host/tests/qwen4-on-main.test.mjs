@@ -60,8 +60,9 @@ test('STRATA_QWEN4_ON_MAIN env & capability flag match Python qwen4_family.py an
   assert.deepEqual(qwen4OnMainPatch(false, enabledEnv), { STRATA_OTHER: '1' });
   assert.deepEqual(ui.qwen4OnMainPatch(false, enabledEnv), { STRATA_OTHER: '1' });
 
-  // Settings screen exposes the opt-in toggle for non-Metal Qwen4 .strata tiers
+  // Not on the settings screen yet: the row wrote STRATA_QWEN4_ON_MAIN into the engine's environment, but the Control's
+  // setup (which converts the tier and picks the program) never saw it, so the toggle switched nothing. The route stays
+  // opt-in through the environment that starts the Control until the app can run the conversion itself.
   const settings = readFileSync(join(root, 'src', 'components', 'NativeSettings.tsx'), 'utf8');
-  assert.match(settings, /QWEN4_ON_MAIN_SWITCH/);
-  assert.match(settings, /q4OnMainOffered/);
+  assert.doesNotMatch(settings, /QWEN4_ON_MAIN_SWITCH/);
 });
