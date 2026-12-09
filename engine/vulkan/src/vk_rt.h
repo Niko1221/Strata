@@ -34,6 +34,9 @@ struct Buffer {
     size_t bias = 0;
     std::shared_ptr<std::vector<size_t>> starts;  // wrap_ranges region starts
     template <class T> T* as() const { return static_cast<T*>(ptr); }
+    // Bytes a binding at byte offset `off` reaches: the tail of the chunk that
+    // run_graph binds for that offset. Reads past it return zeros.
+    size_t span_at(size_t off) const;
 };
 
 // Shared drain-wait budget for alloc retries. One instance is threaded

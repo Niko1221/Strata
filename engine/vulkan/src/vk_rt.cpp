@@ -1368,23 +1368,29 @@ staged:
         }
         // dGPU path: model sections are write-once. Keep the section in VRAM
         // and upload it through a small HOST_VISIBLE staging buffer instead of
-        // mirroring the whole thing in system memory. The chunk cap retries
-        // smaller when a chunk no longer fits the VRAM watermark near the
-        // reserve boundary; a smaller grid keeps every chunk a single legal
-        // allocation (non-sparse buffers cannot multi-bind disjoint memory).
+        // mirroring the whole thing in system memory. A binding covers one
+        // chunk only, so a tensor that runs past its chunk's end reads zeros
+        // there (robustBufferAccess): the first attempt is the whole section
+        // as one buffer whenever the device can bind it (the BF16 unembed is
+        // 922 MB; a 512 MiB grid cut it and zeroed vocab ids >= 80837 on an
+        // RTX 5060 Ti). The chunk cap then retries smaller when a chunk no
+        // longer fits the VRAM watermark near the reserve boundary; a smaller
+        // grid keeps every chunk a single legal allocation (non-sparse
+        // buffers cannot multi-bind disjoint memory).
         if (dl_first) {
             const uint64_t span =
                 (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
             const uint64_t hw = i.max_storage_range ? i.max_storage_range : ~0ull;
-            const uint64_t caps[4] = {
+            const uint64_t caps[5] = {
+                span == bytes && bytes <= hw ? bytes : 0,
                 std::min<uint64_t>({span, hw, 512ull << 20}),
                 std::min<uint64_t>({128ull << 20, hw}),
                 std::min<uint64_t>({64ull << 20, hw}),
                 std::min<uint64_t>({32ull << 20, hw}),
             };
-            for (unsigned cap_i = 0; cap_i < 4; ++cap_i) {
+            for (unsigned cap_i = 0; cap_i < 5; ++cap_i) {
             const uint64_t cap = caps[cap_i];
-            if (cap < (8ull << 20)) continue;
+            if (cap < (8ull << 20) || (cap_i == 1 && cap == caps[0])) continue;
             const uint64_t ovlp = std::min<uint64_t>(16ull << 20, cap / 8);  // straddle overlap
             const uint64_t n_chunks = (bytes + cap - 1) / cap;
             BufferImpl* top = new BufferImpl;
@@ -1429,7 +1435,7 @@ staged:
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
                 bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) {
-                    delete b; ok = false; break;
+                    delete b; ok = false; retry_smaller = cap_i == 0; break;
                 }
                 VkMemoryRequirements req;
                 vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
@@ -1437,6 +1443,14 @@ staged:
                     ? UINT32_MAX
                     : pick_dl_mem_type(i, req.memoryTypeBits, req.size);
                 if (t == UINT32_MAX) {
+                    if (cap_i == 0) {
+                        // The whole section does not fit the VRAM left: use the
+                        // chunk grid, which places only its overflow on the host.
+                        vkDestroyBuffer(i.dev, b->buf, nullptr);
+                        delete b;
+                        retry_smaller = true;
+                        break;
+                    }
                     // Reserve boundary: the remaining VRAM watermark cannot
                     // take another DEVICE_LOCAL chunk. Place this chunk in the
                     // HOST_VISIBLE heap instead: still one legal allocation,
@@ -1555,6 +1569,12 @@ staged:
                             // ownership so the HOST fallback below cannot
                             // re-free this handle (wB4 review).
                             b->mem = VK_NULL_HANDLE;
+                        }
+                        if (cap_i == 0) {   // as above: the chunk grid, never a whole-Section host buffer
+                            vkDestroyBuffer(i.dev, b->buf, nullptr);
+                            delete b;
+                            retry_smaller = true;
+                            break;
                         }
                         if (host_from_off == ~0ull) host_from_off = coff;
                         // Reserve boundary reached mid-grid: place this chunk
@@ -1723,6 +1743,18 @@ Buffer Context::wrap_ranges(void* page_aligned,
         at += r.second - r.first;
     }
     return b;
+}
+
+size_t Buffer::span_at(size_t off) const {
+    const BufferImpl* b = (const BufferImpl*)handle;
+    size_t local = off;
+    if (chunks && !chunks->empty()) {   // the chunk run_graph's resolve() binds for this offset
+        size_t idx = stride ? off / stride : 0;
+        if (idx >= chunks->size()) idx = chunks->size() - 1;
+        b = (const BufferImpl*)(*chunks)[idx];
+        local = off - idx * stride;
+    }
+    return b && b->size > local ? b->size - local : 0;
 }
 
 void Context::free(Buffer& b) {

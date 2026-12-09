@@ -506,6 +506,17 @@ struct InkVulkanModel {
         } else {
             sec1_buf = cx.wrap(base + sec1_map_off, sec1_map_len, 1ull << 30);
         }
+        // A binding reaches only its own chunk, so a tensor running past that chunk would read zeros there.
+        for (const auto* tab : {&man.T, &man.D}) {
+            for (const auto& kv : *tab) {
+                const uint64_t at = (sec1_off - sec1_map_off) + kv.second.off;
+                if (sec1_buf.span_at(at) < kv.second.bytes) {
+                    err = "Section 1 tensor " + kv.first + " (" + std::to_string(kv.second.bytes) +
+                          " bytes) crosses a device buffer chunk; its tail would read as zeros";
+                    return false;
+                }
+            }
+        }
 
         // 2. Partition Section 4 into 1..kMaxSec4Chunks page-aligned Vulkan buffers with minimal expert-aligned overlap
         uint64_t max_eb = 0;
