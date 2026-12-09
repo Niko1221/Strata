@@ -67,7 +67,7 @@ import { detectBackend, currentBackend, streamChat, inferenceLine } from './infe
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
+import { BodyTooLargeError, EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
@@ -2862,12 +2862,15 @@ async function openai(req, res, path, method, via) {
   try {
     return await routeInference(req, res, path, method, via);
   } catch (err) {
-    if (!(err instanceof InvalidJsonError)) throw err;
+    const tooLarge = err instanceof BodyTooLargeError;
+    if (!tooLarge && !(err instanceof InvalidJsonError)) throw err;
     if (res.headersSent) return res.end();
-    const message = 'Invalid JSON in request body';
-    const detail = { type: 'invalid_request_error', message };
-    if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail });
-    return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } });
+    const status = tooLarge ? 413 : 400;
+    const message = tooLarge ? `Request body too large (limit: ${err.limit / (1024 * 1024)} MiB)` : 'Invalid JSON in request body';
+    if (path === '/v1/messages') {
+      return json(res, status, { type: 'error', error: { type: tooLarge ? 'request_too_large' : 'invalid_request_error', message } });
+    }
+    return json(res, status, { error: { type: 'invalid_request_error', message, param: null, code: tooLarge ? 'request_too_large' : 'invalid_json' } });
   }
 }
 
