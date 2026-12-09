@@ -1,0 +1,140 @@
+#include "strata/core/ep2_policy.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+
+using namespace strata::core;
+
+namespace {
+
+ModelGeometry make_q4_lite() {
+    ModelGeometry g;
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.qsa_interval = 4;
+    g.n_head = 16;
+    g.n_head_kv = 2;
+    g.head_dim = 256;
+    g.ssm_state_size = 128;
+    g.ssm_k_heads = 16;
+    g.ssm_v_heads = 32;
+    g.ssm_conv_channels = 8192;
+    g.ssm_value_dim = 4096;
+    g.hc = 4;
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.n_ff_shexp = 512;
+    return g;
+}
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "ep2_policy_test FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+}  // namespace
+
+int main() {
+    check(!ep2_env_on(nullptr), "null env off");
+    check(!ep2_env_on(""), "empty env off");
+    check(!ep2_env_on("0"), "0 env off");
+    check(ep2_env_on("1"), "1 env on");
+
+    Ep2PolicyInput ok_in{};
+    ok_in.enabled = true;
+    ok_in.device_count = 2;
+    ok_in.g = make_q4_lite();
+    ok_in.native_pack = true;
+    ok_in.has_native_head = true;
+    check(ep2_check(ok_in).ok, "valid q4_lite 2-GPU config accepted");
+
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.enabled = false;
+        check(!ep2_check(bad).ok, "disabled refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.device_count = 1;
+        check(!ep2_check(bad).ok, "1 GPU refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.multi_gpu = true;
+        check(!ep2_check(bad).ok, "layer-split refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.has_peer_device = true;
+        check(!ep2_check(bad).ok, "peer-device refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.batch = 2;
+        check(!ep2_check(bad).ok, "batch > 1 refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.g = ModelGeometry{};
+        check(!ep2_check(bad).ok, "non-q4_lite geometry refused");
+    }
+
+    const ModelGeometry half = ep2_half_geometry(ok_in.g);
+    check(half.n_head == 8 && half.n_head_kv == 1, "QSA half heads");
+    check(half.ssm_k_heads == 8 && half.ssm_v_heads == 16, "GDN half heads");
+    check(half.ssm_conv_channels == 4096 && half.ssm_value_dim == 2048, "GDN half dims");
+    check(half.n_ff_shexp == 256, "shared expert half width");
+
+    for (bool grouped : {false, true}) {
+        const Ep2GdnSlices s0 = ep2_gdn_slices(0, grouped);
+        const Ep2GdnSlices s1 = ep2_gdn_slices(1, grouped);
+        check(s0.q.count == 8 && s1.q.count == 8, "Q head count");
+        check(s0.k.count == 8 && s1.k.count == 8, "K head count");
+        std::set<int64_t> v_seen;
+        auto add_v = [&](const Ep2GdnSlices& s, int rank) {
+            int64_t total = 0;
+            for (int r = 0; r < s.n_v_ranges; ++r) {
+                check((s.v[r].count * 128) % 256 == 0, "V cols multiple of 256");
+                for (int64_t h = s.v[r].begin; h < s.v[r].begin + s.v[r].count; ++h) {
+                    const int64_t qh = grouped ? (h / 2) : (h % 16);
+                    check(qh >= s.q.begin && qh < s.q.begin + s.q.count, "V head pairs with local Q/K head");
+                    const int64_t h_local = total;
+                    const int64_t qh_local = grouped ? (h_local / 2) : (h_local % 8);
+                    check(qh_local == (qh - s.q.begin), "local pairing preserved");
+                    (void) rank;
+                    check(v_seen.insert(h).second, "disjoint V heads");
+                    ++total;
+                }
+            }
+            check(total == 16, "16 V heads per rank");
+        };
+        add_v(s0, 0);
+        add_v(s1, 1);
+        check(v_seen.size() == 32, "all 32 V heads covered");
+    }
+
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    for (int32_t l = 0; l < 40; ++l)
+        for (int32_t e = 0; e < 256; ++e)
+            ranked.emplace_back(l, e);
+    std::vector<std::pair<int32_t, int32_t>> p0, p1;
+    ep2_partition_experts(ranked, 40, 256, 3400, 4800, p0, p1);
+    check(p0.size() == 3400 && p1.size() == 4800, "fills exact capacities");
+    std::set<std::pair<int32_t, int32_t>> u;
+    for (const auto& pr : p0) check(u.insert(pr).second, "p0 unique");
+    for (const auto& pr : p1) check(u.insert(pr).second, "p0 and p1 disjoint");
+    check(u.size() == 8200, "union size 8200");
+
+    int l0_on_0 = 0, l0_on_1 = 0;
+    for (const auto& pr : p0) if (pr.first == 0 && pr.second < 100) ++l0_on_0;
+    for (const auto& pr : p1) if (pr.first == 0 && pr.second < 100) ++l0_on_1;
+    check(l0_on_0 == 50 && l0_on_1 == 50, "top-100 hot experts on layer 0 balanced 50/50");
+
+    std::printf("ep2_policy_test: ok\n");
+    return 0;
+}

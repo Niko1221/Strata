@@ -60,6 +60,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(split_decode_policy_test src/core/split_decode_policy_test.cpp)   # opt-in layer-split async commit and device-hits gates
   target_include_directories(split_decode_policy_test PRIVATE include)
   add_test(NAME split_decode_policy_test COMMAND split_decode_policy_test)
+  add_executable(ep2_policy_test src/core/ep2_policy_test.cpp)   # opt-in STRATA_EP2=1 2-card TP+EP policy, GDN/QSA sharding, and expert partition
+  target_include_directories(ep2_policy_test PRIVATE include)
+  add_test(NAME ep2_policy_test COMMAND ep2_policy_test)
   add_executable(adapt_fetch_default_test src/core/adapt_fetch_default_test.cpp src/core/nv_defaults.cpp)   # STRATA_ADAPT_FETCH=2 for a 12.x card of 16 GiB or less: the rule, the off switches, the user's value
   target_include_directories(adapt_fetch_default_test PRIVATE include)
   target_link_libraries(adapt_fetch_default_test PRIVATE ${CMAKE_DL_LIBS})
