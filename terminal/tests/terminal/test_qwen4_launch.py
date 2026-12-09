@@ -270,6 +270,29 @@ class Flags(unittest.TestCase):
         none = self.parse()
         self.assertEqual((none.effort, none.loop, none.ple), (None, None, None))
 
+    def test_setup_finds_relative_model_paths_from_the_launch_directory(self):
+        from tests.terminal.launch_support import HW_12, Home, catalog
+
+        with Home() as home:
+            models = home.base / "models" / "local model"
+            models.mkdir(parents=True)
+            shard = models / F.gguf_files("GSQ-RCO-IQ3_XXS")["shard1"][0]
+            shard.touch()
+            setup_cwd = home.base / "installer"
+            setup_cwd.mkdir()
+            cat = catalog(HW_12, root=setup_cwd)
+            previous = Path.cwd()
+            try:
+                os.chdir(home.base)
+                for path in (models.relative_to(home.base), shard.relative_to(home.base), models, shard):
+                    with self.subTest(path=path):
+                        args = self.parse("--model-path", str(path), "--family", FAM, "--model", "gsq-rco-iq3_xxs")
+                        s, _ = C.settings_from_args(args, cat)
+                        directory = Path(value(R.Runner(s, catalog=cat).setup_args(), "--gguf-dir"))
+                        self.assertTrue((setup_cwd / directory / shard.name).is_file())
+            finally:
+                os.chdir(previous)
+
     def test_bad_values_are_refused_in_plain_words(self):
         for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
             with self.assertRaises(SystemExit):
