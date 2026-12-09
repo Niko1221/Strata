@@ -626,6 +626,13 @@ inline int64_t ep2_kv_sync_chunk_pages(int64_t head_stride_bytes, size_t max_chu
     return pages > 0 ? pages : 1;
 }
 
+inline int64_t ep2_kv_dual_chunk_pages(int64_t head_stride_bytes, size_t max_chunk_bytes = 8ull << 20) {
+    if (head_stride_bytes <= 0) return 0;
+    const uint64_t dual = (uint64_t) head_stride_bytes * 2ull;
+    const int64_t pages = (int64_t) (max_chunk_bytes / dual);
+    return pages > 0 ? pages : 1;
+}
+
 inline const char* ep2_kv_format_name(bool kv_hybrid, bool kv_q4, bool kv_int8, bool kv_fp8) {
     if (kv_hybrid) return "k8v4";
     if (kv_q4) return "q4_0";
@@ -687,7 +694,6 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (!in.native_pack) return {false, "STRATA_EP2=1 requires a native (IQ/GGUF) pack"};
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};
-    if (in.kv_streamed) return {false, "STRATA_EP2=1 requires VRAM-resident KV cache (no KV streaming)"};
     if (in.kv_elastic) return {false, "STRATA_EP2=1 cannot be combined with --kv-grow (elastic VMM KV is single-GPU)"};
     if (in.has_dflash2) return {false, "STRATA_EP2=1 does not support DFlash2 yet (omit --draft dflash2)"};
     if (in.has_mtp && in.has_spec_prob)
