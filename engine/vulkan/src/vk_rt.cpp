@@ -111,11 +111,50 @@ struct Context::Impl {
                                            // from mid-stream (fresh GTT BOs fail
                                            // inside a loaded process)
     std::vector<VkDeviceSize> spill_used;
-    VkDescriptorPool dpool = VK_NULL_HANDLE;  // cached across run_graph calls:
-    uint32_t dpool_sets = 0, dpool_bufs = 0;  // per-dispatch debug paths would
-                                              // create/destroy pools ~2k times
-                                              // (RADV mid-stream BO exhaustion)
+    // Descriptor sets cached by (set layout, bound buffer ranges): a decode step rebinds the same buffers every
+    // token, so after the first token run_graph allocates and writes no set. Sets are never rewritten, so one set
+    // can sit in several command buffers. free() drops the cache: a freed VkBuffer handle value can come back.
+    std::unordered_map<std::string, VkDescriptorSet> dset_cache;
+    std::vector<VkDescriptorPool> dset_pools;
+    size_t dset_pool_at = 0;      // pool the next set comes from
+    uint32_t dset_pool_left = 0;  // sets left in dset_pools[dset_pool_at]
 };
+
+static constexpr uint32_t kSetsPerPool = 1024, kDescsPerSet = 128, kMaxCachedSets = 16 * kSetsPerPool;
+
+static void drop_dset_cache(auto& i) {
+    i.dset_cache.clear();
+    for (VkDescriptorPool dp : i.dset_pools) vkResetDescriptorPool(i.dev, dp, 0);
+    i.dset_pool_at = 0;
+    i.dset_pool_left = i.dset_pools.empty() ? 0 : kSetsPerPool;
+}
+
+static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
+    if (!i.dset_pool_left) {
+        if (!i.dset_pools.empty() && i.dset_pool_at + 1 < i.dset_pools.size()) {
+            ++i.dset_pool_at;
+        } else {
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerPool * kDescsPerSet};
+            VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dpi.maxSets = kSetsPerPool;
+            dpi.poolSizeCount = 1;
+            dpi.pPoolSizes = &ps;
+            VkDescriptorPool dp;
+            vk_check(vkCreateDescriptorPool(i.dev, &dpi, nullptr, &dp), "vkCreateDescriptorPool");
+            i.dset_pools.push_back(dp);
+            i.dset_pool_at = i.dset_pools.size() - 1;
+        }
+        i.dset_pool_left = kSetsPerPool;
+    }
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = i.dset_pools[i.dset_pool_at];
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &layout;
+    VkDescriptorSet s;
+    vk_check(vkAllocateDescriptorSets(i.dev, &dai, &s), "vkAllocateDescriptorSets");
+    --i.dset_pool_left;
+    return s;
+}
 
 Context::Context() : impl_(new Impl) {
     Impl& i = *impl_;
@@ -371,7 +410,7 @@ Context::~Context() {
         }
         for (auto& l : impl_->libs)
             for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
-        if (impl_->dpool) vkDestroyDescriptorPool(impl_->dev, impl_->dpool, nullptr);
+        for (VkDescriptorPool dp : impl_->dset_pools) vkDestroyDescriptorPool(impl_->dev, dp, nullptr);
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
             if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
@@ -1760,6 +1799,7 @@ size_t Buffer::span_at(size_t off) const {
 void Context::free(Buffer& b) {
     if (!b.handle) return;
     Impl& i = *impl_;
+    drop_dset_cache(i);
     BufferImpl* bi = (BufferImpl*)b.handle;
     for (BufferImpl* sub : bi->subs) {
         if (sub->buf) vkDestroyBuffer(i.dev, sub->buf, nullptr);
@@ -2273,25 +2313,14 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
     }
 
-    // Descriptor pool cached across calls (grows to the largest tape seen;
-    // reset after each submit frees the sets of that call). One set per
-    // dispatch; each set can bind sec4[64] pieces plus ~16 other buffers,
-    // so budget 128 storage descriptors per set.
-    const uint32_t want_sets = (uint32_t)count, want_bufs = (uint32_t)count * 128;
-    if (i.dpool == VK_NULL_HANDLE || i.dpool_sets < want_sets ||
-        i.dpool_bufs < want_bufs) {
-        if (i.dpool) vkDestroyDescriptorPool(i.dev, i.dpool, nullptr);
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, want_bufs};
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = want_sets;
-        dpi.poolSizeCount = 1;
-        dpi.pPoolSizes = &ps;
-        vk_check(vkCreateDescriptorPool(i.dev, &dpi, nullptr, &i.dpool),
-                 "vkCreateDescriptorPool");
-        i.dpool_sets = want_sets;
-        i.dpool_bufs = want_bufs;
-    }
-    VkDescriptorPool dpool = i.dpool;
+    if (i.dset_cache.size() >= kMaxCachedSets) drop_dset_cache(i);   // a long run of distinct bindings
+    static const bool dbg = getenv("VK_RT_DEBUG") != nullptr, filltest = getenv("VK_RT_FILLTEST") != nullptr;
+    // Per-dispatch scratch, reused across dispatches so a tape allocates nothing per dispatch.
+    std::vector<VkWriteDescriptorSet> wrs;
+    std::vector<VkDescriptorBufferInfo> infos;
+    std::vector<size_t> wr_info_base;
+    std::vector<char> seen;
+    std::string key;
 
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
@@ -2317,18 +2346,11 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         // Arg::V bytes accumulate into the push-constant block.
         VkDescriptorSet dset = VK_NULL_HANDLE;
         uint8_t pc_bytes[128]; size_t pc_len = 0;
-        if (!p->bindings.empty()) {
-            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            dai.descriptorPool = dpool;
-            dai.descriptorSetCount = 1;
-            dai.pSetLayouts = &p->dset_layout;
-            vk_check(vkAllocateDescriptorSets(i.dev, &dai, &dset), "vkAllocateDescriptorSets");
-        }
-        std::vector<VkWriteDescriptorSet> wrs;
-        std::vector<VkDescriptorBufferInfo> infos;
+        wrs.clear();
+        infos.clear();
         // pBufferInfo pointers are patched in after the fill loop (infos can
         // reallocate; sec4[64] alone outgrows the old reserve(64)).
-        std::vector<size_t> wr_info_base;
+        wr_info_base.clear();
         size_t next_decl = 0;  // next declared binding slot (ascending)
         // Chunked wrap (>maxStorageBufferRange): pick the sub-buffer owning
         // the byte offset, rebase locally, clamp range to the sub-buffer tail.
@@ -2383,7 +2405,6 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                 infos.push_back(dbi);
             }
             VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            wr.dstSet = dset;
             wr.dstBinding = binding;
             wr.dstArrayElement = 0;
             wr.descriptorCount = want;
@@ -2395,32 +2416,44 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         for (size_t q = 0; q < wrs.size(); ++q)
             wrs[q].pBufferInfo = infos.data() + wr_info_base[q];
         size_t n_written = 0;
-        {
-            std::vector<char> seen(p->bindings.size(), 0);
-            for (auto& w : wrs)
-                for (size_t q = 0; q < p->bindings.size(); ++q)
-                    if (p->bindings[q].first == w.dstBinding && !seen[q]) {
-                        seen[q] = 1; ++n_written; break;
-                    }
-        }
+        seen.assign(p->bindings.size(), 0);
+        for (auto& w : wrs)
+            for (size_t q = 0; q < p->bindings.size(); ++q)
+                if (p->bindings[q].first == w.dstBinding && !seen[q]) {
+                    seen[q] = 1; ++n_written; break;
+                }
         if (n_written < p->bindings.size())
             fatal("run_graph", "under-filled descriptors: " +
                   (d.p ? d.p->name : std::string("?")) + " declared=" +
                   std::to_string(p->bindings.size()) + " written=" +
                   std::to_string(n_written));
-        if (!wrs.empty())
-            vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
-        if (dset)
+        if (!wrs.empty()) {
+            if (infos.size() > kDescsPerSet)
+                fatal("run_graph", "descriptor set over " + std::to_string(kDescsPerSet) + " buffers: " + d.p->name);
+            key.assign((const char*)&p->dset_layout, sizeof(p->dset_layout));
+            for (size_t q = 0; q < wrs.size(); ++q) {
+                key.append((const char*)&wrs[q].dstBinding, sizeof(uint32_t));
+                key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
+            }
+            key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
+            auto [it, fresh] = i.dset_cache.try_emplace(key, VK_NULL_HANDLE);
+            if (fresh) {
+                it->second = alloc_cached_set(i, p->dset_layout);
+                for (auto& w : wrs) w.dstSet = it->second;
+                vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
+            }
+            dset = it->second;
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                     &dset, 0, nullptr);
-        if (getenv("VK_RT_DEBUG"))
+        }
+        if (dbg)
             fprintf(stderr, "[run_graph] k=%zu writes=%zu pc_len=%zu dset=%p pipe=%p\n",
                     k, wrs.size(), pc_len, (void*)dset, (void*)p->pipe);
         if (pc_len)
             vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                (uint32_t)pc_len, pc_bytes);
 
-        if (getenv("VK_RT_FILLTEST")) {
+        if (filltest) {
             for (const Arg& a : d.args)
                 if (a.buf) {
                     const BufferImpl* bi = (const BufferImpl*)a.buf->handle;
@@ -2468,7 +2501,6 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     }
     vkDestroyFence(i.dev, fence, nullptr);
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
-    vkResetDescriptorPool(i.dev, dpool, 0);  // frees this call's sets
     return gpu;
 }
 
