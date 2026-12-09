@@ -2,8 +2,15 @@
 // per-group ones, bitwise, for Q4_K / Q5_K / Q6_K / IQ4_XS into FP16, BF16 and FP32: whole tensors, row slices and a
 // padded row stride, on blocks with sane fields and on raw random bytes (NaN and Inf scales included).
 //
-//     build/dequant_wide_parity [--bench]
-// --bench adds each kernel's time per call on the prompt path's shapes (FP16 out).  Exit 0: every case bitwise equal.
+//     build/dequant_wide_parity [--fast] [--bench]
+// --fast compares the STRATA_DQ_FAST kernels (Q6_K, IQ4_XS into FP16 / BF16) instead: reference per-group, test with
+// the fast switch on.  It adds an aligned stride of cols + 8, a BF16 row slice, an output 2 bytes off 16 and the
+// refused stride cols + 4; FP32, Q4_K, Q5_K and the misaligned output must stay on the per-group kernel.
+// In both modes both arms set both switches, so STRATA_DQ_FAST and STRATA_DEQUANT_WIDE in the environment change
+// nothing, and the fast kernels' launch count must be what the case expects (a reference that took them, or a test
+// that did not, is a failure).
+// --bench adds each kernel's time per call on the prompt path's shapes (FP16 out; with --fast: per-group, wide and
+// fast, at the plain stride and at cols + 64).  Exit 0: every case bitwise equal.
 #include "strata/kernels/dequant_bf16.hpp"
 
 #include <cuda_runtime.h>
@@ -56,14 +63,29 @@ static std::vector<uint8_t> make_blocks(const Type& t, int64_t rows, int64_t col
     return b;
 }
 
+// kernel choice, both switches always explicit: the environment never picks a side
+static void select_kernels(int wide, int fast) {
+    K::dequant_set_wide(wide);
+    K::dequant_set_fast(fast);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+    bool bench = false, fast_mode = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench") bench = true;
+        else if (std::string(argv[i]) == "--fast") fast_mode = true;
+        else { std::fprintf(stderr, "usage: dequant_wide_parity [--fast] [--bench]\n"); return 2; }
+    }
+    const char* tool = fast_mode ? "dequant_wide_parity --fast" : "dequant_wide_parity";
+    const char* under_test = fast_mode ? "fast" : "wide";
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     struct Shape { int64_t rows, cols; };
-    const Shape shapes[] = {{10240, 2560}, {6144, 2560}, {2560, 6144}, {12288, 2560}, {512, 2560}, {2560, 4096}, {320, 10240}, {7, 256}, {33, 768}};
+    const Shape shapes[] = {{10240, 2560}, {6144, 2560}, {2560, 6144}, {12288, 2560}, {640, 2560}, {512, 2560}, {2560, 4096}, {320, 10240}, {7, 256}, {33, 768}};
     int cases = 0, failures = 0;
+    uint64_t fast_cases = 0;
+    constexpr size_t kGuard = 256;                                  // bytes before and after the output (16-byte aligned)
     for (const Type& t : kTypes) {
         for (const Shape& sh : shapes) {
             for (int sane = 1; sane >= 0; --sane) {
@@ -73,27 +95,42 @@ int main(int argc, char** argv) {
                 ck(cudaMalloc((void**) &db, hb.size()), "blocks");
                 ck(cudaMemcpy(db, hb.data(), hb.size(), cudaMemcpyHostToDevice), "upload");
                 const int64_t ldp = cols + 64;                      // the padded stride (dequant_f16_ld)
-                const size_t cap = (size_t) rows * (size_t) ldp * 4;
+                const size_t cap = (size_t) rows * (size_t) ldp * 4 + 2 * kGuard;
                 uint8_t *o0 = nullptr, *o1 = nullptr;
                 ck(cudaMalloc((void**) &o0, cap), "out0");
                 ck(cudaMalloc((void**) &o1, cap), "out1");
                 std::vector<uint8_t> h0(cap), h1(cap);
-                // what: 0 FP16, 1 BF16, 2 FP32, 3 FP16 with the padded stride, 4 FP16 of a row slice
-                for (int what = 0; what < 5; ++what) {
-                    const int64_t r0 = what == 4 ? rows / 3 : 0, nr = what == 4 ? rows - rows / 3 - rows / 5 : rows;
+                // what: 0 FP16, 1 BF16, 2 FP32, 3 FP16 with the padded stride, 4 FP16 of a row slice; --fast also
+                // 5 FP16 of a row slice at stride cols + 8, 6 BF16 of a row slice, 7 FP16 2 bytes off 16-byte alignment
+                const int n_what = fast_mode ? 8 : 5;
+                for (int what = 0; what < n_what; ++what) {
+                    const bool slice = what == 4 || what == 5 || what == 6;
+                    const int64_t r0 = slice ? rows / 3 : 0, nr = slice ? rows - rows / 3 - rows / 5 : rows;
                     if (nr <= 0) continue;
-                    for (int wide = 0; wide < 2; ++wide) {
-                        uint8_t* o = wide ? o1 : o0;
+                    const int64_t stride = what == 3 ? ldp : (what == 5 ? cols + 8 : cols);
+                    const size_t esz = what == 2 ? 4 : 2, off = kGuard + (what == 7 ? 2 : 0);
+                    const uint64_t want_fast = (fast_mode && (t.id == 14 || t.id == 23) && what != 2 && what != 7) ? 1 : 0;
+                    for (int arm = 0; arm < 2; ++arm) {             // 0 the per-group reference, 1 the kernel under test
+                        uint8_t* o = arm ? o1 : o0;
+                        uint8_t* dst = o + off;
                         ck(cudaMemsetAsync(o, 0xA5, cap, s), "memset");
-                        K::dequant_set_wide(wide);
-                        if (what == 0 || what == 4) K::dequant_f16(t.id, db, r0, nr, cols, (uint16_t*) o, s);
-                        else if (what == 1) K::dequant_bf16(t.id, db, r0, nr, cols, (uint16_t*) o, s);
-                        else if (what == 2) K::dequant_f32(t.id, db, r0, nr, cols, (float*) o, s);
-                        else if (!K::dequant_f16_ld(t.id, db, r0, nr, cols, ldp, (uint16_t*) o, s)) { std::printf("FAIL %s: dequant_f16_ld refused\n", t.name); ++failures; }
-                        ck(cudaMemcpyAsync(wide ? h1.data() : h0.data(), o, cap, cudaMemcpyDeviceToHost, s), "download");
+                        select_kernels(!fast_mode && arm ? 1 : 0, fast_mode && arm ? 1 : 0);
+                        const uint64_t before = K::dequant_fast_launches();
+                        if (what == 0 || what == 4 || what == 7) K::dequant_f16(t.id, db, r0, nr, cols, (uint16_t*) dst, s);
+                        else if (what == 1 || what == 6) K::dequant_bf16(t.id, db, r0, nr, cols, (uint16_t*) dst, s);
+                        else if (what == 2) K::dequant_f32(t.id, db, r0, nr, cols, (float*) dst, s);
+                        else if (!K::dequant_f16_ld(t.id, db, r0, nr, cols, stride, (uint16_t*) dst, s)) { std::printf("FAIL %s: dequant_f16_ld refused\n", t.name); ++failures; }
+                        const uint64_t got = K::dequant_fast_launches() - before, want = arm ? want_fast : 0;
+                        if (got != want) {
+                            std::printf("FAIL %s %lldx%lld what %d %s: %llu fast launches, expected %llu\n", t.name, (long long) rows, (long long) cols,
+                                        what, arm ? under_test : "reference", (unsigned long long) got, (unsigned long long) want);
+                            ++failures;
+                        }
+                        ck(cudaMemcpyAsync(arm ? h1.data() : h0.data(), o, cap, cudaMemcpyDeviceToHost, s), "download");
                     }
                     ck(cudaStreamSynchronize(s), "sync");
                     ++cases;
+                    fast_cases += want_fast;
                     if (std::memcmp(h0.data(), h1.data(), cap) != 0) {
                         size_t nd = 0, first = 0;
                         for (size_t i = 0; i < cap; ++i) if (h0[i] != h1[i]) { if (!nd) first = i; ++nd; }
@@ -101,35 +138,51 @@ int main(int argc, char** argv) {
                                     sane ? "sane" : "raw", what, nd, first);
                         ++failures;
                     }
-                    // the default-pattern bytes outside the written values must be untouched by both (the padded stride's gaps)
-                    if (what == 3) {
-                        size_t bad = 0;
-                        for (int64_t r = 0; r < nr; ++r)
-                            for (int64_t c = cols; c < ldp; ++c)
-                                if (h1[(size_t) (r * ldp + c) * 2] != 0xA5 || h1[(size_t) (r * ldp + c) * 2 + 1] != 0xA5) ++bad;
-                        if (bad) { std::printf("FAIL %s %lldx%lld: the wide kernel wrote %zu values into the row padding\n", t.name, (long long) rows, (long long) cols, bad); ++failures; }
+                    // the fill-pattern bytes outside the written values (the guards, the stride's gaps) must be untouched
+                    size_t bad = 0, pos = 0;
+                    for (int64_t r = 0; r <= nr; ++r) {
+                        const size_t begin = r < nr ? off + (size_t) (r * stride) * esz : cap;
+                        for (; pos < begin; ++pos) bad += h1[pos] != 0xA5;
+                        if (r < nr) pos = begin + (size_t) cols * esz;
+                    }
+                    if (bad) { std::printf("FAIL %s %lldx%lld what %d: the %s kernel changed %zu bytes outside its output\n", t.name, (long long) rows, (long long) cols, what, under_test, bad); ++failures; }
+                }
+                if (fast_mode && sane) {   // a stride that is not a multiple of 8 stays refused, with nothing launched
+                    select_kernels(0, 1);
+                    const uint64_t before = K::dequant_fast_launches();
+                    if (K::dequant_f16_ld(t.id, db, 0, rows, cols, cols + 4, (uint16_t*) (o1 + kGuard), s) || K::dequant_fast_launches() != before) {
+                        std::printf("FAIL %s %lldx%lld: the stride cols + 4 was not refused\n", t.name, (long long) rows, (long long) cols);
+                        ++failures;
                     }
                 }
-                if (bench && sane && rows >= 512) {
+                if (bench && sane && rows >= 512 && (!fast_mode || t.id == 14 || t.id == 23)) {
                     cudaEvent_t e0, e1;
                     cudaEventCreate(&e0);
                     cudaEventCreate(&e1);
-                    double ms[2] = {0, 0};
-                    const int reps = 20;
-                    for (int wide = 0; wide < 2; ++wide) {
-                        K::dequant_set_wide(wide);
-                        for (int i = 0; i < 3; ++i) K::dequant_f16(t.id, db, 0, rows, cols, (uint16_t*) o0, s);
-                        cudaEventRecord(e0, s);
-                        for (int i = 0; i < reps; ++i) K::dequant_f16(t.id, db, 0, rows, cols, (uint16_t*) o0, s);
-                        cudaEventRecord(e1, s);
-                        ck(cudaEventSynchronize(e1), "bench sync");
-                        float tms = 0;
-                        cudaEventElapsedTime(&tms, e0, e1);
-                        ms[wide] = tms / reps;
+                    const int reps = 20, n_arms = fast_mode ? 3 : 2;   // per-group, wide, and with --fast the fast kernel
+                    for (int padded = 0; padded < (fast_mode ? 2 : 1); ++padded) {
+                        double ms[3] = {0, 0, 0};
+                        for (int arm = 0; arm < n_arms; ++arm) {
+                            select_kernels(arm == 1, arm == 2);
+                            auto run = [&] {
+                                if (!padded) K::dequant_f16(t.id, db, 0, rows, cols, (uint16_t*) o0, s);
+                                else (void) K::dequant_f16_ld(t.id, db, 0, rows, cols, ldp, (uint16_t*) o0, s);
+                            };
+                            for (int i = 0; i < 3; ++i) run();
+                            cudaEventRecord(e0, s);
+                            for (int i = 0; i < reps; ++i) run();
+                            cudaEventRecord(e1, s);
+                            ck(cudaEventSynchronize(e1), "bench sync");
+                            float tms = 0;
+                            cudaEventElapsedTime(&tms, e0, e1);
+                            ms[arm] = tms / reps;
+                        }
+                        const double bytes = (double) hb.size() + (double) n * 2;
+                        std::printf("BENCH %-6s %6lldx%-6lld%s per-group %8.3f ms (%5.1f GB/s) | wide %8.3f ms (%5.1f GB/s) | %.2fx", t.name, (long long) rows,
+                                    (long long) cols, padded ? " ld+64" : "", ms[0], bytes / ms[0] / 1e6, ms[1], bytes / ms[1] / 1e6, ms[0] / ms[1]);
+                        if (fast_mode) std::printf(" | fast %8.3f ms (%5.1f GB/s) | %.2fx per-group, %.2fx wide", ms[2], bytes / ms[2] / 1e6, ms[0] / ms[2], ms[1] / ms[2]);
+                        std::printf("\n");
                     }
-                    const double bytes = (double) hb.size() + (double) n * 2;
-                    std::printf("BENCH %-6s %6lldx%-6lld per-group %8.3f ms (%5.1f GB/s) | wide %8.3f ms (%5.1f GB/s) | %.2fx\n", t.name, (long long) rows,
-                                (long long) cols, ms[0], bytes / ms[0] / 1e6, ms[1], bytes / ms[1] / 1e6, ms[0] / ms[1]);
                     cudaEventDestroy(e0);
                     cudaEventDestroy(e1);
                 }
@@ -139,7 +192,8 @@ int main(int argc, char** argv) {
             }
         }
     }
-    K::dequant_set_wide(-1);
-    std::printf("dequant_wide_parity: %d cases, %s\n", cases, failures ? "FAILED" : "OK (bitwise)");
+    select_kernels(-1, -1);
+    if (fast_mode && fast_cases == 0) { std::printf("FAIL: no case took the fast kernels\n"); ++failures; }
+    std::printf("%s: %d cases (%llu on the fast kernels), %s\n", tool, cases, (unsigned long long) fast_cases, failures ? "FAILED" : "OK (bitwise)");
     return failures ? 1 : 0;
 }

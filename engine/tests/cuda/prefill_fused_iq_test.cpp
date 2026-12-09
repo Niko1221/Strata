@@ -1125,7 +1125,7 @@ int main(int argc, char** argv) {
             std::printf("--no-kq: the %s pairs are not covered here without STRATA_PF_FUSED_KQ (skipped)\n", probe_q8gu ? "Q8_0 / Q8_0" : "i-quant / Q8_0");
             return 77;
         }
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)   // (this file is plain C++ in the HIP build: __HIPCC__ is not defined there, STRATA_USE_HIP is)
         // the trellis pairs on HIP are gfx12's (STRATA_PF_FUSED_TQ=1): another AMD card skips the _tq / _tqh entries instead of failing; on gfx12
         // the pairs must be covered (a host rule that does not take them fails below)
         const char* only_tq = nullptr;

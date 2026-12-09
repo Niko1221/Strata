@@ -37,6 +37,17 @@ int main() {
     CHECK(q36_prompt_path_ok(41, 0));
     CHECK(!q36_prompt_path_ok(41, 1));
     CHECK(!q36_prompt_path_ok(0, 0));
+    // STRATA_Q36_PF_GROUPED (default off): the 2-argument call and grouped_ok=false are the old rule bit for bit; grouped_ok=true keeps the prompt path with grouped layers
+    CHECK(q36_prompt_path_ok(41, 20, false) == q36_prompt_path_ok(41, 20));
+    CHECK(!q36_prompt_path_ok(41, 20, false));
+    CHECK(q36_prompt_path_ok(41, 20, true));
+    CHECK(q36_prompt_path_ok(41, 41, true));
+    CHECK(!q36_prompt_path_ok(0, 0, true));
+    CHECK(q36_prompt_path_ok(41, 0, true) && q36_prompt_path_ok(41, 0, false));
+    CHECK(!q36_pf_grouped_parse(nullptr) && !q36_pf_grouped_parse("") && !q36_pf_grouped_parse("0") && !q36_pf_grouped_parse("11") && !q36_pf_grouped_parse("true"));
+    CHECK(q36_pf_grouped_parse("1"));
+    // Ornith Q4_K_M: gate/up Q4_K (12) in 41 layers, down Q6_K (14) in 21 and Q4_K (12) in 20: types 12 as down is not in the int8 set, so 20 layers are Grouped
+    CHECK(q36_layer_route(false, -1, true, false, false) == Q36Route::Grouped);
     // the few-rows route: with the limit 7 and 256 experts a chunk takes int8 from 7 * 256 = 1,792 routed entries (224 tokens of 8 picks), below that the grouped kernels
     CHECK(!q36_i8_chunk_takes(1791, 256, 7));
     CHECK(q36_i8_chunk_takes(1792, 256, 7));

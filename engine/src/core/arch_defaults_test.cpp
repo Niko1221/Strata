@@ -532,6 +532,21 @@ int main() {
     CHECK(arena_skip_thp_request("", false, false));          // set but empty: skipped, as before
     CHECK(arena_skip_thp_request(nullptr, true, false));      // THP "always": never requested (#771)
     CHECK(arena_skip_thp_request("0", true, true));
+    // #2126's free-block check: the free 2 MiB blocks must hold the whole arena + 2 GiB (it was half the arena: oomd kills while loading)
+    {
+        const uint64_t G = 1ull << 30, arena = 33 * G;
+        CHECK(arena_thp_blocks_short(29 * G, arena));              // the oomd case: more than half, less than the arena: not requested now
+        CHECK(arena_thp_blocks_short(arena / 2, arena));
+        CHECK(arena_thp_blocks_short(arena, arena));               // exactly the arena: no slack, not requested
+        CHECK(arena_thp_blocks_short(arena + 2 * G - 1, arena));
+        CHECK(!arena_thp_blocks_short(arena + 2 * G, arena));      // the arena + 2 GiB: requested
+        CHECK(!arena_thp_blocks_short(60 * G, arena));
+        CHECK(arena_thp_blocks_short(0, 0) == true);               // nothing free: never requested
+        CHECK(!arena_thp_blocks_short(2 * G, 0));
+        CHECK(arena_thp_blocks_short(UINT64_MAX, UINT64_MAX));     // no wrap-around at the top of the range
+        CHECK(arena_thp_blocks_short(UINT64_MAX, UINT64_MAX - G)); // (arena + slack would wrap to a small number)
+        CHECK(kArenaThpSlackBytes == 2 * G);
+    }
     // 021-minipc: UMA mode is NOT a default (slower, resets not fixed): off with nothing asked; the logic below runs with on=true
     CHECK(!kIgpuUmaArenaDefaultOn);
     CHECK(!igpu_uma_arena_default("gfx1103", true, false));
