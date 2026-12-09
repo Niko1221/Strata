@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/env_flag.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -823,7 +824,8 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
     if (!block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
-        std::getenv("STRATA_PARK_ASYNC") || std::getenv("STRATA_CKPT_ASYNC") ||
+        strata::core::env_flag_is_1(std::getenv("STRATA_PARK_ASYNC")) ||
+        strata::core::env_flag_is_1(std::getenv("STRATA_CKPT_ASYNC")) ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") ||
         std::getenv("STRATA_CKPT_REREAD") || incoming.live.dev_tag) return false;
     for (const auto& c : incoming.checkpoints) if (c.dev_tag) return false;

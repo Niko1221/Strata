@@ -8497,7 +8497,7 @@ int main(int argc, char **argv) try {
             // the prompt's rows are not given to the drafter (its first drafts are poor), which attributes the drafter's share of the prompt read time
             sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
                 static const bool skip = std::getenv("STRATA_DF2_NO_PROMPT_CTX") != nullptr;
-                static const bool timing = std::getenv("STRATA_DF2_TIMING") != nullptr;
+                static const bool timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                 if (skip) return true;
                 const Clock::time_point t = Clock::now();
                 const bool ok = df2.context(taps, rows, pos0, e);
@@ -13623,7 +13623,7 @@ int main(int argc, char **argv) try {
                 if (use_df2 && (eos || produced_n >= max_new)) {
                     const Clock::time_point tctx = Clock::now();
                     if (!df2.context(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
-                    static const bool ctx_timing = std::getenv("STRATA_DF2_TIMING") != nullptr;
+                    static const bool ctx_timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                     if (ctx_timing) std::fprintf(stderr, "strata serve: DFlash2: the request-end context update (%d rows) took %.1f ms\n", a + 1, std::chrono::duration<double, std::milli>(Clock::now() - tctx).count());
                 }
                 const bool drafted = !draft_on || eos || produced_n >= max_new ||
