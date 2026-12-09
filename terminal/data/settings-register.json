@@ -2154,6 +2154,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ATTN_SM120_EXACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1020,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "off",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1364",
+    "docs/SETTINGS.md:32"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP head-split register-Q QSA decode chunk kernel on CUDA (G/2 heads/CTA, zero sq SMEM, skips empty chunks with merge_v2).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ATTN_V3",
    "backends": [
     "cuda-hip"
