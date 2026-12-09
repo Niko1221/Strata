@@ -236,7 +236,8 @@ int main() {
         "@DRAIN@": "true" if args.drain_allocation_pools else "false",
         "@OPTIONAL_MIXR@": " ".join(
             f"if ({cond}buffer == &w.pb_.{name}) continue;"
-            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""))   # GU: only with the .strata matmul2d experts (sxmm)
+            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""),
+                              ("gwy_U", ""), ("gwy_W", ""), ("gwy_lg", ""), ("gwy_M", ""))   # GU: only with the .strata matmul2d experts (sxmm); gwy_*: only with Q4M_GDN_WY=1 (WY chunked GDN scan), not set in this fixture
             if name in names),
         "@LAYOUT_CHECK@": layout_check,
     }
