@@ -140,7 +140,23 @@ KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request -
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# low-effort instruction in place of the xhigh one; "wrap" closes the thinking with REASONING_WRAP_UP and lets the
+# model answer from the live KV prefix with its original sampling.  All off by default.
+REASONING_LOOP_RECOVERY_MODES = ("stop", "recover", "wrap")
+
+
+def parse_reasoning_loop_recovery(value):
+    """Validate config "reasoning_loop_recovery": false (default), "stop", "recover" (or true), or "wrap"."""
+    if value is True:
+        return "recover"
+    if value is False:
+        return False
+    if value in REASONING_LOOP_RECOVERY_MODES:
+        return value
+    raise ValueError('config "reasoning_loop_recovery" must be false, "stop", "recover" or "wrap", '
+                     f"not {value!r}")
+
+
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
