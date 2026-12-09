@@ -9,6 +9,7 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { copyTree } from './copy-tree.mjs';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
@@ -215,7 +216,7 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
   mkdirSync(removedRoot, { recursive: true });
   const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
   try { renameSync(sourceDir, to); } catch {
-    cpSync(sourceDir, to, { recursive: true });
+    copyTree(sourceDir, to);      // (not cpSync: #8466, copy-tree.mjs)
     rmSync(sourceDir, { recursive: true, force: true });
   }
   try {

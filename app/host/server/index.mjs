@@ -102,6 +102,7 @@ import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
+import { copyTree } from './copy-tree.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { createTimeSkip, measureFolder, timeskipRevisionMessage, imageTypeOf, forgetTrial } from './timeskip.mjs';
 
@@ -2324,7 +2325,7 @@ async function api(req, res, path, method, url) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      cpSync(chosen, dest, { recursive: true });
+      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
       return json(res, 200, { added: base });
     } catch (e) {
       // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
