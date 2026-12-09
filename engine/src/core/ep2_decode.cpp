@@ -295,6 +295,8 @@ void Ep2Decode::close() {
     p2p_active_ = false;
     hc_q8_active_ = false;
     check_done_ = false;
+    check_multi_done_ = false;
+    multi_chk_ = MultiCheckState{};
     wt0_ = nullptr;
     head0_ = nullptr;
     ss0_ = nullptr;
@@ -329,6 +331,8 @@ bool Ep2Decode::init(const Config& cfg,
     ple_enabled_ = ss0.ple.ready();
     check_mode_ = ep2_check_mode();
     check_done_ = false;
+    check_multi_done_ = false;
+    multi_chk_ = MultiCheckState{};
     max_t_ = std::max(1, std::min(cfg.max_t, strata::kernels::kVerifyNarrowT));
     n_vocab_ = g.n_vocab;
 
@@ -401,7 +405,7 @@ bool Ep2Decode::init(const Config& cfg,
         OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
-        const uint64_t keep = res_b + graph_headroom;
+        const uint64_t keep = res_b + graph_headroom + (dev == cfg.dev0 ? cfg.reserve0_extra_bytes : 0ull);
         if ((uint64_t) fb <= keep) return 0;
         int64_t n = (int64_t) (((uint64_t) fb - keep) / avg_blob);
         if (cap_limit > 0) n = std::min(n, cap_limit);
@@ -2563,6 +2567,558 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
     return true;
 }
 
+bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
+                                     std::string& err) {
+    multi_chk_ = MultiCheckState{};
+    if (!wt0_ || !head0_ || !ss0_ || T <= 1) return true;
+    using namespace strata::kernels;
+    if (!sync_to_prefill(*ss0_, pos0, err)) return false;
+
+    const int d0 = r_[0].dev;
+    const ModelGeometry& g = g_;
+    const QsaShapes sh = qsa_shapes(g);
+    const int64_t N = g.n_embd, HC = g.hc, K = g.n_expert_used, NE = g.n_expert;
+    const int64_t C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HK = g.ssm_k_heads, HV = g.ssm_v_heads;
+    const int64_t NH = g.n_head, NKV = g.n_head_kv, HD = g.head_dim;
+    const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim;
+    const int64_t nG = g.n_gdn_layers();
+    const float EPS = (float) g.rms_eps;
+    const uint64_t gdn_full_floats =
+        (uint64_t) g.ssm_state_size * HV * g.ssm_state_size + (uint64_t) C * (g.ssm_d_conv - 1);
+    const int64_t ref_cap = qsa_selection_width(kTopkMaxCells, sh);
+    const int64_t ref_max_blocks = (ss0_->max_cells + sh.idx_block - 1) / sh.idx_block + 2;
+    const int64_t ref_attn_scr = (int64_t) qsa_decode_attn_scratch_floats(ref_cap, sh);
+    const uint64_t max_in = std::max<uint64_t>(N, std::max<uint64_t>(ZV, NH * HD));
+    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t TS = (sh.idx_block - 1) * ID;
+    const GrShapes gs{N, HC, g.hc_lr};
+
+    struct RefWs {
+        int dev = -1;
+        void* arena = nullptr;
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *sel = nullptr, *ids = nullptr;
+        float *emb = nullptr, *R = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
+        float *lo = nullptr, *rs = nullptr, *mixed = nullptr, *xn = nullptr, *ple = nullptr, *ple_hist = nullptr;
+        float *qkv = nullptr, *hb = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *y = nullptr;
+        float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr;
+        float *idx_raw = nullptr, *qidx = nullptr, *scores = nullptr, *attn = nullptr, *attn32 = nullptr, *attn_scr = nullptr;
+        float *router_logits = nullptr, *w = nullptr, *sh_gate = nullptr, *sh_up = nullptr, *sh_g = nullptr, *shared = nullptr;
+        float *head_mixed = nullptr, *logits = nullptr;
+        uint16_t* sh_bf16 = nullptr;
+        uint8_t* xq = nullptr;
+        ~RefWs() {
+            if (arena && dev >= 0) {
+                OnDevice on(dev);
+                cudaFree(arena);
+            }
+        }
+    } ref;
+    ref.dev = d0;
+    {
+        OnDevice on0(d0);
+        auto carve = [&](Bump& b) {
+            ref.tok = b.take<int32_t>(1);
+            ref.step = b.take<int32_t>(kStepCount);
+            ref.pos = b.take<int32_t>(NH + NKV + IQ);
+            ref.emb = b.take<float>(N);
+            ref.R = b.take<float>(HC * N);
+            ref.bo = b.take<float>(N);
+            ref.inj = b.take<float>(HC);
+            ref.inj2 = b.take<float>(HC);
+            ref.lo = b.take<float>((uint64_t) g.hc_lr);
+            ref.rs = b.take<float>(HC);
+            ref.mixed = b.take<float>(N);
+            ref.xn = b.take<float>(HC * N);
+            ref.ple = b.take<float>(N);
+            ref.ple_hist = b.take<float>(HS);
+            ref.xq = b.take<uint8_t>(native_q8_1_bytes((int) max_in, 1));
+            ref.qkv = b.take<float>(C);
+            ref.hb = b.take<float>(C);
+            ref.gate = b.take<float>(HV);
+            ref.beta = b.take<float>(HV);
+            ref.z = b.take<float>(ZV);
+            ref.y = b.take<float>(ZV);
+            ref.qfull = b.take<float>(NH * 2 * HD);
+            ref.qcur = b.take<float>(NH * HD);
+            ref.kcur = b.take<float>(NKV * HD);
+            ref.vcur = b.take<float>(NKV * HD);
+            ref.idx_raw = b.take<float>(ID);
+            ref.qidx = b.take<float>(IQ * ID);
+            ref.scores = b.take<float>((uint64_t) ref_max_blocks);
+            ref.sel = b.take<int32_t>((uint64_t) ref_cap);
+            ref.attn = b.take<float>(NH * HD);
+            ref.attn32 = b.take<float>(NH * HD);
+            ref.attn_scr = b.take<float>((uint64_t) ref_attn_scr);
+            ref.router_logits = b.take<float>(NE);
+            ref.ids = b.take<int32_t>(K);
+            ref.w = b.take<float>(K);
+            ref.sh_bf16 = b.take<uint16_t>(N);
+            ref.sh_gate = b.take<float>((uint64_t) g.n_ff_shexp);
+            ref.sh_up = b.take<float>((uint64_t) g.n_ff_shexp);
+            ref.sh_g = b.take<float>(1);
+            ref.shared = b.take<float>(N);
+            ref.head_mixed = b.take<float>(N);
+            ref.logits = b.take<float>((uint64_t) n_vocab_);
+        };
+        Bump sz{};
+        carve(sz);
+        if (!ck(cudaMalloc(&ref.arena, (size_t) sz.off), "check win ref arena", err) ||
+            !ck(cudaMemset(ref.arena, 0, (size_t) sz.off), "check win zero ref arena", err))
+            return false;
+        Bump b{static_cast<uint8_t*>(ref.arena), 0};
+        carve(b);
+        if (ple_enabled_) {
+            if (!ck(cudaMemcpy(ref.ple_hist, ss0_->ple.hist, (size_t) HS * sizeof(float), cudaMemcpyDeviceToDevice),
+                    "check win ple_hist", err))
+                return false;
+        }
+    }
+
+    const std::vector<int32_t> all_miss((size_t) (g.n_layers * NE), -1);
+    std::vector<float> ref_x_h((size_t) N), ref_exp_out((size_t) (K * N));
+    std::vector<float> ref_sh((size_t) N), ref_ffn((size_t) N), ref_w_h((size_t) K), ref_ple_h((size_t) N);
+    std::vector<int32_t> ref_ids_h((size_t) K);
+    int32_t pv[2] = {ple_enabled_ ? ss0_->ple_prev[0] : 0, ple_enabled_ ? ss0_->ple_prev[1] : 0};
+
+    const int64_t saved_layers = cpu_dispatch.layers;
+    const int32_t* saved_host_res = cpu_dispatch.host_res;
+    GpuPlanSink* saved_plan = cpu_dispatch.plan;
+    const int saved_pcie = cpu_dispatch.pcie_num;
+    PeerExperts* saved_peer = cpu_dispatch.peer;
+    auto restore_dispatch = [&]() {
+        cpu_dispatch.layers = saved_layers;
+        cpu_dispatch.host_res = saved_host_res;
+        cpu_dispatch.plan = saved_plan;
+        cpu_dispatch.pcie_num = saved_pcie;
+        cpu_dispatch.peer = saved_peer;
+    };
+
+    multi_chk_.T = T;
+    multi_chk_.pos0 = pos0;
+    multi_chk_.tokens.assign(tokens, tokens + T);
+    multi_chk_.ref_R.resize((size_t) T);
+    multi_chk_.ref_logits.resize((size_t) T);
+    multi_chk_.ref_gdn0.resize((size_t) T);
+    multi_chk_.ref_gdn_last.resize((size_t) T);
+    multi_chk_.ref_qsa0_tail.resize((size_t) T);
+    if (ple_enabled_) multi_chk_.ref_ple_hist.resize((size_t) T);
+
+    int32_t* const ref_pos_k = ref.pos + NH;
+    int32_t* const ref_pos_i = ref_pos_k + NKV;
+
+    for (int t = 0; t < T; ++t) {
+        const int32_t tok_t = tokens[t];
+        const int64_t pos_t = pos0 + t;
+        if (ple_enabled_) {
+            uint32_t ple_rows[PLE_N_HEADS];
+            ngram_rows(&tok_t, pv, 1, ss0_->ple.consts, ple_rows);
+            pv[0] = pv[1];
+            pv[1] = tok_t;
+            std::string perr;
+            if (!ss0_->ple.table->gather_batch(ple_rows, 1, ref_ple_h.data(), perr)) {
+                restore_dispatch();
+                err = "ep2 check win: PLE gather failed: " + perr;
+                return false;
+            }
+            OnDevice on0(d0);
+            if (!ck(cudaMemcpy(ref.ple, ref_ple_h.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice),
+                    "check win ple h2d", err)) {
+                restore_dispatch();
+                return false;
+            }
+        }
+        {
+            int32_t hstep[kStepCount];
+            qsa_step_fill(hstep, pos_t, sh);
+            std::vector<int32_t> hpos((size_t) (NH + NKV + IQ), (int32_t) pos_t);
+            OnDevice on0(d0);
+            cudaMemcpy(ref.tok, &tok_t, sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(ref.step, hstep, sizeof(hstep), cudaMemcpyHostToDevice);
+            cudaMemcpy(ref.pos, hpos.data(), hpos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            native_embed()->gather_dev(ref.tok, 1, ref.emb, r_[0].cs);
+            broadcast_streams(ref.emb, ref.R, N, (int) HC, 1, r_[0].cs);
+        }
+
+        int64_t gi = 0, qi = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const bool is_qsa = is_qsa_layer(g, l);
+            {
+                OnDevice on0(d0);
+                const LayerView v(*wt0_, l);
+                bool pending = (l > 0);
+                if (l == 1 && ple_enabled_) {
+                    float* normalized = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(r_[0].ple_scratch) + ple_block_scratch_bytes());
+                    if (pending) gr_write(ref.R, ref.bo, ref.inj2, gs, ref.R, r_[0].cs);
+                    PleOut po;
+                    po.normalized = normalized;
+                    po.result = ref.R;
+                    ple_block(ref.ple, ref.R, ref.ple_hist, ss0_->ple.w, po, r_[0].ple_scratch, r_[0].cs);
+                    ple_history_advance(ref.ple_hist, normalized, r_[0].cs);
+                    pending = false;
+                }
+                const WeightRef* wn = v.get("hc_attn_norm.weight");
+                const WeightRef* wd = v.get("hc_attn_down.weight");
+                const WeightRef* wu = v.get("hc_attn_up.weight");
+                const WeightRef* wi = v.get("hc_attn_inject.weight");
+                FusedGrArgs a{};
+                a.R = ref.R; a.R_out = ref.R; a.apply = pending;
+                a.bo_prev = ref.bo; a.inj_prev = ref.inj2;
+                a.w_norm = static_cast<const float*>(wn->data);
+                const bool uq8 = (wd->hc_q8 != nullptr && wu->hc_q8 != nullptr);
+                if (uq8) {
+                    a.q8_down = static_cast<const uint8_t*>(wd->hc_q8);
+                    a.q8_up = static_cast<const uint8_t*>(wu->hc_q8);
+                    if (wi->hc_q8 != nullptr) a.q8_inject = static_cast<const uint8_t*>(wi->hc_q8);
+                    else a.w_inject = static_cast<const uint16_t*>(wi->data);
+                } else {
+                    a.w_down = static_cast<const uint16_t*>(wd->data);
+                    a.w_up = static_cast<const uint16_t*>(wu->data);
+                    a.w_inject = static_cast<const uint16_t*>(wi->data);
+                    a.s_down = wd->q8_scale;
+                    a.s_up = wu->q8_scale;
+                }
+                a.eps = EPS; a.lo = ref.lo; a.rs = ref.rs; a.inject_out = ref.inj; a.mixed = ref.mixed;
+                fused_gr_read_multi(&a, 1, ref.xn, r_[0].cs);
+
+                if (!is_qsa) {
+                    const WeightRef* wqkv = v.get("attn_qkv.weight");
+                    const WeightRef* wg = v.get("attn_gate.weight");
+                    const WeightRef* wout = v.get("ssm_out.weight");
+                    const WeightRef* wa = v.get("ssm_alpha.weight");
+                    const WeightRef* wb = v.get("ssm_beta.weight");
+                    const WeightRef* wc = v.get("ssm_conv1d.weight");
+                    const WeightRef* wnm = v.get("ssm_norm.weight");
+                    const WeightRef* wdt = v.get("ssm_dt.bias");
+                    const WeightRef* wsa = v.get("ssm_a");
+                    float* st = ss0_->gdn_state + (size_t) (gi - ss0_->gdn_ord0) * gdn_full_floats;
+                    float* cv = st + (uint64_t) g.ssm_state_size * HV * g.ssm_state_size;
+                    native_quantize_q8_1(ref.mixed, ref.xq, (int) N, 1, r_[0].cs);
+                    native_mmvq(wqkv->native_type, wqkv->native_data, ref.xq, ref.qkv, (int) N, (int) C, 1, r_[0].cs);
+                    gdn_conv_l2_multi(cv, ref.qkv, static_cast<const float*>(wc->data), ref.hb, (int) C, (int) (2 * HK), EPS, 1, r_[0].cs, 0, true);
+                    gdn_ab_multi(ref.mixed, static_cast<const uint16_t*>(wa->data), static_cast<const uint16_t*>(wb->data),
+                                 static_cast<const float*>(wdt->data), static_cast<const float*>(wsa->data),
+                                 ref.gate, ref.beta, (int) N, (int) HV, 1, r_[0].cs);
+                    native_mmvq(wg->native_type, wg->native_data, ref.xq, ref.z, (int) N, (int) ZV, 1, r_[0].cs);
+                    gdn_step_norm_multi(st, ref.hb, (int) C, ref.gate, ref.beta, ref.z, static_cast<const float*>(wnm->data),
+                                        EPS, ref.y, (int) HK, (int) HV, 1, r_[0].one, r_[0].cs, 0, nullptr);
+                    native_quantize_q8_1(ref.y, ref.xq, (int) ZV, 1, r_[0].cs);
+                    native_mmvq(wout->native_type, wout->native_data, ref.xq, ref.bo, (int) ZV, (int) N, 1, r_[0].cs);
+                    ++gi;
+                } else {
+                    QsaState& st = ss0_->qsa_states[(size_t) qi];
+                    const WeightRef* wq = v.get("attn_q.weight");
+                    const WeightRef* wk = v.get("attn_k.weight");
+                    const WeightRef* wv = v.get("attn_v.weight");
+                    const WeightRef* wo = v.get("attn_output.weight");
+                    const WeightRef* wqn = v.get("attn_q_norm.weight");
+                    const WeightRef* wkn = v.get("attn_k_norm.weight");
+                    const WeightRef* wik = v.get("indexer.k_proj.weight");
+                    const WeightRef* wikn = v.get("indexer.k_norm.weight");
+                    const WeightRef* wiq = v.get("indexer.q_proj.weight");
+                    const WeightRef* wiqn = v.get("indexer.q_norm.weight");
+                    native_quantize_q8_1(ref.mixed, ref.xq, (int) N, 1, r_[0].cs);
+                    bf16_gemv_fp32_mmvf_multi(ref.mixed, N, static_cast<const uint16_t*>(wik->data), ref.idx_raw, ID, N, ID, 1, r_[0].cs);
+                    native_mmvq(wk->native_type, wk->native_data, ref.xq, ref.kcur, (int) N, (int) (NKV * HD), 1, r_[0].cs);
+                    native_mmvq(wv->native_type, wv->native_data, ref.xq, ref.vcur, (int) N, (int) (NKV * HD), 1, r_[0].cs);
+                    native_qsa_rms_norm_rope(ref.kcur, (int) HD, static_cast<const float*>(wkn->data), ref.kcur, (int) NKV, (int) HD,
+                                             (int) sh.n_rot, EPS, rope_scaling(), ref_pos_k, r_[0].cs);
+                    if (st.kv_rot) { fwht256_inplace_cuda(ref.kcur, NKV, r_[0].cs); fwht256_inplace_cuda(ref.vcur, NKV, r_[0].cs); }
+                    else if (st.kv_hybrid) fwht256_inplace_cuda(ref.vcur, NKV, r_[0].cs);
+                    if (st.kv_hybrid) {
+                        kv_append_q8_steps(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, ref.step, kStepCount,
+                                           ref.kcur, ref.kcur, (int) (NKV * HD), 1, sh, r_[0].cs, nullptr);
+                        kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, ref.step, kStepCount, 1, ref.vcur, ref.vcur, sh, r_[0].cs, nullptr);
+                    } else if (st.kv_q4) {
+                        kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, ref.step, kStepCount, 1, ref.kcur, ref.vcur, sh, r_[0].cs, nullptr);
+                    } else if (st.kv_int8) {
+                        kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, ref.step, kStepCount,
+                                           ref.kcur, ref.vcur, (int) (NKV * HD), 1, sh, r_[0].cs, nullptr);
+                    } else {
+                        kv_append_steps(st.k_pool, st.v_pool, st.page_table, ref.step, kStepCount,
+                                        ref.kcur, ref.vcur, (int) (NKV * HD), 1, sh, r_[0].cs, nullptr);
+                    }
+                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    native_qsa_indexer_append_steps(ref.idx_raw, ref.step + kStepPos, kStepCount, 1, 0,
+                                                    static_cast<const float*>(wikn->data), EPS, ib, sh, st.max_cells, rope_scaling(), r_[0].cs);
+                    native_mmvq(wq->native_type, wq->native_data, ref.xq, ref.qfull, (int) N, (int) (NH * 2 * HD), 1, r_[0].cs);
+                    native_qsa_rms_norm_rope(ref.qfull, (int) (2 * HD), static_cast<const float*>(wqn->data), ref.qcur, (int) NH, (int) HD,
+                                             (int) sh.n_rot, EPS, rope_scaling(), ref.pos, r_[0].cs);
+                    if (st.kv_rot) fwht256_inplace_cuda(ref.qcur, NH, r_[0].cs);
+                    bf16_gemv_fp32_mmvf_multi(ref.mixed, N, static_cast<const uint16_t*>(wiq->data), ref.qidx, IQ * ID, N, IQ * ID, 1, r_[0].cs);
+                    native_qsa_rms_norm_rope(ref.qidx, (int) ID, static_cast<const float*>(wiqn->data), ref.qidx, (int) IQ, (int) ID,
+                                             (int) sh.n_rot, EPS, rope_scaling(), ref_pos_i, r_[0].cs);
+                    qsa_block_scores(st.idx_pooled, st.idx_dead, ref.qidx, ref.step, 1, ref_max_blocks, sh, ref.scores, r_[0].cs);
+                    qsa_block_topk(ref.scores, ref.step, 1, ref_max_blocks, ref_cap, sh, ref.sel, r_[0].cs);
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    qsa_decode_attn_batch(ref.qcur, pools, ref.sel, ref.step, ref_cap, sh, ref.attn_scr, ref.attn, 1, r_[0].cs);
+                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(ref.attn, NH, r_[0].cs);
+                    native_qsa_gate_apply(ref.attn, ref.qfull, ref.attn32, (int) NH, (int) HD, r_[0].cs);
+                    native_quantize_q8_1(ref.attn32, ref.xq, (int) (NH * HD), 1, r_[0].cs);
+                    native_mmvq(wo->native_type, wo->native_data, ref.xq, ref.bo, (int) (NH * HD), (int) N, 1, r_[0].cs);
+                    ++qi;
+                }
+
+                const WeightRef* wn2 = v.get("hc_ffn_norm.weight");
+                const WeightRef* wd2 = v.get("hc_ffn_down.weight");
+                const WeightRef* wu2 = v.get("hc_ffn_up.weight");
+                const WeightRef* wi2 = v.get("hc_ffn_inject.weight");
+                const WeightRef* wr = v.get("ffn_gate_inp.weight");
+                const WeightRef* wgi = v.get("ffn_gate_inp_shexp.weight");
+                const WeightRef* wsg = v.get("ffn_gate_shexp.weight");
+                const WeightRef* wsu = v.get("ffn_up_shexp.weight");
+                const WeightRef* wsd = v.get("ffn_down_shexp.weight");
+                FusedGrArgs af{};
+                af.R = ref.R; af.R_out = ref.R; af.apply = true;
+                af.bo_prev = ref.bo; af.inj_prev = ref.inj;
+                af.w_norm = static_cast<const float*>(wn2->data);
+                const bool uq8_2 = (wd2->hc_q8 != nullptr && wu2->hc_q8 != nullptr);
+                if (uq8_2) {
+                    af.q8_down = static_cast<const uint8_t*>(wd2->hc_q8);
+                    af.q8_up = static_cast<const uint8_t*>(wu2->hc_q8);
+                    if (wi2->hc_q8 != nullptr) af.q8_inject = static_cast<const uint8_t*>(wi2->hc_q8);
+                    else af.w_inject = static_cast<const uint16_t*>(wi2->data);
+                } else {
+                    af.w_down = static_cast<const uint16_t*>(wd2->data);
+                    af.w_up = static_cast<const uint16_t*>(wu2->data);
+                    af.w_inject = static_cast<const uint16_t*>(wi2->data);
+                    af.s_down = wd2->q8_scale;
+                    af.s_up = wu2->q8_scale;
+                }
+                af.eps = EPS; af.lo = ref.lo; af.rs = ref.rs; af.inject_out = ref.inj2; af.mixed = ref.mixed;
+                fused_gr_read_multi(&af, 1, ref.xn, r_[0].cs);
+                bf16_gemv_fp32_mmvf_multi(ref.mixed, N, static_cast<const uint16_t*>(wr->data), ref.router_logits, NE, N, NE, 1, r_[0].cs);
+#ifdef STRATA_Q4_OPT
+                native_router_topk_logits(ref.router_logits, ref.ids, ref.w, 1, r_[0].cs);
+#else
+                native_router_topk(ref.router_logits, ref.ids, ref.w, (int) NE, (int) K, 1, r_[0].cs);
+#endif
+                NativeSharedWeights nsw;
+                nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+                nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+                nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+                nsw.q8_1 = ref.xq;
+                if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(ref.mixed, ref.sh_bf16, N, r_[0].cs);
+                shared_expert_multi(1, ref.mixed, ref.sh_bf16, nsw, static_cast<const uint16_t*>(wgi->data),
+                                    ref.sh_gate, ref.sh_up, ref.sh_g, ref.shared, N, g.n_ff_shexp, r_[0].cs);
+                if (!ck(cudaStreamSynchronize(r_[0].cs), "check win ref ffn", err)) { restore_dispatch(); return false; }
+                cudaMemcpy(ref_x_h.data(), ref.mixed, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ref_ids_h.data(), ref.ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ref_w_h.data(), ref.w, (size_t) K * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(ref_sh.data(), ref.shared, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+            cpu_dispatch.host_res = all_miss.data();
+            cpu_dispatch.plan = nullptr;
+            cpu_dispatch.pcie_num = 0;
+            cpu_dispatch.peer = nullptr;
+            cpu_dispatch.layers = l;
+            expert_pool_dispatch_multi(cpu_dispatch, ref_x_h.data(), ref_ids_h.data(), 1, K, ref_exp_out.data());
+            if (cpu_dispatch.failed) {
+                restore_dispatch();
+                err = "ep2 check win: ref expert dispatch failed";
+                return false;
+            }
+            for (int64_t i = 0; i < N; ++i) ref_ffn[(size_t) i] = ref_sh[(size_t) i];
+            for (int64_t j = 0; j < K; ++j) {
+                const float wj = ref_w_h[(size_t) j];
+                const float* yj = ref_exp_out.data() + (size_t) j * (size_t) N;
+                for (int64_t i = 0; i < N; ++i) ref_ffn[(size_t) i] += wj * yj[(size_t) i];
+            }
+            OnDevice on0(d0);
+            cudaMemcpy(ref.bo, ref_ffn.data(), (size_t) N * sizeof(float), cudaMemcpyHostToDevice);
+        }
+
+        {
+            OnDevice on0(d0);
+            const WeightRef* hn = wt0_->find("output_hc_norm.weight");
+            const WeightRef* hd = wt0_->find("output_hc_down.weight");
+            const WeightRef* hu = wt0_->find("output_hc_up.weight");
+            FusedGrArgs a{};
+            a.R = ref.R; a.R_out = ref.R; a.apply = true;
+            a.bo_prev = ref.bo; a.inj_prev = ref.inj2;
+            a.w_norm = static_cast<const float*>(hn->data);
+            const bool uq8 = (hd->hc_q8 != nullptr && hu->hc_q8 != nullptr);
+            if (uq8) {
+                a.q8_down = static_cast<const uint8_t*>(hd->hc_q8);
+                a.q8_up = static_cast<const uint8_t*>(hu->hc_q8);
+            } else {
+                a.w_down = static_cast<const uint16_t*>(hd->data);
+                a.w_up = static_cast<const uint16_t*>(hu->data);
+                a.s_down = hd->q8_scale;
+                a.s_up = hu->q8_scale;
+            }
+            a.eps = EPS; a.lo = ref.lo; a.rs = ref.rs; a.mixed = ref.head_mixed;
+            fused_gr_read_multi(&a, 1, ref.xn, r_[0].cs);
+            native_quantize_q8_1(ref.head_mixed, ref.xq, (int) N, 1, r_[0].cs);
+            native_mmvq(head0_->type(), head0_->weights(), ref.xq, ref.logits, (int) N, (int) n_vocab_, 1, r_[0].cs);
+            if (!ck(cudaStreamSynchronize(r_[0].cs), "check win ref head", err)) { restore_dispatch(); return false; }
+
+            multi_chk_.ref_R[(size_t) t].resize((size_t) (HC * N));
+            multi_chk_.ref_logits[(size_t) t].resize((size_t) n_vocab_);
+            multi_chk_.ref_gdn0[(size_t) t].resize((size_t) gdn_full_floats);
+            multi_chk_.ref_gdn_last[(size_t) t].resize((size_t) gdn_full_floats);
+            multi_chk_.ref_qsa0_tail[(size_t) t].resize((size_t) TS);
+            cudaMemcpy(multi_chk_.ref_R[(size_t) t].data(), ref.R, (size_t) (HC * N) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(multi_chk_.ref_logits[(size_t) t].data(), ref.logits, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(multi_chk_.ref_gdn0[(size_t) t].data(), ss0_->gdn_state, (size_t) gdn_full_floats * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(multi_chk_.ref_gdn_last[(size_t) t].data(),
+                       ss0_->gdn_state + (size_t) (nG - 1 - ss0_->gdn_ord0) * gdn_full_floats,
+                       (size_t) gdn_full_floats * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(multi_chk_.ref_qsa0_tail[(size_t) t].data(), ss0_->qsa_states[0].idx_tail, (size_t) TS * sizeof(float), cudaMemcpyDeviceToHost);
+            if (ple_enabled_) {
+                multi_chk_.ref_ple_hist[(size_t) t].resize((size_t) HS);
+                cudaMemcpy(multi_chk_.ref_ple_hist[(size_t) t].data(), ref.ple_hist, (size_t) HS * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+        }
+    }
+
+    restore_dispatch();
+    multi_chk_.pending = true;
+    return true;
+}
+
+void Ep2Decode::report_check_window_forward(const int32_t* out) {
+    if (!multi_chk_.pending) return;
+    const int T = multi_chk_.T;
+    const int64_t HCN = g_.hc * g_.n_embd;
+    std::vector<float> ep2_R((size_t) (T * HCN));
+    {
+        OnDevice on0(r_[0].dev);
+        cudaMemcpy(ep2_R.data(), r_[0].R, ep2_R.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    auto vec_err = [](const float* a, const float* b, size_t n, float& max_abs, float& rel_l2) {
+        double d2 = 0.0, n2 = 0.0;
+        float ma = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > ma) ma = d;
+            d2 += (double) d * (double) d;
+            n2 += (double) a[i] * (double) a[i];
+        }
+        max_abs = ma;
+        rel_l2 = (float) (std::sqrt(d2) / std::max(std::sqrt(n2), 1e-12));
+    };
+    auto argmax = [](const std::vector<float>& v, float& best_val) -> int {
+        int bi = 0;
+        float bv = v.empty() ? -1e30f : v[0];
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] > bv) { bv = v[i]; bi = (int) i; }
+        }
+        best_val = bv;
+        return bi;
+    };
+
+    std::fprintf(stderr, "strata ep2 check (MTP verify T=%d, pos=%lld, hc=%s, gdn=%s):\n",
+                 T, (long long) multi_chk_.pos0, hc_q8_active_ ? "Q8_0" : "BF16",
+                 gdn_grouped_ ? "grouped" : "tiled");
+    std::vector<float> ep2_lg((size_t) n_vocab_);
+    for (int t = 0; t < T; ++t) {
+        copy_logits(t, ep2_lg.data());
+        float ma_r = 0, rl_r = 0, ma_l = 0, rl_l = 0;
+        vec_err(multi_chk_.ref_R[(size_t) t].data(), ep2_R.data() + (size_t) t * (size_t) HCN, (size_t) HCN, ma_r, rl_r);
+        vec_err(multi_chk_.ref_logits[(size_t) t].data(), ep2_lg.data(), (size_t) n_vocab_, ma_l, rl_l);
+        float rv = 0, ev = 0;
+        const int r_id = argmax(multi_chk_.ref_logits[(size_t) t], rv);
+        const int e_id = argmax(ep2_lg, ev);
+        std::fprintf(stderr,
+                     "  row %d tok=%d: final_R max=%.3e rel=%.3e | logits max=%.3e rel=%.3e | REF top1=%d(%.4f) EP2 top1=%d(%.4f) out=%d [%s]\n",
+                     t, (int) multi_chk_.tokens[(size_t) t], ma_r, rl_r, ma_l, rl_l,
+                     r_id, rv, e_id, ev, (int) out[t], r_id == e_id ? "MATCH" : "DIFF");
+    }
+    std::fflush(stderr);
+    multi_chk_.ref_R.clear();
+    multi_chk_.ref_logits.clear();
+}
+
+void Ep2Decode::report_check_window_commit(int n_keep) {
+    if (!multi_chk_.pending) return;
+    const int k = std::max(0, std::min(n_keep - 1, multi_chk_.T - 1));
+    const int64_t S = g_.ssm_state_size, HV = g_.ssm_v_heads, HVH = g_half_.ssm_v_heads;
+    const int64_t C = g_.ssm_conv_channels, CH = g_half_.ssm_conv_channels;
+    const int64_t DC = g_.ssm_d_conv - 1;
+    const int64_t nG = g_.n_gdn_layers();
+    const uint64_t gdn_full_floats = (uint64_t) S * HV * S + (uint64_t) C * DC;
+    const uint64_t gdn_half_floats = (uint64_t) S * HVH * S + (uint64_t) CH * DC;
+    const uint64_t full_conv_off = (uint64_t) S * HV * S;
+    const uint64_t half_conv_off = (uint64_t) S * HVH * S;
+    const strata::kernels::QsaShapes sh = qsa_shapes(g_half_);
+    const int64_t TS = (sh.idx_block - 1) * sh.idx_dim;
+    const int64_t HS = (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        float ma = 0.0f;
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > ma) ma = d;
+        }
+        return ma;
+    };
+
+    auto check_gdn_layer = [&](int64_t gi, const std::vector<float>& ref_full) -> float {
+        std::vector<float> h0((size_t) gdn_half_floats), h1((size_t) gdn_half_floats);
+        { OnDevice on0(r_[0].dev); cudaMemcpy(h0.data(), r_[0].gdn_state + (size_t) gi * gdn_half_floats, h0.size() * 4, cudaMemcpyDeviceToHost); }
+        { OnDevice on1(r_[1].dev); cudaMemcpy(h1.data(), r_[1].gdn_state + (size_t) gi * gdn_half_floats, h1.size() * 4, cudaMemcpyDeviceToHost); }
+        std::vector<float> merged((size_t) gdn_full_floats, 0.0f);
+        const std::vector<float>* hr[2] = {&h0, &h1};
+        for (int rk = 0; rk < 2; ++rk) {
+            const Ep2GdnSlices sl = ep2_gdn_slices(rk, gdn_grouped_);
+            int64_t sv = 0;
+            for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                const size_t wf = (size_t) sl.v[vi].count * (size_t) S;
+                for (int64_t row = 0; row < S; ++row) {
+                    const float* sp = hr[rk]->data() + (size_t) (row * HVH + sv) * (size_t) S;
+                    float* dp = merged.data() + (size_t) (row * HV + sl.v[vi].begin) * (size_t) S;
+                    std::copy(sp, sp + wf, dp);
+                }
+                sv += sl.v[vi].count;
+            }
+            const float* scv = hr[rk]->data() + half_conv_off;
+            float* dcv = merged.data() + full_conv_off;
+            auto copy_cv = [&](int64_t dst_ch, int64_t src_ch, int64_t cnt) {
+                std::copy(scv + (size_t) src_ch * (size_t) DC,
+                          scv + (size_t) (src_ch + cnt) * (size_t) DC,
+                          dcv + (size_t) dst_ch * (size_t) DC);
+            };
+            int64_t sc = 0;
+            copy_cv(sl.q.begin * S, sc, sl.q.count * S);
+            sc += sl.q.count * S;
+            copy_cv(g_.ssm_k_heads * S + sl.k.begin * S, sc, sl.k.count * S);
+            sc += sl.k.count * S;
+            for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
+                copy_cv(2 * g_.ssm_k_heads * S + sl.v[vi].begin * S, sc, sl.v[vi].count * S);
+                sc += sl.v[vi].count * S;
+            }
+        }
+        return max_diff(ref_full, merged);
+    };
+
+    const float gdn0_err = check_gdn_layer(0, multi_chk_.ref_gdn0[(size_t) k]);
+    const float gdnL_err = check_gdn_layer(nG - 1, multi_chk_.ref_gdn_last[(size_t) k]);
+
+    std::vector<float> q0((size_t) TS), q1((size_t) TS);
+    { OnDevice on0(r_[0].dev); cudaMemcpy(q0.data(), r_[0].qsa_states[0].idx_tail, q0.size() * 4, cudaMemcpyDeviceToHost); }
+    { OnDevice on1(r_[1].dev); cudaMemcpy(q1.data(), r_[1].qsa_states[0].idx_tail, q1.size() * 4, cudaMemcpyDeviceToHost); }
+    const float q0_err = max_diff(multi_chk_.ref_qsa0_tail[(size_t) k], q0);
+    const float q1_err = max_diff(multi_chk_.ref_qsa0_tail[(size_t) k], q1);
+
+    float ple0_err = 0.0f, ple1_err = 0.0f;
+    if (ple_enabled_) {
+        std::vector<float> p0((size_t) HS), p1((size_t) HS);
+        { OnDevice on0(r_[0].dev); cudaMemcpy(p0.data(), r_[0].ple_hist, p0.size() * 4, cudaMemcpyDeviceToHost); }
+        { OnDevice on1(r_[1].dev); cudaMemcpy(p1.data(), r_[1].ple_hist, p1.size() * 4, cudaMemcpyDeviceToHost); }
+        ple0_err = max_diff(multi_chk_.ref_ple_hist[(size_t) k], p0);
+        ple1_err = max_diff(multi_chk_.ref_ple_hist[(size_t) k], p1);
+    }
+
+    std::fprintf(stderr,
+                 "strata ep2 check commit (T=%d, n_keep=%d, pos=%lld): gdn0 max=%.3e | gdn%lld max=%.3e | qsa0_tail r0=%.3e r1=%.3e | ple r0=%.3e r1=%.3e\n",
+                 multi_chk_.T, n_keep, (long long) multi_chk_.pos0, gdn0_err, (long long) (nG - 1), gdnL_err,
+                 q0_err, q1_err, ple0_err, ple1_err);
+    std::fflush(stderr);
+    multi_chk_ = MultiCheckState{};
+}
+
 bool Ep2Decode::capture_rank(int rk, int T, std::string& err) {
     if (r_[rk].exec[T] != nullptr) return true;
     OnDevice on(r_[rk].dev);
@@ -2612,11 +3168,25 @@ bool Ep2Decode::capture_commit_rank(int rk, std::string& err) {
     (void) strata::core::take_pending_cuda_error("ep2 commit capture");
     if (!ck(cudaStreamBeginCapture(R.cs, cudaStreamCaptureModeThreadLocal), "begin commit capture", err)) return false;
     copy_i32_from_mapped(R.commit_buf, R.m_commit, 2 + MT, R.cs);
-    gdn_commit_layers(R.gdn_state, (int64_t) gdn_floats,
-                      (int64_t) gh.ssm_state_size * HV * gh.ssm_state_size,
-                      R.qkv_L, MT * C, R.h_L, MT * C, R.gate_L, R.beta_L, MT * HV,
-                      (int) C, (int) gh.ssm_k_heads, (int) HV, (int) MT,
-                      (int) gh.n_gdn_layers(), R.commit_buf, R.cs);
+    const bool gdn_batched = gdn_commit_layers(
+        R.gdn_state, (int64_t) gdn_floats,
+        (int64_t) gh.ssm_state_size * HV * gh.ssm_state_size,
+        R.qkv_L, MT * C, R.h_L, MT * C, R.gate_L, R.beta_L, MT * HV,
+        (int) C, (int) gh.ssm_k_heads, (int) HV, (int) MT,
+        (int) gh.n_gdn_layers(), R.commit_buf, R.cs);
+    if (!gdn_batched) {
+        for (int64_t l = 0, gi = 0; l < g_.n_layers; ++l) {
+            if (is_qsa_layer(g_, l)) continue;
+            float* state = R.gdn_state + (size_t) gi * gdn_floats;
+            float* conv = state + (uint64_t) gh.ssm_state_size * HV * gh.ssm_state_size;
+            gdn_conv_commit(conv, R.qkv_L + (size_t) gi * MT * C, (int) C, R.commit_buf, R.cs);
+            gdn_step_norm_multi(state, R.h_L + (size_t) gi * MT * C, (int) C,
+                                R.gate_L + (size_t) gi * MT * HV, R.beta_L + (size_t) gi * MT * HV,
+                                R.z, R.layers[(size_t) l].gdn_norm, EPS, R.y,
+                                (int) gh.ssm_k_heads, (int) HV, (int) MT, R.commit_buf, R.cs, (int) MT);
+            ++gi;
+        }
+    }
 
     QsaIndexerLayers il{};
     int nq = 0;
@@ -2684,9 +3254,15 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
     if (T < 1 || T > max_t_) { err = "ep2: window size T out of range"; return false; }
     if (pos0 + T > r_[0].qsa_states[0].max_cells) { err = "ep2: window runs past context"; return false; }
 
+    if (multi_chk_.pending) multi_chk_ = MultiCheckState{};
+
     if (check_mode_ > 0 && !check_done_) {
         check_done_ = true;
         if (!run_check_first_token(tokens[0], pos0, cpu_dispatch, err)) return false;
+    }
+    if (check_mode_ > 0 && T > 1 && !check_multi_done_) {
+        check_multi_done_ = true;
+        if (!prepare_check_window(T, tokens, pos0, cpu_dispatch, err)) return false;
     }
 
     const bool first_cap = (r_[0].exec[T] == nullptr || r_[1].exec[T] == nullptr);
@@ -2824,6 +3400,7 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
     }
 
     for (int t = 0; t < T; ++t) out[t] = h_out_[t];
+    if (multi_chk_.pending) report_check_window_forward(out);
     ++stat_windows_;
     return true;
 }
@@ -2839,9 +3416,7 @@ bool Ep2Decode::commit(int n_keep, std::string& err) {
     }
     stat_tokens_ += n_keep;
     if (last_t_ == 1 && n_keep == 1) return true;   // self-committed inside T=1 graph
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep > 0 ? (n_keep - 1) : 0;
-    for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    ep2_fill_commit_buf(last_pos0_, n_keep, max_t_, h_commit_);
     store_fence();
     for (int rk = 0; rk < 2; ++rk) {
         OnDevice on(r_[rk].dev);
@@ -2851,6 +3426,7 @@ bool Ep2Decode::commit(int n_keep, std::string& err) {
         OnDevice on(r_[rk].dev);
         if (!ck(cudaStreamSynchronize(r_[rk].cs), "sync commit", err)) return false;
     }
+    if (multi_chk_.pending) report_check_window_commit(n_keep);
     return true;
 }
 

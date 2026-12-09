@@ -84,9 +84,45 @@ int main() {
         check(!ep2_check(bad).ok, "non-q4_lite geometry refused");
     }
     {
+        Ep2PolicyInput ok_mtp = ok_in;
+        ok_mtp.has_mtp = true;
+        ok_mtp.primary_device = 0;
+        ok_mtp.mtp_device = 0;
+        check(ep2_check(ok_mtp).ok, "MTP on rank 0 accepted");
+    }
+    {
         Ep2PolicyInput bad = ok_in;
-        bad.has_drafter = true;
-        check(!ep2_check(bad).ok, "MTP/DFlash2 drafter refused in v1");
+        bad.has_dflash2 = true;
+        check(!ep2_check(bad).ok, "DFlash2 refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.has_mtp = true;
+        bad.has_dflash2 = true;
+        check(!ep2_check(bad).ok, "MTP + DFlash2 refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.has_mtp = true;
+        bad.has_spec_prob = true;
+        check(!ep2_check(bad).ok, "MTP + STRATA_SPEC_PROB refused");
+    }
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.has_mtp = true;
+        bad.primary_device = 0;
+        bad.mtp_device = 1;
+        check(!ep2_check(bad).ok, "MTP on wrong device refused");
+    }
+    {
+        int32_t cb[10] = {99, 99, 99, 99, 99, 99, 99, 99, 99, 99};
+        ep2_fill_commit_buf(42, 2, 8, cb);
+        check(cb[0] == 2 && cb[1] == 1, "commit header n_keep=2");
+        check(cb[2] == 42 && cb[3] == 43, "commit kept positions");
+        for (int t = 2; t < 8; ++t) check(cb[2 + t] == -1, "commit rejected slots padded with -1");
+        ep2_fill_commit_buf(100, 1, 4, cb);
+        check(cb[0] == 1 && cb[1] == 0 && cb[2] == 100 && cb[3] == -1 && cb[4] == -1 && cb[5] == -1,
+              "partial acceptance n_keep=1 pads remaining slots with -1");
     }
 
     const ModelGeometry half = ep2_half_geometry(ok_in.g);
