@@ -94,6 +94,22 @@ class BlindedReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(R.ReviewExportError, "digest mismatch"):
             R.build_packets([row], [case])
 
+    def test_review_exporter_reaudits_legacy_row_without_verifier(self):
+        case = {
+            "id": "fixture", "prompt": "Investigate src/main.rs",
+            "literals": ["src/main.rs"], "rubric": ["Do not overclaim"],
+        }
+        record = sample_record(case, "no_context")
+        record["result"]["answer"] = "src/main.rs is a resolved exact path-scope candidate observed."
+        record["result"].pop("verification", None)
+        packets, _, _ = R.build_packets([record], [case])
+        verification = packets[0]["deterministic_verifier"]
+        self.assertEqual(verification["status"], "flagged")
+        self.assertIn(
+            "unsupported_path_resolution",
+            {flag["code"] for flag in verification["flags"]},
+        )
+
     def test_prompt_hash_mismatch_is_rejected(self):
         case = sample_case()
         row = sample_record(case)

@@ -61,8 +61,13 @@ def extract_path_literals(text: str) -> list[str]:
 
 CARDINALITY_CLAIM = re.compile(
     r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
-    r"(?:distinct\s+)?(?:sessions?|source\s+identities|independent\s+sources?|"
-    r"worktrees?|storage\s+nodes?)\b",
+    r"(?:distinct\s+)?(?:sessions?|session_id(?:\s+values?)?|source_identity(?:\s+values?)?|"
+    r"source\s+identities|independent\s+sources?|worktrees?(?:\s+nodes?)?|storage\s+nodes?)\b",
+    re.IGNORECASE,
+)
+PROVENANCE_IDENTIFIER = re.compile(
+    r"\b(?:sess|session|span|eng|infra|platform|origin|release|local|trace|repo)"
+    r"[-_:/][A-Za-z0-9_.:/-]+\b",
     re.IGNORECASE,
 )
 PATH_NEGATION = (
@@ -159,7 +164,7 @@ def audit_answer(
     if not isinstance(answer, str) or not answer.strip():
         return {
             "schema": "strata-answer-verification.v1",
-            "verifier_version": "0.1",
+            "verifier_version": "0.2",
             "status": "not_run",
             "evidence_available": False,
             "flags": [],
@@ -253,6 +258,19 @@ def audit_answer(
             "literal": None,
             "reason": "The answer gives session/source/worktree/storage counts without graph evidence.",
         })
+    if not evidence_available:
+        identifiers = list(dict.fromkeys(
+            value for value in PROVENANCE_IDENTIFIER.findall(answer)
+            if value.casefold() not in {"session_id", "source_identity"}
+            and value not in requested_literals
+        ))
+        if identifiers:
+            flags.append({
+                "code": "unsupported_provenance_identifiers",
+                "literal": None,
+                "reason": "The answer invents or asserts provenance identifiers without graph evidence.",
+                "identifiers": identifiers[:12],
+            })
 
     cross_path_claim = False
     for match in CROSS_PATH_CLAIM.finditer(answer):
@@ -290,7 +308,7 @@ def audit_answer(
             unique.append(flag)
     return {
         "schema": "strata-answer-verification.v1",
-        "verifier_version": "0.1",
+        "verifier_version": "0.2",
         "status": "flagged" if unique else "no_flags",
         "evidence_available": evidence_available,
         "literal_statuses": effective,

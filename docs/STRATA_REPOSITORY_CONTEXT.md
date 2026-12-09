@@ -326,7 +326,56 @@ assertions when no graph evidence was supplied. Flags are attached to each
 benchmark result and aggregated by the summary. The review packet also carries
 the verifier output.
 
+The adaptive graph agent also returns verification and answer_accepted.
+If a high-confidence guardrail fires, answer_accepted is false; the CLI
+prints a verification hold and exits with status 2. Benchmark records retain
+the answer, flags and acceptance state rather than silently dropping the run.
+The summary and blinded review exporter can re-audit older result rows that
+predate the verifier.
+
 This is deliberately not a general truth scorer. A no-flags result is not a
 correctness proof; semantic correctness, evidence sufficiency and uncertainty
 still require rubric review. The verifier's purpose is to catch a narrow set
 of high-confidence overclaims before a result is accepted.
+
+## First verifier audit and v2 restart point — December 8
+
+The legacy v1 ledger contains 16 rows: 15 completed and one held. The
+deterministic verifier re-audited the stored answers using the original
+per-run prompts and context snapshots:
+
+| Arm | Completed | Unaccepted | Guardrail findings |
+|---|---:|---:|---|
+| No context | 5 | 3 | Unsupported anchor/absence claims, file existence, cardinality and invented provenance identifiers |
+| Fixed context | 5 | 0 | None detected |
+| Adaptive | 5 | 2 | Unsupported cross-path attribution |
+
+This is not a correctness score. The fixed-context arm had no explicit
+provenance guardrail violations in these five completed cases; blinded
+rubric review is still required.
+
+The v2 ledger adds per-literal attribution. Its first completed case,
+provider-resolution, produced:
+
+| Arm | Tokens | Model latency | Inference rounds | Verifier |
+|---|---:|---:|---:|---|
+| No context | 721 | 13.91 s | 1 | HOLD — fabricated path/anchor claims |
+| Fixed context | 2,539 | 24.28 s | 1 | No flags |
+| Adaptive | 3,697 | 24.60 s | 2 | HOLD — promoted session-level match into path representation |
+
+On this one case, fixed context used 31% fewer tokens than adaptive while
+taking nearly the same model time. This is an early observation, not a
+general conclusion about adaptive retrieval.
+
+The v2 ledger currently has four rows: three completed provider-resolution
+arms and one held MCP fixed-context attempt. The qualified endpoint on port
+1234 was stopped during a separate development-engine cutover. A different
+Qwen4 development instance on port 19184 is currently loaded and has its own
+four-client benchmark workload. Do not start the qualified engine alongside
+it or mix its 0.1.77 development configuration into the v2 comparison.
+
+Resume the v2 suite with the same output ledger after the development server
+and its benchmark process exit and the qualified 1234 service is restored.
+The runner now refuses to start while it sees a competing Strata server on
+another port or another strata_bench.py process. Held attempts are retried;
+completed case/mode pairs remain skipped.

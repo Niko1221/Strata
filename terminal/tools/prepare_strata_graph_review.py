@@ -86,7 +86,7 @@ def build_packets(
         deterministic_verifier = result.get("verification")
         if not isinstance(deterministic_verifier, dict):
             deterministic_verifier = verifier.audit_answer(
-                result.get("answer"), row.get("literals") or [], result.get("tool_events") or []
+                result.get("answer"), row.get("literals") or case.get("literals") or [], result.get("tool_events") or []
             )
         blind_id = "blind-" + secrets.token_hex(6)
         packet = {
