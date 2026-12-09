@@ -169,9 +169,17 @@ each with `results.json` and a shareable `README.md`.
 
 **Verdict:** the source-built 0.1.77 engine is a clear win on prefill (+28–31%)
 and chat decode (+12%), with agent decode flat and concurrency +8%. Adopt it as
-the dev engine baseline; the next tunable knob after prefill is agent/decode
-throughput (candidate: re-test `--expert-frac` sweep on the 0.1.77 baseline,
-and the packaged gfx1151 HIPBLASLT tuning table).
+the dev engine baseline.
+
+`--expert-frac 0.85` re-tested on dev 0.1.77: chat **39.30** (−8.4%), 4K
+prefill **692.9** (−9.5%), 16K prefill **679.0** (−7.2%), agent decode
+**34.40** (−9.2%), 4 clients **68.0** (−1.1%) — all worse than frac 0.8
+(chat 42.90, 4K 765.2, 16K 731.4, agent 37.90, 4 clients 68.74). The frac 0.8
+decision holds on 0.1.77 too. Report: `dev/bench-dev-0177-frac85/`.
+
+Remaining candidate knobs on the 0.1.77 baseline: packaged gfx1151 HIPBLASLT
+tuning table (`terminal/tools/hip/gfx1151-hipblaslt-1004xx.txt`), `--parallel`
+sweep, `STRATA_SH_STREAM=1`, `STRATA_PF_F16=1`.
 
 ## Tuning plan (gfx1151, Linux)
 
