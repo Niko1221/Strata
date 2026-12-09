@@ -78,6 +78,7 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
              int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
+    bool wait_commit(std::string& err);
     bool copy_logits(int row, float* host_dst) const;
     bool profile_active() const { return profile_every_ > 0; }
     void observe_commit_ms(double ms);
@@ -280,6 +281,7 @@ private:
         cudaGraphExec_t exec[strata::kernels::kVerifyNarrowT + 1] = {};
         size_t exec_nodes[strata::kernels::kVerifyNarrowT + 1] = {};
         cudaGraphExec_t commit_exec = nullptr;
+        cudaEvent_t commit_done = nullptr;
 
         // VRAM budget accounting (bytes)
         uint64_t vram_total = 0;
@@ -371,6 +373,8 @@ private:
     uint64_t vram_native_freed_ = 0;
     int check_mode_ = 0;
     int profile_every_ = 0;
+    bool commit_async_ = true;
+    bool commit_pending_ = false;
     bool check_done_ = false;
     bool check_multi_done_ = false;
     MultiCheckState multi_chk_;

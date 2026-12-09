@@ -69,6 +69,14 @@ inline bool ep2_should_profile_window(int64_t window_idx, int every) {
     return window_idx == 1 || (window_idx > 1 && ((window_idx - 1) % every) == 0);
 }
 
+inline bool ep2_commit_async_of(const char* sync_env) {
+    return sync_env == nullptr || sync_env[0] == '\0' || std::atoi(sync_env) == 0;
+}
+
+inline bool ep2_commit_async_enabled() {
+    return ep2_commit_async_of(std::getenv("STRATA_COMMIT_SYNC"));
+}
+
 struct Ep2QsaSyncCounts {
     int64_t used_pages = 0;
     int64_t used_blocks = 0;

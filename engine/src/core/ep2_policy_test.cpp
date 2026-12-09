@@ -385,6 +385,12 @@ int main() {
         check(!ep2_should_profile_window(0, 16) && ep2_should_profile_window(1, 16) &&
                   !ep2_should_profile_window(2, 16) && ep2_should_profile_window(17, 16),
               "every=16 profiles window 1, 17, ...");
+
+        // Async commit policy (STRATA_COMMIT_SYNC=1 disables).
+        check(ep2_commit_async_of(nullptr), "commit async default on");
+        check(ep2_commit_async_of(""), "commit async empty on");
+        check(ep2_commit_async_of("0"), "commit async 0 on");
+        check(!ep2_commit_async_of("1"), "STRATA_COMMIT_SYNC=1 disables async commit");
     }
 
     // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.
