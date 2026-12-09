@@ -159,3 +159,17 @@ mode-aware guard now requires X1-370 only for fixed-context and adaptive
 workflows that actually use the repository bridge. The suite also fails fast
 on persistent local or remote resource-admission holds instead of spending
 remaining retries on a gate that requires a resource change.
+
+### 08:42 EST recheck
+
+- X1-370: MemAvailable approximately 30.3 GiB; free swap 6,276 KiB;
+  root free approximately 74 GiB; secondary SSD free approximately
+  170 GiB. The remote guard still reports SWAP_RESERVE_LOW and
+  SECONDARY_DISK_RESERVE_LOW.
+- X-Wing: MemAvailable 11,659,852 kB (approximately 11.1 GiB); free swap
+  31,150,432 kB (approximately 29.7 GiB). The local RAM gate remains held.
+- The systemd-managed port 1234 service is active with
+  strata/qwen4-35b-a3b-compact, 65,536 context, four serving/requested
+  slots, zero in-flight requests and zero recorded completions in this
+  invocation. The temporary port 19184 development server is no longer
+  listening.
