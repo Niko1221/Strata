@@ -2436,8 +2436,9 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA sm_70+ and wave32 HIP
+// (hip_compat emulates __match_any_sync / __any_sync with ballots); the gfx906 wave64 build keeps the two-launch path.
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -2950,7 +2951,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
-#endif   // STRATA_Q4_OPT && !__HIPCC__
+#endif   // STRATA_Q4_OPT && !STRATA_HIP_GFX906
 
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
@@ -3213,8 +3214,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+ / wave32 HIP, q4_lite)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -3579,12 +3580,46 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     }
     check("route_and_plan_256x8");
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
+#elif defined(STRATA_Q4_OPT)   // HIP: the fused MTP pick is CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
+#if !defined(STRATA_HIP_GFX906)
+// wave32 HIP: the fused router / plan kernels run as on CUDA (a 32-lane warp, hip_compat's __match_any_sync), plain launches (no PDL), on the
+// cards q4_opt_enabled() switches on.  The warp-size check keeps a wave64 device on the two-launch path.
+bool route_and_plan_256x8_supported() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    int dev = 0, warp = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
+    return warp == 32;
+}
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err) {
+    cudaStream_t st = (cudaStream_t) stream;
+    volatile uint32_t* err = (volatile uint32_t*) plan_err;
+    if (n_tok == 1) {
+        route_and_plan_256x8_t1_kernel<<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
+    } else if (n_tok <= 4) {
+        route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+#if STRATA_VERIFY_MAX_T >= 16
+    } else {
+        route_and_plan_256x8_w64_kernel<<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                     plan, capx, err);
+#endif
+    }
+    check("route_and_plan_256x8");
+}
+#else   // gfx906 (wave64): the two-launch path
 bool route_and_plan_256x8_supported() { return false; }
 void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
                           int32_t*, long long, void*, uint32_t*) {}
+#endif
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

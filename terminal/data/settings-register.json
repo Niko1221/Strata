@@ -79153,6 +79153,42 @@
    "note": "[auto] on unless set to 0 (src/prefill/prefill.cpp:2011); rollback wording at code; name first appears in v0.1.45",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_XTX_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/xtx_q4.hpp",
+     "line": 25,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:649",
+    "docs/AMD_HIP.md:651"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "hip-wave32-q4opt",
+   "note": "Opt-in (exactly 1) for the RX 7900 XTX (gfx1100, 96 CUs, 24 GiB, discrete) Qwen4 Q4_OPT paths of a HIP q4_lite build, the fused 256 x 8 router + resident plan on wave32 included. Off by default; refused with one stderr line on every other card and on any machine where another GPU is visible to strata. STRATA_Q4_OPT=0 still turns every Q4_OPT path off.",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [

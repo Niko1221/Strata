@@ -646,6 +646,17 @@ Two existing settings change with it: `STRATA_Q4_OPT` (the qwen4-opt kernels of 
 `STRATA_RDNA23=1`; `STRATA_Q4_OPT=0` turns them off) and `STRATA_KQ512_MIN` (the token floor of the AVX-512 CPU expert rows is 1
 instead of 8).
 
+## RX 7900 XTX: the opt-in `STRATA_XTX_Q4` path
+
+`STRATA_XTX_Q4=1` turns on the Qwen4-35B-A3B Q4_OPT paths of a HIP q4_lite build (`include/strata/core/q4_opt.hpp`) on an RX 7900
+XTX: among them the fused 256 x 8 router + all-resident expert plan, which runs on wave32 HIP through `hip_compat`'s ballot
+emulation of `__match_any_sync`. It is off by default; unset, the engine runs as without it, and `STRATA_Q4_OPT=0` still turns every
+Q4_OPT path off. It applies only when every visible HIP device is an RX 7900 XTX (gfx1100, 96 CUs, 24 GiB, discrete): any other
+card, or a machine with another GPU visible to strata, prints one refusal line and runs the default paths.
+
+Like the CUDA Q4_OPT build it changes the answers in the last bits: the router on the logits picks the same experts as the full
+softmax, but its weights are within fp32 rounding of it, so greedy text can diverge after some tokens.
+
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 
 gfx906 is wave64 and has no WMMA and no packed byte arithmetic, so the wave32 backend refuses it. A separate opt-in build
