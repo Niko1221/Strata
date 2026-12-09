@@ -137,6 +137,9 @@ Source checkouts have a [separate update workflow](SOURCE_INSTALL.md#updating).
 | Terminal files | The `terminal` folder beside `components`; the installer prints the exact path |
 | Models | The folder chosen in the app or launch screens; an existing model library is reused |
 
+To download engine components to another drive on Windows, set the user environment variable `STRATA_COMPONENTS_DIR`
+to a folder such as `D:\Strata\components` before starting the app or Terminal.
+
 The desktop app normally proposes `Documents/Strata/Models` for a new library. The Terminal discovers saved
 folders from earlier installs. Use the path shown by the app or `strata models list`, not an assumed folder name.
 `--data-dir` changes where new downloads go; it does not move existing models unless you add `--move-data`.
