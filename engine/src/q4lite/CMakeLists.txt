@@ -217,3 +217,8 @@ add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
 add_executable(q4_mtp_q4math_test ${engine_root}/tests/q4lite/q4_mtp_q4math_test.cpp)
 target_include_directories(q4_mtp_q4math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
+
+# C1-04: the elastic KV grows in 4-cell pages, so the mapping must be a function of the page (issue #8713).
+add_executable(q4_kv_page_test "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/q4lite/q4_kv_page_test.cpp")
+target_link_libraries(q4_kv_page_test PRIVATE q4lite)
+add_test(NAME q4_kv_page_test COMMAND q4_kv_page_test)
