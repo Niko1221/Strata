@@ -276,7 +276,7 @@ void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
     check("kv_append_q8 launch");
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)   // graft: the HIP kernel variant exists above; gfx906 has no parity stub
 void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int cur_stride, int n_tok,
                          const QsaShapes& s, void* stream) {

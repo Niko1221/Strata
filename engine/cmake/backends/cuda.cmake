@@ -205,8 +205,15 @@ macro(strata_cuda_mmq)
       target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
     endif()
     foreach(_t IN LISTS _strata_mmq_types)
-      target_sources(strata_mmq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
+      list(APPEND _strata_mmq_gg_sources ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
     endforeach()
+    # the ggml-cuda sources live outside engine/src, so strata_hip_gfx906_sources' glob does not reach them:
+    # without LANGUAGE HIP (and with CUDA not enabled) CMake treats the .cu files as headers and drops them.
+    if(STRATA_HIP_GFX906)
+      list(PREPEND _strata_mmq_gg_sources ${_strata_mmq}/quantize.cu)
+      set_source_files_properties(${_strata_mmq_gg_sources} PROPERTIES LANGUAGE HIP)
+    endif()
+    target_sources(strata_mmq PRIVATE ${_strata_mmq_gg_sources})
     target_include_directories(strata_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_mmq PRIVATE GGML_USE_HIP=1)   # common.cuh's vendors/hip.h branch (as on the base's strata_hip_mmq)
