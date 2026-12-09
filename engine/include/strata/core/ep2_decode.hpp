@@ -387,10 +387,12 @@ private:
     bool adapt_enabled_ = false;
     bool adapt_pending_[2] = {false, false};
     int64_t adapt_windows_ = 0;
+    int64_t adapt_req_windows_ = 0;
     double load_share0_ = 0.60;
     float adapt_decay_ = 0.80f;
-    float adapt_min_gain_ = 1.5f;
-    int adapt_max_swaps_ = 5;
+    const char* adapt_every_env_ = nullptr;
+    const char* adapt_swaps_env_ = nullptr;
+    const char* adapt_min_gain_env_ = nullptr;
     bool check_done_ = false;
     bool check_multi_done_ = false;
     MultiCheckState multi_chk_;

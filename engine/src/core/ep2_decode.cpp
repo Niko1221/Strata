@@ -445,6 +445,10 @@ void Ep2Decode::close() {
     adapt_pending_[0] = false;
     adapt_pending_[1] = false;
     adapt_windows_ = 0;
+    adapt_req_windows_ = 0;
+    adapt_every_env_ = nullptr;
+    adapt_swaps_env_ = nullptr;
+    adapt_min_gain_env_ = nullptr;
     vram_native_freed_ = 0;
     check_done_ = false;
     check_multi_done_ = false;
@@ -494,10 +498,12 @@ bool Ep2Decode::init(const Config& cfg,
     adapt_pending_[0] = false;
     adapt_pending_[1] = false;
     adapt_windows_ = 0;
+    adapt_req_windows_ = 0;
     load_share0_ = ep2_load_share0();
     adapt_decay_ = ep2_adapt_decay();
-    adapt_min_gain_ = ep2_adapt_min_gain();
-    adapt_max_swaps_ = ep2_adapt_max_swaps();
+    adapt_every_env_ = std::getenv("STRATA_EP2_ADAPT_EVERY");
+    adapt_swaps_env_ = std::getenv("STRATA_EP2_ADAPT_SWAPS");
+    adapt_min_gain_env_ = std::getenv("STRATA_EP2_ADAPT_MIN_GAIN");
     check_done_ = false;
     check_multi_done_ = false;
     multi_chk_ = MultiCheckState{};
@@ -1909,6 +1915,12 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
 bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::string& err) {
     if (!active_) { err = "ep2: not initialized"; return false; }
     if (!wait_commit(err) || !wait_adapt(err)) return false;
+    adapt_req_windows_ = 0;
+    if (adapt_enabled_) {
+        for (float& v : adapt_usage_) v *= 0.50f;
+        for (float& v : adapt_load_[0]) v *= 0.50f;
+        for (float& v : adapt_load_[1]) v *= 0.50f;
+    }
     const int d0 = r_[0].dev, d1 = r_[1].dev;
     const int64_t S = g_.ssm_state_size;
     const uint64_t gdn_full_floats =
@@ -4165,14 +4177,17 @@ bool Ep2Decode::maybe_adapt(int T, std::string& err) {
             }
         }
     }
+    const int64_t req_win = adapt_req_windows_;
     ++adapt_windows_;
-    const int iv = ep2_adapt_every(adapt_windows_ - 1);
-    if ((adapt_windows_ % iv) != 0) return true;
+    ++adapt_req_windows_;
+    const Ep2AdaptWindowParams wp =
+        ep2_adapt_window_params(req_win, adapt_every_env_, adapt_swaps_env_, adapt_min_gain_env_);
+    if ((adapt_req_windows_ % wp.every) != 0) return true;
 
     if (!wait_adapt(err)) return false;
     const std::vector<Ep2AdaptSwap> swaps = ep2_plan_adaptive_swaps(
         NL, NE, adapt_usage_, host_res_[0], host_res_[1], profile_rank_, adapt_active_,
-        adapt_load_[0], adapt_load_[1], load_share0_, 2.0f, adapt_min_gain_, adapt_max_swaps_);
+        adapt_load_[0], adapt_load_[1], load_share0_, wp.min_usage, wp.min_gain, wp.max_swaps);
     for (float& v : adapt_usage_) v *= adapt_decay_;
     for (float& v : adapt_load_[0]) v *= adapt_decay_;
     for (float& v : adapt_load_[1]) v *= adapt_decay_;
