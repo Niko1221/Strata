@@ -166,8 +166,8 @@ struct InkVulkanRunner {
     // and RADV GFX1201 (+14% prefill, RX 9070); elsewhere these alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
     // MOE_TB 1 build of the generic pair, for M == 1 decode: one (token, expert) pair per expert
-    // means the 4-token register block is dead weight. RADV GFX1201 M=1 decode +7%, byte-identical
-    // dump; elsewhere these alias the 4-token pipelines.
+    // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
+    // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_m1, p_moe_dn_m1;
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
@@ -369,8 +369,9 @@ struct InkVulkanRunner {
         const bool moe_pf8 = is_apple10 || cx->device_name().find("GFX1201") != std::string::npos;
         p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
-        p_moe_gu_m1     = is_radv ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
-        p_moe_dn_m1     = is_radv ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
+        const bool moe_m1 = is_radv || is_nvidia;
+        p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
