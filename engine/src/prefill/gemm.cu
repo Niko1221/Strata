@@ -1283,12 +1283,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         if (ms->init(workspace_, ws_bytes_) &&
             ms->run_16(X, !x_f16, w_key, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
                        nullptr)) {
-            const int64_t T_al = T & ~15ll;
-            const int64_t T_rem = T - T_al;
-            if (T_rem > 0) {
-                const int64_t ldy_eff = ldy > 0 ? ldy : N;
-                bf16(X + T_al * K, W, Y + T_al * ldy_eff, T_rem, N, K, ldy, beta, ldx, x_f16);
-            }
             return;
         }
     }
@@ -1299,6 +1293,25 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+}
+
+bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
+                               int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0 || !strata::prefill::mxfp8::enabled())
+        return false;
+    auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+    if (ms == nullptr) {
+        ms = new strata::prefill::mxfp8::State();
+        mxfp8_state_ = ms;
+    }
+    const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
+    return ms->init(workspace_, ws_bytes_) &&
+           ms->run_prequant_bf16(X_fp8, X_sf, w_key, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+#else
+    (void) X_fp8; (void) X_sf; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+    return false;
+#endif
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -1573,12 +1586,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                        deq_fn, &dctx, scratch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
-            const int64_t T_al = T & ~15ll;
-            const int64_t T_rem = T - T_al;
-            if (T_rem > 0) {
-                const int64_t ldy_eff = ldy > 0 ? ldy : N;
-                native(X + T_al * K, ggml_type, W_blocks, Y + T_al * ldy_eff, T_rem, N, K, ldy, beta, ldx);
-            }
             return;
         }
         if (dctx.used_scratch && dctx.side_free)

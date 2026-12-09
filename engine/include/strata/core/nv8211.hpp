@@ -1,30 +1,31 @@
 // strata/core/nv8211.hpp - which NVIDIA cards take the speed parts of the community NVIDIA work (PR #8211, merged for 0.1.76)
-// (REVIEW-NV 2026-12-07, findings B2 and M4, and the RTX PRO 6000 gate of the same day).
+// (REVIEW-NV 2026-12-07, findings B2 and M4, and the RTX PRO 6000 / RTX 5090 / sm_86 / sm_89 0-ULP verification gates).
 //
-// Rule: with every switch unset, EVERY card gets the released 0.1.75.1 behaviour: the #8211 parts behind this header are opt-in.  The gate
-// on an RTX PRO 6000 (UD-Q4, --kv int8) measured them at +13 % decode, but the owner branch's greedy ids left the released ones at token
-// 302 of 400, so until a gate shows them bit-exact against 0.1.75.1 (or the owner takes them non-exact) they are not a default.
+// Rule: verified CUDA architectures (sm_120 MeasuredDesktop: RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; sm_86 Ampere; sm_89 Ada)
+// take the bit-exact Tier-1 #8211 defaults when STRATA_PERF_DEFAULTS is unset or non-"0" (default ON) and STRATA_DEFAULTS != 026.
+// Setting STRATA_PERF_DEFAULTS=0 (or STRATA_DEFAULTS=026, STRATA_NV8211=0, or STRATA_SM*_PERF=0) reverts cleanly to the legacy
+// origin/main opt-in behavior. Other architectures (sm_60, sm_70, sm_75, sm_80, sm_90, sm_121) and unmeasured sm_120 SKUs stay opt-in.
 // The parts that round differently in any case (the Ozaki 3xFP16 QSA scorer STRATA_SELECT_F16=3, the q4 HC-Q8 down / cluster up read
 // STRATA_HC_Q8_Q4, prompt attention v3 STRATA_QSA_PA_V3) have their own switches and do not ask this header.
 //
-// Turning them on (each "1"; a "0" keeps that architecture on the released path even with STRATA_NV8211=1):
-//   STRATA_NV8211=1       every NVIDIA card, whatever its architecture or SKU ("0": none, whatever else is set)
-//   STRATA_SM120_PERF=1   compute capability 12.0, the measured desktop SKUs only (the way Engine B's q4lite/q4_bw.hpp matches a card: name,
-//                         SM count, memory, no "Laptop" / "Mobile"): RTX PRO 6000 Blackwell (176-192 SMs, 80+ GiB), RTX 5090 (168-172 SMs,
-//                         28-36 GiB), RTX 5080 (82-86 SMs, 14-18 GiB)
+// Switches (a "0" on STRATA_NV8211 or the architecture's STRATA_SM*_PERF always keeps that architecture off):
+//   STRATA_PERF_DEFAULTS=0     disables the new default-on Tier-1 behavior and reverts to origin/main legacy defaults
+//   STRATA_NV8211=1            every NVIDIA card, whatever its architecture or SKU ("0": none, whatever else is set)
+//   STRATA_SM120_PERF=1        compute capability 12.0, the measured desktop SKUs only (the way Engine B's q4lite/q4_bw.hpp matches a card: name,
+//                              SM count, memory, no "Laptop" / "Mobile"): RTX PRO 6000 Blackwell (176-192 SMs, 80+ GiB), RTX 5090 (168-172 SMs,
+//                              28-36 GiB), RTX 5080 (82-86 SMs, 14-18 GiB)
 //   STRATA_SM120_5070=1        the desktop RTX 5070 12 GB (46-50 SMs, 11-13 GiB)
 //   STRATA_SM120_UNMEASURED=1  any other 12.0 card (RTX 50 laptops, RTX 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000-5000)
-//   STRATA_SM121_PERF=1   12.1 (GB10, DGX Spark)
-//   STRATA_SM89_PERF=1    8.9 (RTX 40 / Ada)
-//   STRATA_SM86_PERF=1    8.6 (RTX 30 / RTX A-series)
-//   STRATA_SM70_PERF=1    7.0 (Volta; a V100 4K prompt was 4.8 % slower with them, review S6)
-//   STRATA_SM60_PERF=1    6.0 / 6.1 (Pascal)
-// Other architectures (7.5, 8.0, 9.0 ...) only with STRATA_NV8211=1.  The SM*_PERF switches also govern the released per-architecture bundles
-// of nv_defaults (unset or "1": on, as in 0.1.75.1; "0": off), so "1" changes nothing there.  NOTE: STRATA_SM120_PERF=0 is NOT the released
-// path: 0.1.75.1 itself turns its sm_120 bundle off with it (slower, as the gate saw); STRATA_NV8211=0 or nothing set is the released path.
+//   STRATA_SM121_PERF=1        12.1 (GB10, DGX Spark; opt-in)
+//   STRATA_SM89_PERF=1         8.9 (RTX 40 / Ada)
+//   STRATA_SM86_PERF=1         8.6 (RTX 30 / RTX A-series)
+//   STRATA_SM70_PERF=1         7.0 (Volta; opt-in, a V100 4K prompt was 4.8% slower with them, review S6)
+//   STRATA_SM60_PERF=1         6.0 / 6.1 (Pascal; opt-in)
+// Other architectures (7.5, 8.0, 9.0 ...) only with STRATA_NV8211=1.
 // A HIP, SYCL or Metal build (a gfx12 card reports 12.0 too) never takes them.
 #pragma once
 
+#include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -72,18 +73,25 @@ inline int nv8211_env_tri(const char* v) {   // -1 unset / empty, 0 off, 1 on
 
 /// The pure rule (tests call it): does a card of compute capability `cc` (10 * major + minor as cc_of resolves it) and `sku` take the #8211
 /// defaults?  The env texts are the variables of the header comment (nullptr = unset).  `hip`: a HIP build.
-inline bool nv8211_rule(bool hip, int cc, Sm120Sku sku, const char* all_env, const char* arch_env, const char* env5070, const char* env_unm) {
+/// `perf_defaults_env`: STRATA_PERF_DEFAULTS (nullptr / non-"0": Tier-1 default ON for sm_120 MeasuredDesktop, sm_86, sm_89;
+/// "0": legacy origin/main opt-in).  `defaults026`: STRATA_DEFAULTS=026 also reverts to legacy opt-in.
+inline bool nv8211_rule(bool hip, int cc, Sm120Sku sku, const char* all_env, const char* arch_env, const char* env5070,
+                        const char* env_unm, const char* perf_defaults_env = nullptr, bool defaults026 = false) {
     if (hip) return false;
     const int all = nv8211_env_tri(all_env);
     const int arch = nv8211_env_tri(arch_env);
     if (all == 0 || arch == 0) return false;
     if (all == 1) return true;
+    const bool perf_def = !defaults026 && nv8211_env_tri(perf_defaults_env) != 0;
     if (cc == 120) {
-        if (sku == Sm120Sku::MeasuredDesktop) return arch == 1;
+        if (sku == Sm120Sku::MeasuredDesktop) return arch == 1 || (arch < 0 && perf_def);
         if (sku == Sm120Sku::Rtx5070Desktop) return nv8211_env_tri(env5070) == 1 || nv8211_env_tri(env_unm) == 1;
         return nv8211_env_tri(env_unm) == 1;
     }
-    return arch == 1;   // unset: the released path (opt-in, see the header comment)
+    if (cc == 86 || cc == 89) {
+        return arch == 1 || (arch < 0 && perf_def);
+    }
+    return arch == 1;   // other architectures (sm_60, sm_70, sm_75, sm_80, sm_90, sm_121 ...): opt-in
 }
 
 /// The architecture's switch, read (nullptr: unset, or the architecture has none of its own; STRATA_NV8211 still applies).
@@ -104,7 +112,8 @@ inline const char* nv8211_arch_env(int cc) {
 inline bool nv8211_card(bool hip, int major, int minor, const char* name, int sms, double total_bytes, bool integrated) {
     const int cc = cc_of(major, minor);
     return nv8211_rule(hip, cc, sm120_sku(major, minor, name, sms, total_bytes, integrated), std::getenv("STRATA_NV8211"),
-                       nv8211_arch_env(cc), std::getenv("STRATA_SM120_5070"), std::getenv("STRATA_SM120_UNMEASURED"));
+                       nv8211_arch_env(cc), std::getenv("STRATA_SM120_5070"), std::getenv("STRATA_SM120_UNMEASURED"),
+                       std::getenv("STRATA_PERF_DEFAULTS"), is_026_token(std::getenv("STRATA_DEFAULTS")));
 }
 
 #if defined(STRATA_NV8211_DEVICE_QUERY) || defined(__CUDACC__) || defined(__HIPCC__) || defined(CUDART_VERSION)
