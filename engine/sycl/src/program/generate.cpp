@@ -7923,6 +7923,10 @@ int main(int argc, char **argv) try {
                     code.
                     */
                     dpct::get_current_device().get_memory_info(fb, tb);
+                    // An integrated GPU: Level Zero's free figure follows MemFree, so the model file in the page cache
+                    // counts as used and the chunk shrank from one start to the next. Count what the OS can give back,
+                    // as the expert cache is sized.
+                    if (strata::core::device_unified_memory()) fb = strata::core::device_free_bytes();
                     const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
                     if (need + kHeadroom > (int64_t) fb) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
