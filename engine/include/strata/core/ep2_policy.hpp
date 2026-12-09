@@ -77,6 +77,56 @@ inline bool ep2_commit_async_enabled() {
     return ep2_commit_async_of(std::getenv("STRATA_COMMIT_SYNC"));
 }
 
+inline std::string ep2_format_demangled_kernel_name(const std::string& demangled, const char* fallback = "kernel") {
+    std::string s = demangled;
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (!s.empty() && s.back() == ')') {
+        int depth = 0;
+        size_t open = std::string::npos;
+        for (size_t i = s.size(); i-- > 0;) {
+            if (s[i] == ')') ++depth;
+            else if (s[i] == '(') {
+                if (--depth == 0) {
+                    open = i;
+                    break;
+                }
+            }
+        }
+        if (open != std::string::npos) {
+            s.resize(open);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        }
+    }
+    int angle = 0, paren = 0;
+    size_t last_ns = std::string::npos;
+    size_t last_sp = std::string::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '<') ++angle;
+        else if (c == '>' && angle > 0) --angle;
+        else if (c == '(') ++paren;
+        else if (c == ')' && paren > 0) --paren;
+        else if (angle == 0 && paren == 0) {
+            if (c == ':' && i + 1 < s.size() && s[i + 1] == ':') {
+                last_ns = i;
+                ++i;
+            } else if (c == ' ') {
+                last_sp = i;
+            }
+        }
+    }
+    if (last_ns != std::string::npos && last_ns + 2 < s.size()) {
+        s = s.substr(last_ns + 2);
+    } else if (last_sp != std::string::npos && last_sp + 1 < s.size()) {
+        s = s.substr(last_sp + 1);
+    }
+    if (s.empty()) {
+        s = (fallback != nullptr && fallback[0] != '\0') ? std::string(fallback) : std::string("kernel");
+    }
+    if (s.size() > 60) s.resize(60);
+    return s;
+}
+
 struct Ep2QsaSyncCounts {
     int64_t used_pages = 0;
     int64_t used_blocks = 0;

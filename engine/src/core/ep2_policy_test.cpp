@@ -391,6 +391,26 @@ int main() {
         check(ep2_commit_async_of(""), "commit async empty on");
         check(ep2_commit_async_of("0"), "commit async 0 on");
         check(!ep2_commit_async_of("1"), "STRATA_COMMIT_SYNC=1 disables async commit");
+
+        // Demangled kernel-name formatting (including anonymous namespaces and templated args).
+        check(ep2_format_demangled_kernel_name(
+                  "void strata::kernels::(anonymous namespace)::gr_down_q8_kernel<2>(GrMulti, float*, float*)") ==
+                  "gr_down_q8_kernel<2>",
+              "anonymous namespace kernel keeps name");
+        check(ep2_format_demangled_kernel_name(
+                  "void (anonymous namespace)::foo_kernel(int, float*)") == "foo_kernel",
+              "top-level anonymous namespace kernel keeps name");
+        check(ep2_format_demangled_kernel_name(
+                  "void strata::kernels::ep2_moe_combine_allreduce_kernel<4>(float const*, int)") ==
+                  "ep2_moe_combine_allreduce_kernel<4>",
+              "normal namespaced template kernel");
+        check(ep2_format_demangled_kernel_name(
+                  "void strata::kernels::foo<strata::core::Bar>(int)") == "foo<strata::core::Bar>",
+              "template arg :: does not truncate name");
+        check(ep2_format_demangled_kernel_name("copy_from_mapped_kernel") == "copy_from_mapped_kernel",
+              "plain unmangled kernel name");
+        check(ep2_format_demangled_kernel_name("", "raw_fallback") == "raw_fallback",
+              "empty demangled falls back to raw");
     }
 
     // Verify Ep2WeightSplit piece partitioning, scratch budget, and bit-exact row/col reconstruction for all 10 matrix shapes.
