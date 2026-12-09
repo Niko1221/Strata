@@ -8405,14 +8405,14 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool on = asked && !multi_gpu && !strata::core::ep2_requested() && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+                                     "every expert in RAM, no STRATA_EP2, --batch, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
@@ -10544,6 +10544,7 @@ int main(int argc, char** argv) {
         ep2_in.loop_on = strata::kernels::loop_adapter().loaded();
 #endif
         ep2_in.kv_streamed = ss.qsa_states != nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode != 0;
+        ep2_in.kv_elastic = strata::core::qsa_kv_elastic();
         ep2_in.has_mtp = !o.mtp.empty();
         ep2_in.has_dflash2 = use_df2;
         ep2_in.has_spec_prob = strata::core::spec_prob_env();

@@ -616,6 +616,12 @@ inline Ep2QsaSyncCounts ep2_qsa_sync_counts(int64_t n_ctx, int64_t page_size, in
     return c;
 }
 
+inline int64_t ep2_kv_sync_chunk_pages(int64_t head_stride_bytes, size_t max_chunk_bytes = 4ull << 20) {
+    if (head_stride_bytes <= 0) return 0;
+    const int64_t pages = (int64_t) (max_chunk_bytes / (size_t) head_stride_bytes);
+    return pages > 0 ? pages : 1;
+}
+
 // GDN recurrent state has layout [S, h_v, S]: element (row, head, col) = (row * h_v + head) * S + col.
 inline size_t ep2_gdn_state_row_stride_bytes(int64_t h_v, int64_t s) {
     return (size_t) h_v * (size_t) s * sizeof(float);
@@ -647,6 +653,7 @@ struct Ep2PolicyInput {
     bool has_native_head = false;
     bool loop_on = false;
     bool kv_streamed = false;
+    bool kv_elastic = false;
     bool has_mtp = false;
     bool has_dflash2 = false;
     bool has_spec_prob = false;
@@ -670,6 +677,7 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};
     if (in.kv_streamed) return {false, "STRATA_EP2=1 requires VRAM-resident KV cache (no KV streaming)"};
+    if (in.kv_elastic) return {false, "STRATA_EP2=1 cannot be combined with --kv-grow (elastic VMM KV is single-GPU)"};
     if (in.has_dflash2) return {false, "STRATA_EP2=1 does not support DFlash2 yet (omit --draft dflash2)"};
     if (in.has_mtp && in.has_spec_prob)
         return {false, "STRATA_EP2=1 with --mtp does not support STRATA_SPEC_PROB=1 yet"};
