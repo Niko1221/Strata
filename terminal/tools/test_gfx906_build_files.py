@@ -36,7 +36,11 @@ class Gfx906CMake(unittest.TestCase):
         self.assertIn("target_sources(strata_pf_own PRIVATE src/prefill/moe_p1a.cu)", block)
         tail = HIP_TEXT[HIP_TEXT.index("# HIP gfx906: every CUDA source"):]
         self.assertIn("set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)", tail)
-        self.assertNotIn("strata_mmq", TEXT.replace("strata_mmq_ids", ""))
+        # owner re-decision of  (2026-12-07): dense MMQ is back, HIP only, default OFF; the gfx906 compat build never takes it
+        self.assertIn("if(STRATA_MMQ AND NOT (STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906))\n  message(FATAL_ERROR \"STRATA_MMQ (dense MMQ) is HIP only", TEXT)
+        self.assertEqual(HIP_TEXT.count("add_library(strata_mmq STATIC"), 1)
+        before = HIP_TEXT[:HIP_TEXT.index("add_library(strata_mmq STATIC")]
+        self.assertTrue(before.rsplit("macro(", 1)[1].startswith("strata_hip_mmq_dense)"))   # only inside the dense-MMQ macro
 
 if __name__ == "__main__":
     unittest.main()

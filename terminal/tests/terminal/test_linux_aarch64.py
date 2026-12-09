@@ -118,7 +118,9 @@ class ReleaseTools(unittest.TestCase):
         # 0.2.15: the Spark's engine has no llama.cpp MMQ, as the x86 release builds; 0.2.16: the MMQ build path is gone, so no line names it
         raw = (ROOT.parent / "engine" / "spark" / "build_engine.sh").read_bytes()
         self.assertNotIn(b"-DSTRATA_MMQ=", raw)
-        self.assertNotIn(b"option(STRATA_MMQ ", (ROOT.parent / "engine" / "CMakeLists.txt").read_bytes())
+        # owner re-decision of  (2026-12-07): dense MMQ is back as a HIP-only option that is OFF by default; no CUDA or arm64 build takes it
+        cmake = (ROOT.parent / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(cmake, r'option\(STRATA_MMQ "HIP only, default OFF[^"\n]*" OFF\)')
         setup_text = (ROOT / "setup.py").read_text(encoding="utf-8")
         self.assertNotIn('"-DSTRATA_MMQ=', setup_text)
         self.assertNotIn('("ON" if is_arm64() else "OFF")', setup_text)
