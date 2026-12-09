@@ -2267,7 +2267,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
     if (prof && prof->ev) cudaEventRecord(prof->ev[2], cs);
 }
 
-void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs, const ProfileHooks* prof) {
+bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
     const ModelGeometry& g = g_;
@@ -2301,18 +2301,24 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[3], cs);
 
-    bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T, cs);
-#ifdef STRATA_Q4_OPT
-    native_router_topk_logits(R.router_logits, R.ids, R.w, T, cs);
-#else
-    native_router_topk(R.router_logits, R.ids, R.w, (int) NE, (int) K, T, cs);
-#endif
-
-    if (rk == 0) {
-        ep2_miss_publish(R.mixed, R.ids, R.d_res_union + l * NE, (int) NE, T, (int) N, (int) K, (int) l,
-                         R.m_x, R.m_ids, R.m_miss_layer, R.m_miss_seq, R.d_miss_seq, R.d_has_miss,
-                         R.d_miss_layers, cs);
+    bool sg_ready = false;
+    if (shared_expert_native_bf16_enabled()) {
+        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T,
+                                                 ls.shexp_gate_inp, R.sh_g, 1, cs);
     }
+    if (!sg_ready) {
+        bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T, cs);
+    }
+
+    const int64_t capx = (int64_t) max_t_ * K;
+    ep2_route_plan_publish_256x8(R.router_logits, R.ids, R.w, T,
+                                 R.d_res + l * NE, R.cache_base, R.slot_off_d, (long long) R.blob_max,
+                                 R.plan, (long long) capx,
+                                 R.mixed, rk == 0 ? (R.d_res_union + l * NE) : nullptr, (int) N, (int) l,
+                                 rk == 0 ? R.m_x : nullptr, rk == 0 ? R.m_ids : nullptr,
+                                 rk == 0 ? R.m_miss_layer : nullptr, rk == 0 ? R.m_miss_seq : nullptr,
+                                 rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
+                                 rk == 0 ? R.d_miss_layers : nullptr, cs);
     if (prof && prof->ev) cudaEventRecord(prof->ev[4], cs);
 
     if (!q8_ffn) {
@@ -2326,8 +2332,9 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
         nsw.q8_1 = R.xq;
         nsw.q8_1_il = ep2_mmvq_il_on() ? R.xil : nullptr;
         if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(R.mixed, R.sh_bf16, (int64_t) T * N, cs);
+        const int lfuse = (sg_ready ? 1 : 0) | (T >= 2 ? 2 : 0);
         shared_expert_multi(T, R.mixed, R.sh_bf16, nsw, ls.shexp_gate_inp,
-                            R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, cs, R.nat_xq);
+                            R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, cs, R.nat_xq, lfuse);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[5], cs);
 
@@ -2337,10 +2344,6 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
         quantize_q8_1_rows(R.nat_xr, T, N, R.nat_xq, cs);
     }
 
-    const int64_t capx = (int64_t) max_t_ * K;
-    resident_hits_plan(R.ids, T * (int) K, (int) K, R.d_res + l * NE, (int) NE,
-                       R.cache_base, R.slot_off_d, (long long) R.blob_max,
-                       R.plan, (long long) capx, cs);
     const int32_t* p_counts = R.plan;
     const int32_t* p_start = R.plan + 4;
     const int32_t* p_dst = p_start + capx + 1;
@@ -2350,27 +2353,35 @@ void Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, cudaStream_t cs
     if (f.had_d) { L.had_block = f.had_block; L.d_signs = R.had_sh; }
     native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, capx, capx,
                           R.nat_xq, R.hit_scratch, R.hit_out, cs);
-    if (prof && prof->ev) cudaEventRecord(prof->ev[6], cs);
-
-    if (rk == 0) {
-        ep2_wait_miss_ack(R.d_has_miss, R.m_miss_ack, R.m_err, timeout_cycles_, cs,
-                          prof ? (prof->cycles ? prof->cycles + 1 : nullptr) : nullptr);
+    if (prof && prof->ev) {
+        cudaEventRecord(prof->ev[6], cs);
+        cudaEventRecord(prof->ev[7], cs);
     }
-    if (prof && prof->ev) cudaEventRecord(prof->ev[7], cs);
-    ep2_moe_combine_local(R.hit_out, p_dst, p_counts + 1, R.w, R.shared, R.bo, T, (int) N, (int) K,
-                          rk == 0 ? R.m_ymiss : nullptr, R.ids,
-                          rk == 0 ? (R.d_res_union + l * NE) : nullptr, (int) NE,
-                          rk == 0 ? R.d_has_miss : nullptr, R.d_hit_count, cs);
+    return sg_ready;
 }
 
-void Ep2Decode::record_layer_ffn_ar(int rk, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof) {
+void Ep2Decode::record_layer_ffn_ar(int rk, int T, int64_t l, uint32_t& ar_step, bool sg_deferred,
+                                    cudaStream_t cs, const ProfileHooks* prof) {
     using namespace strata::kernels;
     RankState& R = r_[rk];
-    const int64_t N = g_.n_embd;
+    const int64_t N = g_.n_embd, K = g_.n_expert_used, NE = g_.n_expert;
+    const int64_t capx = (int64_t) max_t_ * K;
+    const int32_t* p_counts = R.plan;
+    const int32_t* p_dst = R.plan + 4 + capx + 1;
     const int ar_stride = (int) (max_t_ * N);
-    ep2_allreduce_f32(R.bo, (int) (T * N), R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
-                      R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step++, rk,
-                      timeout_cycles_, cs, prof ? (prof->cycles ? prof->cycles + 2 : nullptr) : nullptr);
+    ep2_moe_combine_allreduce(R.hit_out, p_dst, p_counts + 1, R.w, R.shared,
+                              sg_deferred ? R.sh_g : nullptr,
+                              R.bo, T, (int) N, (int) K,
+                              rk == 0 ? R.m_ymiss : nullptr, R.ids,
+                              rk == 0 ? (R.d_res_union + l * NE) : nullptr, (int) NE,
+                              rk == 0 ? R.d_has_miss : nullptr,
+                              rk == 0 ? R.m_miss_ack : nullptr,
+                              R.d_hit_count,
+                              R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
+                              R.mbox_peer_flag, R.mbox_local_flag, R.m_err,
+                              R.d_win_gen, ar_step++, rk, timeout_cycles_, cs,
+                              (rk == 0 && prof && prof->cycles) ? (prof->cycles + 1) : nullptr,
+                              (prof && prof->cycles) ? (prof->cycles + 2) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[8], cs);
 }
 
@@ -2431,8 +2442,8 @@ bool Ep2Decode::record_rank(int rk, int T, cudaStream_t cs, std::string& err) {
         record_layer_mixer(rk, T, l, gi, qi, ar_step, self_commit, cs);
         if (!is_qsa_layer(g_, l)) ++gi;
         else ++qi;
-        record_layer_ffn_local(rk, T, l, cs);
-        record_layer_ffn_ar(rk, T, ar_step, cs);
+        const bool sg_def = record_layer_ffn_local(rk, T, l, cs);
+        record_layer_ffn_ar(rk, T, l, ar_step, sg_def, cs);
     }
     record_head(rk, T, cs);
     return true;
@@ -2828,8 +2839,10 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         cpu_dispatch.plan = nullptr;
         cpu_dispatch.pcie_num = 0;
         cpu_dispatch.peer = nullptr;
-        { OnDevice on0(d0); record_layer_ffn_local(0, 1, l, r_[0].cs); (void) cudaStreamQuery(r_[0].cs); }
-        { OnDevice on1(d1); record_layer_ffn_local(1, 1, l, r_[1].cs); (void) cudaStreamQuery(r_[1].cs); }
+        bool sg_def0 = false, sg_def1 = false;
+        { OnDevice on0(d0); sg_def0 = record_layer_ffn_local(0, 1, l, r_[0].cs); (void) cudaStreamQuery(r_[0].cs); }
+        { OnDevice on1(d1); sg_def1 = record_layer_ffn_local(1, 1, l, r_[1].cs); (void) cudaStreamQuery(r_[1].cs); }
+        float ep2_sh_scale0 = 1.0f, ep2_sh_scale1 = 1.0f;
         {
             OnDevice on0(d0);
             for (;;) {
@@ -2847,24 +2860,34 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
                 }
                 if (*(volatile const uint32_t*) h_err_ != 0u) break;
                 const cudaError_t q = cudaStreamQuery(r_[0].cs);
-                if (q != cudaErrorNotReady) break;
+                if (q != cudaErrorNotReady && *(volatile const uint32_t*) h_miss_seq_ == served) break;
                 cpu_pause();
             }
             if (!ck(cudaStreamSynchronize(r_[0].cs), "check ep2 ffn0", err)) { restore_dispatch(); restore_all(); return false; }
             cudaMemcpy(ep2_sh0.data(), r_[0].shared, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(ep2_ids_h.data(), r_[0].ids, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (sg_def0) {
+                float g0 = 0.0f;
+                cudaMemcpy(&g0, r_[0].sh_g, sizeof(float), cudaMemcpyDeviceToHost);
+                ep2_sh_scale0 = 1.0f / (1.0f + std::exp(-g0));
+            }
         }
         {
             OnDevice on1(d1);
             if (!ck(cudaStreamSynchronize(r_[1].cs), "check ep2 ffn1", err)) { restore_dispatch(); restore_all(); return false; }
             cudaMemcpy(ep2_sh1.data(), r_[1].shared, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost);
+            if (sg_def1) {
+                float g1 = 0.0f;
+                cudaMemcpy(&g1, r_[1].sh_g, sizeof(float), cudaMemcpyDeviceToHost);
+                ep2_sh_scale1 = 1.0f / (1.0f + std::exp(-g1));
+            }
         }
-        { OnDevice on0(d0); record_layer_ffn_ar(0, 1, ar0, r_[0].cs); (void) cudaStreamQuery(r_[0].cs); }
-        { OnDevice on1(d1); record_layer_ffn_ar(1, 1, ar1, r_[1].cs); (void) cudaStreamQuery(r_[1].cs); }
+        { OnDevice on0(d0); record_layer_ffn_ar(0, 1, l, ar0, sg_def0, r_[0].cs); (void) cudaStreamQuery(r_[0].cs); }
+        { OnDevice on1(d1); record_layer_ffn_ar(1, 1, l, ar1, sg_def1, r_[1].cs); (void) cudaStreamQuery(r_[1].cs); }
         { OnDevice on0(d0); if (!ck(cudaStreamSynchronize(r_[0].cs), "check ep2 ffn ar0", err)) { restore_dispatch(); restore_all(); return false; } cudaMemcpy(ep2_ffn.data(), r_[0].bo, (size_t) N * sizeof(float), cudaMemcpyDeviceToHost); }
         { OnDevice on1(d1); if (!ck(cudaStreamSynchronize(r_[1].cs), "check ep2 ffn ar1", err)) { restore_dispatch(); restore_all(); return false; } }
         for (int64_t i = 0; i < N; ++i) {
-            ep2_sh[(size_t) i] = ep2_sh0[(size_t) i] + ep2_sh1[(size_t) i];
+            ep2_sh[(size_t) i] = ep2_sh0[(size_t) i] * ep2_sh_scale0 + ep2_sh1[(size_t) i] * ep2_sh_scale1;
             ep2_moe[(size_t) i] = ep2_ffn[(size_t) i] - ep2_sh[(size_t) i];
         }
 
@@ -3954,8 +3977,8 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
                 OnDevice on(r_[rk].dev);
                 ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_cycles};
                 record_layer_mixer(rk, T, l, gi, qi, ar[rk], self_commit, r_[rk].cs, &ph);
-                record_layer_ffn_local(rk, T, l, r_[rk].cs, &ph);
-                record_layer_ffn_ar(rk, T, ar[rk], r_[rk].cs, &ph);
+                const bool sg_def = record_layer_ffn_local(rk, T, l, r_[rk].cs, &ph);
+                record_layer_ffn_ar(rk, T, l, ar[rk], sg_def, r_[rk].cs, &ph);
                 (void) cudaStreamQuery(r_[rk].cs);
             }
             if (!is_qsa_layer(g_, l)) ++gi;

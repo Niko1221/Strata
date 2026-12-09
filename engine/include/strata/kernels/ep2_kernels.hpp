@@ -59,4 +59,26 @@ void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_
 void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq_out,
                                 int n_tok, int n_head, int head_dim, void* stream);
 
+void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                  const int32_t* res_layer, const uint8_t* cache_base,
+                                  const unsigned long long* slot_off, long long blob,
+                                  int32_t* plan, long long capx,
+                                  const float* x, const int32_t* res_union_layer, int n_embd, int layer,
+                                  float* m_x, int32_t* m_ids, int32_t* m_miss_layer, uint32_t* m_miss_seq,
+                                  uint32_t* d_miss_seq, uint32_t* d_has_miss,
+                                  unsigned long long* d_miss_layers, void* stream);
+
+void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const int32_t* p_count_entries,
+                               const float* weights, const float* shared, const float* sh_g,
+                               float* bo_out, int n_tok, int n_embd, int k,
+                               const float* m_ymiss, const int32_t* ids, const int32_t* res_union_layer,
+                               int n_expert, const uint32_t* d_has_miss, const uint32_t* m_miss_ack,
+                               unsigned long long* d_hit_count,
+                               float* peer_buf, const float* local_buf, int stride_floats,
+                               uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
+                               const uint32_t* d_win_gen, uint32_t step, int rank,
+                               unsigned long long timeout_cycles, void* stream,
+                               unsigned long long* spin_miss_cycles = nullptr,
+                               unsigned long long* spin_ar_cycles = nullptr);
+
 }  // namespace strata::kernels
