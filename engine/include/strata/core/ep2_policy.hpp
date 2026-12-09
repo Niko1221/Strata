@@ -61,6 +61,12 @@ inline size_t ep2_gdn_state_slice_width_bytes(int64_t head_count, int64_t s) {
     return (size_t) head_count * (size_t) s * sizeof(float);
 }
 
+inline void ep2_fill_commit_buf(int64_t pos0, int n_keep, int max_t, int32_t* out) {
+    out[0] = n_keep;
+    out[1] = n_keep > 0 ? (n_keep - 1) : 0;
+    for (int t = 0; t < max_t; ++t) out[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
+}
+
 struct Ep2PolicyInput {
     bool enabled = false;
     int device_count = 0;
@@ -73,7 +79,11 @@ struct Ep2PolicyInput {
     bool has_native_head = false;
     bool loop_on = false;
     bool kv_streamed = false;
-    bool has_drafter = false;
+    bool has_mtp = false;
+    bool has_dflash2 = false;
+    bool has_spec_prob = false;
+    int primary_device = 0;
+    int mtp_device = -1;
 };
 
 struct Ep2PolicyDecision {
@@ -92,7 +102,11 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};
     if (in.kv_streamed) return {false, "STRATA_EP2=1 requires VRAM-resident KV cache (no KV streaming)"};
-    if (in.has_drafter) return {false, "STRATA_EP2=1 v1 supports no-MTP / no-DFlash2 decode only (omit --mtp / --dflash2)"};
+    if (in.has_dflash2) return {false, "STRATA_EP2=1 does not support DFlash2 yet (omit --draft dflash2)"};
+    if (in.has_mtp && in.has_spec_prob)
+        return {false, "STRATA_EP2=1 with --mtp does not support STRATA_SPEC_PROB=1 yet"};
+    if (in.has_mtp && in.mtp_device >= 0 && in.mtp_device != in.primary_device)
+        return {false, "STRATA_EP2=1 requires the MTP drafter on rank 0 (primary GPU)"};
 
     const ModelGeometry& g = in.g;
     const bool shape_ok =

@@ -10528,7 +10528,11 @@ int main(int argc, char** argv) {
         ep2_in.loop_on = strata::kernels::loop_adapter().loaded();
 #endif
         ep2_in.kv_streamed = ss.qsa_states != nullptr && ss.qsa_states[ss.qsa_primary()].kv_mode != 0;
-        ep2_in.has_drafter = !o.mtp.empty() || use_df2;
+        ep2_in.has_mtp = !o.mtp.empty();
+        ep2_in.has_dflash2 = use_df2;
+        ep2_in.has_spec_prob = strata::core::spec_prob_env();
+        ep2_in.primary_device = primary_device;
+        ep2_in.mtp_device = !o.mtp.empty() ? mtp.device() : -1;
         const strata::core::Ep2PolicyDecision ep2_dec = strata::core::ep2_check(ep2_in);
         if (!ep2_dec.ok) {
             std::fprintf(stderr, "strata generate: %s\n", ep2_dec.reason.c_str());
@@ -11285,6 +11289,9 @@ int main(int argc, char** argv) {
         ecfg.dev1 = (primary_device == 0) ? 1 : 0;
         ecfg.max_t = strata::kernels::kVerifyNarrowT;
         ecfg.reserve_mib = std::max(o.vram_reserve_mib, 512);
+        ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
+                                        ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                        : 0ull;
         if (!ep2.init(ecfg, wt, g, ss, native_head, xcache, *srcp, profile, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -14747,13 +14754,28 @@ int main(int argc, char** argv) {
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_max_t(), err) ||
-            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
-                                  pipe ? pl_mtp_R : ver.final_R_all(), err))) {
+                      batch_max_t(), err)) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
-        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+        const float* serve_mtp_R = pipe ? pl_mtp_R : ver.final_R_all();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active()) {
+            if (use_mtp && (mtp.device() != ep2.dev0() ||
+                            (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
+                std::fprintf(stderr, "strata serve: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
+                             ep2.dev0());
+                return 1;
+            }
+            serve_mtp_R = ep2.final_R_all();
+        }
+#endif
+        if (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+                              serve_mtp_R, err)) {
+            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            return 1;
+        }
+        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(serve_mtp_R);
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -24968,6 +24990,7 @@ int main(int argc, char** argv) {
             if (ep2.active() && !pl_ran && !cancelled) {
                 S_mtp = std::min(S_mtp, ep2.max_t());
                 S_look = std::min(S_look, ep2.max_t());
+                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
                 ep2.set_sampling(req_sp);
                 ep2.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
                 if (!ep2.sync_from_prefill(ss, p, err)) {
@@ -25456,7 +25479,11 @@ int main(int argc, char** argv) {
                     break;
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (merged && use_mtp && !mtp.prefill(ep2.active() ? ep2.final_R_all() : ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
+#else
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
+#endif
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
@@ -26980,7 +27007,19 @@ int main(int argc, char** argv) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
-        if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+        const float* cli_mtp_R = ver.final_R_all();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active()) {
+            if (use_mtp && (mtp.device() != ep2.dev0() ||
+                            (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
+                std::fprintf(stderr, "strata generate: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
+                             ep2.dev0());
+                return 1;
+            }
+            cli_mtp_R = ep2.final_R_all();
+        }
+#endif
+        if (use_mtp && !mtp.bind(wt, &native_head, cli_mtp_R, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -27900,7 +27939,11 @@ int main(int argc, char** argv) {
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows (a test path: a plain copy)
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 hash_rows.resize(n_floats);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                cudaMemcpy(hash_rows.data(), ep2.active() ? ep2.final_R_all() : ver.final_R_all(), n_floats * sizeof(float), cudaMemcpyDeviceToHost);
+#else
                 cudaMemcpy(hash_rows.data(), ver.final_R_all(), n_floats * sizeof(float), cudaMemcpyDeviceToHost);
+#endif
                 uint64_t h = 1469598103934665603ull;
                 const auto* bytes = (const uint8_t*) hash_rows.data();
                 for (size_t i = 0; i < n_floats * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;

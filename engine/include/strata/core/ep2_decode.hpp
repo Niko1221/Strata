@@ -30,6 +30,7 @@ public:
         int dev1 = 1;
         int max_t = strata::kernels::kVerifyNarrowT;
         int reserve_mib = 512;
+        uint64_t reserve0_extra_bytes = 0;
         int64_t max_slots_gpu1 = 0;
     };
 
@@ -45,6 +46,7 @@ public:
 
     void close();
     bool active() const { return active_; }
+    int dev0() const { return r_[0].dev; }
     int max_t() const { return max_t_; }
     int64_t vocab() const { return n_vocab_; }
     int64_t slots0() const { return slots0_; }
@@ -52,6 +54,10 @@ public:
     int64_t union_resident() const { return union_resident_; }
     bool p2p_active() const { return p2p_active_; }
     double probe_us() const { return probe_us_; }
+    const float* final_R_all() const { return active_ ? r_[0].R : nullptr; }
+    const float* final_R(int t) const {
+        return active_ ? (r_[0].R + (size_t) t * (size_t) (g_.hc * g_.n_embd)) : nullptr;
+    }
 
     const std::vector<int32_t>& host_res0() const { return host_res_[0]; }
     const std::vector<int32_t>& host_res1() const { return host_res_[1]; }
@@ -276,7 +282,23 @@ private:
     void record_head(int rank, int T, cudaStream_t cs);
     bool record_rank(int rank, int T, cudaStream_t cs, std::string& err);
     bool run_check_first_token(int32_t token, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
+    bool prepare_check_window(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch, std::string& err);
+    void report_check_window_forward(const int32_t* out);
+    void report_check_window_commit(int n_keep);
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+
+    struct MultiCheckState {
+        bool pending = false;
+        int T = 0;
+        int64_t pos0 = 0;
+        std::vector<int32_t> tokens;
+        std::vector<std::vector<float>> ref_R;
+        std::vector<std::vector<float>> ref_logits;
+        std::vector<std::vector<float>> ref_gdn0;
+        std::vector<std::vector<float>> ref_gdn_last;
+        std::vector<std::vector<float>> ref_qsa0_tail;
+        std::vector<std::vector<float>> ref_ple_hist;
+    };
 
     bool active_ = false;
     bool p2p_active_ = false;
@@ -285,6 +307,8 @@ private:
     bool hc_q8_active_ = false;
     int check_mode_ = 0;
     bool check_done_ = false;
+    bool check_multi_done_ = false;
+    MultiCheckState multi_chk_;
     double probe_us_ = 0.0;
     int max_t_ = 0;
     int last_t_ = 0;
