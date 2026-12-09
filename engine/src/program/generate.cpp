@@ -15522,14 +15522,18 @@ int main(int argc, char** argv) {
         };
         pool_topup();   // the first request's checkpoints find the pool full
         std::function<bool()> quiet_interrupted;
-        auto spill_source = [&](const ParkSource& src, const char* reason, bool shallow = false, bool quiet = false) {
+        // Describe the live snapshot separately: writing a shared root does not save the whole conversation.
+        auto spill_source = [&](const ParkSource& src, const char* reason, bool shallow = false,
+                                bool quiet = false) -> const char* {
             using namespace strata::core;
             const auto cancelled = [&] {
                 return cancel_spill.load() || (quiet && quiet_interrupted && quiet_interrupted());
             };
-            if (!spill_id || !spill.persistent() || spill_id->manifest == SessionDigest{} ||
-                !src.stage_sessions.empty() || !conversations.wants((int64_t) src.ids.size()) ||
-                cancelled()) return;
+            if (!spill_id || !spill.persistent() || spill_id->manifest == SessionDigest{})
+                return "not saved: no persistent deployment manifest";
+            if (!src.stage_sessions.empty()) return "not saved: multiple GPU stages";
+            if (!conversations.wants((int64_t) src.ids.size())) return "not saved: below the cache token minimum";
+            if (cancelled()) return "not saved: cancelled";
 #ifdef STRATA_WITH_LOOP
             const uint64_t loop = src.loop_key;
 #else
@@ -15540,15 +15544,16 @@ int main(int argc, char** argv) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 ConversationStateSizes sizes;
                 std::string why;
-                if (!conversation_session_sizes(g, src.session, sizes, why)) return;
+                if (!conversation_session_sizes(g, src.session, sizes, why)) return "not saved: cannot size live state";
                 const uint64_t live_bytes = sizes.gdn + sizes.ple +
                     src.session.qsa_alloc * (sizes.tail + sizes.dead + sizes.block_pos) + src.ids.size() * 4;
                 const uint64_t staging = uint64_t(32) << 20;
                 if (!conversation_memory_admit(memory ? std::optional<uint64_t>(memory->available) : std::nullopt,
-                                               live_bytes + staging, floor)) return;
+                                               live_bytes + staging, floor)) return "not saved: not enough RAM to stage the write";
                 auto write_boundary = [&](const auto& ids, const auto& images, const auto& checkpoints,
-                                          const ConversationCheckpoint* boundary) {
-                    if (cancelled() || spill.contains(ids, images, src.cvec, loop, boundary != nullptr)) return;
+                                          const ConversationCheckpoint* boundary) -> const char* {
+                    if (cancelled()) return "not saved: cancelled";
+                    if (spill.contains(ids, images, src.cvec, loop, boundary != nullptr)) return "already present";
                     uint64_t bytes = live_bytes;
                     for (const auto& c : checkpoints) bytes += c.bytes();
                     for (int64_t i = 0; i < src.session.qsa_alloc; ++i)
@@ -15557,7 +15562,8 @@ int main(int argc, char** argv) {
                     if (src.draft0) bytes += conversation_kv_bytes(*src.draft0, g, (int64_t) ids.size(), false);
                     {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        if (!spill_cost.worth((int64_t) ids.size(), bytes)) return;
+                        if (!spill_cost.worth((int64_t) ids.size(), bytes))
+                            return "not saved: estimated SSD round trip did not meet the cost threshold";
                     }
                     const ConversationView view{ids, images, checkpoints, src.cvec
 #ifdef STRATA_WITH_LOOP
@@ -15577,10 +15583,12 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: conversation cache: durable %s%zu tokens (%s) in %.1f ms; on SSD %zu, %llu MiB\n",
                                      boundary ? "root " : "", ids.size(), reason, ms, spill.size(),
                                      (unsigned long long) (spill.bytes() >> 20));
-                    } else if (!cancelled()) {
-                        std::fprintf(stderr, "strata serve: conversation cache: durable write skipped (%s): %s\n",
-                                     reason, why.c_str());
+                        return "saved";
                     }
+                    if (cancelled()) return "not saved: cancelled";
+                    std::fprintf(stderr, "strata serve: conversation cache: durable write skipped (%s): %s\n",
+                                 reason, why.c_str());
+                    return "not saved: snapshot or write failed (see preceding log)";
                 };
                 // The serve loop holds the source generation through these synchronous writes.
                 static const std::vector<ConvCheckpoint> no_checks;
@@ -15593,7 +15601,7 @@ int main(int argc, char** argv) {
                     write_boundary(c.ids, c.imgs, no_checks, &c);
                     break;
                 }
-                if (spill.contains(src.ids, src.imgs, src.cvec, loop, false)) return;
+                if (spill.contains(src.ids, src.imgs, src.cvec, loop, false)) return "already present";
                 const auto previous = spill.best(src.ids, src.imgs, src.cvec
 #ifdef STRATA_WITH_LOOP
                     , loop
@@ -15601,16 +15609,17 @@ int main(int argc, char** argv) {
                 );
                 if (previous.tokens > 0 && src.ids.size() - (size_t) previous.tokens < 1024) {
                     const auto prior = spill.find(previous.serial);
-                    if (prior && !prior->root) return;
+                    if (prior && !prior->root) return "not saved: only a short extension of an existing prefix";
                 }
                 uint64_t checkpoints_bytes = 0;
                 for (const auto& c : src.checks) checkpoints_bytes += c.bytes();
                 const bool all_fit = !shallow && conversation_memory_admit(
                     memory ? std::optional<uint64_t>(memory->available) : std::nullopt,
                     live_bytes + staging + checkpoints_bytes, floor);
-                write_boundary(src.ids, src.imgs, all_fit ? src.checks : no_checks, nullptr);
+                return write_boundary(src.ids, src.imgs, all_fit ? src.checks : no_checks, nullptr);
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: conversation cache: not enough RAM for a streamed spill (%s)\n", reason);
+                return "not saved: allocation failed";
             }
         };
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
@@ -15752,9 +15761,9 @@ int main(int argc, char** argv) {
                 spill_writer->for_each_held([&](const auto& owned) { held += owned.bytes(); });
             }
             if (!conversations.make_room(estimate, held)) {
-                spill_source(src, "RAM cache budget", true);
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
-                             estimate >> 20);
+                const char* disk = spill_source(src, "RAM cache budget", true);
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget); "
+                                     "live snapshot on SSD: %s\n", estimate >> 20, disk);
                 return true;
             }
             const auto t0 = Clock::now();
@@ -15819,12 +15828,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!fits) {
-                    spill_source(src, "RAM admission", true);
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
+                    const char* disk = spill_source(src, "RAM admission", true);
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, "
+                                         "%s; evicted %zu, %zu still parked%s%s); live snapshot on SSD: %s\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
                                  no_progress ? "; the last eviction gave no memory back, so the rest stay parked" : "",
-                                 cannot_help_note.c_str());
+                                 cannot_help_note.c_str(), disk);
                     return true;
                 }
                 if (evicted)
