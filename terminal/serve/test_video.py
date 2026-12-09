@@ -275,6 +275,33 @@ class TestVideoPromptExpansion(unittest.TestCase):
             self.assertEqual(len(svc.embeddings.keys), 3)
             Path(svc.embeddings.path).unlink(missing_ok=True)
 
+    def test_video_is_off_unless_the_config_turns_it_on(self):
+        # opt-in: a reader that can read videos (VIDEO_PAIR1) without "video": true in the vision section reads none,
+        # and /props, /v1/status say nothing of video (their bodies are the release's)
+        with tempfile.TemporaryDirectory(prefix="strata-test-prep-") as td:
+            svc = _stub_service(Path(td))
+            svc.vision.video = False
+            self.assertFalse(svc.has_video())
+            with mock.patch("serve.video.opened_video") as opened:
+                with self.assertRaisesRegex(ValueError, "video input is off on this server.*--video on"):
+                    svc.prepare(_MSGS, None, {}, max_new=16)
+            opened.assert_not_called()
+            self.assertEqual(svc.vision.calls, [])
+            svc.vision.video = True
+            self.assertTrue(svc.has_video())
+            svc.vision.supports_video_pair = False
+            self.assertFalse(svc.has_video())
+            with self.assertRaisesRegex(ValueError, "cannot read videos.*VIDEO_PAIR1"):
+                svc.prepare(_MSGS, None, {}, max_new=16)
+
+    def test_an_on_demand_reader_not_started_yet_counts_as_video_ready(self):
+        with tempfile.TemporaryDirectory(prefix="strata-test-prep-") as td:
+            svc = _stub_service(Path(td))
+            svc.vision.supports_video_pair, svc.vision.ready_seen = False, False
+            self.assertTrue(svc.has_video())
+            svc.vision.ready_seen = True
+            self.assertFalse(svc.has_video())
+
     def test_a_video_that_cannot_fit_is_refused_before_decoding(self):
         # 180 s of 1080p at 2 fps, 32 frames: at least 16 pairs of 966 tokens; a 4K context cannot hold it, and
         # neither ffmpeg's decode nor the reader runs

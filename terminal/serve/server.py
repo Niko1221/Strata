@@ -3372,6 +3372,8 @@ class Vision:
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
         self.supports_video_pair = False                # True when strata-vision advertises VIDEO_PAIR1 (native 2-tap temporal Conv3D ENCV)
+        self.ready_seen = False                         # a READY line was read: supports_video_pair is known
+        self.video = cfg.get("video") is True           # opt-in: the vision section's "video": true (`strata launch --video on`)
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
@@ -3548,6 +3550,7 @@ class Vision:
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
         self.supports_video_pair = "VIDEO_PAIR1" in words[3:]
+        self.ready_seen = True
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -5121,8 +5124,13 @@ class Service:
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def has_video(self) -> bool:
-        """Whether this server supports native 2-tap temporal Conv3D video encoding."""
-        return bool(self.vision is not None and getattr(self.vision, "supports_video_pair", False))
+        """Whether this server reads videos: opt-in ("video": true in the config's vision section, which
+        `strata launch --video on` writes), and a picture reader with native 2-tap temporal pairs (VIDEO_PAIR1)."""
+        v = self.vision
+        # an on-demand reader that has not started yet has not said VIDEO_PAIR1: video counts as on until it has
+        # (a reader without it then answers a video with a 400 that says so, Vision.encode_pair)
+        return bool(v is not None and getattr(v, "video", False)
+                    and (getattr(v, "supports_video_pair", False) or not getattr(v, "ready_seen", True)))
 
     def _refuse_videos_that_cannot_fit(self, ids: list[int], opened: list, encoded_ids) -> None:
         """A ContextOverflow before any video is decoded or encoded, when the fewest tokens the videos can make
@@ -5989,7 +5997,7 @@ class Service:
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
-            "vision": {"enabled": images, "available": images, "video": self.has_video(), "error": None},
+            "vision": {"enabled": images, "available": images, **({"video": True} if self.has_video() else {}), "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -6210,6 +6218,12 @@ class Service:
                                  "'vision'), so it cannot read images or videos")
             if videos and isinstance(self.vision, Hy4FlashPictures):
                 raise ValueError("native video input is not supported by this vision backend")
+            if videos and not self.has_video():
+                raise ValueError("video input is off on this server (it is opt-in: start it with `strata launch "
+                                 "--video on`, or set \"video\": true in the config's vision section)"
+                                 if not getattr(self.vision, "video", False) else
+                                 "this server's picture reader cannot read videos (it needs a strata-vision with "
+                                 "native video pairs, VIDEO_PAIR1)")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -8785,7 +8799,7 @@ def make_handler(svc: Service):
                      "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
-                     "modalities": {"vision": svc.has_vision(), "video": svc.has_video()}, "models_autoload": hasattr(svc.engine, "restart"),
+                     "modalities": {"vision": svc.has_vision(), **({"video": True} if svc.has_video() else {})}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
