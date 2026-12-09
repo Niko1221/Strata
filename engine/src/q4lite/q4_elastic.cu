@@ -88,12 +88,10 @@ struct ElasticExperts::Impl {
     bool halo_uma = false;                     // STRATA_HALO_Q4: coherent GTT overflow slabs + swaps_per_round = 0
     uint64_t arena_lo = 0, arena_hi = 0;
     uint8_t* ap(uint64_t o) const { return arena + (o - arena_lo); }
-    // Blackwell B7 fix: incremental host-pinned complement slabs (avoids 23.3 GiB all-at-once cudaMallocHost on take())
-    struct EvictSeg { uint64_t lo = 0, hi = 0; uint8_t* ptr = nullptr; };
-    std::vector<EvictSeg> evict_segs;
+    // Blackwell B7 / partial-VRAM lazy eviction: incremental host-pinned complement slabs (avoids pre-pinning empty KV reserve at startup)
+    std::vector<ElasticEvictSeg> evict_segs;
     uint8_t* evict_ptr_for(uint64_t o, uint64_t e) const {
-        for (const auto& sg : evict_segs) if (o >= sg.lo && e <= sg.hi) return sg.ptr + (o - sg.lo);
-        return nullptr;
+        return elastic_evict_ptr_for(evict_segs, o, e);
     }
     const uint8_t* ap_dev(uint64_t o) const { return (arena_dev ? arena_dev : arena) + (o - arena_lo); }
     const uint8_t** d_tab = nullptr;           // device table [layer * n_exp + expert] -> slab address (model.d_slab_ptrs)
@@ -433,7 +431,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.n_ssd = 0;
         std::fill(I.is_ssd.begin(), I.is_ssd.end(), 0);
         if (budget) {
-            uint64_t lo_raw = P > opt.kv_reserve_bytes ? P - opt.kv_reserve_bytes : 0;   // the experts the KV can evict from the prefix need a home in RAM
+            const uint64_t lo_raw = elastic_init_arena_lo_raw(P, opt.kv_reserve_bytes, bw::elastic_on());   // lazy evict_segs when STRATA_NV_Q4/BW_Q4 is on
             I.arena_lo = I.slab_floor(lo_raw);
             const uint64_t home = P - I.arena_lo;
             const uint64_t room = budget > home ? budget - home : 0;
@@ -600,7 +598,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
                 cudaFreeHost(seg_ptr);
                 return false;
             }
-            I.evict_segs.push_back(Impl::EvictSeg{seg_lo, seg_hi, seg_ptr});
+            I.evict_segs.push_back(ElasticEvictSeg{seg_lo, seg_hi, seg_ptr});
         }
         std::string err;
         if (!I.publish(lo, err)) return false;
@@ -642,11 +640,28 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
         lo = 0;
     }
     lo = I.slab_floor(lo);               // a slab cut by the chunk boundary goes whole
-    if (lo < I.arena_lo) return false;   // the pinned home of the card prefix (--ram-budget-mib) is used up
-    // a slab cut by the TOP of the card prefix is on the host already (its card part was never written): only whole slabs below it are copied
     const uint64_t hi_copy = hi >= I.total ? I.total : I.slab_floor(hi);
-    if (hi_copy > lo) {
-        cudaError_t e = cudaMemcpy(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost);
+    if (lo < I.arena_lo) {
+        if (!bw::elastic_on()) return false;   // the pinned home of the card prefix (--ram-budget-mib) is used up
+        const uint64_t seg_lo = lo;
+        const uint64_t seg_hi = std::min(hi_copy, I.arena_lo);
+        if (seg_hi > seg_lo) {
+            uint8_t* seg_ptr = nullptr;
+            if (cudaMallocHost(reinterpret_cast<void**>(&seg_ptr), static_cast<size_t>(seg_hi - seg_lo)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            if (cudaMemcpy(seg_ptr, I.range.base() + seg_lo, static_cast<size_t>(seg_hi - seg_lo), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaFreeHost(seg_ptr);
+                return false;
+            }
+            I.evict_segs.push_back(ElasticEvictSeg{seg_lo, seg_hi, seg_ptr});
+        }
+    }
+    // a slab cut by the TOP of the card prefix is on the host already (its card part was never written): only whole slabs below it are copied
+    const uint64_t ar_lo = std::max(lo, I.arena_lo);
+    if (hi_copy > ar_lo) {
+        cudaError_t e = cudaMemcpy(I.ap(ar_lo), I.range.base() + ar_lo, static_cast<size_t>(hi_copy - ar_lo), cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) return false;
     }
     lo = I.prefix_bytes(new_mapped, gran_);
@@ -672,25 +687,29 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
         if (!I.range.map_range(mapped_, mapped_ + 1, [h] { return h; })) break;
         const uint64_t chunk_lo = static_cast<uint64_t>(mapped_) * gran_, hi = std::min<uint64_t>(I.total, chunk_lo + gran_);
         const uint64_t lo = I.slab_floor(chunk_lo);   // the part of a slab cut by the boundary that lies in the chunk below was never written to the card
-        if (!I.arena) {
-            // Restore bytes from incremental evicted host segments (Blackwell B7 fix)
+        if (!I.arena || lo < I.arena_lo) {
+            // Restore bytes below arena_lo from incremental evicted host segments
+            const uint64_t seg_hi = I.arena ? std::min(hi, I.arena_lo) : hi;
             bool ok = true;
             for (const auto& sg : I.evict_segs) {
                 const uint64_t ov_lo = std::max(lo, sg.lo);
-                const uint64_t ov_hi = std::min(hi, sg.hi);
+                const uint64_t ov_hi = std::min(seg_hi, sg.hi);
                 if (ov_hi > ov_lo) {
                     if (cudaMemcpy(I.range.base() + ov_lo, sg.ptr + (ov_lo - sg.lo), static_cast<size_t>(ov_hi - ov_lo), cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
                 }
             }
             if (!ok) { I.range.unmap(mapped_); break; }
-            ++mapped_;
-            ++used;
-            ++promoted_;
-            continue;
+            if (!I.arena || hi <= I.arena_lo) {
+                ++mapped_;
+                ++used;
+                ++promoted_;
+                continue;
+            }
         }
+        const uint64_t ar_lo = std::max(lo, I.arena_lo);
         const uint64_t hi_c = std::min<uint64_t>(hi, I.arena_hi);   // the part beyond the RAM budget (the drive's experts) is not promoted
-        if (lo < I.arena_lo || hi_c <= lo) { I.range.unmap(mapped_); break; }
-        if (cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (hi_c <= ar_lo) { I.range.unmap(mapped_); break; }
+        if (cudaMemcpy(I.range.base() + ar_lo, I.ap(ar_lo), static_cast<size_t>(hi_c - ar_lo), cudaMemcpyHostToDevice) != cudaSuccess) {
             I.range.unmap(mapped_);
             break;
         }
@@ -698,17 +717,9 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
         ++used;
         ++promoted_;
     }
-    if (!I.arena && !I.evict_segs.empty()) {
+    if (!I.evict_segs.empty()) {
         const uint64_t new_prefix = I.prefix_bytes(mapped_, gran_);
-        // Free any incremental host segment now completely back on the card
-        for (size_t i = 0; i < I.evict_segs.size();) {
-            if (I.evict_segs[i].hi <= new_prefix) {
-                if (I.evict_segs[i].ptr) cudaFreeHost(I.evict_segs[i].ptr);
-                I.evict_segs.erase(I.evict_segs.begin() + static_cast<std::ptrdiff_t>(i));
-            } else {
-                ++i;
-            }
-        }
+        elastic_prune_promoted_segs(I.evict_segs, new_prefix, [](uint8_t* p) { cudaFreeHost(p); });
     }
     for (size_t i = used; i < chunks.size(); ++i) core::vmm_chunk_free(chunks[i]);
     std::string err;
@@ -793,7 +804,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
                     if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
                     const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
                     if (I.end[k] <= cardlim) cls[sz].first.push_back(static_cast<uint32_t>(k));
-                    else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) cls[sz].second.push_back(static_cast<uint32_t>(k));
+                    else if (elastic_host_swap_eligible(I.off[k], I.end[k], prefix, I.arena_lo, I.arena_hi)) cls[sz].second.push_back(static_cast<uint32_t>(k));
                 }
                 I.active_swaps.clear();
                 const int max_batch = I.swaps_per_round < Impl::kMaxAsyncSwaps ? I.swaps_per_round : Impl::kMaxAsyncSwaps;
@@ -936,7 +947,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
         if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
         const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
         if (I.end[k] <= cardlim) cls[sz].first.push_back(static_cast<uint32_t>(k));
-        else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) cls[sz].second.push_back(static_cast<uint32_t>(k));
+        else if (elastic_host_swap_eligible(I.off[k], I.end[k], prefix, I.arena_lo, I.arena_hi)) cls[sz].second.push_back(static_cast<uint32_t>(k));
     }
     int done = 0;
     for (auto& kv : cls) {
@@ -968,7 +979,8 @@ bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
 
 uint64_t ElasticExperts::pinned_bytes() const {
     if (!p_) return 0;
-    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + elastic_evict_bytes(p_->evict_segs) +
+           (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
 }
 
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {

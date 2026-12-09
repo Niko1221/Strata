@@ -14,6 +14,7 @@
 // experts of the host copy return to the card.  Everything here runs between forward() calls on a quiet stream.
 #pragma once
 
+#include "q4_elastic_evict.hpp"
 #include "q4_model.hpp"
 
 #include <cstdint>
