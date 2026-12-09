@@ -53,6 +53,17 @@ class TestVideoChoice(unittest.TestCase):
         self.assertNotIn("video", R.apply_choices(cfg, S.LaunchSettings(family="qwen"))["vision"])
         self.assertNotIn("video", cfg["vision"])                                    # the installed config is not touched
 
+    def test_a_launch_of_a_model_already_installed_applies_the_choice(self):
+        # the launch does not run setup again for a model installed with the same choices: the launch's own config carries it
+        base = {"exe": "component:strata-engine", "args": ["--vision"], "vision": dict(READER)}
+        on = R.derive_config(base, S.LaunchSettings(family="qwen", video="on"), bool_flags=frozenset())
+        self.assertIs(on["vision"]["video"], True)
+        off = R.derive_config({**base, "vision": {**READER, "video": True}}, S.LaunchSettings(family="qwen", video="off"), bool_flags=frozenset())
+        self.assertNotIn("video", off["vision"])
+        kept = R.derive_config({**base, "vision": {**READER, "video": True}}, S.LaunchSettings(family="qwen"), bool_flags=frozenset())
+        self.assertIs(kept["vision"]["video"], True)                               # no choice given: as installed
+        self.assertNotIn("video", base["vision"])
+
 
 if __name__ == "__main__":
     unittest.main()
