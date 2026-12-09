@@ -64,6 +64,7 @@
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/split_decode_policy.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -6003,6 +6004,7 @@ int main(int argc, char** argv) {
     // NVFP4 packs: 0.25. Their 2.76 MB experts cross the link twice as long as the i-quants' the 0.55 was
     // measured on, and that copy sits on the GPU's critical path while the CPU pool runs beside it: decode
     // 103 -> 117 tok/s short, 105 -> 124 at 32K (RTX 5090, PCIe 5 x16, 9950X3D; 0.10 and 0.40 both slower).
+    bool split_dh_pcie_zero = false;
     if (o.pcie_frac < 0.0) {
         const auto& lay0 = strata::kernels::cpu::expert_layout();
         const bool nvfp4_pack = native_pack && !lay0.fmt.empty() && lay0.fmt[0].gu_type == 40;
@@ -6050,12 +6052,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            o.batch <= 0 && o.peer_device < 0) {
+        const char* split_dh_env = std::getenv("STRATA_SPLIT_DEVICE_HITS");
+        const bool split_dh_want = strata::core::split_device_hits_env_on(split_dh_env, dh_env) &&
+                                   !o.layer_split.empty() && o.pipeline_windows <= 0;
+        if (((dh_env != nullptr && std::atoi(dh_env) != 0 && o.layer_split.empty()) || split_dh_want) &&
+            !pf_old && native_pack && o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
-            std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
-                                 "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
+            split_dh_pcie_zero = split_dh_want;
+            std::fprintf(stderr, "strata generate: %s -> pcie_frac 0.00 "
+                                 "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n",
+                         split_dh_want ? "STRATA_SPLIT_DEVICE_HITS=1 + STRATA_VERIFY_DEVICE_HITS=1" : "STRATA_VERIFY_DEVICE_HITS=1");
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -7306,7 +7313,7 @@ int main(int argc, char** argv) {
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed).  A given
         // --pcie-frac is every stage's share and skips these probes (pcie_given); there is no per-stage setting yet.
         st.pcie_frac = o.pcie_frac;
-        if (!pcie_given && native_pack) {
+        if (!pcie_given && !split_dh_pcie_zero && native_pack) {
             std::string bursts;
             const double bw = probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
@@ -14495,6 +14502,21 @@ int main(int argc, char** argv) {
             if (overlap_asked && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
+            // Opt-in async commit across serial multi-GPU stages; each stage owns its own stream and commit_done_ event,
+            // and Verifier::wait_commit already drains every stage before any cross-stream session read.
+#ifdef STRATA_WITH_LOOP
+            const bool split_cyc = cyc_split;
+#else
+            const bool split_cyc = false;
+#endif
+            if (strata::core::split_commit_async_allowed(multi_gpu, split_same, o.pipeline_windows, split_cyc,
+                                                         std::getenv("STRATA_SPLIT_COMMIT_ASYNC"),
+                                                         std::getenv("STRATA_COMMIT_SYNC"))) {
+                strata::core::Verifier::set_commit_async(true);
+                strata::core::Verifier::set_split_commit_async(true);
+                std::fprintf(stderr, "strata serve: STRATA_SPLIT_COMMIT_ASYNC=1: async commit enabled across %d layer-split stages\n",
+                             n_stages);
+            }
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
             if (overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
@@ -16323,6 +16345,48 @@ int main(int argc, char** argv) {
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+        } else if (multi_gpu && !stages.empty()) {
+            bool all_have_cache = d_res != nullptr && xcache.slots() > 0;
+            bool all_pcie_zero = drive.d.pcie_num == 0;
+            for (int st = 0; st < n_stages; ++st) {
+                if (st > 0) {
+                    all_have_cache = all_have_cache && stages[(size_t) st - 1]->d_res != nullptr &&
+                                     stages[(size_t) st - 1]->cache.slots() > 0;
+                }
+                all_pcie_zero = all_pcie_zero && split_drive.pcie_num[st] == 0;
+            }
+            strata::core::SplitDeviceHitsConfig dh_cfg{};
+            dh_cfg.multi_gpu = multi_gpu;
+            dh_cfg.all_stages_have_cache = all_have_cache;
+            dh_cfg.spec_split = o.spec_split;
+            dh_cfg.peer = peer.valid();
+            dh_cfg.remote_opt = remote_opt != nullptr;
+            dh_cfg.remote_count = drive.d.remote_count;
+            dh_cfg.adapt_async = o.adapt_async != 0;
+            dh_cfg.pipeline_windows = o.pipeline_windows;
+            dh_cfg.batch = o.batch;
+            dh_cfg.adapt_overlap = adapt_overlap();
+#ifdef STRATA_WITH_LOOP
+            dh_cfg.cyclic = ver.cyclic();
+#else
+            dh_cfg.cyclic = false;
+#endif
+            dh_cfg.pcie_auto = pcie_auto.on;
+            dh_cfg.all_stages_pcie_zero = all_pcie_zero;
+            dh_cfg.fs_swap = fs_swap != nullptr;
+            dh_cfg.pcie_balance = ver.pcie_balance_on();
+            if (strata::core::split_device_hits_allowed(dh_cfg, std::getenv("STRATA_SPLIT_DEVICE_HITS"),
+                                                        std::getenv("STRATA_VERIFY_DEVICE_HITS"))) {
+                int active_dh = 0;
+                for (int st = 0; st < n_stages; ++st) {
+                    stage_ver(st).set_no_pcie_share(true);
+                    if (stage_ver(st).device_hits_active()) ++active_dh;
+                }
+                if (active_dh > 0)
+                    std::fprintf(stderr, "strata serve: STRATA_SPLIT_DEVICE_HITS=1: planning VRAM expert hits on-device "
+                                         "across %d/%d layer-split stages (--pcie-frac 0: no plan/PCIe flag waits)\n",
+                                 active_dh, n_stages);
+            }
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -23592,8 +23656,11 @@ int main(int argc, char** argv) {
             drive.d.pcie_num = ver.device_hits_active() ? 0 : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
-                split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
-                                               ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
+                split_drive.pcie_num[st] = stage_ver(st).device_hits_active()
+                                               ? 0
+                                               : (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
+                                                     ? drive.d.pcie_num
+                                                     : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
             const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the repeat / frequency / presence penalties count the tokens this reply has written, not the prompt's last
