@@ -966,6 +966,40 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
 #endif
     }
+    // R18: AVX-512 VNNI multi-token IQ down rows (IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S).
+    // STRATA_IQ512_DOWN=1: iq512x_rows (bit-exact with ggml-cpu dot at any nt >= STRATA_IQ512_DOWN_MIN, default 2).
+    // STRATA_IQ512_DOWN=2: iq512_rows (16-lane AVX-512, nt >= STRATA_IQ512_DOWN_MIN, default 2).
+    static const int iq512_down_mode = [] {
+        if (!cpu_avx512_ok()) return 0;
+        const char* v = std::getenv("STRATA_IQ512_DOWN");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int iq512_down_min = [] {
+        const char* v = std::getenv("STRATA_IQ512_DOWN_MIN");
+        return v ? std::atoi(v) : 2;
+    }();
+    if (iq512_down_mode > 0 && f.tail_off == 0 && nt >= iq512_down_min && f.d_type > 0 && f.d_type < 32 &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22)) {
+        if (iq512_down_mode == 2 && Arithmetic == NativeArithmetic::Default && iq512_supported(f.d_type)) {
+            iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (iq512_down_mode == 1 && iq512x_supported(f.d_type)) {
+            static std::atomic<int> x512_down_cache[32] = {
+                -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+            };
+            int ok = x512_down_cache[f.d_type].load(std::memory_order_acquire);
+            if (ok < 0) {
+                ok = x512_one_ok(f.d_type) ? 1 : 0;
+                x512_down_cache[f.d_type].store(ok, std::memory_order_release);
+            }
+            if (ok == 1) {
+                iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+                return;
+            }
+        }
+    }
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {
