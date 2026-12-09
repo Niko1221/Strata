@@ -248,7 +248,7 @@ private:
         unsigned long long* d_hit_count = nullptr;
         unsigned long long* d_group_count = nullptr;
         unsigned long long* d_miss_layers = nullptr;
-        unsigned long long* d_prof_cycles = nullptr;  // [0]=mixer_ar_wait, [1]=miss_ack_spin, [2]=ffn_ar_wait, [3]=head_wait
+        unsigned long long* d_prof_ns = nullptr;  // [0]=mixer_ar_wait, [1]=miss_ack_spin, [2]=ffn_ar_wait, [3]=head_wait (ns)
         double clock_khz = 1.0;
         std::vector<cudaEvent_t> prof_ev;
 
@@ -270,6 +270,7 @@ private:
         int32_t* m_commit = nullptr;
         float* m_ple = nullptr;
         uint32_t* m_ple_ready = nullptr;
+        uint32_t* m_prof_go = nullptr;   // STRATA_EP2_PROFILE: host-opened gate in front of pre-queued replay
         int32_t* m_out = nullptr;
         float* m_x = nullptr;
         int32_t* m_ids = nullptr;
@@ -300,7 +301,7 @@ private:
 
     struct ProfileHooks {
         cudaEvent_t* ev = nullptr;
-        unsigned long long* cycles = nullptr;
+        unsigned long long* spin_ns = nullptr;
     };
 
     struct ProfileAccum {
@@ -442,6 +443,7 @@ private:
     int32_t* h_commit_ = nullptr;
     float* h_ple_ = nullptr;
     uint32_t* h_ple_ready_ = nullptr;
+    uint32_t* h_prof_go_ = nullptr;
     int32_t* h_out_ = nullptr;
     float* h_x_ = nullptr;
     int32_t* h_ids_ = nullptr;

@@ -406,6 +406,7 @@ void Ep2Decode::close() {
     free_host(h_commit_);
     free_host(h_ple_);
     free_host(h_ple_ready_);
+    free_host(h_prof_go_);
     free_host(h_out_);
     free_host(h_x_);
     free_host(h_ids_);
@@ -788,6 +789,7 @@ bool Ep2Decode::init_mailbox(std::string& err) {
         alloc_mapped_portable((2 + T) * 4 + 16, d0, d1, (void**) &h_commit_, (void**) &r_[0].m_commit, (void**) &r_[1].m_commit, "m_commit", err) &&
         alloc_mapped_portable(T * N * 4, d0, d1, (void**) &h_ple_, (void**) &r_[0].m_ple, (void**) &r_[1].m_ple, "m_ple", err) &&
         alloc_mapped_portable(64, d0, d1, (void**) &h_ple_ready_, (void**) &r_[0].m_ple_ready, (void**) &r_[1].m_ple_ready, "m_ple_ready", err) &&
+        alloc_mapped_portable(64, d0, d1, (void**) &h_prof_go_, (void**) &r_[0].m_prof_go, (void**) &r_[1].m_prof_go, "m_prof_go", err) &&
         alloc_mapped_portable(T * 4 + 16, d0, d1, (void**) &h_out_, (void**) &r_[0].m_out, (void**) &r_[1].m_out, "m_out", err) &&
         alloc_mapped_portable(T * N * 4, d0, d1, (void**) &h_x_, (void**) &r_[0].m_x, (void**) &r_[1].m_x, "m_x", err) &&
         alloc_mapped_portable(T * K * 4, d0, d1, (void**) &h_ids_, (void**) &r_[0].m_ids, (void**) &r_[1].m_ids, "m_ids", err) &&
@@ -1884,7 +1886,7 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].max_val = b.take<float>(T);
         r_[rk].max_idx = b.take<int32_t>(T);
         r_[rk].one = b.take<int32_t>(4);
-        r_[rk].d_prof_cycles = profile_every_ > 0 ? b.take<unsigned long long>(4) : nullptr;
+        r_[rk].d_prof_ns = profile_every_ > 0 ? b.take<unsigned long long>(4) : nullptr;
     };
 
     Bump sz{};
@@ -2392,7 +2394,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
 
     ep2_allreduce_f32(R.bo, (int) (T * N), R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                       R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step++, rk,
-                      timeout_cycles_, cs, prof ? (prof->cycles ? prof->cycles + 0 : nullptr) : nullptr);
+                      timeout_cycles_, cs, prof ? (prof->spin_ns ? prof->spin_ns + 0 : nullptr) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[2], cs);
 }
 
@@ -2526,8 +2528,8 @@ void Ep2Decode::record_layer_ffn_ar(int rk, int T, int64_t l, uint32_t& ar_step,
                               R.mbox_peer_buf, R.mbox_local_buf, ar_stride,
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err,
                               R.d_win_gen, ar_step++, rk, timeout_cycles_, cs,
-                              (rk == 0 && prof && prof->cycles) ? (prof->cycles + 1) : nullptr,
-                              (prof && prof->cycles) ? (prof->cycles + 2) : nullptr);
+                              (rk == 0 && prof && prof->spin_ns) ? (prof->spin_ns + 1) : nullptr,
+                              (prof && prof->spin_ns) ? (prof->spin_ns + 2) : nullptr);
     if (prof && prof->ev) cudaEventRecord(prof->ev[8], cs);
 }
 
@@ -2589,7 +2591,7 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
         ep2_head_wait_merge_done(R.max_val, R.max_idx, R.head_local_val, R.head_local_idx,
                                  T, R.m_out, R.m_win_done, R.head_local_flag, R.m_err,
                                  R.d_win_gen, timeout_cycles_, cs,
-                                 prof ? (prof->cycles ? prof->cycles + 3 : nullptr) : nullptr);
+                                 prof ? (prof->spin_ns ? prof->spin_ns + 3 : nullptr) : nullptr);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[1], cs);
 }
@@ -4288,17 +4290,23 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
                                     const uint32_t* ple_rows, std::string& err) {
     for (int rk = 0; rk < 2; ++rk) {
         OnDevice on(r_[rk].dev);
-        if (r_[rk].d_prof_cycles) {
-            if (!ck(cudaMemsetAsync(r_[rk].d_prof_cycles, 0, 4 * sizeof(unsigned long long), r_[rk].cs),
-                    "zero prof cycles", err))
+        if (r_[rk].d_prof_ns) {
+            if (!ck(cudaMemsetAsync(r_[rk].d_prof_ns, 0, 4 * sizeof(unsigned long long), r_[rk].cs),
+                    "zero prof ns", err))
                 return false;
         }
     }
 
+    // Park both ranks on a host-opened gate while the whole window is queued, and sleep until
+    // enqueue finishes so the enqueue thread never races the host miss-spin on the pinned host core.
+    *(volatile uint32_t*) h_prof_go_ = 0u;
+    store_fence();
+    std::atomic<bool> enq_done{false};
     std::thread enq([&]() {
         uint32_t ar[2] = {0u, 0u};
         for (int rk = 0; rk < 2; ++rk) {
             OnDevice on(r_[rk].dev);
+            strata::kernels::wait_flag_ge(r_[rk].m_prof_go, 1u, r_[rk].cs);
             cudaEventRecord(r_[rk].prof_ev[0], r_[rk].cs);
             record_prologue(rk, T, r_[rk].cs);
             cudaEventRecord(r_[rk].prof_ev[1], r_[rk].cs);
@@ -4309,14 +4317,14 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
             const size_t base = 2u + (size_t) l * kProfLayerEvents;
             for (int rk = 0; rk < 2; ++rk) {
                 OnDevice on(r_[rk].dev);
-                ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_cycles};
+                ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_ns};
                 record_layer_mixer(rk, T, l, gi, qi, ar[rk], self_commit, r_[rk].cs, &ph);
                 (void) cudaStreamQuery(r_[rk].cs);
             }
             bool sg_def[2] = {false, false};
             for (int rk = 0; rk < 2; ++rk) {
                 OnDevice on(r_[rk].dev);
-                ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_cycles};
+                ProfileHooks ph{r_[rk].prof_ev.data() + base, r_[rk].d_prof_ns};
                 sg_def[rk] = record_layer_ffn_local(rk, T, l, ar[rk], r_[rk].cs, &ph);
                 record_layer_ffn_ar(rk, T, l, ar[rk], sg_def[rk], r_[rk].cs, &ph);
                 (void) cudaStreamQuery(r_[rk].cs);
@@ -4327,17 +4335,23 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
         const size_t hbase = 2u + (size_t) g_.n_layers * kProfLayerEvents;
         for (int rk = 0; rk < 2; ++rk) {
             OnDevice on(r_[rk].dev);
-            ProfileHooks ph{r_[rk].prof_ev.data() + hbase, r_[rk].d_prof_cycles};
+            ProfileHooks ph{r_[rk].prof_ev.data() + hbase, r_[rk].d_prof_ns};
             record_head(rk, T, ar[rk], r_[rk].cs, &ph);
             (void) cudaStreamQuery(r_[rk].cs);
         }
+        enq_done.store(true, std::memory_order_release);
     });
+    auto open_gate = [&]() {
+        *(volatile uint32_t*) h_prof_go_ = 1u;
+        store_fence();
+    };
 
     if (ple_enabled_ && ple_rows != nullptr) {
         std::string perr;
         if (!ss0_->ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, perr)) {
             *(volatile uint32_t*) h_err_ = 4u;
             store_fence();
+            open_gate();
             enq.join();
             err = "ep2: PLE gather failed: " + perr;
             return false;
@@ -4345,6 +4359,25 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
         store_fence();
         *(volatile uint32_t*) h_ple_ready_ = 1u;
         store_fence();
+    }
+
+    {
+        // Sleep, never spin: the enqueue thread shares the host core. If a launch ever blocks on a
+        // full channel, open the gate after 250 ms and flag the window.
+        const auto gate_t0 = std::chrono::steady_clock::now();
+        bool prequeued = true;
+        while (!enq_done.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() - gate_t0 > std::chrono::milliseconds(250)) {
+                prequeued = false;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (!prequeued) {
+            std::fprintf(stderr, "strata ep2 profile: the replay was not fully queued when its gate opened; "
+                                 "this window's segments include host launch gaps\n");
+        }
+        open_gate();
     }
 
     const int64_t saved_layers = cpu_dispatch.layers;
@@ -4446,14 +4479,13 @@ void Ep2Decode::accumulate_profile(int T) {
         prof_acc_.head_logits_ms[rk] += dt(ev[hbase + 0], ev[hbase + 1]);
         prof_acc_.total_gpu_ms[rk] += dt(ev[0], ev[hbase + 1]);
 
-        unsigned long long cyc[4] = {};
-        if (r_[rk].d_prof_cycles &&
-            cudaMemcpy(cyc, r_[rk].d_prof_cycles, sizeof(cyc), cudaMemcpyDeviceToHost) == cudaSuccess) {
-            const double khz = r_[rk].clock_khz > 0.0 ? r_[rk].clock_khz : 1500000.0;
-            prof_acc_.mixer_ar_wait_ms[rk] += (double) cyc[0] / khz;
-            prof_acc_.miss_join_spin_ms[rk] += (double) cyc[1] / khz;
-            prof_acc_.ffn_ar_wait_ms[rk] += (double) cyc[2] / khz;
-            prof_acc_.head_wait_ms[rk] += (double) cyc[3] / khz;
+        unsigned long long wait_ns[4] = {};
+        if (r_[rk].d_prof_ns &&
+            cudaMemcpy(wait_ns, r_[rk].d_prof_ns, sizeof(wait_ns), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            prof_acc_.mixer_ar_wait_ms[rk] += (double) wait_ns[0] * 1e-6;
+            prof_acc_.miss_join_spin_ms[rk] += (double) wait_ns[1] * 1e-6;
+            prof_acc_.ffn_ar_wait_ms[rk] += (double) wait_ns[2] * 1e-6;
+            prof_acc_.head_wait_ms[rk] += (double) wait_ns[3] * 1e-6;
         }
     }
     ++prof_acc_.windows;

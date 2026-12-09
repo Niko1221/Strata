@@ -20,6 +20,18 @@ void check(const char* what) {
     }
 }
 
+__device__ __forceinline__ unsigned long long ep2_now_ns() {
+    unsigned long long t;
+#if defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    return t;
+}
+
 __global__ void ep2_window_prologue_kernel(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_has_miss) {
     *d_win_gen = (*d_win_gen) + 1u;
     if (d_miss_seq != nullptr) *d_miss_seq = 0u;
@@ -58,7 +70,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                          uint32_t* __restrict__ peer_flag, const uint32_t* __restrict__ local_flag,
                          uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
                          uint32_t step, int rank, unsigned long long timeout_cycles,
-                         unsigned long long* __restrict__ spin_cycles) {
+                         unsigned long long* __restrict__ spin_ns) {
     __shared__ int s_err;
     if (threadIdx.x == 0) s_err = 0;
     const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
@@ -71,7 +83,8 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     if (threadIdx.x == 0) {
         __threadfence_system();
         *(volatile uint32_t*) (peer_flag + slot) = tag;
-        const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
             if ((++it & 1023u) == 0u) {
@@ -87,7 +100,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                 }
             }
         }
-        if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
+        if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
     }
     __syncthreads();
     if (s_err != 0) return;
@@ -142,10 +155,11 @@ __global__ void ep2_wait_miss_ack_kernel(const uint32_t* __restrict__ d_has_miss
                                          const uint32_t* __restrict__ m_miss_ack,
                                          uint32_t* __restrict__ err_flag,
                                          unsigned long long timeout_cycles,
-                                         unsigned long long* __restrict__ spin_cycles) {
+                                         unsigned long long* __restrict__ spin_ns) {
     const uint32_t want = *d_has_miss;
     if (want == 0u) return;
-    const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
+    const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+    const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
     unsigned it = 0;
     while (*(volatile const uint32_t*) m_miss_ack < want) {
         if ((++it & 1023u) == 0u) {
@@ -157,7 +171,7 @@ __global__ void ep2_wait_miss_ack_kernel(const uint32_t* __restrict__ d_has_miss
             }
         }
     }
-    if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
+    if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
     __threadfence_system();
 }
 
@@ -220,9 +234,10 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
                                             uint32_t* __restrict__ err_flag,
                                             const uint32_t* __restrict__ d_win_gen,
                                             unsigned long long timeout_cycles,
-                                            unsigned long long* __restrict__ spin_cycles) {
+                                            unsigned long long* __restrict__ spin_ns) {
     const uint32_t tag = (*d_win_gen) * 1024u + 900u;
-    const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
+    const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+    const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
     unsigned it = 0;
     while (*(volatile const uint32_t*) local_flag < tag) {
         if ((++it & 1023u) == 0u) {
@@ -234,7 +249,7 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
             }
         }
     }
-    if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
+    if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
     __threadfence_system();
 }
 
@@ -244,13 +259,14 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
                                 int n_tok, int32_t* __restrict__ m_out, uint32_t* __restrict__ m_win_done,
                                 const uint32_t* __restrict__ local_flag, uint32_t* __restrict__ err_flag,
                                 const uint32_t* __restrict__ d_win_gen, unsigned long long timeout_cycles,
-                                unsigned long long* __restrict__ spin_cycles) {
+                                unsigned long long* __restrict__ spin_ns) {
     __shared__ int s_err;
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
         s_err = 0;
         const uint32_t tag = (*d_win_gen) * 1024u + 900u;
-        const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        const unsigned long long ns0 = (spin_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) local_flag < tag) {
             if ((++it & 1023u) == 0u) {
@@ -266,7 +282,7 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
                 }
             }
         }
-        if (spin_cycles != nullptr) *spin_cycles += (unsigned long long) (clock64() - t0);
+        if (spin_ns != nullptr) *spin_ns += (ep2_now_ns() - ns0);
     }
     __syncthreads();
     if (s_err == 0 && tid < n_tok) {
@@ -522,14 +538,14 @@ void ep2_prologue_copy(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_ha
 void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* local_buf, int stride_floats,
                        uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
                        const uint32_t* d_win_gen, uint32_t step, int rank, unsigned long long timeout_cycles,
-                       void* stream, unsigned long long* spin_cycles) {
+                       void* stream, unsigned long long* spin_ns) {
     if (n_floats <= 0 || (n_floats & 3) != 0) {
         std::fprintf(stderr, "ep2_allreduce_f32: n_floats (%d) must be positive multiple of 4\n", n_floats);
         std::exit(1);
     }
     ep2_allreduce_f32_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
-        d_win_gen, step, rank, timeout_cycles, spin_cycles);
+        d_win_gen, step, rank, timeout_cycles, spin_ns);
     check("ep2_allreduce_f32");
 }
 
@@ -545,9 +561,9 @@ void ep2_miss_publish(const float* x, const int32_t* ids, const int32_t* res_uni
 
 void ep2_wait_miss_ack(const uint32_t* d_has_miss, const uint32_t* m_miss_ack, uint32_t* err_flag,
                        unsigned long long timeout_cycles, void* stream,
-                       unsigned long long* spin_cycles) {
+                       unsigned long long* spin_ns) {
     ep2_wait_miss_ack_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_has_miss, m_miss_ack, err_flag, timeout_cycles,
-                                                                spin_cycles);
+                                                                spin_ns);
     check("ep2_wait_miss_ack");
 }
 
@@ -576,9 +592,9 @@ void ep2_head_push_argmax(const float* max_val, const int32_t* max_idx, int n_to
 
 void ep2_head_wait_argmax(const uint32_t* local_flag, uint32_t* err_flag, const uint32_t* d_win_gen,
                           unsigned long long timeout_cycles, void* stream,
-                          unsigned long long* spin_cycles) {
+                          unsigned long long* spin_ns) {
     ep2_head_wait_argmax_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(local_flag, err_flag, d_win_gen, timeout_cycles,
-                                                                    spin_cycles);
+                                                                    spin_ns);
     check("ep2_head_wait_argmax");
 }
 
@@ -587,10 +603,10 @@ void ep2_head_wait_merge_done(const float* v0, const int32_t* i0,
                               int n_tok, int32_t* m_out, uint32_t* m_win_done,
                               const uint32_t* local_flag, uint32_t* err_flag,
                               const uint32_t* d_win_gen, unsigned long long timeout_cycles,
-                              void* stream, unsigned long long* spin_cycles) {
+                              void* stream, unsigned long long* spin_ns) {
     ep2_head_wait_merge_done_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
         v0, i0, local_v1, local_i1, n_tok, m_out, m_win_done, local_flag, err_flag, d_win_gen,
-        timeout_cycles, spin_cycles);
+        timeout_cycles, spin_ns);
     check("ep2_head_wait_merge_done");
 }
 
@@ -963,8 +979,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                                  uint32_t* __restrict__ peer_flag, const uint32_t* __restrict__ local_flag,
                                  uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
                                  uint32_t step, int rank, unsigned long long timeout_cycles,
-                                 unsigned long long* __restrict__ spin_miss_cycles,
-                                 unsigned long long* __restrict__ spin_ar_cycles) {
+                                 unsigned long long* __restrict__ spin_miss_ns,
+                                 unsigned long long* __restrict__ spin_ar_ns) {
     __shared__ uint8_t s_hit[64];
     __shared__ uint8_t s_miss[64];
     __shared__ float s_w[64];
@@ -1000,7 +1016,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     }
     if (tid == 0 && s_has_miss) {
         const uint32_t want = *d_has_miss;
-        const unsigned long long t0 = (timeout_cycles || spin_miss_cycles != nullptr) ? clock64() : 0ull;
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        const unsigned long long ns0 = (spin_miss_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) m_miss_ack < want) {
             if ((++it & 1023u) == 0u) {
@@ -1016,7 +1033,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                 }
             }
         }
-        if (spin_miss_cycles != nullptr) *spin_miss_cycles += (unsigned long long) (clock64() - t0);
+        if (spin_miss_ns != nullptr) *spin_miss_ns += (ep2_now_ns() - ns0);
         __threadfence_system();
     }
     __syncthreads();
@@ -1072,7 +1089,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     if (tid == 0) {
         __threadfence_system();
         *(volatile uint32_t*) (peer_flag + slot_ar) = tag;
-        const unsigned long long t0 = (timeout_cycles || spin_ar_cycles != nullptr) ? clock64() : 0ull;
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        const unsigned long long ns0 = (spin_ar_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) (local_flag + slot_ar) < tag) {
             if ((++it & 1023u) == 0u) {
@@ -1088,7 +1106,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                 }
             }
         }
-        if (spin_ar_cycles != nullptr) *spin_ar_cycles += (unsigned long long) (clock64() - t0);
+        if (spin_ar_ns != nullptr) *spin_ar_ns += (ep2_now_ns() - ns0);
     }
     __syncthreads();
     if (s_err != 0) return;
@@ -1115,8 +1133,8 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
                                uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
                                const uint32_t* d_win_gen, uint32_t step, int rank,
                                unsigned long long timeout_cycles, void* stream,
-                               unsigned long long* spin_miss_cycles,
-                               unsigned long long* spin_ar_cycles) {
+                               unsigned long long* spin_miss_ns,
+                               unsigned long long* spin_ar_ns) {
     const int n4 = (n_tok * n_embd) >> 2;
     const int iters = (n4 + 255) / 256;
     if (n_tok < 1 || n_tok > 8 || k < 1 || k > 8 || n_tok * k > 64 || (n_embd & 3) != 0 || iters > 16) {
@@ -1130,19 +1148,19 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_cycles, spin_ar_cycles);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
     } else if (iters <= 8) {
         ep2_moe_combine_allreduce_kernel<8><<<1, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_cycles, spin_ar_cycles);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
     } else {
         ep2_moe_combine_allreduce_kernel<16><<<1, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_cycles, spin_ar_cycles);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns);
     }
     check("ep2_moe_combine_allreduce");
 }
