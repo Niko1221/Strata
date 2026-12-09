@@ -141,6 +141,49 @@ class GraphAgentTests(unittest.TestCase):
         self.assertEqual(tool_messages[0]["tool_call_id"], "call-1")
         self.assertIn("strata-repository-context-tool-result.v1", tool_messages[0]["content"])
 
+    def test_agent_verifier_holds_path_attribution_overclaim(self):
+        replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "verify-call", "type": "function",
+                    "function": {"name": "repository_context",
+                                 "arguments": json.dumps({"literals": ["src/main.rs"]})}
+                }]
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant",
+                "content": "src/main.rs is a resolved exact path-scope candidate observed."
+            }}]},
+        ]
+        evidence = graph_result()
+        evidence["requested_literals"] = ["src/main.rs"]
+        evidence["resolved_seed_literal"] = "src/main.rs"
+        evidence["literal_resolution"] = [{
+            "literal": "src/main.rs",
+            "status": "session_anchor_match_without_path_attribution",
+            "pages": 1, "returned_records": 1, "scoped_file_candidates": 0,
+            "observed_worktree_path_matches": 0, "project_context_matches": 1,
+            "anchors": [{
+                "session_id": "s1", "span_id": "p:1",
+                "trace_anchor_node_id": "anchor-1",
+                "anchor_state": "UNRESOLVED_SCOPE",
+                "file_scope_state": "UNRESOLVED_SCOPE",
+                "path_attribution": "not_established",
+            }],
+        }]
+        result = A.run_agent(
+            "Investigate src/main.rs",
+            enable_repository_context=True, model="strata/test",
+            model_call=lambda body: replies.pop(0),
+            bridge_call=lambda args: evidence,
+        )
+        self.assertFalse(result["answer_accepted"])
+        self.assertEqual(result["verification"]["status"], "flagged")
+        self.assertIn(
+            "path_attribution_overclaim",
+            {flag["code"] for flag in result["verification"]["flags"]},
+        )
+
     def test_no_native_trace_anchor_is_delivered_as_explicit_incomplete_evidence(self):
         value = json.loads(A.compact_context(no_anchor_result()))
         self.assertEqual(value["retrieval_status"], "no_native_trace_anchor")
