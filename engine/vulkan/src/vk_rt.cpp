@@ -111,6 +111,10 @@ struct Context::Impl {
                                            // from mid-stream (fresh GTT BOs fail
                                            // inside a loaded process)
     std::vector<VkDeviceSize> spill_used;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;  // cached across run_graph calls:
+    uint32_t dpool_sets = 0, dpool_bufs = 0;  // per-dispatch debug paths would
+                                              // create/destroy pools ~2k times
+                                              // (RADV mid-stream BO exhaustion)
 };
 
 Context::Context() : impl_(new Impl) {
@@ -367,6 +371,7 @@ Context::~Context() {
         }
         for (auto& l : impl_->libs)
             for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
+        if (impl_->dpool) vkDestroyDescriptorPool(impl_->dev, impl_->dpool, nullptr);
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
             if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
@@ -2219,8 +2224,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
 
-    // STRATA_VK_TIME_GRAPH: a timestamp before each dispatch plus one after
-    // the last; durations attribute to the pipeline name after the fence.
+    // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
+    // plus a COMPUTE_SHADER stamp after each; durations attribute to the
+    // pipeline name after the fence.
     const bool time_graph = std::getenv("STRATA_VK_TIME_GRAPH") != nullptr;
     VkQueryPool qpool = VK_NULL_HANDLE;
     if (time_graph) {
@@ -2235,15 +2241,25 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
     }
 
-    // Descriptor pool sized for this tape: one set per dispatch, up to
-    // 4 descriptors per declared binding (sec4[4] chunk select).
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 64};
-    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = (uint32_t)count;
-    dpi.poolSizeCount = 1;
-    dpi.pPoolSizes = &ps;
-    VkDescriptorPool dpool;
-    vk_check(vkCreateDescriptorPool(i.dev, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
+    // Descriptor pool cached across calls (grows to the largest tape seen;
+    // reset after each submit frees the sets of that call). One set per
+    // dispatch; each set can bind sec4[64] pieces plus ~16 other buffers,
+    // so budget 128 storage descriptors per set.
+    const uint32_t want_sets = (uint32_t)count, want_bufs = (uint32_t)count * 128;
+    if (i.dpool == VK_NULL_HANDLE || i.dpool_sets < want_sets ||
+        i.dpool_bufs < want_bufs) {
+        if (i.dpool) vkDestroyDescriptorPool(i.dev, i.dpool, nullptr);
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, want_bufs};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = want_sets;
+        dpi.poolSizeCount = 1;
+        dpi.pPoolSizes = &ps;
+        vk_check(vkCreateDescriptorPool(i.dev, &dpi, nullptr, &i.dpool),
+                 "vkCreateDescriptorPool");
+        i.dpool_sets = want_sets;
+        i.dpool_bufs = want_bufs;
+    }
+    VkDescriptorPool dpool = i.dpool;
 
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
@@ -2379,17 +2395,19 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                     vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
                 }
         }
-        if (time_graph)
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool,
-                                (uint32_t)k);
+        if (time_graph && k == 0)
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
         if (d.indirect)
             vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
         else
             vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
+        // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
+        // drain, so durations attribute to real work even without barriers
+        // (TOP_OF_PIPE stamps fire at command processing and under-count).
+        if (time_graph)
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool,
+                                (uint32_t)k + 1);
     }
-    if (time_graph)
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool,
-                            (uint32_t)count);
     vkEndCommandBuffer(cb);
 
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -2418,7 +2436,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     }
     vkDestroyFence(i.dev, fence, nullptr);
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
-    vkDestroyDescriptorPool(i.dev, dpool, nullptr);
+    vkResetDescriptorPool(i.dev, dpool, 0);  // frees this call's sets
     return gpu;
 }
 

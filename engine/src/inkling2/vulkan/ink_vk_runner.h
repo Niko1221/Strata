@@ -422,6 +422,8 @@ struct InkVulkanRunner {
             layer_homog_dn[il] = hd ? d0 : -1;
             layer_gu_mask[il] = gm;
             layer_dn_mask[il] = dm;
+            if (getenv("INK_VK_CODECS"))
+                fprintf(stderr, "[ink_vk] L%d gu_mask=%08x dn_mask=%08x\n", il, gm, dm);
             layer_rco_gu_mask[il] = rgm;
             layer_rco_dn_mask[il] = rdm;
             layer_all_rco_gu[il] = all_rg && (rgm != 0);
