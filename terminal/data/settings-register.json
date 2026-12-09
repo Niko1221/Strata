@@ -66066,7 +66066,7 @@
    ],
    "parse": "flag",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -66080,7 +66080,7 @@
    "last_date": "2026-12-09",
    "status": "research",
    "owner": "inkling2/hip",
-   "note": "[gfx906] force the small rocBLAS FP16 GEMM fallback for Inkling on gfx906.",
+   "note": "[gfx906] opt-in experimental rocBLAS FP16 fallback for Inkling; default off until hardware comparison.",
    "retire_after": "",
    "retired_in": ""
   },

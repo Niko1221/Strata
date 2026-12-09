@@ -23,7 +23,7 @@ run swap swapon --show
 run pci_gpus bash -lc "lspci -nn | grep -Ei 'vga|display|3d|accel|1002|10de'"
 run pci_amd_verbose bash -lc "lspci -nnvv -d 1002: 2>/dev/null | sed -n '1,260p'"
 run drm_ls bash -lc "ls -la /dev/kfd /dev/dri/* 2>/dev/null || true"
-run dmesg_amdgpu bash -lc "if ! dmesg 2>/dev/null | grep -iE 'amdgpu|gfx906|vega20|kfd|xgmi|mi50|radeon vii' | tail -200; then echo 'dmesg unavailable or no matching lines (permission denied is expected without root)'; fi"
+run dmesg_amdgpu bash -lc "set -o pipefail; if ! dmesg 2>/dev/null | grep -iE 'amdgpu|gfx906|vega20|kfd|xgmi|mi50|radeon vii' | tail -200; then echo 'dmesg unavailable or no matching lines (permission denied is expected without root)'; fi"
 run rocm_info bash -lc "if command -v rocminfo >/dev/null 2>&1; then rocminfo || echo 'rocminfo failed (see stderr above)'; else echo 'rocminfo not installed'; fi"
 run rocm_smi bash -lc "if command -v rocm-smi >/dev/null 2>&1; then rocm-smi -a || echo 'rocm-smi failed (see stderr above)'; else echo 'rocm-smi not installed'; fi"
 run hipcc bash -lc "command -v hipcc >/dev/null 2>&1 && hipcc --version || echo 'hipcc missing'"

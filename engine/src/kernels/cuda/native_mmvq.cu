@@ -2642,11 +2642,10 @@ template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R, so
-    // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  R > 1 cuts the wave count and lets a wave
-    // keep several rows' weight loads in flight; the q8_1 activation words are then read once per row (L1 hits).
+    // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R.
     // STRATA_MMVQ_WAVE_R=2 or 4 (default 1) applies where the row count pays (n_out >= 2560; the test
-    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
+    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets a wide-shape parity test run).
+    // Dedicated R=2/R=4 vs R=1 output comparison is still required before enabling this on hardware.
     static const int g_wave_r = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
         const int r = v != nullptr ? std::atoi(v) : 1;

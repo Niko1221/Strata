@@ -258,14 +258,9 @@ private:
     RbGemmEx    rb_gemm_ex_    = nullptr;
 
     static bool want_rocblas() noexcept {
+        // rocBLAS FP16 is an experimental gfx906 bring-up path. Keep it opt-in until
+        // it has been compared against the upstream path on real hardware.
         if (const char* env = std::getenv("STRATA_ROCBLAS")) return std::atoi(env) != 0;
-#ifndef _WIN32
-        int dev = 0;
-        hipDeviceProp_t prop{};
-        if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-            return std::strncmp(prop.gcnArchName, "gfx906", 6) == 0;
-        }
-#endif
         return false;
     }
 

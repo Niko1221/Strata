@@ -7454,7 +7454,7 @@ private:
             } else if (dn_code == CODE_GGUF_RAW) {
                 launch_gguf_linear(body_dev, dn_offset, 0, act_buf, y_out_f32, m_e, D, inter, inter, stream_);
             } else {
-                launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), act_buf, y_out_f32, m_e, D, inter, stream_);
+                launch_sk_paired2_linear(body_dev + dn_offset, dn_code, nullptr, act_buf, y_out_f32, m_e, D, inter, stream_);
             }
         }
     }
