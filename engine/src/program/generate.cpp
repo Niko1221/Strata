@@ -132,6 +132,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "strata/core/green_ctx.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -6662,6 +6663,125 @@ int main(int argc, char** argv) {
     }
     void* const main_cs = (void*) main_stream;
 
+    // Opt-in G2 disjoint two-way CUDA Green Contexts (#8962; inspired by MIT PcificLtd/perence).
+    // Declared before sp/ver/df2/slot_df2 so every green stream is destroyed before GreenPartition::~GreenPartition().
+    strata::core::GreenPartition green_part;
+    struct GreenPrefillStreams {
+        cudaStream_t cs = nullptr;
+        cudaStream_t side = nullptr;
+        ~GreenPrefillStreams() {
+            if (cs) (void) cudaStreamDestroy(cs);
+            if (side) (void) cudaStreamDestroy(side);
+        }
+    } green_pf_streams;
+    // Persistent worker thread for STRATA_BATCH_CONCURRENT_READ=1 (#8962): keeps thread_local GPU workspaces
+    // (such as gdn_chunk Ws) alive across chunks so thread exit never triggers cudaFree() device-wide stalls,
+    // sets primary_device once on the worker thread, and unpins off the decode host core once at startup.
+    // Owns cv_done internally so wait() can never race with stack destruction of a caller condition variable.
+    struct ConcReadWorker {
+        int device = 0;
+        std::mutex mu;
+        std::condition_variable cv_job;
+        std::condition_variable cv_done;
+        std::function<void()> fn;
+        bool has_job = false;
+        bool busy = false;
+        bool quit = false;
+        std::thread th;
+
+        void ensure_started() {
+            if (th.joinable()) return;
+            const int dev = device;
+            th = std::thread([this, dev] {
+                if (dev != 0) (void) cudaSetDevice(dev);
+#if !defined(_WIN32)
+                if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+#endif
+                for (;;) {
+                    std::function<void()> job;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_job.wait(lk, [this] { return has_job || quit; });
+                        if (quit && !has_job) break;
+                        job = std::move(fn);
+                        has_job = false;
+                    }
+                    if (job) job();
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        busy = false;
+                    }
+                    cv_done.notify_all();
+                }
+            });
+        }
+
+        void submit(std::function<void()> job) {
+            ensure_started();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = std::move(job);
+                has_job = true;
+                busy = true;
+            }
+            cv_job.notify_one();
+        }
+
+        void wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this] { return !busy; });
+        }
+
+        ~ConcReadWorker() {
+            if (!th.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                quit = true;
+            }
+            cv_job.notify_one();
+            th.join();
+        }
+    } conc_worker;
+    conc_worker.device = primary_device;
+    const bool conc1 = [] {
+        const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int green_prefill_sms_req = strata::core::green_prefill_sms_env(std::getenv("STRATA_GREEN_PREFILL_SMS"));
+    const int64_t green_min_tokens = strata::core::green_min_tokens_env(std::getenv("STRATA_GREEN_PREFILL_MIN_TOKENS"));
+    if (green_prefill_sms_req > 0) {
+        if (!o.serve || o.batch < 2 || !o.layer_split.empty() || !o.no_prefill_borrow || !conc1) {
+            std::fprintf(stderr,
+                         "strata batch: STRATA_GREEN_PREFILL_SMS=%d ignored (requires --serve --batch >=2 single GPU, "
+                         "--no-prefill-borrow, and STRATA_BATCH_CONCURRENT_READ=1)\n",
+                         green_prefill_sms_req);
+        } else {
+            std::string gerr;
+            if (green_part.init(primary_device, green_prefill_sms_req, gerr)) {
+                int plo = 0, phi = 0;
+#if STRATA_HAVE_CUDA_GREEN_CTX
+                (void) cudaDeviceGetStreamPriorityRange(&plo, &phi);
+#endif
+                (void) phi;
+                if (green_part.create_prefill_stream(&green_pf_streams.cs, plo) &&
+                    green_part.create_prefill_stream(&green_pf_streams.side, plo)) {
+                    std::fprintf(stderr,
+                                 "strata batch: G2 disjoint CUDA Green Contexts active on CUDA%d: prefill=%d SMs + decode=%d SMs "
+                                 "(total=%d SMs, G3 chunk gate>=%lld tokens; inspired by MIT PcificLtd/perence)\n",
+                                 primary_device, green_part.prefill_sms(), green_part.decode_sms(), green_part.total_sms(),
+                                 (long long) green_min_tokens);
+                } else {
+                    if (green_pf_streams.cs) { (void) cudaStreamDestroy(green_pf_streams.cs); green_pf_streams.cs = nullptr; }
+                    if (green_pf_streams.side) { (void) cudaStreamDestroy(green_pf_streams.side); green_pf_streams.side = nullptr; }
+                    green_part.destroy();
+                    std::fprintf(stderr, "strata batch: G2 Green Context prefill stream create failed; falling back to default streams\n");
+                }
+            } else {
+                std::fprintf(stderr, "strata batch: G2 Green Context unavailable (%s); falling back to default streams\n", gerr.c_str());
+            }
+        }
+    }
+
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
     // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
     // while a graph is being CAPTURED - arming `ss.block.dump` afterwards would produce a file of zeros that
@@ -9028,6 +9148,7 @@ int main(int argc, char** argv) {
                 std::string e2;
                 for (int b = 0; b < o.batch; ++b) {
                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
+                    if (green_part.active() && !multi_gpu) d->set_green_ctx(&green_part);
                     if (!d->clone_alloc(df2, e2)) {
                         std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
                         return 1;
@@ -14399,6 +14520,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -22086,9 +22208,37 @@ int main(int argc, char** argv) {
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
+            // Opt-in STRATA_BATCH_ITL_TARGET_MS=T (one GPU, off the pipeline and the layer split): while at least one
+            // slot is decoding, cap both the lent prefill workspace (`lend()`) and each read piece (`read_part()`) to
+            // roughly T ms (`busy_piece_cap`: T x measured read rate, seeded at 15000 tok/s before the first piece).
+            // Capping `lend()` alongside `read_part()` avoids borrowing gigabytes of expert cache slots for a full
+            // 8K/16K chunk when reading ~1-2K pieces (which would otherwise re-stream every lent expert per piece and
+            // force CPU-expert decode fallbacks between pieces).  When no slot is decoding, both `lend()` and
+            // `read_part()` stay at the full chunk (unset = byte-identical behavior).
+            static const double itl_target_ms = [] {
+                const char* v = std::getenv("STRATA_BATCH_ITL_TARGET_MS");
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+            }();
+            constexpr double kItlSeedTokS = 15000.0;
+            static const int64_t itl_min_env = [] {
+                const char* v = std::getenv("STRATA_BATCH_ITL_MIN_CHUNK");
+                return v != nullptr ? (int64_t) std::max(1LL, std::atoll(v)) : (int64_t) -1;
+            }();
+            static double itl_rate = 0.0;   // tok/s of full pieces read with ITL cap enabled (EWMA, half weight)
+            // Disable busy piece/borrow capping only when concurrent read is actually active (requires --no-prefill-borrow).
+            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped && stages.empty() &&
+                                      !o.prefill_head_alias && !(conc1 && o.no_prefill_borrow);
+            auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
+                if (!itl_eligible || !batch_on()) return chunk;
+                const int64_t lo = itl_min_env > 0 ? itl_min_env
+                                                   : std::max<int64_t>(512, strata::prefill::Prefill::stream_all_min_tokens());
+                return strata::program::busy_piece_cap(chunk, itl_target_ms, itl_rate > 0.0 ? itl_rate : kItlSeedTokS, lo, 256);
+            };
+            bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+                itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -22129,7 +22279,9 @@ int main(int argc, char** argv) {
                                        : split_small > 0 && tokens <= split_small_max ? std::min(want_full, split_small)
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
-                const int64_t want = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
+                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
+                itl_lent_capped = want < want_raw;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -22241,6 +22393,13 @@ int main(int argc, char** argv) {
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
                 if (any) res_upload();
+                if (itl_lent_capped) {
+                    int64_t n_lent = 0;
+                    for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
+                    std::fprintf(stderr, "strata batch: busy lend cap %lld -> %lld tokens (%lld cache slots lent, target %.0f ms)\n",
+                                 (long long) want_raw, (long long) want, (long long) n_lent, itl_target_ms);
+                    std::fflush(stderr);
+                }
                 if (trace) {
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
@@ -22428,28 +22587,33 @@ int main(int argc, char** argv) {
                     }
                     return run_ok;
                 };
-                // STRATA_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
-                // thread of its own while this thread keeps the slots' batch windows going, so the decoding slots do not
-                // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
-                // borrows no cache slots (--no-prefill-borrow), so the windows' experts stay where they are.  The same
-                // bytes are computed as in the serial form (a window's rows do not depend on what else is on the GPU).
-                static const bool conc1 = [] {
-                    const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
-                    return v != nullptr && std::atoi(v) != 0;
-                }();
+                // STRATA_BATCH_CONCURRENT_READ=1 (`conc1` above, opt-in, one GPU, --batch with --no-prefill-borrow):
+                // the prompt is read on a thread of its own while this thread keeps the slots' batch windows going, so
+                // the decoding slots do not stop for an admission.  The prompt writes the main session, the windows the
+                // slots' sessions; the prompt borrows no cache slots (--no-prefill-borrow), so the windows' experts stay
+                // where they are.  The same bytes are computed as in the serial form (a window's rows do not depend on
+                // what else is on the GPU).
+                bool last_conc_green = false;
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
+                    last_conc_green = false;
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0))
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
                         // starting a reader alongside batch windows (which may also pad those idle slots).
                         return run(q, r);
+                    const bool use_green_pf = strata::core::green_chunk_eligible(
+                        green_part.active() && green_pf_streams.cs != nullptr, r - q, green_min_tokens);
+                    if (use_green_pf) {
+                        sp.set_compute_stream((void*) green_pf_streams.cs, (void*) green_pf_streams.side);
+                        last_conc_green = true;
+                    }
                     std::atomic<bool> done{false};
                     bool read_ok = false;
                     in_prompt_read = true;
                     conc_read = true;
                     strata::prefill::Prefill::set_share_blocked(true);
-                    std::thread reader([&] {
-                        try {   // (an exception leaving a std::thread ends the process: a failed read instead)
+                    conc_worker.submit([&] {
+                        try {   // (an exception leaving the worker ends the process: a failed read instead)
                             read_ok = run(q, r);
                         } catch (const std::exception& x) {
                             read_ok = false;
@@ -22484,11 +22648,15 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    reader.join();
+                    conc_worker.wait();
+                    if (use_green_pf) {
+                        sp.set_compute_stream(main_cs, nullptr);
+                    }
                     in_prompt_read = false;
                     conc_read = false;
-                    std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
-                                 (long long) (r - q), std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
+                    std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own%s in %.0f ms; the slots ran %lld windows meanwhile\n",
+                                 (long long) (r - q), use_green_pf ? " [G2 green prefill]" : "",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
                                  (long long) (bt_windows - windows0));
                     if (!step_ok) {
                         batch_fatal = true;
@@ -22887,13 +23055,33 @@ int main(int argc, char** argv) {
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
+                const bool itl_on = itl_eligible && !pr_on && !planned;
+                int64_t itl_pieces = 0, itl_min_seen = 0;
+                auto piece_for = [&]() -> int64_t {
+                    return itl_on ? itl_cap_chunk(piece) : piece;
+                };
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    const int64_t pc = piece_for();
+                    const int64_t r = std::min(b0, q + pc);
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
+                    if (itl_on && piece_ms > 0.0 && piece_tokens == pc) {
+                        const double rate = 1000.0 * (double) piece_tokens / piece_ms;
+                        itl_rate = itl_rate > 0.0 ? 0.5 * (itl_rate + rate) : rate;
+                    }
+                    if (pc < piece || (itl_lent_capped && itl_on)) {   // a busy-capped piece (via lend or read_part)
+                        ++itl_pieces;
+                        itl_min_seen = itl_min_seen > 0 ? std::min(itl_min_seen, pc) : pc;
+                        if (itl_pieces == 1 || trace) {
+                            std::fprintf(stderr, "strata batch: busy piece %lld of %lld tokens (chunk %lld, target %.0f ms) in %.0f ms; "
+                                                 "read rate now %.0f tok/s\n", (long long) piece_tokens, (long long) pc, (long long) piece,
+                                         itl_target_ms, piece_ms, itl_rate);
+                            std::fflush(stderr);
+                        }
+                    }
                     q = r;
                     if (q >= b0) continue;
                     int ys = -1;
@@ -22932,7 +23120,8 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - td).count());
                         continue;
                     }
-                    if (decode_share <= 0.0 || !batch_on()) continue;
+                    static const bool decode_share_explicit = std::getenv("STRATA_BATCH_DECODE_SHARE") != nullptr;
+                    if (decode_share <= 0.0 || !batch_on() || (last_conc_green && !decode_share_explicit)) continue;
                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     const auto td = Clock::now();
                     in_prompt_read = true;
@@ -22949,6 +23138,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (pr_on) { pr_prev_end = Clock::now(); pr_have_prev = true; }   // for the next read's lead-in
+                if (itl_pieces > 0)
+                    std::fprintf(stderr, "strata batch: %lld busy pieces (smallest %lld tokens, chunk %lld) for a read of %lld tokens\n",
+                                 (long long) itl_pieces, (long long) itl_min_seen, (long long) piece, (long long) (b0 - a0));
                 return true;
             };
             apply_pending(true);

@@ -2851,6 +2851,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_ITL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 22224,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md"
+   ],
+   "first_commit": null,
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "minimum sub-chunk token floor when STRATA_BATCH_ITL_TARGET_MS caps busy prefill pieces (default max(512, stream floor))"
+  },
+  {
+   "name": "STRATA_BATCH_ITL_TARGET_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 22219,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md"
+   ],
+   "first_commit": null,
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "opt-in target prefill piece duration in ms while batch slots decode (caps one-GPU busy prefill pieces; unset = off)"
+  },
+  {
    "name": "STRATA_BATCH_MTP",
    "backends": [
     "cuda-hip",
@@ -13991,6 +14057,72 @@
    "note": "[reviewed] Documented in the DETAILS settings table as =1 graph node priority. [docs/DETAILS.md:1622]",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_GREEN_PREFILL_MIN_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6751,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "512",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md"
+   ],
+   "first_commit": null,
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "minimum concurrent prefill chunk size (tokens) routed onto the CUDA Green Context prefill partition (default 512)"
+  },
+  {
+   "name": "STRATA_GREEN_PREFILL_SMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md"
+   ],
+   "first_commit": null,
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "opt-in SM count for the prefill partition of two-way disjoint CUDA Green Contexts (0/unset = off; requires --no-prefill-borrow and STRATA_BATCH_CONCURRENT_READ=1)"
   },
   {
    "name": "STRATA_GROUPED_PAIR_MIN_HITS",

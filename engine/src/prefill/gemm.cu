@@ -799,6 +799,16 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+void Gemm::set_stream(void* stream, void* side_override) {
+    stream_ = stream;
+    side_stream_override_ = side_override;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (handle_ != nullptr) {
+        (void) cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream);
+    }
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
@@ -1665,9 +1675,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
-        (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
-        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
-        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
+        void* const ss = side_stream_override_ != nullptr ? side_stream_override_ : side_stream_;
+        (void) cudaStreamWaitEvent((cudaStream_t) ss, (cudaEvent_t) side_free_[side_cur_], 0);
+        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, ss);
+        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) ss);
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
         f16(X, s, Y, T, N, K, ldy, beta);
         (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);

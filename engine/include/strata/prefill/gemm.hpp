@@ -80,6 +80,8 @@ public:
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
+    /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
+    void set_stream(void* stream, void* side_override = nullptr);
 
 private:
     void* handle_ = nullptr;
@@ -93,6 +95,7 @@ private:
     // the scratch the next native() dequantizes into (0: scratch_, 1: side_scratch_)
     uint16_t* side_scratch_ = nullptr;
     void* side_stream_ = nullptr;
+    void* side_stream_override_ = nullptr;
     void* side_ready_[2] = {};
     void* side_free_[2] = {};
     int side_cur_ = 0;
