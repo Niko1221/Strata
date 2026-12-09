@@ -1,0 +1,30 @@
+// ink_sconv4_prefill_single.comp - port of ink_metal_ops.metal:ink_sconv4_prefill_single
+// grid (M, ceil(C/256), 1), 256 threads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XI  { float x_in[]; };
+layout(set=0, binding=1) readonly buffer SW  { float static_w[]; };
+layout(set=0, binding=2) readonly buffer DT  { float dyn_taps[]; };
+layout(set=0, binding=3) readonly buffer HP  { float hist_pool[]; };
+layout(set=0, binding=4) writeonly buffer YO { float y_out[]; };
+layout(push_constant) uniform PC { int slot; int M; int C; int has_dyn; } pc;
+
+void main() {
+    const int m = int(gl_WorkGroupID.x);
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationID.x);
+    if (m >= pc.M || c >= pc.C) return;
+    const uint hb = uint(pc.slot) * 3u * uint(pc.C);
+    const float cur = x_in[uint(m) * uint(pc.C) + uint(c)];
+    const float h2 = (m >= 1) ? x_in[uint(m - 1) * uint(pc.C) + uint(c)] : hist_pool[hb + 2u * uint(pc.C) + uint(c)];
+    const float h1 = (m >= 2) ? x_in[uint(m - 2) * uint(pc.C) + uint(c)] : hist_pool[hb + uint(1 + m) * uint(pc.C) + uint(c)];
+    const float h0 = (m >= 3) ? x_in[uint(m - 3) * uint(pc.C) + uint(c)] : hist_pool[hb + uint(m) * uint(pc.C) + uint(c)];
+    const vec4 sw = vec4(static_w[uint(c) * 4u], static_w[uint(c) * 4u + 1u],
+                         static_w[uint(c) * 4u + 2u], static_w[uint(c) * 4u + 3u]);
+    const float scale = (pc.has_dyn != 0) ? (1.0f / 3.0f) : 0.4472135954999579f;
+    float acc = h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w;
+    if (pc.has_dyn != 0) {
+        const uint db = (uint(m) * 8u + uint(c >> 7)) * 4u;
+        const vec4 dt = vec4(dyn_taps[db], dyn_taps[db + 1u], dyn_taps[db + 2u], dyn_taps[db + 3u]);
+        acc += cur * dt.x + h2 * dt.y + h1 * dt.z + h0 * dt.w;
+    }
+    y_out[uint(m) * uint(pc.C) + uint(c)] = (cur + acc) * scale;
+}

@@ -1,0 +1,52 @@
+// dspark_score_512_bf16.comp - port of ink_metal_dspark.metal:dspark_score_512_bf16
+// grid (16,1,1), 256 threads = 32 cands/TG. W bf16 rows [id,2304].
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer W16 { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer Corr { vec4 xp[]; };
+layout(set=0, binding=2) readonly buffer CandV { float cv[]; };
+layout(set=0, binding=3) readonly buffer CandI { int ci[]; };
+layout(set=0, binding=4) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=5) writeonly buffer PartI { int pi[]; };
+
+shared float sh_v[8];
+shared int sh_i[8];
+
+vec4 w4(int id, int k2) {
+    const uint b = uint(id) * 2304u + uint(k2) * 4u;
+    return vec4(bf16_to_f32(uint(w[b])), bf16_to_f32(uint(w[b + 1])),
+                bf16_to_f32(uint(w[b + 2])), bf16_to_f32(uint(w[b + 3])));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int c0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    const int id0 = ci[c0 + 0], id1 = ci[c0 + 1], id2 = ci[c0 + 2], id3 = ci[c0 + 3];
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (int k = int(lane); k < 288; k += 32) {
+        const int k2 = k * 2;
+        const vec4 x0 = xp[k2], x1 = xp[k2 + 1];
+        a0 += dot(w4(id0, k2), x0) + dot(w4(id0, k2 + 1), x1);
+        a1 += dot(w4(id1, k2), x0) + dot(w4(id1, k2 + 1), x1);
+        a2 += dot(w4(id2, k2), x0) + dot(w4(id2, k2 + 1), x1);
+        a3 += dot(w4(id3, k2), x0) + dot(w4(id3, k2 + 1), x1);
+    }
+    const float v0 = cv[c0 + 0] + simd_sum(a0);
+    const float v1 = cv[c0 + 1] + simd_sum(a1);
+    const float v2 = cv[c0 + 2] + simd_sum(a2);
+    const float v3 = cv[c0 + 3] + simd_sum(a3);
+    if (lane == 0) {
+        float bv = v0; int bi = id0;
+        if (v1 > bv || (v1 == bv && id1 < bi)) { bv = v1; bi = id1; }
+        if (v2 > bv || (v2 == bv && id2 < bi)) { bv = v2; bi = id2; }
+        if (v3 > bv || (v3 == bv && id3 < bi)) { bv = v3; bi = id3; }
+        sh_v[sg] = bv; sh_i[sg] = bi;
+    }
+    barrier();
+    if (tid == 0) {
+        float bv = sh_v[0]; int bi = sh_i[0];
+        for (int s = 1; s < 8; ++s)
+            if (sh_v[s] > bv || (sh_v[s] == bv && sh_i[s] < bi)) { bv = sh_v[s]; bi = sh_i[s]; }
+        pv[gl_WorkGroupID.x] = bv; pi[gl_WorkGroupID.x] = bi;
+    }
+}

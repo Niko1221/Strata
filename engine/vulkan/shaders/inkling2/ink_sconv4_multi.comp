@@ -1,0 +1,50 @@
+// ink_sconv4_multi.comp - grid (n_active_slots, ceil(C/256), 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+layout(set=0, binding=1) readonly buffer StaticW { float sw[]; };
+layout(set=0, binding=2) readonly buffer DynTaps { float dt[]; };
+layout(set=0, binding=3) buffer HistPool { float hist[]; };
+layout(set=0, binding=4) readonly buffer ActiveSlots { int asl[]; };
+layout(set=0, binding=5) readonly buffer SlotOff { int soff[]; };
+layout(set=0, binding=6) readonly buffer SlotCnt { int scnt[]; };
+layout(set=0, binding=7) readonly buffer SlotIdx { int sidx[]; };
+layout(set=0, binding=8) writeonly buffer YOut { float y[]; };
+layout(set=0, binding=9) writeonly buffer RingOut { float ring[]; };
+layout(push_constant) uniform PC { int C; int has_dyn; int save_ring; } pc;
+
+void main() {
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= pc.C) return;
+    const int si = int(gl_WorkGroupID.x);
+    const int slot = asl[si];
+    const int off = soff[si];
+    const int cnt = scnt[si];
+    const uint hb = uint(uint(slot)) * 3 * uint(uint(pc.C));
+    float h0 = hist[hb + uint(0 * pc.C + c)];
+    float h1 = hist[hb + uint(1 * pc.C + c)];
+    float h2 = hist[hb + uint(2 * pc.C + c)];
+    const vec4 swv = vec4(sw[uint(c)*4], sw[uint(c)*4+1], sw[uint(c)*4+2], sw[uint(c)*4+3]);
+    const float scale = (pc.has_dyn != 0) ? (1.0 / 3.0) : 0.4472135954999579;
+    const int hd_idx = c >> 7;
+    for (int k = 0; k < cnt; ++k) {
+        const int m = sidx[off + k];
+        const float cur = x[uint(uint(m)) * uint(uint(pc.C)) + uint(c)];
+        float acc = h0 * swv.x + h1 * swv.y + h2 * swv.z + cur * swv.w;
+        if (pc.has_dyn != 0) {
+            const uint db = (uint(uint(m)) * 8 + uint(uint(hd_idx))) * 4;
+            const vec4 dtv = vec4(dt[db], dt[db+1], dt[db+2], dt[db+3]);
+            acc += cur * dtv.x + h2 * dtv.y + h1 * dtv.z + h0 * dtv.w;
+        }
+        y[uint(uint(m)) * uint(uint(pc.C)) + uint(c)] = (cur + acc) * scale;
+        h0 = h1; h1 = h2; h2 = cur;
+        if (pc.save_ring != 0 && si == 0 && k < 8) {
+            const uint rb = uint(k) * 3 * uint(uint(pc.C));
+            ring[rb + uint(0 * pc.C + c)] = h0;
+            ring[rb + uint(1 * pc.C + c)] = h1;
+            ring[rb + uint(2 * pc.C + c)] = h2;
+        }
+    }
+    hist[hb + uint(0 * pc.C + c)] = h0;
+    hist[hb + uint(1 * pc.C + c)] = h1;
+    hist[hb + uint(2 * pc.C + c)] = h2;
+}

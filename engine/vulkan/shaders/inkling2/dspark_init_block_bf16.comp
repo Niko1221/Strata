@@ -1,0 +1,25 @@
+// dspark_init_block_bf16.comp - port of ink_metal_dspark.metal:dspark_init_block_bf16
+// grid (8, 1, 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer EmbedW { uint16_t ew[]; };
+layout(set=0, binding=1) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=2) readonly buffer MaskE { float me[]; };
+layout(set=0, binding=3) writeonly buffer CurO { float co[]; };
+layout(push_constant) uniform PC { int anchor_tok; } pc;
+
+void main() {
+    const uint b = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+    const uint d0 = b * INK_D;
+    if (b == 0) {
+        const uint r0 = uint(pc.anchor_tok) * INK_D;
+        float ss = 0.0;
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float v = bf16_to_f32(uint(ew[r0 + d]));
+            ss += v * v;
+        }
+        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) co[d0 + d] = bf16_to_f32(uint(ew[r0 + d])) * inv * nw[d];
+    } else {
+        for (uint d = tid; d < INK_D; d += 256) co[d0 + d] = me[d];
+    }
+}

@@ -1,0 +1,18 @@
+// dspark_markov_rnn_update.comp - port of ink_metal_dspark.metal:dspark_markov_rnn_update
+// grid 1, 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Proj { float pj[]; };
+layout(set=0, binding=1) readonly buffer ProjB { float pb[]; };
+layout(set=0, binding=2) buffer StateB { float st[]; };
+layout(set=0, binding=3) writeonly buffer LatO { float lo[]; };
+
+void main() {
+    const uint r = gl_LocalInvocationIndex;
+    const float p0 = pj[r] + pb[r];
+    const float p1 = pj[256 + r] + pb[256 + r];
+    const float p2 = pj[512 + r] + pb[512 + r];
+    const float gate = 1.0 / (1.0 + exp(-p0));
+    const float cand = tanh(clamp(p1, -15.0, 15.0));
+    st[r] = cand + gate * (st[r] - cand);
+    lo[r] = tanh(clamp(p2, -15.0, 15.0));
+}

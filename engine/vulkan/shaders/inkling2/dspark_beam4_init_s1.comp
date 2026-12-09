@@ -1,0 +1,70 @@
+// dspark_beam4_init_s1.comp - port of ink_metal_dspark.metal:dspark_beam4_init_s1
+// grid (1,1,1), 256 threads. Seeds 4 beams + pool[0..3] + copies state_s1 -> states_in[0..3].
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) readonly buffer StS1 { float s1[]; };
+layout(set=0, binding=3) writeonly buffer StIn { float si[]; };
+layout(set=0, binding=4) writeonly buffer BToks { int bt[]; };
+layout(set=0, binding=5) writeonly buffer BLogp { float bl[]; };
+layout(set=0, binding=6) writeonly buffer BPidx { int bp[]; };
+struct DspPoolNode { int tok; int parent_pool; int depth; float logp; };
+layout(set=0, binding=7) writeonly buffer Pool { DspPoolNode pool[]; };
+layout(push_constant) uniform PC { int nparts; } pc;
+
+shared float sh_v[256 * 4];
+shared int sh_i[256 * 4];
+
+void top4_insert(inout float tv[4], inout int ti[4], float v, int idx) {
+    if (v > tv[3] || (v == tv[3] && idx < ti[3])) {
+        int pos = 3;
+        while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && idx < ti[pos - 1]))) {
+            tv[pos] = tv[pos - 1]; ti[pos] = ti[pos - 1]; --pos;
+        }
+        tv[pos] = v; ti[pos] = idx;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const float stv = s1[tid];
+    si[0 * 256 + tid] = stv;
+    si[1 * 256 + tid] = stv;
+    si[2 * 256 + tid] = stv;
+    si[3 * 256 + tid] = stv;
+
+    float tv[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    int ti[4] = int[4](0, 0, 0, 0);
+    for (int p = int(tid); p < pc.nparts; p += 256) {
+        for (int k = 0; k < 4; ++k) top4_insert(tv, ti, pv[p * 4 + k], pi[p * 4 + k]);
+    }
+    for (int k = 0; k < 4; ++k) { sh_v[tid * 4 + k] = tv[k]; sh_i[tid * 4 + k] = ti[k]; }
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float bv[4] = float[4](sh_v[tid * 4 + 0], sh_v[tid * 4 + 1], sh_v[tid * 4 + 2], sh_v[tid * 4 + 3]);
+            int bi[4] = int[4](sh_i[tid * 4 + 0], sh_i[tid * 4 + 1], sh_i[tid * 4 + 2], sh_i[tid * 4 + 3]);
+            const uint o = (tid + s) * 4;
+            for (int k = 0; k < 4; ++k) top4_insert(bv, bi, sh_v[o + k], sh_i[o + k]);
+            for (int k = 0; k < 4; ++k) { sh_v[tid * 4 + k] = bv[k]; sh_i[tid * 4 + k] = bi[k]; }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        const float v0 = sh_v[0];
+        float ex[4];
+        for (int k = 0; k < 4; ++k) ex[k] = exp(max(-20.0, sh_v[k] - v0));
+        const float z = ex[0] + ex[1] + ex[2] + ex[3] + 0.05 + 1.5 * ex[3];
+        const float logz = log(z);
+        for (int k = 0; k < 4; ++k) {
+            const float lp = log(max(1e-9, ex[k])) - logz;
+            bt[k] = sh_i[k];
+            bl[k] = lp;
+            bp[k] = k;
+            pool[k].tok = sh_i[k];
+            pool[k].parent_pool = -1;
+            pool[k].depth = 1;
+            pool[k].logp = lp;
+        }
+    }
+}

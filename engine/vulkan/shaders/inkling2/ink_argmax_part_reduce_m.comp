@@ -1,0 +1,32 @@
+// ink_argmax_part_reduce_m.comp - port of ink_metal_codecs.metal:ink_argmax_part_reduce_m
+// grid (M,1,1), 256 threads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) writeonly buffer OutIds { int oid[]; };
+layout(push_constant) uniform PC { int n_parts; } pc;
+
+shared float sh_v[256];
+shared int sh_i[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m = gl_WorkGroupID.x;
+    const uint base = m * uint(pc.n_parts);
+    float bv = -1e30; int bi = 0;
+    for (int i = int(tid); i < pc.n_parts; i += 256) {
+        const float v = pv[base + uint(i)]; const int idx = pi[base + uint(i)];
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    sh_v[tid] = bv; sh_i[tid] = bi;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sh_v[tid + s] > sh_v[tid] || (sh_v[tid + s] == sh_v[tid] && sh_i[tid + s] < sh_i[tid])) {
+                sh_v[tid] = sh_v[tid + s]; sh_i[tid] = sh_i[tid + s];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) oid[m] = sh_i[0];
+}

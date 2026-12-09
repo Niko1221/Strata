@@ -1,0 +1,29 @@
+// dspark_combine_argmax_s2.comp - port of ink_metal_dspark.metal:dspark_combine_argmax_s2
+// grid (1,1,1), 256 threads. reduce 256 partials -> tok_chain[slot_i]
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) writeonly buffer TokC { int tc[]; };
+layout(push_constant) uniform PC { int slot_i; } pc;
+
+shared float sh_v[256];
+shared int sh_i[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    sh_v[tid] = pv[tid];
+    sh_i[tid] = pi[tid];
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v1 = sh_v[tid + s];
+            const int i1 = sh_i[tid + s];
+            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
+                sh_v[tid] = v1;
+                sh_i[tid] = i1;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) tc[pc.slot_i] = sh_i[0];
+}

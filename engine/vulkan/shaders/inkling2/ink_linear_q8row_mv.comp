@@ -1,0 +1,130 @@
+// ink_linear_q8row_mv.comp - grid ceil(N/16), 256 threads, 2 rows/subgroup
+// INK_Q8ROW_VEC (lib_q8vec, bound on RADV only): one packed uint per 4 int8
+// weights + one vec4 per 4 x floats - +3-4% on RX 9070, ~0.5% slower on Borealis.
+layout(local_size_x = 256) in;
+#ifdef INK_Q8ROW_VEC
+// Both views live in the vec build: (pc.K & 3) != 0 rows are 4-misaligned, so
+// the helpers fall back to scalar reads in-kernel (uniform branch, any K).
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBU { uint wu[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=1) readonly buffer XBV { vec4 xv[]; };
+#else
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+#endif
+layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+#ifdef INK_Q8ROW_VEC
+vec4 q4_at(uint eidx) {
+    if ((pc.K & 3) == 0) {
+        const int u = int(wu[eidx >> 2]);
+        return vec4(float(bitfieldExtract(u, 0, 8)), float(bitfieldExtract(u, 8, 8)),
+                    float(bitfieldExtract(u, 16, 8)), float(bitfieldExtract(u, 24, 8)));
+    }
+    return vec4(float(w[eidx]), float(w[eidx+1]), float(w[eidx+2]), float(w[eidx+3]));
+}
+vec4 x4_at(uint i, uint k) {
+    if ((pc.K & 3) == 0) return xv[i * uint(pc.K >> 2) + k];
+    const uint b = i * uint(pc.K) + k * 4;
+    return vec4(x[b], x[b+1], x[b+2], x[b+3]);
+}
+#else
+vec4 q4_at(uint eidx) {
+    return vec4(float(w[eidx]), float(w[eidx+1]), float(w[eidx+2]), float(w[eidx+3]));
+}
+vec4 x4_at(uint i, uint k) {
+    const uint b = i * uint(pc.K) + k * 4;
+    return vec4(x[b], x[b+1], x[b+2], x[b+3]);
+}
+#endif
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    if (row0 >= pc.N) return;
+    const bool has1 = (row0 + 1) < pc.N;
+    const float sc0 = wsc[row0];
+    const float sc1 = has1 ? wsc[row0 + 1] : 0.0;
+    const uint qb = uint(pc.N) * 4;
+    const uint b0 = qb + uint(row0) * uint(pc.K);
+    const uint b1 = qb + uint(row0 + (has1 ? 1 : 0)) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+    if (pc.M == 1) {
+        float a0 = 0.0, a1 = 0.0;
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 xv = x4_at(0u, uint(k));
+            a0 += dot(q4_at(b0 + uint(k)*4), xv);
+            if (has1) a1 += dot(q4_at(b1 + uint(k)*4), xv);
+        }
+        const float v0 = simd_sum(a0) * sc0;
+        if (lane == 0) y[row0] = v0;
+        if (has1) { const float v1 = simd_sum(a1) * sc1; if (lane == 0) y[row0 + 1] = v1; }
+        return;
+    }
+    if (pc.M <= 8) {
+        float a0[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        float a1[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = q4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? q4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < pc.M; ++i) {
+                const vec4 xv = x4_at(uint(i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < pc.M; ++i) {
+            const float v0 = simd_sum(a0[i]) * sc0;
+            if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]) * sc1; if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+        return;
+    }
+#ifdef INK_Q8ROW_VEC
+    // RADV-only (lib_q8vec binding): 16 tokens per weight pass, 4x fewer
+    // re-reads of the weight matrix. Measured -3% on Borealis mm16, so the
+    // scalar lib_codecs build keeps the 4-token block.
+    for (int m0 = 0; m0 < pc.M; m0 += 16) {
+        const int mm = min(16, pc.M - m0);
+        float a0[16] = float[16](0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.);
+        float a1[16] = float[16](0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = q4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? q4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < mm; ++i) {
+                const vec4 xv = x4_at(uint(m0 + i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]) * sc0;
+            if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]) * sc1; if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+    }
+#else
+    for (int m0 = 0; m0 < pc.M; m0 += 4) {
+        const int mm = min(4, pc.M - m0);
+        float a0[4] = float[4](0.,0.,0.,0.);
+        float a1[4] = float[4](0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = q4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? q4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < mm; ++i) {
+                const vec4 xv = x4_at(uint(m0 + i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]) * sc0;
+            if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]) * sc1; if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+    }
+#endif
+}

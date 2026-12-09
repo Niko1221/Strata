@@ -1,0 +1,33 @@
+// ink_embed_q8row.comp - port of ink_metal_ops.metal:ink_embed_q8row
+// embed_w aliased: binding0 as int8 rows AND f32 scales (Metal read both views of one buffer).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer EmbedW { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer EmbedSc { float esc[]; };
+layout(set=0, binding=1) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=2) readonly buffer TokIds { int ids[]; };
+layout(set=0, binding=3) readonly buffer IsImg { uint8_t img[]; };
+layout(set=0, binding=4) readonly buffer ImgEmb { float ie[]; };
+layout(set=0, binding=5) writeonly buffer CurOut { float o[]; };
+layout(push_constant) uniform PC { int V_padded; } pc;
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (img[m] != uint8_t(0)) {
+        for (uint d = tid; d < INK_D; d += 256)
+            o[uint(m) * INK_D + d] = ie[uint(m) * INK_D + d];
+        return;
+    }
+    const int id = ids[m];
+    const float sc = esc[id];
+    const uint row = uint(uint(pc.V_padded)) * 4 + uint(uint(id)) * INK_D;
+    float ss = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float v = float(w[row + d]) * sc;
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    for (uint d = tid; d < INK_D; d += 256) {
+        o[uint(m) * INK_D + d] = float(w[row + d]) * sc * inv * nw[d];
+    }
+}

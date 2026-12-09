@@ -1,0 +1,166 @@
+// ink_moe_dn_mm_gen.comp - cooperative-matrix MoE down projection + route
+// weight. Port of ink_metal_codecs.metal::ink_moe_dn_mm_gen for mixed-codec
+// layers (sf4 15, mx8 16, or paired-2-row sk S2..S8 per expert; GGUF stays on
+// the situ path via the dispatch gate). Indirect grid (36, n_tiles, 1) from
+// moe_plan's meta[8..10]; y indexes the (expert, <=32-pair) tile list. Each
+// workgroup owns a 32-pair x 64-col tile of the 2304-wide output space. The
+// tile's 8 16x16 fragments (2 m x 4 n) are stride-dealt over gl_NumSubgroups,
+// so the same source is correct on wave32 and wave64. RADV GFX1201 only
+// implements native 16x16x16 coopmat (WMMA); 8x8 KHR silently mis-lowers.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer Tiles { uvec2 tiles[]; };
+layout(set=0, binding=4) readonly buffer UOffB { int uoff_pad[]; };
+layout(set=0, binding=5) readonly buffer UCntB { int ucnt_pad[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) buffer YP { float y_pairs[]; };
+// Bindings 10..12 keep the Metal ABI's sec4 tail views occupied; vk reaches
+// every chunk through the binding-0 sec4[] array instead.
+layout(set=0, binding=10) readonly buffer Sp1 { uint8_t sp1[]; };
+layout(set=0, binding=11) readonly buffer Sp2 { uint8_t sp2[]; };
+layout(set=0, binding=12) readonly buffer Sp3 { uint8_t sp3[]; };
+
+shared float16_t sA[32 * 64];   // pair block (up to 32 pairs x 64-col K slice)
+shared float16_t sB[64 * 64];   // decoded weight tile, [n][k]
+shared float sC[8 * 256];        // f32 fragment readback (16x16 tiles)
+shared float sZ[256];           // zero tile for accumulator init
+shared int sh_pid[32];
+shared float sh_rw[32];
+
+void decode_sb_sf4_16(uint c, uint p_base, uint s_base, float outer,
+                      uint gn, uint k0, int b_idx, uint dst) {
+    const uint blk = (k0 >> 4) + uint(b_idx);
+    const float sc = e4m3_to_f32(uint(S4B(c, s_base + gn * 72u + blk))) * outer;
+    const uvec2 w8 = uvec2(SEC4U32(c, p_base + gn * 576u + blk * 8u),
+                           SEC4U32(c, p_base + gn * 576u + blk * 8u + 4u));
+    for (uint j = 0u; j < 16u; ++j)
+        sB[dst + j] = float16_t(moe_e2m1(((j < 8u ? w8.x >> (j * 4u)
+                                                 : w8.y >> ((j - 8u) * 4u)) & 15u)) * sc);
+}
+
+void decode_sb_mx8_16(uint c, uint w_base, uint s_base, uint row_bytes,
+                      uint s_row_bytes, uint gn, uint k0, int b_idx, uint dst) {
+    const uint col = k0 + uint(b_idx) * 16u;
+    const float sc = ue8m0_to_f32(uint(S4B(c, s_base + gn * s_row_bytes + (col >> 5))));
+    const uint wb = w_base + gn * row_bytes + col;
+    const uvec4 ww = uvec4(SEC4U32(c, wb), SEC4U32(c, wb + 4u),
+                           SEC4U32(c, wb + 8u), SEC4U32(c, wb + 12u));
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint w = ww[j];
+        sB[dst + j * 4u + 0u] = float16_t(e4m3_to_f32(w & 255u) * sc);
+        sB[dst + j * 4u + 1u] = float16_t(e4m3_to_f32((w >> 8) & 255u) * sc);
+        sB[dst + j * 4u + 2u] = float16_t(e4m3_to_f32((w >> 16) & 255u) * sc);
+        sB[dst + j * 4u + 3u] = float16_t(e4m3_to_f32(w >> 24) * sc);
+    }
+}
+
+void decode_sb_sk_16(uint c, uint row_ptr, int code, uint col, uint dst) {
+    const uint SB = uint(sk_sb_bytes(code));
+    const uint sbi = col >> 8, j = col & 255u, g = j >> 6;
+    const uint blk = row_ptr + sbi * SB;
+    const float eff = SEC4HF(c, blk) * (float(S4B(c, blk + 2u + g)) * (1.0 / 255.0));
+    vec4 w0, w1, w2, w3;
+    SK_W8(S4C(c).d, blk + 6u, int(j), code, w0, w1)
+    SK_W8(S4C(c).d, blk + 6u, int(j) + 8, code, w2, w3)
+    sB[dst + 0u]  = float16_t(w0.x * eff); sB[dst + 1u]  = float16_t(w0.y * eff);
+    sB[dst + 2u]  = float16_t(w0.z * eff); sB[dst + 3u]  = float16_t(w0.w * eff);
+    sB[dst + 4u]  = float16_t(w1.x * eff); sB[dst + 5u]  = float16_t(w1.y * eff);
+    sB[dst + 6u]  = float16_t(w1.z * eff); sB[dst + 7u]  = float16_t(w1.w * eff);
+    sB[dst + 8u]  = float16_t(w2.x * eff); sB[dst + 9u]  = float16_t(w2.y * eff);
+    sB[dst + 10u] = float16_t(w2.z * eff); sB[dst + 11u] = float16_t(w2.w * eff);
+    sB[dst + 12u] = float16_t(w3.x * eff); sB[dst + 13u] = float16_t(w3.y * eff);
+    sB[dst + 14u] = float16_t(w3.z * eff); sB[dst + 15u] = float16_t(w3.w * eff);
+}
+
+void main() {
+    const int y = int(gl_WorkGroupID.y);
+    if (y >= int(meta[9])) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uvec2 td = tiles[y];
+    const int e = int(td.x >> 16), mm = int(td.x & 0xFFFFu), off = int(td.y);
+    const int n0 = int(gl_WorkGroupID.x) * 64;
+    const uint c = ED_CHUNK(exb, e);
+    const uint body = ED_BODY(exb, e);
+    const uint dcode = ED_DN(exb, e);
+    const float outer = (dcode == 15u) ? (SEC4F32(c, body + 8u) / SEC4F32(c, body + 12u)) : 0.0;
+    const uint dn_off = ED_DNOFF(exb, e);
+    const uint sk_pairb = (dcode != 15u && dcode != 16u && dcode != 20u)
+                              ? 9u * uint(sk_sb_bytes(int(dcode))) : 0u;
+    const uint p_base = body + dn_off, s_base = p_base + 1327104u;
+    const int ar = int(tid >> 3), ac = int((tid & 7u) * 8u);
+    const int br = int(tid >> 2), bi = int(tid & 3u);
+    const uint nsg = gl_NumSubgroups, sg = gl_SubgroupID;
+    const uint nmf = mm > 16 ? 2u : 1u;          // 16-row m-fragments in use
+    const uint nfrags = nmf * 4u;                // 16x16 fragments (4 n-frags/m-frag)
+
+    if (tid < 32u) {
+        const int p = int(tid) < mm ? pair_list[off + int(tid)] : 0;
+        sh_pid[tid] = p;
+        sh_rw[tid] = int(tid) < mm ? topk_w[p] : 0.0;
+    }
+    if (tid < 256u) sZ[tid] = 0.0;
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> af;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[8];
+    for (uint i = 0u; i < 8u; ++i)
+        if (sg + i * nsg < nfrags)
+            coopMatLoad(acc[i], sZ, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+
+    for (uint k0 = 0u; k0 < 1152u; k0 += 64u) {
+        if (ar < mm) {
+            const uint xb = uint(sh_pid[ar]) * 1152u + k0 + uint(ac);
+            const vec4 x0 = h4[xb >> 2], x1 = h4[(xb >> 2) + 1u];
+            sA[ar * 64 + ac + 0] = float16_t(x0.x);
+            sA[ar * 64 + ac + 1] = float16_t(x0.y);
+            sA[ar * 64 + ac + 2] = float16_t(x0.z);
+            sA[ar * 64 + ac + 3] = float16_t(x0.w);
+            sA[ar * 64 + ac + 4] = float16_t(x1.x);
+            sA[ar * 64 + ac + 5] = float16_t(x1.y);
+            sA[ar * 64 + ac + 6] = float16_t(x1.z);
+            sA[ar * 64 + ac + 7] = float16_t(x1.w);
+        } else if (ar < 16 || mm > 16) {
+            for (uint j = 0u; j < 8u; ++j) sA[ar * 64 + ac + j] = float16_t(0.0);
+        }
+        const uint gn = uint(n0 + br), dst = uint(br * 64 + bi * 16);
+        if (dcode == 15u) {
+            decode_sb_sf4_16(c, p_base, s_base, outer, gn, k0, bi, dst);
+        } else if (dcode == 16u) {
+            decode_sb_mx8_16(c, p_base, p_base + 2654208u, 1152u, 36u, gn, k0, bi, dst);
+        } else {
+            const uint rp = gn >> 1;
+            const uint col_p = ((gn & 1u) != 0u ? 1152u : 0u) + k0 + uint(bi) * 16u;
+            decode_sb_sk_16(c, p_base + rp * sk_pairb, int(dcode), col_p, dst);
+        }
+        barrier();
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint f = sg + i * nsg;
+            if (f >= nfrags) break;
+            const uint mf = f >> 2, nf = f & 3u;
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                coopMatLoad(af, sA, mf * 1024u + kk * 16u, 64u,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(bf, sB, nf * 1024u + kk * 16u, 64u,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                acc[i] = coopMatMulAdd(af, bf, acc[i]);
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint f = sg + i * nsg;
+        if (f >= nfrags) break;
+        coopMatStore(acc[i], sC, f * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    const uint rows = nmf * 16u;
+    for (uint q = tid; q < rows * 64u; q += 256u) {
+        const uint lm = q >> 6, n = q & 63u;
+        if (int(lm) >= mm) continue;
+        const uint f = (lm >> 4) * 4u + (n >> 4);
+        const uint ei = (lm & 15u) * 16u + (n & 15u);
+        y_pairs[uint(sh_pid[lm]) * 2304u + uint(n0) + n] = sC[f * 256u + ei] * sh_rw[lm];
+    }
+}

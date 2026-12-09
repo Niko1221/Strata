@@ -1,0 +1,28 @@
+// ink_kv_norm_store_fp8.comp - port of ink_metal_ops.metal:ink_kv_norm_store_fp8
+// grid (M, 8, 1), 128 threads. FP8_E4M3 KV cache.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer KIn { float ki[]; };
+layout(set=0, binding=1) readonly buffer VIn { float vi[]; };
+layout(set=0, binding=2) writeonly buffer KC { uint8_t kc[]; };
+layout(set=0, binding=3) writeonly buffer VC { uint8_t vc[]; };
+layout(set=0, binding=4) readonly buffer SlotIds { int sl[]; };
+layout(set=0, binding=5) readonly buffer PosB { int pos[]; };
+layout(push_constant) uniform PC { int is_swa; int kv_stride; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const int slot = sl[m];
+    const int p = pos[m];
+    const int kpos = (pc.is_swa != 0) ? (p % pc.kv_stride) : p;
+    const uint hb = (uint(uint(m)) * INK_NKV + uint(kh)) * INK_HD;
+    const float kv = ki[hb + tid];
+    const float kss = ops_tg_sum(kv * kv, tid, 128u);
+    const float kfac = min(1.0, 22.627416997969522 / (sqrt(kss) + 1e-6));
+    const float vv = vi[hb + tid];
+    const float vss = ops_tg_sum(vv * vv, tid, 128u);
+    const float vfac = inversesqrt(vss / float(INK_HD) + INK_RMS_EPS);
+    const uint dst = ((uint(uint(slot)) * uint(uint(pc.kv_stride)) + uint(uint(kpos))) * INK_NKV + uint(kh)) * INK_HD + tid;
+    kc[dst] = ops_f32_to_fp8_e4m3(kv * kfac);
+    vc[dst] = ops_f32_to_fp8_e4m3(vv * vfac);
+}

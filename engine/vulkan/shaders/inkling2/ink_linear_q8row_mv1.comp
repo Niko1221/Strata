@@ -1,0 +1,43 @@
+// ink_linear_q8row_mv1.comp - W aliased (scales+rows share buffer): u8 codes (b0) + f32 scales (b6).
+// grid ceil(N/32), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+vec4 q4_at(uint eidx) {
+    return vec4(float(w[eidx]), float(w[eidx+1]), float(w[eidx+2]), float(w[eidx+3]));
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    if (row0 >= pc.N) return;
+    const bool h1 = (row0 + 1) < pc.N, h2 = (row0 + 2) < pc.N, h3 = (row0 + 3) < pc.N;
+    const float sc0 = wsc[row0], sc1 = h1 ? wsc[row0 + 1] : 0.0;
+    const float sc2 = h2 ? wsc[row0 + 2] : 0.0, sc3 = h3 ? wsc[row0 + 3] : 0.0;
+    const uint qbase = uint(pc.N) * 4;
+    const uint b0 = qbase + uint(row0) * uint(pc.K);
+    const uint b1 = qbase + uint(row0 + (h1 ? 1 : 0)) * uint(pc.K);
+    const uint b2 = qbase + uint(row0 + (h2 ? 2 : 0)) * uint(pc.K);
+    const uint b3 = qbase + uint(row0 + (h3 ? 3 : 0)) * uint(pc.K);
+    const int K16 = pc.K >> 4;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (int k = int(lane); k < K16; k += 32) {
+        const uint k4 = uint(k) * 16;
+        const vec4 x0 = vec4(x[k4], x[k4+1], x[k4+2], x[k4+3]);
+        const vec4 x1 = vec4(x[k4+4], x[k4+5], x[k4+6], x[k4+7]);
+        const vec4 x2 = vec4(x[k4+8], x[k4+9], x[k4+10], x[k4+11]);
+        const vec4 x3 = vec4(x[k4+12], x[k4+13], x[k4+14], x[k4+15]);
+        a0 += dot(q4_at(b0+k4), x0) + dot(q4_at(b0+k4+4), x1) + dot(q4_at(b0+k4+8), x2) + dot(q4_at(b0+k4+12), x3);
+        if (h1) a1 += dot(q4_at(b1+k4), x0) + dot(q4_at(b1+k4+4), x1) + dot(q4_at(b1+k4+8), x2) + dot(q4_at(b1+k4+12), x3);
+        if (h2) a2 += dot(q4_at(b2+k4), x0) + dot(q4_at(b2+k4+4), x1) + dot(q4_at(b2+k4+8), x2) + dot(q4_at(b2+k4+12), x3);
+        if (h3) a3 += dot(q4_at(b3+k4), x0) + dot(q4_at(b3+k4+4), x1) + dot(q4_at(b3+k4+8), x2) + dot(q4_at(b3+k4+12), x3);
+    }
+    const float v0 = simd_sum(a0) * sc0; if (lane == 0) y[row0] = v0;
+    if (h1) { const float v1 = simd_sum(a1) * sc1; if (lane == 0) y[row0 + 1] = v1; }
+    if (h2) { const float v2 = simd_sum(a2) * sc2; if (lane == 0) y[row0 + 2] = v2; }
+    if (h3) { const float v3 = simd_sum(a3) * sc3; if (lane == 0) y[row0 + 3] = v3; }
+}
