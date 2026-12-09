@@ -300,7 +300,7 @@ python3 terminal/tools/strata_graph_benchmark.py \
   --base-url http://127.0.0.1:1234 [--enable-repository-context]
 
 # against the dev engine (port 19184, requires stopping the qualified service first)
-STRATA_FAST=1 dev/serve-fast.sh   # starts dev engine 0.1.77 on port 19184
+STRATA_FAST=1 dev/serve-fast.sh   # starts dev engine 0.1.77 abliterated on port 19184
 python3 terminal/tools/strata_graph_benchmark.py \
   --dataset benchmarks/strata_graph_eval_v1.jsonl \
   --case-id <case-id> --mode <no_context|fixed_context|adaptive> \
@@ -310,6 +310,22 @@ python3 terminal/tools/strata_graph_benchmark.py \
 
 Note: `fixed_context` and `adaptive` modes require `--enable-repository-context`
 and an SSH bridge to x1-370 (`scott@192.168.1.237`).
+
+### Fleet pressure retry
+
+`strata_graph_agent` checks the x1-370 fleet pressure guard before every model
+round via `strata_resource_admission`. When x1-370 is under memory/swap
+pressure, inference is held. Retry with exponential backoff:
+
+```sh
+# retry a held case up to 5 times with backoff
+STRATA_MAX_RETRIES=5 python3 terminal/tools/strata_graph_benchmark.py \
+  --dataset benchmarks/strata_graph_eval_v1.jsonl \
+  --case-id <case-id> --mode adaptive \
+  --output dev/agent-bench-dev-0177-19184/results_adaptive.jsonl \
+  --base-url http://127.0.0.1:19184 --enable-repository-context \
+  --max-retries 5
+```
 
 ## Tuning plan (gfx1151, Linux)
 

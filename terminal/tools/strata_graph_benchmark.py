@@ -314,6 +314,11 @@ def main(argv=None) -> int:
         "--runs", type=int, default=None,
         help="repeat this case (default: STRATA_RUNS environment variable or 1)",
     )
+    parser.add_argument(
+        "--max-retries", type=int, default=None,
+        help="retry a held case this many times with backoff "
+             "(default: STRATA_MAX_RETRIES environment variable or 0)",
+    )
     args = parser.parse_args(argv)
     if args.mode in ("fixed_context", "adaptive") and not args.enable_repository_context:
         parser.error("fixed_context and adaptive modes require --enable-repository-context")
@@ -325,15 +330,21 @@ def main(argv=None) -> int:
             runs = int(os.environ.get("STRATA_RUNS", "1"))
         if not 1 <= runs <= 10:
             parser.error("--runs / STRATA_RUNS must be between 1 and 10")
+        max_retries = args.max_retries
+        if max_retries is None:
+            max_retries = int(os.environ.get("STRATA_MAX_RETRIES", "0"))
+        if not 0 <= max_retries <= 10:
+            parser.error("--max-retries / STRATA_MAX_RETRIES must be between 0 and 10")
         cases = load_cases(args.dataset)
         matches = [case for case in cases if case["id"] == args.case_id]
         if len(matches) != 1:
             raise BenchmarkError(f"case ID not found: {args.case_id}")
         records = []
         for repeat_index in range(1, runs + 1):
-            record = run_case(
+            record = _run_case_with_retries(
                 matches[0], mode=args.mode, base_url=args.base_url, model=args.model,
                 max_tokens=args.max_tokens, timeout=args.timeout,
+                max_retries=max_retries,
             )
             record["repeat_index"] = repeat_index
             record["repeat_count"] = runs
@@ -346,6 +357,43 @@ def main(argv=None) -> int:
     output = records[0] if runs == 1 else records
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
+
+
+def _run_case_with_retries(case: dict, *, mode: str, **kwargs) -> dict:
+    """Run a case, retrying with backoff when the fleet admission guard holds.
+
+    strata_resource_admission guards local inference behind both local RAM
+    checks and an x1-370 fleet pressure probe. When the fleet is under
+    pressure, GraphAgentError is raised; we back off and retry instead of
+    failing the whole sweep.
+    """
+    max_retries = kwargs.pop("max_retries", 0)
+    attempt = 0
+    while True:
+        try:
+            return run_case(case, mode=mode, **kwargs)
+        except agent.GraphAgentError as exc:
+            if attempt >= max_retries:
+                # Last attempt: record as held.
+                return _held_record(case, mode, str(exc), kwargs.get("model"))
+            attempt += 1
+            delay = min(2 ** attempt, 60)
+            time.sleep(delay)
+
+
+def _held_record(case: dict, mode: str, reason: str, model: str | None) -> dict:
+    return {
+        "mode": mode,
+        "status": "held",
+        "hold_reason": reason,
+        "model": model,
+        "answer": None,
+        "usage": None,
+        "model_rounds": [],
+        "tool_rounds": 0,
+        "tool_events": [],
+        "verification": verifier.audit_answer(None, case["literals"], []),
+    }
 
 
 if __name__ == "__main__":
