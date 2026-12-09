@@ -85,6 +85,8 @@ def _materialize_video(source: str, tmpdir: Path, *, offline: bool = False) -> P
     host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
     if _network_path(path) or (host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE)):
         raise ValueError("a video file must be on this computer: network paths are not read")
+    if source.startswith("file://") and re.match(r"/[A-Za-z]:[/\\]", path):
+        path = path[1:]                                 # file:///C:/x.mp4 (RFC 8089 on Windows) -> C:/x.mp4
     if path and os.path.isfile(path):
         return Path(path)
     raise ValueError("a video must be a data: URL, an http(s) URL or a local file path")

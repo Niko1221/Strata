@@ -104,6 +104,16 @@ class TestVideoSampling(unittest.TestCase):
             self.assertEqual(len(pairs), 8)
             self.assertAlmostEqual(pairs[5].timestamp_s, 5.25)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_file_url_with_a_drive_letter(self):
+        with tempfile.TemporaryDirectory(prefix="strata-test-vid-") as td:
+            mp4 = Path(td) / "clip.mp4"
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "color=c=red:s=64x64:d=1:r=5", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4)],
+                           check=True)
+            url = "file:///" + str(mp4).replace("\\", "/").lstrip("/")
+            self.assertEqual(len(video.sample_video_pairs(url, fps=2.0)), 1)
+
 
 class _StubTok:
     SPECIAL = {
