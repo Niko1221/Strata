@@ -2037,6 +2037,11 @@ bool Ep2Decode::init_decode_state(const SessionState& ss0, std::string& err) {
                                                  static_cast<uint8_t*>(r_[rk].qsa_arena) + qoff,
                                                  r_[rk].qsa_states[(size_t) qi],
                                                  share_rope);
+            if (used == 0 || qoff + used > qsa_total) {
+                err = "ep2: qsa_state_init failed on GPU" + std::to_string(r_[rk].dev) +
+                      " layer " + std::to_string(qi);
+                return false;
+            }
             qoff += used;
             qsa_state_zero(r_[rk].qsa_states[(size_t) qi], g_half_, r_[rk].cs);
         }
@@ -2247,18 +2252,39 @@ bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::s
                 strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst1), static_cast<const uint8_t*>(src_dual),
                                                         used_pages, head_stride_b, 1, true, r_[0].cs);
             } else {
-                const size_t total_b = (size_t) used_pages * (size_t) head_stride_b;
+                const int64_t chunk_pages = std::min(used_pages, ep2_kv_sync_chunk_pages(head_stride_b));
+                const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
                 uint8_t* tmp = nullptr;
                 {
                     OnDevice on0(d0);
-                    if (!ck(cudaMalloc((void**) &tmp, total_b), "kv tmp", err)) return false;
-                    strata::kernels::ep2_copy_kv_head_bytes(tmp, static_cast<const uint8_t*>(src_dual),
-                                                            used_pages, head_stride_b, 1, true, r_[0].cs);
-                    if (!ck(cudaStreamSynchronize(r_[0].cs), "sync kv tmp", err)) { cudaFree(tmp); return false; }
+                    if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp", err)) return false;
                 }
-                std::vector<uint8_t> h(total_b);
-                { OnDevice on0(d0); cudaMemcpy(h.data(), tmp, total_b, cudaMemcpyDeviceToHost); cudaFree(tmp); }
-                { OnDevice on1(d1); if (!ck(cudaMemcpy(dst1, h.data(), total_b, cudaMemcpyHostToDevice), "kv h2d1", err)) return false; }
+                struct TmpFree {
+                    int dev;
+                    uint8_t* p;
+                    ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
+                } tmp_guard{d0, tmp};
+                std::vector<uint8_t> h(chunk_b);
+                const uint8_t* s_base = static_cast<const uint8_t*>(src_dual);
+                uint8_t* d1_base = static_cast<uint8_t*>(dst1);
+                for (int64_t p0 = 0; p0 < used_pages; p0 += chunk_pages) {
+                    const int64_t np = std::min(chunk_pages, used_pages - p0);
+                    const size_t nb = (size_t) np * (size_t) head_stride_b;
+                    {
+                        OnDevice on0(d0);
+                        strata::kernels::ep2_copy_kv_head_bytes(
+                            tmp, s_base + (size_t) p0 * 2u * (size_t) head_stride_b, np, head_stride_b, 1, true, r_[0].cs);
+                        if (!ck(cudaStreamSynchronize(r_[0].cs), "sync kv tmp", err) ||
+                            !ck(cudaMemcpy(h.data(), tmp, nb, cudaMemcpyDeviceToHost), "kv d2h0", err))
+                            return false;
+                    }
+                    {
+                        OnDevice on1(d1);
+                        if (!ck(cudaMemcpy(d1_base + (size_t) p0 * (size_t) head_stride_b, h.data(), nb, cudaMemcpyHostToDevice),
+                                "kv h2d1", err))
+                            return false;
+                    }
+                }
             }
             return true;
         };
@@ -2394,16 +2420,32 @@ bool Ep2Decode::sync_to_prefill(SessionState& ss0, int64_t n_ctx, std::string& e
                 strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst_dual), static_cast<const uint8_t*>(src1),
                                                         used_pages, head_stride_b, 1, false, r_[0].cs);
             } else {
-                const size_t total_b = (size_t) used_pages * (size_t) head_stride_b;
-                std::vector<uint8_t> h(total_b);
-                { OnDevice on1(d1); if (!ck(cudaMemcpy(h.data(), src1, total_b, cudaMemcpyDeviceToHost), "kv d2h1", err)) return false; }
+                const int64_t chunk_pages = std::min(used_pages, ep2_kv_sync_chunk_pages(head_stride_b));
+                const size_t chunk_b = (size_t) chunk_pages * (size_t) head_stride_b;
                 uint8_t* tmp = nullptr;
-                if (!ck(cudaMalloc((void**) &tmp, total_b), "kv tmp back", err)) return false;
-                cudaMemcpy(tmp, h.data(), total_b, cudaMemcpyHostToDevice);
-                strata::kernels::ep2_copy_kv_head_bytes(static_cast<uint8_t*>(dst_dual), tmp,
-                                                        used_pages, head_stride_b, 1, false, r_[0].cs);
-                cudaStreamSynchronize(r_[0].cs);
-                cudaFree(tmp);
+                if (!ck(cudaMalloc((void**) &tmp, chunk_b), "kv tmp back", err)) return false;
+                struct TmpFree {
+                    int dev;
+                    uint8_t* p;
+                    ~TmpFree() { if (p) { OnDevice on(dev); cudaFree(p); } }
+                } tmp_guard{d0, tmp};
+                std::vector<uint8_t> h(chunk_b);
+                const uint8_t* s1_base = static_cast<const uint8_t*>(src1);
+                uint8_t* d_base = static_cast<uint8_t*>(dst_dual);
+                for (int64_t p0 = 0; p0 < used_pages; p0 += chunk_pages) {
+                    const int64_t np = std::min(chunk_pages, used_pages - p0);
+                    const size_t nb = (size_t) np * (size_t) head_stride_b;
+                    {
+                        OnDevice on1(d1);
+                        if (!ck(cudaMemcpy(h.data(), s1_base + (size_t) p0 * (size_t) head_stride_b, nb, cudaMemcpyDeviceToHost),
+                                "kv d2h1", err))
+                            return false;
+                    }
+                    if (!ck(cudaMemcpy(tmp, h.data(), nb, cudaMemcpyHostToDevice), "kv h2d0 back", err)) return false;
+                    strata::kernels::ep2_copy_kv_head_bytes(
+                        d_base + (size_t) p0 * 2u * (size_t) head_stride_b, tmp, np, head_stride_b, 1, false, r_[0].cs);
+                    if (!ck(cudaStreamSynchronize(r_[0].cs), "sync kv tmp back", err)) return false;
+                }
             }
             return true;
         };

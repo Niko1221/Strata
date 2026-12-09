@@ -849,6 +849,30 @@ int main() {
         check(near(seg_sum, acc.total_gpu_ms[0]), "stamps segments telescope exactly to total_gpu_ms");
     }
 
+    {
+        Ep2PolicyInput bad = ok_in;
+        bad.kv_elastic = true;
+        check(!ep2_check(bad).ok, "elastic KV (--kv-grow) refused");
+    }
+    {
+        // Long-context sync counts (page_size=4, idx_block=4) at 262K / 393K / 524K.
+        const Ep2QsaSyncCounts s_262k = ep2_qsa_sync_counts(262144, 4, 4, 65536, 65538);
+        check(s_262k.used_pages == 65536, "262K pages reach 65536 (past CUDA grid.y 65535 limit)");
+        check(s_262k.used_blocks == 65538, "262K blocks clamped to cap");
+
+        const Ep2QsaSyncCounts s_393k = ep2_qsa_sync_counts(393216, 4, 4, 98304, 98306);
+        check(s_393k.used_pages == 98304 && s_393k.used_blocks == 98306, "393K pages/blocks exact");
+
+        const Ep2QsaSyncCounts s_524k = ep2_qsa_sync_counts(524288, 4, 4, 131072, 131074);
+        check(s_524k.used_pages == 131072 && s_524k.used_blocks == 131074, "524K pages/blocks exact");
+
+        check(ep2_kv_sync_chunk_pages(1024) == 4096, "int8 KV non-P2P chunk is 4096 pages (4 MiB)");
+        check(ep2_kv_sync_chunk_pages(2048) == 2048, "fp16 KV non-P2P chunk is 2048 pages (4 MiB)");
+        check(ep2_kv_sync_chunk_pages(32) == 131072, "int8 scale non-P2P chunk is 131072 pages");
+        check(ep2_kv_sync_chunk_pages(8 << 20) == 1, "oversized page clamps to 1 page");
+        check(ep2_kv_sync_chunk_pages(0) == 0, "zero stride returns 0");
+    }
+
     std::printf("ep2_policy_test: ok\n");
     return 0;
 }
