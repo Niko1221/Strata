@@ -897,6 +897,7 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
+    if (head_argmax_u64_) { const OnDevice on_dev(device_); cudaFree(head_argmax_u64_); }
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
@@ -1380,6 +1381,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+    if (head_argmax_u64_ == nullptr && strata::kernels::native_q6k_w64_head_argmax_enabled()) {
+        if (cudaMalloc((void**) &head_argmax_u64_, 16 * sizeof(unsigned long long)) != cudaSuccess) {
+            err = "verify: head argmax scratch allocation failed";
+            return false;
+        }
+        cudaMemset(head_argmax_u64_, 0, 16 * sizeof(unsigned long long));
+    }
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
@@ -3389,11 +3397,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
 #ifdef STRATA_Q4_OPT
                 if (NE == 256) {   // qwen4-opt: top-8 on the logits; with every expert resident the plan rides in the same launch
+#ifdef STRATA_USE_HIP
+                    const int route_plan_max_n = 8;
+#else
                     static const bool route_w64_on = [] {
                         const char* v = std::getenv("STRATA_ROUTE_W64");
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+#endif
                     if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
@@ -3634,6 +3646,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (void) vram;
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+                L.repack_hint = vram ? 1 : -1;
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
@@ -4052,6 +4065,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                        head_bitplane_used_ = true;
+                    } else if (!logits_dump && strata::kernels::native_q6k_w64_head_argmax_enabled() &&
+                               head_->type() == 14 && T >= 1 && T <= 8 && head_argmax_u64_ != nullptr &&
+                               strata::kernels::native_q6k_w64_head_argmax(head_->weights(), xq_, m_out_, nf_dst,
+                                                                           head_argmax_u64_, (int) N, (int) n_vocab_, T, cs)) {
                         head_bitplane_used_ = true;
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);

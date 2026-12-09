@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (544)
+## Switches you can turn on (558)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -82,6 +82,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_EXPERT_NIBBLE_FMTS` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_EXPERT_NIBBLE_RECHECK` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
 | `STRATA_EXPERT_NIBBLE_SKIP` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
+| `STRATA_EXPERT_REPACK_W64` | number | NVIDIA and AMD | - |
+| `STRATA_EXPERT_REPACK_W64_V2` | number | NVIDIA and AMD | - |
 | `STRATA_EXPERT_V2K` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [QWEN36.md](QWEN36.md) |
 | `STRATA_EXP_MODE` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [OLDER_GPUS.md](OLDER_GPUS.md), [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_F16_RANGE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md), [README.md](bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md) |
@@ -95,14 +97,18 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GDN_NORM_WARP` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_PIPELINE` | number | NVIDIA and AMD, Intel Arc | [GDN_CONTRACT.md](GDN_CONTRACT.md) |
 | `STRATA_GDN_REC_HEADS` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GDN_STEP_V3_W64` | number | NVIDIA and AMD | - |
 | `STRATA_GDN_TC_TILES4` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_W64_PIPE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX1030_EXP8` | text | AMD | - |
 | `STRATA_GFX11_CHUNK` | on / off | AMD | - |
 | `STRATA_GFX12_CHUNK` | text | AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX12_RING` | on / off | AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_GFX906_ATTN_PRE75_NC4` | number | AMD | - |
 | `STRATA_GFX906_ATTN_QUERY_SWIZZLE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-08-gfx906-qsa-query-swizzle/README.md) |
 | `STRATA_GFX906_ATTN_REDUCE12` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GFX906_ATTN_SWIZZLE` | number | AMD | - |
+| `STRATA_GFX906_EXP8` | number | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_TG` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
 | `STRATA_GR_FUSED` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md) |
 | `STRATA_GR_Q8_DOWN_MODE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -455,6 +461,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_PEER_SWAP_QUIET` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_READ_WINDOWS` | number | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_VERIFY` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
+| `STRATA_Q4K_REPACK_W64` | number | AMD | - |
 | `STRATA_Q4_D_PDL` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_GDN_TC_TILES` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
@@ -462,6 +469,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_STAGE_PROF` | on / off | Intel Arc | - |
+| `STRATA_Q6K_REPACK_W64` | number | AMD | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -493,6 +501,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RESIDENT_PLAN_FAST` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
+| `STRATA_ROUTER_WAVE` | number | AMD | - |
+| `STRATA_ROUTER_WAVE_EXACT58` | number | AMD | - |
+| `STRATA_ROUTER_WAVE_TSUM` | number | AMD | - |
 | `STRATA_ROUTER_WIDE` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROUTE_PER_TOKEN` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ROUTE_PRIOR` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -556,8 +567,11 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
 | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |
 | `STRATA_VHEAD_BITPLANE` | number | NVIDIA and AMD | - |
+| `STRATA_VK_RAP_M8_W64` | number | AMD | - |
 | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+| `STRATA_W64_HEAD_V2` | number | AMD | - |
+| `STRATA_W64_MMVQ_V2` | number | AMD | - |
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 

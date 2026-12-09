@@ -10068,6 +10068,64 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_REPACK_W64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/expert_repack.hpp",
+     "line": 93,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
+   "name": "STRATA_EXPERT_REPACK_W64_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8235,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
    "name": "STRATA_EXPERT_SPLIT",
    "backends": [
     "sycl"
@@ -12465,6 +12523,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_STEP_V3_W64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 70,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
    "name": "STRATA_GDN_TC",
    "backends": [
     "cuda-hip"
@@ -13366,6 +13453,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GFX906_ATTN_PRE75_NC4",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1066,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
    "name": "STRATA_GFX906_ATTN_QUERY_SWIZZLE",
    "backends": [
     "hip"
@@ -13507,6 +13623,64 @@
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_GFX906_ATTN_SWIZZLE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1021,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
+   "name": "STRATA_GFX906_EXP8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7334,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
   },
   {
    "name": "STRATA_GGUF_PLAN_READ",
@@ -60779,6 +60953,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4K_REPACK_W64",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2803,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
    "name": "STRATA_Q4_ATTN_EAGER",
    "backends": [
     "cuda-hip"
@@ -62577,6 +62780,35 @@
    "note": "Coalesced 128-bit cp.async.cg Q6_K INT8 Tensor Core decode (T=1..64 all N) and prefill (BM=64 BN=64 XOR-swizzled) on desktop sm_120 (0 disables; 2 decode-only; 1/3 decode+prefill; sm_80+ opt-in).",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q6K_REPACK_W64",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2794,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
   },
   {
    "name": "STRATA_Q6P_GRID",
@@ -66282,6 +66514,93 @@
    "note": "[auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTER_WAVE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 471,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
+   "name": "STRATA_ROUTER_WAVE_EXACT58",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 724,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
+   "name": "STRATA_ROUTER_WAVE_TSUM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 783,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
   },
   {
    "name": "STRATA_ROUTER_WIDE",
@@ -77408,6 +77727,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_RAP_M8_W64",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 3880,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
    "name": "STRATA_VNNI_TIER",
    "backends": [
     "cpu"
@@ -77543,6 +77891,64 @@
    "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": "0.2.16"
+  },
+  {
+   "name": "STRATA_W64_HEAD_V2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2812,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
+  },
+  {
+   "name": "STRATA_W64_MMVQ_V2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2821,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "[gfx906] Wave64 opt-in optimization from PR #8897 (default 0).",
+   "retire_after": "",
+   "retired_in": "",
+   "since": ""
   },
   {
    "name": "STRATA_WARM_GRAPHS",

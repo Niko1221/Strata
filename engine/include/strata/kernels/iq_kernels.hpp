@@ -54,6 +54,7 @@ struct NativeExpertLayout {
     bool gu_nib = false;                // STRATA_EXPERT_NIBBLE: gate/up as 4-bit codes (strata/core/expert_nibble.hpp's
                                         // slot); set only by native_expert_layout_nib
     const float* d_signs = nullptr;
+    int8_t repack_hint = 0;             // 0 = auto/mixed safe default, 1 = all repacked arena (vram hits), -1 = all raw (PCIe/MTP)
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:
@@ -202,5 +203,17 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+
+/// Wave64 ExpertCache SoA repack helpers (Q4_K GU, Q4_K/Q6_K Down, 2048x512).
+void register_expert_cache_repack(const void* base, size_t total_bytes, int repack_mode, int device);
+void unregister_expert_cache_repack(const void* base);
+const void* set_expert_cache_repack_limit(const void* base, const void* limit);
+bool repack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                        const void* raw_dev, void* repacked_dev, void* stream);
+bool unrepack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                          const void* repacked_dev, void* raw_dev, void* stream);
+bool unrepack_blobs_to_gguf(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                            const uint8_t* const* in_blobs, const uint8_t** out_blobs, int count,
+                            void* scratch_dev, size_t scratch_bytes, void* stream);
 
 }  // namespace strata::kernels

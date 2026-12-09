@@ -66,6 +66,7 @@ void NativeHead::unload() {
         if (max_val1_) cudaFree(max_val1_);
         if (max_idx1_) cudaFree(max_idx1_);
         if (nf1_) cudaFree(nf1_);
+        if (weights_) strata::kernels::unregister_q6k_repack_w64(weights_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
@@ -73,6 +74,7 @@ void NativeHead::unload() {
         else if (weights_) cudaFree(weights_);
         (void) cudaGetLastError();
     } else {
+        if (weights_) strata::kernels::unregister_q6k_repack_w64(weights_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
         if (scratch_) cudaFree(scratch_);
@@ -259,6 +261,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        if (type_ == 14)
+            strata::kernels::register_q6k_repack_w64(weights_, n_in_, n_out_);
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -312,6 +316,7 @@ bool NativeHead::to_host(std::string& err) {
         err = "native head: the head could not be moved to host memory";
         return false;
     }
+    if (type_ == 14) strata::kernels::unregister_q6k_repack_w64(weights_);
     cudaFree(weights_);
     weights_ = dp;
     host_ = hp;
