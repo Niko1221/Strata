@@ -6,8 +6,9 @@ run_strata_graph_suite.py, and strata_resource_admission.py.
 
 ## Dispatch admission
 
-All real model dispatches now fail closed against local X-Wing capacity and
-the independent X1-370 fleet guard.
+All real model dispatches require local X-Wing capacity. Workflows that use
+the X1-370 repository bridge additionally require the independent X1-370
+fleet guard.
 
 ### X-Wing local gate
 
@@ -33,11 +34,13 @@ requires:
 - Secondary SSD free space at least 200 GiB.
 - Verified filesystem UUID and mount identity for both disk measurements.
 
-The graph agent checks admission before every adaptive model round. Static
-no-context runs check before preflight and again immediately before inference.
-Fixed-context runs also recheck after graph retrieval. Test-injected model
-callbacks intentionally bypass live admission because they do not dispatch
-to a real inference server.
+The graph agent checks the full fleet guard before every adaptive model
+round. Static no-context runs check the local X-Wing gate before preflight
+and again immediately before inference; they do not depend on X1-370 because
+that control never calls the repository bridge. Fixed-context runs require
+the full fleet guard before preflight, after graph retrieval, and before
+inference. Test-injected model callbacks intentionally bypass live admission
+because they do not dispatch to a real inference server.
 
 ## Benchmark-runner coordination
 
@@ -81,8 +84,10 @@ seven completed cases for model strata/qwen4-35b-a3b-compact:
 
 These are one observation per case, not three repetitions. The shell set
 STRATA_RUNS=3, but the earlier runner ignored that variable. The new repeat
-support corrects future runs. This is the no-context control only; it does
-not establish the quality of fixed-context or adaptive retrieval.
+support corrects future runs. The run also predates the local 12 GiB admission
+gate; subsequent X-Wing samples were below that floor. Treat it as an
+exploratory no-context signal, not a resource-qualified benchmark. It does not
+establish the quality of fixed-context or adaptive retrieval.
 
 ### Development endpoint attempts on port 19184
 
@@ -142,12 +147,15 @@ current port 1234 endpoint. The local RAM gate held before model preflight.
 The runner wrote exactly one held result with repeat_index=1 and
 repeat_count=3, then stopped. The result contained zero model rounds and
 zero model calls. This verifies that repeat mode does not turn a resource
-hold into three duplicate attempts.
+hold into three duplicate attempts. The hold was local X-Wing RAM, not the
+remote X1 gate.
 
 A second preserved development attempt,
 dev/agent-bench-dev-0177-par2-runs3/results.jsonl, also contains 21 held
 records (seven cases retried three times), this time all held by
 x1-370 fleet pressure guard. No model calls or token usage were recorded.
-The suite now fails fast on local or remote resource-admission holds instead
-of spending the remaining retry attempts on a gate that requires a resource
-change.
+That older no-context path used the full fleet gate unnecessarily. The
+mode-aware guard now requires X1-370 only for fixed-context and adaptive
+workflows that actually use the repository bridge. The suite also fails fast
+on persistent local or remote resource-admission holds instead of spending
+remaining retries on a gate that requires a resource change.

@@ -20,6 +20,14 @@ class GraphAgentError(RuntimeError):
     pass
 
 
+def local_admission_guard():
+    """Require local X-Wing capacity for inference that does not use X1-370."""
+    try:
+        return resource_admission.local_guard()
+    except resource_admission.AdmissionError as exc:
+        raise GraphAgentError(str(exc)) from exc
+
+
 def fleet_admission_guard():
     """Fail closed unless both X-Wing and X1-370 satisfy launch pressure gates."""
     try:

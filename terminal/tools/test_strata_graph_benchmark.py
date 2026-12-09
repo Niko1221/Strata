@@ -137,18 +137,18 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in http.call_args_list],
                          ["status", "status"])
 
-    def test_live_no_context_refuses_before_model_preflight_when_fleet_guard_holds(self):
-        with patch.object(A, "fleet_admission_guard", side_effect=A.GraphAgentError("fleet reserve hold")), \
+    def test_live_no_context_refuses_before_model_preflight_when_local_guard_holds(self):
+        with patch.object(A, "local_admission_guard", side_effect=A.GraphAgentError("local RAM reserve hold")), \
              patch.object(A, "http_json") as http:
-            with self.assertRaisesRegex(A.GraphAgentError, "fleet reserve"):
+            with self.assertRaisesRegex(A.GraphAgentError, "local RAM reserve"):
                 B.run_static_agent(
                     "Explain the issue", mode="no_context", model="strata/test",
                 )
             http.assert_not_called()
 
-    def test_live_no_context_rechecks_fleet_guard_before_model_dispatch(self):
-        with patch.object(A, "fleet_admission_guard", side_effect=[
-                None, A.GraphAgentError("X1 swap reserve became low")]) as guard, \
+    def test_live_no_context_rechecks_local_guard_before_model_dispatch(self):
+        with patch.object(A, "local_admission_guard", side_effect=[
+                None, A.GraphAgentError("local RAM reserve became low")]) as guard, \
              patch.object(B, "_preflight", return_value="strata/test"), \
              patch.object(A, "http_json") as http:
             with self.assertRaisesRegex(A.GraphAgentError, "became low"):
@@ -157,6 +157,22 @@ class GraphBenchmarkTests(unittest.TestCase):
                 )
             self.assertEqual(guard.call_count, 2)
             http.assert_not_called()
+
+    def test_live_no_context_does_not_require_remote_x1_fleet_guard(self):
+        response = {
+            "choices": [{"finish_reason": "stop", "message": {"content": "No-context control passed."}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+        with patch.object(A, "local_admission_guard") as local, \
+             patch.object(A, "fleet_admission_guard", side_effect=A.GraphAgentError("X1 remote hold")) as fleet, \
+             patch.object(B, "_preflight", return_value="strata/test"), \
+             patch.object(A, "http_json", return_value=response):
+            result = B.run_static_agent(
+                "Explain the issue", mode="no_context", model="strata/test",
+            )
+        self.assertEqual(result["answer"], "No-context control passed.")
+        self.assertEqual(local.call_count, 2)
+        fleet.assert_not_called()
 
     def test_live_fixed_context_rechecks_fleet_guard_after_graph_retrieval(self):
         with patch.object(A, "fleet_admission_guard", side_effect=[

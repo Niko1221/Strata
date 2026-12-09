@@ -39,6 +39,16 @@ def _preflight(base_url: str, model: str | None, timeout: float) -> str:
     return data[0]["id"]
 
 
+def _admit_for_mode(mode: str) -> None:
+    # The no-context control never touches the X1 repository bridge. It only
+    # needs local inference-host capacity. Fixed-context retrieval is a
+    # cross-host workflow and therefore requires the full fleet guard.
+    if mode == "fixed_context":
+        agent.fleet_admission_guard()
+    else:
+        agent.local_admission_guard()
+
+
 def _usage(response: dict) -> dict | None:
     usage = response.get("usage")
     if not isinstance(usage, dict):
@@ -82,7 +92,7 @@ def run_static_agent(
 
     resolved_model = model
     if model_call is None:
-        agent.fleet_admission_guard()
+        _admit_for_mode(mode)
         resolved_model = _preflight(base_url, resolved_model, timeout)
     elif not resolved_model:
         raise BenchmarkError("tests using model_call must provide a model ID")
@@ -123,7 +133,7 @@ def run_static_agent(
         })
         # Retrieval can take time. Recheck fleet and endpoint admission before inference.
         if model_call is None:
-            agent.fleet_admission_guard()
+            _admit_for_mode(mode)
             confirmed_model = _preflight(base_url, resolved_model, timeout)
             if confirmed_model != resolved_model:
                 raise agent.GraphAgentError("Strata model identity changed during fixed-context retrieval")
@@ -152,7 +162,7 @@ def run_static_agent(
         "stream": False,
     }
     if model_call is None:
-        agent.fleet_admission_guard()
+        _admit_for_mode(mode)
     started = time.perf_counter()
     response = model_call(body) if model_call is not None else agent.http_json(
         base_url + "/v1/chat/completions", body, timeout

@@ -61,6 +61,44 @@ class SuiteRunnerTests(unittest.TestCase):
                 )
             self.assertEqual(len(calls), 1)
 
+    def test_suite_fails_fast_on_remote_fleet_admission_hold(self):
+        import json
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "cases.jsonl"
+            dataset.write_text(json.dumps({
+                "id": "one", "prompt": "p", "literals": ["a.py"],
+            }) + "\n")
+            calls = []
+            def process_run(command, **kwargs):
+                calls.append(command)
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "case_id": "one", "mode": "fixed_context", "status": "held",
+                        "result": {
+                            "model": None,
+                            "hold_reason": "x1-370 fleet pressure guard held",
+                        },
+                    }),
+                    stderr="",
+                )
+            replies = [
+                {"loaded": True, "activity": {"in_flight": 0}},
+                {"data": [{"id": "strata/test"}]},
+            ]
+            with self.assertRaisesRegex(S.SuiteError, "blocked by resource admission"):
+                S.run_suite(
+                    dataset=dataset, output=root / "results.jsonl",
+                    base_url="http://127.0.0.1:19184", model="strata/test",
+                    modes=("fixed_context",), status_call=lambda url, timeout=5: replies.pop(0),
+                    process_probe=lambda target_port: [],
+                    process_run=process_run, sleep=lambda _: self.fail("remote holds are not retried"),
+                    max_attempts=3,
+                )
+            self.assertEqual(len(calls), 1)
+
     def test_suite_pins_single_run_for_each_child_benchmark(self):
         import json
         from types import SimpleNamespace

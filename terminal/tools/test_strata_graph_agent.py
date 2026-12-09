@@ -235,6 +235,12 @@ class GraphAgentTests(unittest.TestCase):
                 A.run_agent("Investigate src/main.rs", enable_repository_context=True,
                             model="strata/test", bridge_call=lambda args: graph_result())
 
+    def test_agent_translates_local_resource_admission_hold_to_graph_agent_error(self):
+        with patch.object(A.resource_admission, "local_guard",
+                          side_effect=A.resource_admission.AdmissionError("local reserve hold")):
+            with self.assertRaisesRegex(A.GraphAgentError, "local reserve"):
+                A.local_admission_guard()
+
     def test_agent_translates_resource_admission_hold_to_graph_agent_error(self):
         with patch.object(A.resource_admission, "guard",
                           side_effect=A.resource_admission.AdmissionError("local reserve hold")):
