@@ -8,6 +8,8 @@ from pathlib import Path
 import statistics
 import sys
 
+import strata_graph_verifier as verifier
+
 
 def load_results(path: Path) -> list[dict]:
     rows = []
@@ -49,7 +51,7 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "total_tokens": [], "model_latency_ms": [], "retrieval_latency_ms": [],
             "pages": [], "nodes": [], "trace_anchors": [], "tool_rounds": [],
             "literal_status_counts": {}, "literal_resolution_rows": 0,
-            "verification_flag_counts": {}, "flagged_runs": 0,
+            "verification_flag_counts": {}, "flagged_runs": 0, "unaccepted_runs": 0,
         })
         group["runs"] += 1
         status = row.get("status", "completed")
@@ -63,10 +65,16 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             case_modes.setdefault(case_id, set()).add(mode)
         if status == "held":
             continue
-        verification = result.get("verification") or {}
+        verification = result.get("verification")
+        if not isinstance(verification, dict):
+            verification = verifier.audit_answer(
+                result.get("answer"), row.get("literals") or [], result.get("tool_events") or []
+            )
         flags = verification.get("flags") or []
         if flags:
             group["flagged_runs"] += 1
+        if result.get("answer_accepted") is False or verification.get("status") == "flagged":
+            group["unaccepted_runs"] += 1
         for flag in flags:
             if isinstance(flag, dict) and isinstance(flag.get("code"), str):
                 counts = group["verification_flag_counts"]
@@ -125,6 +133,7 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "literal_resolution_rows": group["literal_resolution_rows"],
             "literal_status_counts": dict(sorted(group["literal_status_counts"].items())),
             "flagged_runs": group["flagged_runs"],
+            "unaccepted_runs": group["unaccepted_runs"],
             "verification_flag_counts": dict(sorted(group["verification_flag_counts"].items())),
         }
     for case_id, modes in sorted(case_modes.items()):

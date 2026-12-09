@@ -247,11 +247,13 @@ def run_case(case: dict, *, mode: str, **kwargs) -> dict:
             "tool_rounds": 0,
             "tool_events": [],
         }
-    result["verification"] = verifier.audit_answer(
-        result.get("answer"),
-        case["literals"],
-        result.get("tool_events") or [],
-    )
+    if not isinstance(result.get("verification"), dict):
+        result["verification"] = verifier.audit_answer(
+            result.get("answer"),
+            case["literals"],
+            result.get("tool_events") or [],
+        )
+    result["answer_accepted"] = result["verification"].get("status") == "no_flags"
     return {
         "case_id": case["id"],
         "mode": mode,

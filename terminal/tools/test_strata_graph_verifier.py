@@ -54,6 +54,54 @@ class ProvenanceVerifierTests(unittest.TestCase):
         result = V.audit_answer(answer, [literal], [event(literal, "no_anchor_match")])
         self.assertIn("anchor_presence_overclaim", {f["code"] for f in result["flags"]})
 
+    def test_no_context_absence_claim_is_flagged(self):
+        literal = "hermes_cli/runtime_provider.py"
+        answer = f"No native trace anchor was returned for {literal}; no path-scope candidate was observed."
+        result = V.audit_answer(answer, [literal], [])
+        self.assertIn(
+            "unsupported_absence_claim_without_graph_evidence",
+            {f["code"] for f in result["flags"]},
+        )
+
+    def test_session_match_may_correctly_report_no_path_scope_but_not_no_anchor(self):
+        literal = "hermes_cli/model_switch.py"
+        good = f"{literal} has session-level matches but no path-scope candidate was observed."
+        good_result = V.audit_answer(
+            good, [literal], [event(literal, "session_anchor_match_without_path_attribution")]
+        )
+        self.assertNotIn("anchor_absence_overclaim", {f["code"] for f in good_result["flags"]})
+        bad = f"No native trace anchor was returned for {literal}."
+        bad_result = V.audit_answer(
+            bad, [literal], [event(literal, "session_anchor_match_without_path_attribution")]
+        )
+        self.assertIn("anchor_absence_overclaim", {f["code"] for f in bad_result["flags"]})
+
+    def test_two_paths_claimed_resolved_against_graph_is_flagged(self):
+        a, b = "tui_gateway/server.py", "hermes_cli/runtime_provider.py"
+        events = [
+            event(a, "session_anchor_match_without_path_attribution"),
+            event(b, "no_anchor_match"),
+        ]
+        answer = (
+            f"Two files were referenced. The literals {a} and {b} were resolved "
+            "against the trace graph."
+        )
+        result = V.audit_answer(answer, [a, b], events)
+        codes = {flag["code"] for flag in result["flags"]}
+        self.assertIn("unsupported_cross_path_attribution", codes)
+
+    def test_positive_file_modification_claim_is_flagged(self):
+        literal = "hermes_cli/model_switch.py"
+        answer = f"{literal} was modified during the investigated session."
+        result = V.audit_answer(
+            answer, [literal],
+            [event(literal, "session_anchor_match_without_path_attribution")],
+        )
+        self.assertIn(
+            "unsupported_execution_or_modification_claim",
+            {f["code"] for f in result["flags"]},
+        )
+
     def test_no_context_cardinality_claim_is_flagged(self):
         answer = "The investigation found three distinct sessions and two independent sources."
         result = V.audit_answer(answer, ["docs/deployment_runbook.md"], [])
@@ -86,6 +134,13 @@ class ProvenanceVerifierTests(unittest.TestCase):
         )
         result = V.audit_answer(answer, [literal], [event(literal, "no_anchor_match")])
         self.assertNotIn("unsupported_execution_or_modification_claim", {f["code"] for f in result["flags"]})
+
+    def test_extracts_explicit_repository_path_literals(self):
+        prompt = "Review hermes_cli/model_switch.py and docs/runbook.md; ignore ordinary prose."
+        self.assertEqual(
+            V.extract_path_literals(prompt),
+            ["hermes_cli/model_switch.py", "docs/runbook.md"],
+        )
 
     def test_no_flags_is_explicitly_not_a_correctness_proof(self):
         result = V.audit_answer("No path-level claim.", ["src/main.rs"], [])

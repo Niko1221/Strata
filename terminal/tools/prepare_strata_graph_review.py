@@ -10,6 +10,7 @@ import secrets
 import sys
 
 import strata_graph_benchmark as benchmark
+import strata_graph_verifier as verifier
 
 
 class ReviewExportError(RuntimeError):
@@ -82,6 +83,11 @@ def build_packets(
         if not isinstance(result, dict) or not isinstance(result.get("answer"), str):
             raise ReviewExportError(f"completed result has no answer for {case_id}")
         snapshots = _evidence_snapshots(result)
+        deterministic_verifier = result.get("verification")
+        if not isinstance(deterministic_verifier, dict):
+            deterministic_verifier = verifier.audit_answer(
+                result.get("answer"), row.get("literals") or [], result.get("tool_events") or []
+            )
         blind_id = "blind-" + secrets.token_hex(6)
         packet = {
             "blind_id": blind_id,
@@ -89,7 +95,7 @@ def build_packets(
             "prompt": case["prompt"],
             "answer": result["answer"],
             "evidence_snapshots": snapshots,
-            "deterministic_verifier": result.get("verification"),
+            "deterministic_verifier": deterministic_verifier,
             "rubric": row.get("rubric") if isinstance(row.get("rubric"), list) else case.get("rubric", []),
             "review_dimensions": [
                 "factual_correctness",

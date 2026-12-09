@@ -8,21 +8,38 @@ import re
 PATH_RESOLUTION = re.compile(
     r"\b(?:resolved\s*[—:-]\s*exact|exact\s+path[- ]scope\s+candidate\s+observed|"
     r"resolved\s+file[- ]path|file[- ]path\s+(?:is|was)\s+resolved|"
-    r"path\s+(?:is|was)\s+resolved|scoped\s+file\s+candidate)\b",
+    r"path\s+(?:is|was)\s+resolved|scoped\s+file\s+candidate|"
+    r"(?:file|path)\s+(?:is|was|were)\s+(?:present|referenced|resolved|matched)\s+in\s+(?:the\s+)?trace\s+graph|"
+    r"(?:file|path|literal)\s+(?:was|were|is|are)\s+resolved\s+against\s+(?:the\s+)?trace\s+graph|"
+    r"(?:files|paths|literals?)\s+(?:were|are|have\s+been)\s+resolved\s+against\s+(?:the\s+)?trace\s+graph|"
+    r"[A-Za-z0-9_.\-/]+\.(?:py|rs|js|ts)\s+(?:is|was|were)\s+present\s+in\s+(?:the\s+)?trace\s+graph)\b",
     re.IGNORECASE,
 )
 ANCHOR_PRESENCE = re.compile(
     r"\b(?:a|an|the)?\s*(?:native\s+)?trace\s+anchors?\s+(?:was|were)\s+returned\b|"
-    r"\b(?:path|literal)\s+(?:is|was)\s+represented\s+in\s+(?:the\s+)?trace\b",
+    r"\b(?:path|literal|file)\s+(?:is|was|are|were)\s+(?:represented|present|referenced)\s+in\s+(?:the\s+)?(?:trace|graph)\b",
     re.IGNORECASE,
 )
 EXECUTION_CLAIM = re.compile(
-    r"\b(?:executed|invoked|modified|edited|changed|called|used)\b",
+    r"\b(?:[A-Za-z0-9_.\-/]+\.(?:py|rs|js|ts)|(?:this|the)\s+(?:file|path|module|script))"
+    r"\s+(?:was|were|has\s+been|have\s+been|is|are)\s+"
+    r"(?:executed|invoked|modified|edited|changed|called|used|compiled|involved)\b",
+    re.IGNORECASE,
+)
+ANCHOR_ABSENCE = re.compile(
+    r"\bno\s+(?:native\s+)?trace\s+anchors?\s+(?:(?:was|were)\s+)?returned\b(?!\s+that\s+is\s+scoped\s+to\s+this\s+path)",
+    re.IGNORECASE,
+)
+PATH_ABSENCE = re.compile(
+    r"\bno\s+(?:exact\s+)?(?:resolved\s+)?file[- ]path\b|"
+    r"\bno\s+path[- ]scope\s+candidate\b|"
+    r"\bpath\s+attribution\s+(?:is\s+)?not\s+established\b|"
+    r"\bno\s+(?:native\s+)?trace\s+anchor\s+was\s+returned\s+that\s+is\s+scoped\s+to\s+this\s+path\b",
     re.IGNORECASE,
 )
 CROSS_PATH_CLAIM = re.compile(
-    r"\b(?:both\s+(?:files|paths)\s+(?:were|are|have\s+been|appear\s+to\s+be)\s+"
-    r"(?:involved|present|observed|resolved|used|executed|co[- ]located)|"
+    r"\b(?:(?:both|two|multiple)\s+(?:files|paths)\s+(?:were|are|have\s+been|appear\s+to\s+be)\s+"
+    r"(?:involved|present|observed|resolved|referenced|matched|used|executed|co[- ]located)|"
     r"co[- ]occurrence|co[- ]occurred|co[- ]located\s+(?:within|in)\s+the\s+same\s+session)\b",
     re.IGNORECASE,
 )
@@ -31,6 +48,17 @@ FILE_EXISTENCE_CLAIM = re.compile(
     r"file\s+existence\s+(?:is\s+)?confirmed|confirmed\s+by\s+path)\b",
     re.IGNORECASE,
 )
+PATH_LITERAL = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"\.(?:py|rs|js|ts|md|toml|yaml|yml|json|sh|sql)\b"
+)
+
+
+def extract_path_literals(text: str) -> list[str]:
+    """Extract explicit repository-like path literals from a prompt."""
+    return list(dict.fromkeys(PATH_LITERAL.findall(text)))
+
+
 CARDINALITY_CLAIM = re.compile(
     r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
     r"(?:distinct\s+)?(?:sessions?|source\s+identities|independent\s+sources?|"
@@ -50,14 +78,14 @@ EXECUTION_NEGATION = (
     "does not prove execution", "not proof of execution", "no evidence of execution",
     "not executed", "not used", "not involved", "not called", "not changed",
     "no evidence it was used", "no evidence of use", "unknown: whether", "whether it was",
-    "not confirm that", "does not confirm", "cannot confirm", "not evidence that",
+    "not confirm that", "not confirmed that", "not confirmed", "does not confirm", "cannot confirm", "not evidence that",
     "does not establish that", "does not prove that the file was",
     "does not prove modification", "not proof of modification",
     "no evidence of modification", "not modified", "not invoked",
 )
 CROSS_PATH_NEGATION = re.compile(
     r"\b(?:not|no|never|cannot|does\s+not|do\s+not)\b.{0,180}"
-    r"\b(?:both\s+(?:files|paths)|same\s+session|co[- ]occur|co[- ]located)\b",
+    r"\b(?:both\s+(?:files|paths)|same\s+session|co[- ]occur(?:rence|red)?|co[- ]located)\b",
     re.IGNORECASE,
 )
 
@@ -159,10 +187,37 @@ def audit_answer(
             _has_positive_anchor_claim(window) and not _contains_any(window, ANCHOR_NEGATION)
             for window in windows
         )
+        execution_windows = _windows(answer, literal, radius=320)
         execution_claim = any(
             EXECUTION_CLAIM.search(window) and not _contains_any(window, EXECUTION_NEGATION)
-            for window in windows
+            for window in execution_windows
         )
+        absence_windows = _windows(answer, literal, radius=320)
+        anchor_absence_claim = False
+        path_scoped_anchor_absence = False
+        for window in absence_windows:
+            if ANCHOR_ABSENCE.search(window):
+                lowered = window.casefold()
+                if "scoped" in lowered and ("path" in lowered or "file" in lowered):
+                    path_scoped_anchor_absence = True
+                else:
+                    anchor_absence_claim = True
+        path_absence_claim = path_scoped_anchor_absence or any(
+            PATH_ABSENCE.search(window) for window in absence_windows
+        )
+
+        if not evidence_available and status == "not_queried" and (anchor_absence_claim or path_absence_claim):
+            flags.append({
+                "code": "unsupported_absence_claim_without_graph_evidence",
+                "literal": literal,
+                "reason": "The answer asserts that a path or anchor is absent although no graph lookup was supplied.",
+            })
+        elif status == "session_anchor_match_without_path_attribution" and anchor_absence_claim:
+            flags.append({
+                "code": "anchor_absence_overclaim",
+                "literal": literal,
+                "reason": "Session-level anchor records exist for this literal.",
+            })
 
         if path_claim:
             if not evidence_available:

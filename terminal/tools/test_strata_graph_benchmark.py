@@ -191,7 +191,8 @@ class GraphBenchmarkTests(unittest.TestCase):
 
     def test_summary_reports_cost_and_coverage_without_quality_score(self):
         rows = [
-            {"case_id": "one", "mode": "no_context", "result": {
+            {"case_id": "one", "mode": "no_context", "literals": ["a.py"], "result": {
+                "answer": "a.py is a resolved exact path-scope candidate observed.",
                 "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
                 "model_rounds": [{"latency_ms": 200}], "tool_rounds": 0, "tool_events": [],
             }},
@@ -211,6 +212,11 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["modes"]["no_context"]["completed_runs"], 1)
         self.assertEqual(report["modes"]["no_context"]["held_runs"], 0)
         self.assertEqual(report["modes"]["no_context"]["total_tokens"]["mean"], 120)
+        self.assertEqual(
+            report["modes"]["no_context"]["verification_flag_counts"],
+            {"unsupported_path_resolution": 1},
+        )
+        self.assertEqual(report["modes"]["no_context"]["unaccepted_runs"], 1)
         self.assertEqual(report["modes"]["fixed_context"]["retrieval_nodes"]["mean"], 8)
         self.assertEqual(report["case_coverage"]["one"], ["fixed_context", "no_context"])
         self.assertEqual(
@@ -230,6 +236,7 @@ class GraphBenchmarkTests(unittest.TestCase):
             {"path_attribution_overclaim": 1},
         )
         self.assertEqual(report["by_case"]["one"]["fixed_context"]["flagged_runs"], 1)
+        self.assertEqual(report["by_case"]["one"]["fixed_context"]["unaccepted_runs"], 1)
         self.assertIn("does not score correctness", report["quality_note"])
         self.assertNotIn("accuracy", report)
 

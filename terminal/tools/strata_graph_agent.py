@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse, hashlib, json, re, subprocess, sys, time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+import strata_graph_verifier as verifier
 
 DEFAULT_BASE = "http://127.0.0.1:1234"
 SSH_TARGET = "scott@192.168.1.237"
@@ -243,6 +244,18 @@ def http_json(url: str, body: dict | None = None, timeout: float = 10.0) -> dict
     return value
 
 
+def verify_agent_answer(answer: str, prompt: str, tool_events: list[dict]) -> dict:
+    requested = verifier.extract_path_literals(prompt)
+    for event in tool_events:
+        if isinstance(event, dict):
+            requested.extend(
+                literal for literal in event.get("literals", [])
+                if isinstance(literal, str)
+            )
+    requested = list(dict.fromkeys(requested))
+    return verifier.audit_answer(answer, requested, tool_events)
+
+
 def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = None,
               enable_repository_context: bool = False, max_rounds: int = 3, max_tokens: int = 768,
               timeout: float = 120.0, model_call=None, bridge_call=None) -> dict:
@@ -328,18 +341,26 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
             raise GraphAgentError("Strata returned no completion message")
         calls = message.get("tool_calls") or []
         if not calls:
+            answer = message.get("content") or ""
+            verification = verify_agent_answer(answer, prompt, tool_events)
             return {
-                "model": model, "answer": message.get("content") or "",
+                "model": model, "answer": answer,
                 "tool_rounds": tool_rounds, "finish_reason": choice.get("finish_reason"),
                 "usage": usage_totals if usage_seen else None, "model_rounds": model_rounds,
                 "tool_events": tool_events,
+                "verification": verification,
+                "answer_accepted": verification.get("status") == "no_flags",
             }
         if tool_rounds >= max_rounds:
+            answer = message.get("content") or ""
+            verification = verify_agent_answer(answer, prompt, tool_events)
             return {
-                "model": model, "answer": message.get("content") or "",
+                "model": model, "answer": answer,
                 "tool_rounds": tool_rounds, "finish_reason": "tool_round_limit",
                 "usage": usage_totals if usage_seen else None, "model_rounds": model_rounds,
                 "tool_events": tool_events,
+                "verification": verification,
+                "answer_accepted": verification.get("status") == "no_flags",
             }
         messages.append(message)
         if len(calls) != 1:
@@ -421,7 +442,14 @@ def main(argv=None):
     except GraphAgentError as exc:
         parser.exit(1, f"strata graph agent held: {exc}\n")
     print(result.get("answer", ""))
+    if result.get("answer_accepted") is False:
+        print(
+            "VERIFICATION HOLD: " + json.dumps(result.get("verification", {}), ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
