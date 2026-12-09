@@ -4,11 +4,16 @@ name: Benchmax
 # Runs on a schedule and on demand. Requires a GPU runner (ROCm/HIP) with the
 # strata dev engine built; without a GPU the benchmark steps are skipped.
 #
+# Regression gating: compares each run against a saved baseline (dev/bench-agent-baseline.json).
+# If the dev (abliterated) engine regresses beyond thresholds on tok/s, latency, or
+# answer quality, the job fails and a GitHub issue is filed.
+#
 # Produces:
-#   * dev/bench-agent-trend.jsonl          (appended trend metrics)
-#   * dev/bench-agent-report.html          (shareable HTML report, uploaded as artifact)
-#   * dev/agent-bench-dev-0177-19184-final/ (dev engine results)
-#   * dev/agent-bench-live-1234-final/      (live qualified service results)
+#   * dev/bench-agent-baseline.json          (known-good baseline, updated on clean runs)
+#   * dev/bench-agent-trend.jsonl            (appended trend metrics)
+#   * dev/bench-agent-report.html            (shareable HTML report)
+#   * dev/agent-bench-dev-0177-19184-final/  (dev engine results)
+#   * dev/agent-bench-live-1234-final/       (live qualified service results)
 
 on:
   schedule:
@@ -25,6 +30,10 @@ on:
         default: "0"
       isolate:
         description: "STRATA_ISOLATE (pause Hermes gateway)"
+        required: false
+        default: "1"
+      fail-on-regression:
+        description: "Fail CI job on regression"
         required: false
         default: "1"
 
@@ -47,11 +56,25 @@ jobs:
       STRATA_MAX_RETRIES: ${{ github.event.inputs.retries || '0' }}
       STRATA_ISOLATE: ${{ github.event.inputs.isolate || '1' }}
       STRATA_VALIDATE: "1"
+      STRATA_BASELINE: dev/bench-agent-baseline.json
+      STRATA_BASELINE_SAVE: "1"
+      STRATA_FAIL_ON_REGRESSION: ${{ github.event.inputs.fail-on-regression || '1' }}
+      STRATA_TOK_THRESHOLD: "5.0"
+      STRATA_LAT_THRESHOLD: "10.0"
+      STRATA_QUALITY_THRESHOLD: "10.0"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Download previous baseline
+        id: download-baseline
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: bench-agent-baseline
+          path: dev/
 
       - name: Check GPU / ROCm availability
         id: gpu-check
@@ -86,11 +109,41 @@ jobs:
           cd dev
           STRATA_VALIDATE=1 ./bench-agent-all.sh || echo "Validation warnings (non-fatal)"
 
-      - name: Run agent benchmaxing suite
+      - name: Run agent benchmaxing suite (+ baseline comparison)
+        id: benchmax-run
         if: steps.gpu-check.outputs.gpu == 'available'
         run: |
           cd dev
           ./bench-agent-all.sh
+
+      - name: File issue on regression
+        if: steps.benchmax-run.outcome == 'failure' && steps.gpu-check.outputs.gpu == 'available'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'benchmark-regression',
+            });
+            const existing = issues.find(i => i.title.includes('[Benchmax] regression'));
+            if (existing) {
+              console.log('Issue already open: ' + existing.html_url);
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '[Benchmax] regression detected on dev abliterated engine',
+              body: 'Benchmax run ' + context.run_id + ' detected a regression on the dev (abliterated) engine.\n\n' +
+                'Compare results against the baseline: dev/bench-agent-baseline.json\n\n' +
+                'Thresholds: tok/s drop >= 5%, latency increase >= 10%, quality drop >= 10%.\n\n' +
+                'View artifacts: bench-agent-report, bench-agent-trend, bench-agent-results, bench-agent-baseline.\n\n' +
+                'Run: https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.run_id,
+              labels: ['benchmark-regression'],
+            });
+            console.log('Created issue');
 
       - name: Generate HTML report
         if: steps.gpu-check.outputs.gpu == 'available'
@@ -101,6 +154,8 @@ jobs:
             --dev agent-bench-dev-0177-19184-final/ \
             --trend bench-agent-trend.jsonl \
             --quality agent-bench-dev-0177-19184-final/ \
+            --stats bench-agent-stats.json \
+            --baseline-flags bench-agent-baseline-flags.json \
             --out bench-agent-report.html
 
       - name: Upload HTML report
@@ -109,6 +164,30 @@ jobs:
         with:
           name: bench-agent-report
           path: dev/bench-agent-report.html
+          retention-days: 30
+
+      - name: Upload baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-baseline
+          path: dev/bench-agent-baseline.json
+          retention-days: 30
+
+      - name: Upload baseline regression flags
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-baseline-flags
+          path: dev/bench-agent-baseline-flags.json
+          retention-days: 30
+
+      - name: Upload statistical significance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-agent-stats
+          path: dev/bench-agent-stats.json
           retention-days: 30
 
       - name: Upload trend data

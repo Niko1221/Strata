@@ -180,3 +180,11 @@ echo "==> recording trend to $TREND_FILE"
 record_trend_from_results "$TREND_FILE" \
   "$OUTDIR/results_"*.jsonl 2>/dev/null || \
   echo "   (trend could not be recorded — results files may not exist yet)"
+
+# --- answer quality scoring ----------------------------------------------------
+QUALITY_DATASET="$REPO/benchmarks/strata_graph_eval_v1.jsonl"
+echo "==> scoring answer quality against rubrics ($QUALITY_DATASET)"
+python3 "$REPO/dev/bench-agent-quality.py" \
+  "$OUTDIR/results_"*.jsonl \
+  --dataset "$QUALITY_DATASET" 2>/dev/null || \
+  echo "   (quality scoring could not be run — results files may not exist yet)"

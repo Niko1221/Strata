@@ -7,6 +7,12 @@
 #   STRATA_ISOLATE=0 dev/bench-agent-all.sh   # don't pause Hermes gateway
 #   STRATA_VALIDATE=1 dev/bench-agent-all.sh  # dry-run: check configs only, don't run
 #   STRATA_PLAN=1 dev/bench-agent-all.sh      # show execution plan, don't run
+#   STRATA_BASELINE=dev/bench-agent-baseline.json  # compare against saved baseline
+#   STRATA_BASELINE_SAVE=1 dev/bench-agent-all.sh  # save baseline after run
+#   STRATA_FAIL_ON_REGRESSION=1 dev/bench-agent-all.sh  # exit non-zero on regression (CI)
+#   STRATA_TOK_THRESHOLD=5.0   # percent tok/s drop that flags regression
+#   STRATA_LAT_THRESHOLD=10.0  # percent latency increase that flags regression
+#   STRATA_QUALITY_THRESHOLD=10.0  # percent quality drop that flags regression
 #
 # Consolidates inference around the abliterated Qwen4-35B-A3B-Compact model
 # (SC117/Qwen4-35B-A3B-abliterated-Strata) for the dev engine.
@@ -23,6 +29,12 @@ STRATA_MAX_RETRIES="${STRATA_MAX_RETRIES:-0}"
 STRATA_ISOLATE="${STRATA_ISOLATE:-1}"
 STRATA_VALIDATE="${STRATA_VALIDATE:-0}"
 STRATA_PLAN="${STRATA_PLAN:-0}"
+STRATA_BASELINE="${STRATA_BASELINE:-}"
+STRATA_BASELINE_SAVE="${STRATA_BASELINE_SAVE:-0}"
+STRATA_FAIL_ON_REGRESSION="${STRATA_FAIL_ON_REGRESSION:-0}"
+STRATA_TOK_THRESHOLD="${STRATA_TOK_THRESHOLD:-5.0}"
+STRATA_LAT_THRESHOLD="${STRATA_LAT_THRESHOLD:-10.0}"
+STRATA_QUALITY_THRESHOLD="${STRATA_QUALITY_THRESHOLD:-10.0}"
 QUALIFIED_PORT=1234
 DEV_PORT=19184
 QUALIFIED_CONFIG="$REPO/dev/xwing-qwen4-compact-64k-4.json"
@@ -257,3 +269,60 @@ python3 "$REPO/dev/bench-agent-quality.py" \
   "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
   --dataset "$QUALITY_DATASET" 2>/dev/null || \
   echo "   (quality comparison could not be run — results files may not exist yet)"
+
+# --- baseline management -------------------------------------------------------
+if [[ -n "$STRATA_BASELINE" || "$STRATA_BASELINE_SAVE" == 1 ]]; then
+  BASELINE_FILE="${STRATA_BASELINE:-$REPO/dev/bench-agent-baseline.json}"
+  BASELINE_FLAGS_FILE="$REPO/dev/bench-agent-baseline-flags.json"
+  BASELINE_ARGS=()
+  if [[ "$STRATA_BASELINE_SAVE" == 1 ]]; then
+    BASELINE_ARGS+=(--save)
+  fi
+  if [[ -n "$STRATA_BASELINE" ]]; then
+    BASELINE_ARGS+=(--compare --baseline "$BASELINE_FILE")
+  else
+    BASELINE_ARGS+=(--baseline "$BASELINE_FILE")
+  fi
+  if [[ "$STRATA_FAIL_ON_REGRESSION" == 1 ]]; then
+    BASELINE_ARGS+=(--fail-on-regression)
+  fi
+  BASELINE_ARGS+=(
+    --tok-threshold "$STRATA_TOK_THRESHOLD"
+    --lat-threshold "$STRATA_LAT_THRESHOLD"
+    --quality-threshold "$STRATA_QUALITY_THRESHOLD"
+    --quality "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl
+    --dataset "$QUALITY_DATASET"
+    "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl
+    "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl
+  )
+  echo "==> baseline management ($BASELINE_FILE)"
+  if [[ -n "$STRATA_BASELINE" ]]; then
+    # Compare: emit JSON flags for the report, save to flags file.
+    python3 "$REPO/dev/bench-agent-baseline.py" --json "${BASELINE_ARGS[@]}" > "$BASELINE_FLAGS_FILE" 2>/dev/null || \
+      echo "   (baseline comparison could not be run — results files may not exist yet)"
+  else
+    # Save only: no comparison needed.
+    python3 "$REPO/dev/bench-agent-baseline.py" "${BASELINE_ARGS[@]}" 2>/dev/null || \
+      echo "   (baseline save could not be run — results files may not exist yet)"
+  fi
+fi
+
+# --- statistical significance --------------------------------------------------
+echo "==> computing statistical significance (Welch's t-test)"
+python3 "$REPO/dev/bench-agent-stats.py" --json \
+  "$REPO/dev/agent-bench-live-1234-final/results_"*.jsonl \
+  "$REPO/dev/agent-bench-dev-0177-19184-final/results_"*.jsonl \
+  > "$REPO/dev/bench-agent-stats.json" 2>/dev/null || \
+  echo "   (statistical significance could not be computed — results files may not exist yet)"
+
+# --- HTML report --------------------------------------------------------------
+echo "==> generating HTML report"
+python3 "$REPO/dev/bench-agent-report.py" \
+  --live "$REPO/dev/agent-bench-live-1234-final/" \
+  --dev "$REPO/dev/agent-bench-dev-0177-19184-final/" \
+  --trend "$REPO/dev/bench-agent-trend.jsonl" \
+  --quality "$REPO/dev/agent-bench-dev-0177-19184-final/" \
+  --stats "$REPO/dev/bench-agent-stats.json" \
+  --baseline-flags "$REPO/dev/bench-agent-baseline-flags.json" \
+  --out "$REPO/dev/bench-agent-report.html" 2>/dev/null || \
+  echo "   (HTML report could not be generated — results files may not exist yet)"

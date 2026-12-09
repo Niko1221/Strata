@@ -313,6 +313,10 @@ def main(argv=None) -> int:
         "--csv", action="store_true",
         help="print as CSV (machine-readable)",
     )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="print as JSON (machine-readable)",
+    )
     args = parser.parse_args(argv)
 
     if len(args.paths) not in (1, 2):
@@ -340,22 +344,27 @@ def main(argv=None) -> int:
             n = len(m["tok_s"])
             tok_mean, tok_std, tok_ci = mean_std_ci(m["tok_s"])
             lat_mean, lat_std, lat_ci = mean_std_ci(m["latency_s"])
-            rows.append([
-                case_id, mode, str(n),
-                str(round(tok_mean, 4)) if tok_mean is not None else "—",
-                str(round(tok_std, 4)) if tok_std is not None else "—",
-                str(round(tok_ci, 4)) if tok_ci is not None else "—",
-                str(round(lat_mean, 4)) if lat_mean is not None else "—",
-                str(round(lat_std, 4)) if lat_std is not None else "—",
-                str(round(lat_ci, 4)) if lat_ci is not None else "—",
-            ])
-        if args.csv:
+            rows.append({
+                "case_id": case_id,
+                "mode": mode,
+                "n": n,
+                "mean_tok_s": round(tok_mean, 4) if tok_mean is not None else None,
+                "std_tok_s": round(tok_std, 4) if tok_std is not None else None,
+                "ci95_tok_s": round(tok_ci, 4) if tok_ci is not None else None,
+                "mean_lat_s": round(lat_mean, 4) if lat_mean is not None else None,
+                "std_lat_s": round(lat_std, 4) if lat_std is not None else None,
+                "ci95_lat_s": round(lat_ci, 4) if lat_ci is not None else None,
+            })
+        if args.json:
+            print(json.dumps({"groups": 1, "alpha": args.alpha, "rows": rows}, indent=2))
+        elif args.csv:
             print(",".join(header))
             for row in rows:
-                print(",".join(str(v) for v in row))
+                print(f"{row['case_id']},{row['mode']},{row['n']},"
+                      f"{row['mean_tok_s']},{row['std_tok_s']},{row['ci95_tok_s']},"
+                      f"{row['mean_lat_s']},{row['std_lat_s']},{row['ci95_lat_s']}")
         else:
-            print("Per-case statistics (single group):")
-            print_table(rows, header)
+            print_table([[r[k] for k in ["case_id","mode","n","mean_tok_s","std_tok_s","ci95_tok_s","mean_lat_s","std_lat_s","ci95_lat_s"]] for r in rows], header)
             print()
             print("Legend: n = number of completed runs; CI95 = 95% confidence interval.")
         return 0
@@ -373,6 +382,7 @@ def main(argv=None) -> int:
     header = ["case_id", "mode", "n_a", "n_b",
               f"mean_tok_s_a", f"mean_tok_s_b", "delta_tok_s %", "p_value", "significant"]
     rows = []
+    json_rows = []
     significant_count = 0
     for case_id, mode in common:
         m_a = metrics_a[(case_id, mode)]
@@ -384,6 +394,12 @@ def main(argv=None) -> int:
                 case_id, mode, str(n_a), str(n_b),
                 "—", "—", "—", "—", "insufficient data",
             ])
+            json_rows.append({
+                "case_id": case_id, "mode": mode, "n_a": n_a, "n_b": n_b,
+                "mean_tok_s_a": None, "mean_tok_s_b": None,
+                "delta_tok_s_percent": None, "p_value": None,
+                "significant": False, "significant_reason": "insufficient data",
+            })
             continue
         result = t_test_welch(m_a["tok_s"], m_b["tok_s"])
         mean_a = result["mean_a"]
@@ -403,8 +419,22 @@ def main(argv=None) -> int:
             str(p_val) if p_val is not None else "—",
             "YES" if sig else "no",
         ])
+        json_rows.append({
+            "case_id": case_id, "mode": mode, "n_a": n_a, "n_b": n_b,
+            "mean_tok_s_a": mean_a, "mean_tok_s_b": mean_b,
+            "delta_tok_s_percent": delta_pct,
+            "p_value": p_val, "significant": sig,
+        })
 
-    if args.csv:
+    if args.json:
+        print(json.dumps({
+            "groups": 2,
+            "alpha": args.alpha,
+            "common_cases": len(common),
+            "significant_count": significant_count,
+            "rows": json_rows,
+        }, indent=2))
+    elif args.csv:
         print(",".join(header))
         for row in rows:
             print(",".join(str(v) for v in row))
