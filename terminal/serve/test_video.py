@@ -125,6 +125,28 @@ class TestVideoSampling(unittest.TestCase):
             self.assertAlmostEqual(pairs[5].timestamp_s, 5.25)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_ffmpeg_and_ffprobe_open_local_files_only(self):
+        # a playlist in a data: "video" (HLS, ffconcat) must not make ffmpeg open a URL, offline mode included
+        seen = []
+        real_run, real_out = subprocess.run, subprocess.check_output
+        def run(cmd, *a, **k):
+            seen.append(cmd)
+            return real_run(cmd, *a, **k)
+        def out(cmd, *a, **k):
+            seen.append(cmd)
+            return real_out(cmd, *a, **k)
+        hls = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nhttp://127.0.0.1:9/x.ts\n#EXT-X-ENDLIST\n"
+        import base64
+        with mock.patch.object(video.subprocess, "run", run), mock.patch.object(video.subprocess, "check_output", out):
+            with self.assertRaises(ValueError):
+                video.sample_video_pairs("data:video/mp4;base64," + base64.b64encode(hls.encode()).decode(), offline=True)
+        self.assertTrue(seen)
+        for cmd in seen:
+            i = cmd.index("-protocol_whitelist")
+            self.assertEqual(cmd[i + 1], "file")
+            self.assertLess(i, cmd.index("-i") if "-i" in cmd else len(cmd) - 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
     def test_file_url_with_a_drive_letter(self):
         with tempfile.TemporaryDirectory(prefix="strata-test-vid-") as td:
             mp4 = Path(td) / "clip.mp4"

@@ -98,7 +98,7 @@ def _probe_duration(path: Path) -> float | None:
         return None
     try:
         out = subprocess.check_output(
-            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+            [ffprobe, "-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
             stderr=subprocess.DEVNULL, text=True, timeout=30,
         ).strip()
@@ -138,6 +138,9 @@ def sample_video_pairs(source: str, *, fps: float | None = None, max_frames: int
         pattern = str(frames_dir / "f_%05d.jpg")
         cmd = [
             ffmpeg, "-hide_banner", "-loglevel", "error",
+            # the input is always a local file (the client's path, or the copy of a download or a data: URL): a playlist
+            # inside it (HLS, ffconcat) cannot make ffmpeg open a URL, offline mode included
+            "-protocol_whitelist", "file",
             "-i", str(video_path),
             "-vf", f"fps={eff_fps:.6f}",
             "-q:v", "2",
