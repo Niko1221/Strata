@@ -97,7 +97,7 @@ class OfferedBuilds(unittest.TestCase):
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
         """Control 0.1.76 under the 0.2.28 app (STRATA_APP_VERSION from the desktop shell): GSQ-RCO is Terminal-only until app 0.2.29 (owner 12-07)."""
         h = hw("nvidia", "RTX 4090", 24.0)
-        for app, gsq in (("0.2.28", False), ("garbage", False), ("0.2.29", True), (None, True)):
+        for app, gsq, q4km in (("0.2.28", False, False), ("garbage", False, False), ("0.2.29", True, False), ("0.2.30", True, True), (None, True, True)):          # q4km: UD-Q4_K_M is in the app's tables from 0.2.30
             with self.subTest(app=app), tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {} if app is None else {"STRATA_APP_VERSION": app}), \
                     mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 s = M.Strata(Path(d), HERE.parent)
@@ -105,7 +105,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS)], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS) and (q4km or g != "UD-Q4_K_M")], app)
 
 
 if __name__ == "__main__":
