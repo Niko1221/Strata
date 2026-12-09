@@ -58938,6 +58938,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFIX_AUTO_CKPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23521,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Tier-2 opt-in only (default off): auto-checkpoint long un-marked prompts at 4096-token boundaries when STRATA_SHARED_KV_POOL=1 and STRATA_PREFIX_COW=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PREFIX_COW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-slot Copy-on-Write prefix page sharing when STRATA_SHARED_KV_POOL=1 (defaults on when shared pool is enabled, 0 forces physical D2D clone, 0-ULP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PRIMARY_DEVICE",
    "backends": [
     "cuda",
@@ -68993,6 +69059,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SHARED_KV_CELLS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 63,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Optional pooled cell capacity override for STRATA_SHARED_KV_POOL=1 (0 = auto sizing).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_KV_POOL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 47,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Shared refcounted paged KV pool across main session and batch slots with CoW prefix sharing (0-ULP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SH_FORK_LATE",
    "backends": [
     "cuda-hip",
@@ -69499,6 +69631,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SLOT_KV_ELASTIC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8727,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Per-slot 2 MiB VMM elastic KV and idx_pooled pools starting at 0 idle chunks (or N>=256) with free-VRAM-first and expert-cache VMM borrow/return fallback (#9037 + #8782).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SLOT_RAM_RESERVE_GIB",
    "backends": [
     "cuda-hip"
@@ -69666,6 +69831,39 @@
    "status": "research",
    "owner": "",
    "note": "[reviewed] #5866, opt-in (off by default): =1 with STRATA_SLOT_READ=1: a slot that is the only one of its group that runs reads its turn in windows of 8 rows instead of its draft rows. Measured on 2x RTX A4000, IQ3_XXS, two 60K-token conversations taking turns, 4 interleaved rounds: first token of a later turn 12.13 -> 10.45 s (-13.9%, 4 of 4 rounds), read 42.0 -> 48.6 tokens/s, same tokens. A turn read through the main sessions took 2.29 s there, so the slot read itself stays opt-in.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SLOT_SLIM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8809,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Slim batch slot sessions: borrow main session RoPE table and omit unused single-token scratch arenas (0-ULP).",
    "retire_after": "",
    "retired_in": ""
   },

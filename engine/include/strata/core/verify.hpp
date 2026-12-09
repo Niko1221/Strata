@@ -98,6 +98,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+    bool leaves = false;                  ///< experts all in VRAM now can leave it on KV growth (#8782): keep device_hits armed
 };
 
 class Verifier {
