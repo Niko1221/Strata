@@ -74,7 +74,7 @@ public:
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     bool load_draft_vocab(const std::string& path, std::string& err);   // draft over a sparse headerless little-endian uint32_t[] token-id subset
-    void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+    void set_head_rows(int n, bool explicit_flag = false);   // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
     void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)

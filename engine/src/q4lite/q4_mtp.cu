@@ -638,6 +638,7 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    bool head_rows_explicit = false;
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
@@ -1023,6 +1024,7 @@ void Q4Mtp::destroy() {
     I.use_screen = false;
     I.screen_rows = 0;
     I.draft_mode = 0;
+    I.head_rows_explicit = false;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.qarena) { cudaFree(I.qarena); I.qarena = nullptr; I.qarena_bytes = 0; }
@@ -1187,7 +1189,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
             // Blackwell lossless Bit-Plane S8_K full-vocab draft head (99.8% pruning)
             gpu::bw_vhead_argmax(tgt->vhead_bp, vhead_sc, xlast, 1, d_tok_out, s);
-        } else if ((d_s8f_on() || gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
+        } else if (((d_s8f_on() && head_rows_explicit) || gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
             // file-form S8_K draft head over the first head_rows token ids (no packed S8_K copy)
             gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
@@ -1260,8 +1262,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     head_q4.bits = 4;
 }
 
-void Q4Mtp::set_head_rows(int n) {
+void Q4Mtp::set_head_rows(int n, bool explicit_flag) {
     p_->head_rows = n;
+    p_->head_rows_explicit = explicit_flag;
     p_->build_head_q4(n);
 }
 void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }

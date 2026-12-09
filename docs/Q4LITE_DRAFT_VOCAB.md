@@ -16,14 +16,14 @@ strata-q4-lite \
   --serve
 ```
 
-Without `--draft-vocab`, default MTP behavior (`--mtp-vocab 65536`) is unchanged except that `--mtp-vocab` now works cleanly on unpacked file-form `S8_K` weights (whenever packed copies are absent — for example when experts spill to host RAM with `experts_host > 0`, when tight VRAM skips packing, or under `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1`) without falling back to the full 248K vocabulary.
+Without `--draft-vocab` or an explicit `--mtp-vocab`, default MTP behavior is unchanged from `0.1.77`: packed `S8_K` runs use the 65,536-row prefix, while unpacked file-form `S8_K` runs (when experts spill to host RAM with `experts_host > 0`, tight VRAM skips packing, or `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1` is set) stay on the full 248K vocabulary so multilingual/CJK acceptance does not regress. Passing `--mtp-vocab N` explicitly (`0` = full vocabulary) now activates the zero-repack file-form `S8_K` prefix instead of falling back to 248K.
 
 ## Options and file format
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--draft-vocab PATH` (`--mtp-draft-vocab PATH`) | off | Loads a raw little-endian `uint32_t` array of unique token IDs (`id < V`) and projects only those rows of the `S8_K` target `lm_head` during MTP drafting. Cannot be combined with `--mtp-screen`. |
-| `--mtp-vocab N` | `65536` | Projects the first `N` rows of `lm_head` (now supported on both packed `S8_K` and zero-repack file-form `S8_K` whenever packed copies are absent, such as `experts_host > 0`, tight VRAM, or `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1`). |
+| `--mtp-vocab N` | `65536` | Projects the first `N` rows of `lm_head` (`0` = full vocabulary). Applies by default on packed `S8_K`; when passed explicitly, also applies on zero-repack file-form `S8_K` whenever packed copies are absent (`experts_host > 0`, tight VRAM, or `STRATA_Q4_NO_PACK` / `STRATA_Q4_NO_PACKED=1`). |
 
 - **Binary format:** contiguous `uint32_t` little-endian token IDs (compatible with the shipped `terminal/data/draft_vocab*.bin` files and `terminal/tools/draft_vocab.py`). File size must be a positive multiple of 4 bytes and at most `4 * V` bytes; all IDs are validated to be unique and `< V` before H2D upload.
 - **Zero-repack VRAM footprint:** indexed kernels (`gemv_s8_split_indexed` for packed `S8_K`, `gemv_s8f_indexed` for file-form `S8_K`) read directly from the target model's existing `lm_head` weights, using only `4 * n_ids` bytes of device index memory (`~0.17 MiB` for 44,259 tokens) instead of gathering and repacking a `~92 MiB` draft head copy.

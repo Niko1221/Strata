@@ -72,6 +72,7 @@ struct Opts {
     bool draft_cap_set = false, spec_set = false;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
+    bool mtp_vocab_set = false;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
@@ -203,7 +204,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
-        else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-vocab") { o.mtp_vocab = std::atoi(next()); o.mtp_vocab_set = true; }
         else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
         else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
@@ -750,7 +751,7 @@ int main(int argc, char** argv) {
             if (mtp.load_screen(f, serr)) custom_head = true;
             else std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
-        if (!custom_head) mtp.set_head_rows(o.mtp_vocab);
+        if (!custom_head) mtp.set_head_rows(o.mtp_vocab, o.mtp_vocab_set);
         std::printf("%s\n", mtp.report().c_str());
     }
     Q4Dflash2 df2;
