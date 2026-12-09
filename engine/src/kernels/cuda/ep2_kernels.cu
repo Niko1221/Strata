@@ -2,6 +2,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -60,7 +61,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                          unsigned long long* __restrict__ spin_cycles) {
     __shared__ int s_err;
     if (threadIdx.x == 0) s_err = 0;
-    const uint32_t tag = (*d_win_gen) * 256u + step + 1u;
+    const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
     const uint32_t slot = step & 1u;
     const int n4 = n_floats >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -211,7 +212,7 @@ __global__ void ep2_head_push_argmax_kernel(const float* __restrict__ max_val, c
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
-        *(volatile uint32_t*) peer_flag = (*d_win_gen) * 256u + 200u;
+        *(volatile uint32_t*) peer_flag = (*d_win_gen) * 1024u + 900u;
     }
 }
 
@@ -220,7 +221,7 @@ __global__ void ep2_head_wait_argmax_kernel(const uint32_t* __restrict__ local_f
                                             const uint32_t* __restrict__ d_win_gen,
                                             unsigned long long timeout_cycles,
                                             unsigned long long* __restrict__ spin_cycles) {
-    const uint32_t tag = (*d_win_gen) * 256u + 200u;
+    const uint32_t tag = (*d_win_gen) * 1024u + 900u;
     const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
     unsigned it = 0;
     while (*(volatile const uint32_t*) local_flag < tag) {
@@ -248,7 +249,7 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
     const int tid = (int) threadIdx.x;
     if (tid == 0) {
         s_err = 0;
-        const uint32_t tag = (*d_win_gen) * 256u + 200u;
+        const uint32_t tag = (*d_win_gen) * 1024u + 900u;
         const unsigned long long t0 = (timeout_cycles || spin_cycles != nullptr) ? clock64() : 0ull;
         unsigned it = 0;
         while (*(volatile const uint32_t*) local_flag < tag) {
@@ -798,7 +799,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
 
     const int emb4 = n_embd >> 2;
     const int n4 = n_tok * emb4;
-    const uint32_t tag = (*d_win_gen) * 256u + step + 1u;
+    const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
     const uint32_t slot_ar = step & 1u;
     float4* p4 = reinterpret_cast<float4*>(peer_buf + (size_t) slot_ar * (size_t) stride_floats);
     const float4* sh4 = reinterpret_cast<const float4*>(shared);
@@ -919,6 +920,487 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
             step, rank, timeout_cycles, spin_miss_cycles, spin_ar_cycles);
     }
     check("ep2_moe_combine_allreduce");
+}
+
+namespace {
+
+constexpr int kHcN = 2048;
+constexpr int kHcHalfN = 1024;
+constexpr int kHcC = 4;
+constexpr int kHcD = kHcN * kHcC;
+constexpr int kHcLr = 256;
+constexpr int kHcHalfLr = 128;
+constexpr int kHcHalfPr = kHcHalfLr + kHcC;
+constexpr int kHcQ8B = 34;
+constexpr int kHcKc = 1024;
+constexpr int kHcNkc = kHcD / kHcKc;   // 8
+constexpr int kHcCps = kHcN / kHcKc;   // 2
+constexpr int kHcSpb = kHcKc / 128;    // 8
+constexpr int kHcRpw = 2;              // 2 rows/warp -> 16 rows/block -> 8 row groups (no 64-reg spill on Pascal)
+constexpr int kHcHalfRg = kHcHalfLr / (8 * kHcRpw);  // 8
+
+__device__ __forceinline__ float ep2_hc_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float ep2_hc_sigmoid(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ uint32_t ep2_hc_ld16(const uint8_t* p) {
+    return __ldg(reinterpret_cast<const uint16_t*>(p));
+}
+
+__device__ __forceinline__ float ep2_hc_half(uint32_t h) {
+    return __half2float(__ushort_as_half((unsigned short) h));
+}
+
+__device__ __forceinline__ float4 ep2_hc_q8_four(uint32_t q, float d) {
+    return make_float4(d * (float) (int8_t) (q & 255u),
+                       d * (float) (int8_t) ((q >> 8) & 255u),
+                       d * (float) (int8_t) ((q >> 16) & 255u),
+                       d * (float) (int8_t) (q >> 24));
+}
+
+template <int T>
+__global__ void __launch_bounds__(256)
+ep2_hc_q8_down_half_kernel(const float* __restrict__ R, const float* __restrict__ bo_prev,
+                           const float* __restrict__ inj_prev, bool apply,
+                           const float* __restrict__ w_norm, const uint8_t* __restrict__ q8_down_half,
+                           const uint8_t* __restrict__ q8_inject, const uint16_t* __restrict__ w_inject,
+                           float* __restrict__ part, float* __restrict__ ssg) {
+    __shared__ __align__(16) float xs[T][kHcKc];
+    __shared__ float red[8][T];
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int rg = (int) blockIdx.x;
+    const int kc = (int) blockIdx.y;
+    const int c = kc / kHcCps;
+    const bool inj = (rg == kHcHalfRg);
+    const bool inj_bf16 = inj && (q8_inject == nullptr);
+    const int nrows = inj ? (((q8_inject != nullptr || w_inject != nullptr) && warp < kHcC) ? 1 : 0) : kHcRpw;
+    const int row0 = inj ? warp : (rg * 8 + warp) * kHcRpw;
+    const uint8_t* wb = inj ? q8_inject : q8_down_half;
+    const int sub = lane & 7;
+    const int bl = lane >> 3;
+
+    float ssp[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        ssp[k] = 0.0f;
+        const float gw = apply ? 2.0f * ep2_hc_sigmoid(inj_prev[(size_t) k * kHcC + c] * 0.25f) : 0.0f;
+        const float* Rk = R + (size_t) k * kHcD;
+        const float* bk = apply ? (bo_prev + (size_t) k * kHcN) : nullptr;
+        for (int i = t; i < kHcKc / 4; i += 256) {
+            const int col = kc * kHcKc + 4 * i;
+            float4 r = *reinterpret_cast<const float4*>(Rk + col);
+            if (apply) {
+                const float4 b = *reinterpret_cast<const float4*>(bk + (col - c * kHcN));
+                r.x = fmaf(b.x, gw, r.x);
+                r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z);
+                r.w = fmaf(b.w, gw, r.w);
+            }
+            const float4 g = *reinterpret_cast<const float4*>(w_norm + col);
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        const float v = ep2_hc_warp_sum(ssp[k]);
+        if (lane == 0) red[warp][k] = v;
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += red[w][t];
+        ssg[t * kHcNkc + kc] = s;
+    }
+    if (nrows == 0) return;
+
+#pragma unroll
+    for (int r = 0; r < kHcRpw; ++r) {
+        if (r >= nrows) break;
+        float acc[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+        const uint8_t* row_q8 = inj_bf16
+                                    ? nullptr
+                                    : (wb + (size_t) (row0 + r) * (kHcD / 32) * kHcQ8B +
+                                       (size_t) kc * (kHcKc / 32) * kHcQ8B);
+#pragma unroll
+        for (int s = 0; s < kHcSpb; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            float4 w;
+            if (inj_bf16) {
+                const uint2 b = *reinterpret_cast<const uint2*>(
+                    w_inject + (size_t) row0 * kHcD + (size_t) kc * kHcKc + v);
+                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else {
+                const uint8_t* blk = row_q8 + (4 * s + bl) * kHcQ8B;
+                const float dq = ep2_hc_half(ep2_hc_ld16(blk));
+                const uint32_t qv = ep2_hc_ld16(blk + 2 + 4 * sub) | (ep2_hc_ld16(blk + 4 + 4 * sub) << 16);
+                w = ep2_hc_q8_four(qv, dq);
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]);
+                acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]);
+                acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const int prow = inj ? (kHcHalfLr + warp) : (row0 + r);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float v = ep2_hc_warp_sum(acc[k]);
+            if (lane == 0) part[((size_t) k * kHcNkc + kc) * kHcHalfPr + prow] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+ep2_hc_q8_reduce_gather_lo_kernel(const float* __restrict__ part, const float* __restrict__ ssg,
+                                  float eps, int n_tok, bool has_inject,
+                                  float* __restrict__ rs_out, float* __restrict__ lo_out,
+                                  float* __restrict__ inject_out,
+                                  float* __restrict__ peer_buf, const float* __restrict__ local_buf,
+                                  int stride_floats, uint32_t* __restrict__ peer_flag,
+                                  const uint32_t* __restrict__ local_flag, uint32_t* __restrict__ err_flag,
+                                  const uint32_t* __restrict__ d_win_gen, uint32_t step, int rank,
+                                  unsigned long long timeout_cycles) {
+    __shared__ float s_rs[8][kHcC];
+    __shared__ int s_err;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) s_err = 0;
+    if (tid < n_tok * kHcC) {
+        const int k = tid >> 2;
+        const int c = tid & 3;
+        const float ss = ssg[k * kHcNkc + c * kHcCps] + ssg[k * kHcNkc + c * kHcCps + 1];
+        const float r = rsqrtf(ss / (float) kHcN + eps);
+        s_rs[k][c] = r;
+        rs_out[k * kHcC + c] = r;
+    }
+    __syncthreads();
+
+    const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
+    const uint32_t slot = step & 1u;
+    float* pbuf = peer_buf + (size_t) slot * (size_t) stride_floats;
+    const int my_lo_off = (rank == 0) ? 0 : kHcHalfLr;
+    const int peer_lo_off = (rank == 0) ? kHcHalfLr : 0;
+    const int send_per_tok = (rank == 0 && has_inject) ? kHcHalfPr : kHcHalfLr;
+
+    for (int i = tid; i < n_tok * send_per_tok; i += 256) {
+        const int k = i / send_per_tok;
+        const int r = i - k * send_per_tok;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kHcC; ++c) {
+            const float p = part[((size_t) k * kHcNkc + c * kHcCps) * kHcHalfPr + r] +
+                            part[((size_t) k * kHcNkc + c * kHcCps + 1) * kHcHalfPr + r];
+            sum = fmaf(s_rs[k][c], p, sum);
+        }
+        if (r < kHcHalfLr) {
+            const float x = sum / (float) kHcC;
+            const float val = x / (1.0f + __expf(-x));
+            lo_out[(size_t) k * kHcLr + my_lo_off + r] = val;
+            pbuf[(size_t) k * kHcHalfPr + r] = val;
+        } else {
+            inject_out[(size_t) k * kHcC + (r - kHcHalfLr)] = sum;
+            pbuf[(size_t) k * kHcHalfPr + r] = sum;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+        *(volatile uint32_t*) (peer_flag + slot) = tag;
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        unsigned it = 0;
+        while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
+            if ((++it & 1023u) == 0u) {
+                if (*(volatile const uint32_t*) err_flag != 0u) {
+                    s_err = 1;
+                    break;
+                }
+                if (timeout_cycles && (unsigned long long) (clock64() - t0) > timeout_cycles) {
+                    *(volatile uint32_t*) err_flag = 1u;
+                    __threadfence_system();
+                    s_err = 1;
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (s_err != 0) return;
+
+    const float* lbuf = local_buf + (size_t) slot * (size_t) stride_floats;
+    const int recv_per_tok = (rank == 1 && has_inject) ? kHcHalfPr : kHcHalfLr;
+    for (int i = tid; i < n_tok * recv_per_tok; i += 256) {
+        const int k = i / recv_per_tok;
+        const int r = i - k * recv_per_tok;
+        const float val = __ldcv(lbuf + (size_t) k * kHcHalfPr + r);
+        if (r < kHcHalfLr) {
+            lo_out[(size_t) k * kHcLr + peer_lo_off + r] = val;
+        } else {
+            inject_out[(size_t) k * kHcC + (r - kHcHalfLr)] = val;
+        }
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(256)
+ep2_hc_q8_up_half_kernel(float* __restrict__ R, const float* __restrict__ bo_prev,
+                         const float* __restrict__ inj_prev, bool apply,
+                         const float* __restrict__ w_norm, const uint8_t* __restrict__ q8_up_half,
+                         int up_stream_stride, const float* __restrict__ rs_in,
+                         const float* __restrict__ lo_in, float* __restrict__ mixed_out, int rank) {
+    __shared__ __align__(16) float s_lo[T][kHcLr];
+    __shared__ float s_rs[T][kHcC];
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    for (int i = t; i < T * kHcLr; i += 256) s_lo[i / kHcLr][i % kHcLr] = lo_in[i];
+    if (t < T * kHcC) s_rs[t >> 2][t & 3] = rs_in[t];
+    __syncthreads();
+
+    const int d_local = (int) blockIdx.x * 8 + warp;
+    const int d_global = (rank == 0 ? 0 : kHcHalfN) + d_local;
+    const int v0 = 4 * lane;
+    const int v1 = 4 * lane + 128;
+    const int blk0_off = (v0 >> 5) * kHcQ8B;
+    const int blk1_off = (v1 >> 5) * kHcQ8B;
+    const int sub_off = v0 & 31;
+
+    float my_sum = 0.0f;
+#pragma unroll
+    for (int c = 0; c < kHcC; ++c) {
+        const size_t w_row = (size_t) c * (size_t) up_stream_stride + (size_t) d_local;
+        const uint8_t* row_q8 = q8_up_half + w_row * (kHcLr / 32) * kHcQ8B;
+        const uint8_t* b0 = row_q8 + blk0_off;
+        const uint8_t* b1 = row_q8 + blk1_off;
+        const float4 w0 = ep2_hc_q8_four(ep2_hc_ld16(b0 + 2 + sub_off) | (ep2_hc_ld16(b0 + 4 + sub_off) << 16),
+                                         ep2_hc_half(ep2_hc_ld16(b0)));
+        const float4 w1 = ep2_hc_q8_four(ep2_hc_ld16(b1 + 2 + sub_off) | (ep2_hc_ld16(b1 + 4 + sub_off) << 16),
+                                         ep2_hc_half(ep2_hc_ld16(b1)));
+        float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+        if (lane < T) {
+            const size_t r_idx = (size_t) lane * kHcD + (size_t) c * kHcN + (size_t) d_global;
+            rv = R[r_idx];
+            wn = w_norm[(size_t) c * kHcN + (size_t) d_global];
+            if (apply) {
+                bo = bo_prev[(size_t) lane * kHcN + (size_t) d_global];
+                ip = inj_prev[(size_t) lane * kHcC + c];
+            }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&s_lo[k][v0]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&s_lo[k][v1]);
+            float acc = fmaf(w0.x, x0.x, 0.0f);
+            acc = fmaf(w0.y, x0.y, acc);
+            acc = fmaf(w0.z, x0.z, acc);
+            acc = fmaf(w0.w, x0.w, acc);
+            acc = fmaf(w1.x, x1.x, acc);
+            acc = fmaf(w1.y, x1.y, acc);
+            acc = fmaf(w1.z, x1.z, acc);
+            acc = fmaf(w1.w, x1.w, acc);
+            acc = ep2_hc_warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * ep2_hc_sigmoid(ip * 0.25f), rv);
+                R[(size_t) lane * kHcD + (size_t) c * kHcN + (size_t) d_global] = rv;
+            }
+            const float x = rv * wn * s_rs[lane][c];
+            my_sum += x * ep2_hc_sigmoid(mine);
+        }
+    }
+    if (lane < T) {
+        mixed_out[(size_t) lane * kHcN + (size_t) d_global] = my_sum / (float) kHcC;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+ep2_hc_q8_gather_mixed_kernel(float* __restrict__ mixed, Ep2Q81Block* __restrict__ q8_mixed,
+                              float* __restrict__ R, const float* __restrict__ bo_prev,
+                              const float* __restrict__ inj_prev, bool apply, int n_tok,
+                              float* __restrict__ peer_buf, const float* __restrict__ local_buf,
+                              int stride_floats, uint32_t* __restrict__ peer_flag,
+                              const uint32_t* __restrict__ local_flag, uint32_t* __restrict__ err_flag,
+                              const uint32_t* __restrict__ d_win_gen, uint32_t step, int rank,
+                              unsigned long long timeout_cycles) {
+    __shared__ int s_err;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) s_err = 0;
+
+    const int my_col0 = (rank == 0) ? 0 : kHcHalfN;
+    const int peer_col0 = (rank == 0) ? kHcHalfN : 0;
+    const int my_blk0 = my_col0 >> 5;
+    const int peer_blk0 = peer_col0 >> 5;
+    const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
+    const uint32_t slot = step & 1u;
+    float* pbuf = peer_buf + (size_t) slot * (size_t) stride_floats;
+    const int total_blks = n_tok * (kHcHalfN >> 5);   // n_tok * 32
+
+    // 1. Push local half of mixed to peer_buf and quantize local half into q8_mixed in one pass.
+    for (int b = warp; b < total_blks; b += 8) {
+        const int k = b >> 5;
+        const int lb = b & 31;
+        const int col = my_col0 + lb * 32 + lane;
+        const float xi = mixed[(size_t) k * kHcN + (size_t) col];
+        pbuf[(size_t) k * kHcHalfN + (size_t) (lb * 32 + lane)] = xi;
+        if (q8_mixed != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            Ep2Q81Block* y = q8_mixed + (size_t) k * (kHcN >> 5) + (size_t) (my_blk0 + lb);
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        *(volatile uint32_t*) (peer_flag + slot) = tag;
+    }
+
+    // 2. Overlap peer-half R residual update with P2P flight time.
+    if (apply) {
+        const int n_f4 = n_tok * kHcC * (kHcHalfN >> 2);   // n_tok * 4 * 256
+        for (int idx = tid; idx < n_f4; idx += 256) {
+            const int k = idx >> 10;
+            const int rem = idx & 1023;
+            const int c = rem >> 8;
+            const int c4 = rem & 255;
+            const float gw = 2.0f * ep2_hc_sigmoid(inj_prev[(size_t) k * kHcC + c] * 0.25f);
+            const int d4 = (peer_col0 >> 2) + c4;
+            float4* r4 = reinterpret_cast<float4*>(R + (size_t) k * kHcD + (size_t) c * kHcN) + d4;
+            const float4 b = reinterpret_cast<const float4*>(bo_prev + (size_t) k * kHcN)[d4];
+            float4 r = *r4;
+            r.x = fmaf(b.x, gw, r.x);
+            r.y = fmaf(b.y, gw, r.y);
+            r.z = fmaf(b.z, gw, r.z);
+            r.w = fmaf(b.w, gw, r.w);
+            *r4 = r;
+        }
+    }
+
+    // 3. Wait for peer's half of mixed.
+    if (tid == 0) {
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        unsigned it = 0;
+        while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
+            if ((++it & 1023u) == 0u) {
+                if (*(volatile const uint32_t*) err_flag != 0u) {
+                    s_err = 1;
+                    break;
+                }
+                if (timeout_cycles && (unsigned long long) (clock64() - t0) > timeout_cycles) {
+                    *(volatile uint32_t*) err_flag = 1u;
+                    __threadfence_system();
+                    s_err = 1;
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (s_err != 0) return;
+
+    // 4. Receive peer half into mixed and quantize peer half into q8_mixed in one pass.
+    const float* lbuf = local_buf + (size_t) slot * (size_t) stride_floats;
+    for (int b = warp; b < total_blks; b += 8) {
+        const int k = b >> 5;
+        const int lb = b & 31;
+        const float xi = __ldcv(lbuf + (size_t) k * kHcHalfN + (size_t) (lb * 32 + lane));
+        mixed[(size_t) k * kHcN + (size_t) (peer_col0 + lb * 32 + lane)] = xi;
+        if (q8_mixed != nullptr) {
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            Ep2Q81Block* y = q8_mixed + (size_t) k * (kHcN >> 5) + (size_t) (peer_blk0 + lb);
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
+template <int T>
+void launch_ep2_hc_q8_split_t(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                              const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,
+                              int up_stream_stride, const uint8_t* q8_inject, const uint16_t* w_inject,
+                              float eps, float* scratch, float* rs_out, float* lo_out,
+                              float* inject_out, float* mixed_out, void* q8_mixed_out,
+                              float* peer_buf, const float* local_buf, int stride_floats,
+                              uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
+                              const uint32_t* d_win_gen, uint32_t& step, int rank,
+                              unsigned long long timeout_cycles, cudaStream_t cs) {
+    float* part = scratch;
+    float* ssg = scratch + (size_t) T * kHcNkc * kHcHalfPr;
+    const bool has_inject = (inject_out != nullptr);
+    const unsigned down_gx = (unsigned) (kHcHalfRg + ((rank == 0 && has_inject) ? 1 : 0));
+    ep2_hc_q8_down_half_kernel<T><<<dim3(down_gx, kHcNkc), 256, 0, cs>>>(
+        R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_inject, w_inject, part, ssg);
+    ep2_hc_q8_reduce_gather_lo_kernel<<<1, 256, 0, cs>>>(
+        part, ssg, eps, T, has_inject, rs_out, lo_out, inject_out,
+        peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
+        d_win_gen, step++, rank, timeout_cycles);
+    ep2_hc_q8_up_half_kernel<T><<<kHcHalfN / 8, 256, 0, cs>>>(
+        R, bo_prev, inj_prev, apply, w_norm, q8_up_half, up_stream_stride, rs_out, lo_out, mixed_out, rank);
+    ep2_hc_q8_gather_mixed_kernel<<<1, 256, 0, cs>>>(
+        mixed_out, static_cast<Ep2Q81Block*>(q8_mixed_out), R, bo_prev, inj_prev, apply, T,
+        peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
+        d_win_gen, step++, rank, timeout_cycles);
+}
+
+}  // namespace
+
+void ep2_hc_q8_split_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                           const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,
+                           int up_stream_stride, const uint8_t* q8_inject, const uint16_t* w_inject,
+                           float eps, int n_tok, float* scratch, float* rs_out, float* lo_out,
+                           float* inject_out, float* mixed_out, void* q8_mixed_out,
+                           float* peer_buf, const float* local_buf, int stride_floats,
+                           uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
+                           const uint32_t* d_win_gen, uint32_t& step, int rank,
+                           unsigned long long timeout_cycles, void* stream) {
+    if (n_tok < 1 || n_tok > 8) {
+        std::fprintf(stderr, "ep2_hc_q8_split_multi: invalid n_tok=%d\n", n_tok);
+        std::exit(1);
+    }
+    cudaStream_t cs = (cudaStream_t) stream;
+    switch (n_tok) {
+        case 1: launch_ep2_hc_q8_split_t<1>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 2: launch_ep2_hc_q8_split_t<2>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 3: launch_ep2_hc_q8_split_t<3>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 4: launch_ep2_hc_q8_split_t<4>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 5: launch_ep2_hc_q8_split_t<5>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 6: launch_ep2_hc_q8_split_t<6>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        case 7: launch_ep2_hc_q8_split_t<7>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+        default: launch_ep2_hc_q8_split_t<8>(R, bo_prev, inj_prev, apply, w_norm, q8_down_half, q8_up_half, up_stream_stride, q8_inject, w_inject, eps, scratch, rs_out, lo_out, inject_out, mixed_out, q8_mixed_out, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen, step, rank, timeout_cycles, cs); break;
+    }
+    check("ep2_hc_q8_split_multi");
 }
 
 }  // namespace strata::kernels

@@ -78,6 +78,22 @@ inline bool ep2_commit_async_enabled() {
     return ep2_commit_async_of(std::getenv("STRATA_COMMIT_SYNC"));
 }
 
+inline bool ep2_hc_split_of(const char* v) {
+    return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+}
+
+inline bool ep2_hc_split_enabled() {
+    return ep2_hc_split_of(std::getenv("STRATA_EP2_HC_SPLIT"));
+}
+
+inline uint32_t ep2_mbox_tag(uint32_t win_gen, uint32_t step) {
+    return win_gen * 1024u + step + 1u;
+}
+
+inline uint32_t ep2_head_tag(uint32_t win_gen) {
+    return win_gen * 1024u + 900u;
+}
+
 inline std::string ep2_format_demangled_kernel_name(const std::string& demangled, const char* fallback = "kernel") {
     std::string s = demangled;
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();

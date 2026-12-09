@@ -59,6 +59,16 @@ void ep2_scatter_cols_f16(const uint16_t* src, uint16_t* dst, int rows, int src_
 void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq_out,
                                 int n_tok, int n_head, int head_dim, void* stream);
 
+void ep2_hc_q8_split_multi(float* R, const float* bo_prev, const float* inj_prev, bool apply,
+                           const float* w_norm, const uint8_t* q8_down_half, const uint8_t* q8_up_half,
+                           int up_stream_stride, const uint8_t* q8_inject, const uint16_t* w_inject,
+                           float eps, int n_tok, float* scratch, float* rs_out, float* lo_out,
+                           float* inject_out, float* mixed_out, void* q8_mixed_out,
+                           float* peer_buf, const float* local_buf, int stride_floats,
+                           uint32_t* peer_flag, const uint32_t* local_flag, uint32_t* err_flag,
+                           const uint32_t* d_win_gen, uint32_t& step, int rank,
+                           unsigned long long timeout_cycles, void* stream);
+
 void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                                   const int32_t* res_layer, const uint8_t* cache_base,
                                   const unsigned long long* slot_off, long long blob,

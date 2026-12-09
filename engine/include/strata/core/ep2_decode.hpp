@@ -337,10 +337,11 @@ private:
     void record_prologue(int rank, int T, cudaStream_t cs);
     void record_layer_mixer(int rank, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
                             bool self_commit, cudaStream_t cs, const ProfileHooks* prof = nullptr);
-    bool record_layer_ffn_local(int rank, int T, int64_t l, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+    bool record_layer_ffn_local(int rank, int T, int64_t l, uint32_t& ar_step, cudaStream_t cs,
+                                const ProfileHooks* prof = nullptr);
     void record_layer_ffn_ar(int rank, int T, int64_t l, uint32_t& ar_step, bool sg_deferred,
                              cudaStream_t cs, const ProfileHooks* prof = nullptr);
-    void record_head(int rank, int T, cudaStream_t cs, const ProfileHooks* prof = nullptr);
+    void record_head(int rank, int T, uint32_t& ar_step, cudaStream_t cs, const ProfileHooks* prof = nullptr);
     bool record_rank(int rank, int T, cudaStream_t cs, std::string& err);
     bool run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu_dispatch,
                              const uint32_t* ple_rows, std::string& err);
@@ -369,6 +370,7 @@ private:
     bool gdn_grouped_ = false;
     bool ple_enabled_ = false;
     bool hc_q8_active_ = false;
+    bool hc_split_active_ = false;
     bool dropped_native_dense_ = false;
     uint64_t vram_native_freed_ = 0;
     int check_mode_ = 0;
