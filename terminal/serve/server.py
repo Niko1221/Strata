@@ -5393,15 +5393,19 @@ class Service:
         dead, for ever (375 starts in five hours, nothing said). Three deaths within ten minutes mean another start will not help: then
         the server stops starting it and answers 503 with the engine's last error line, its log and, for the known Q8_0 fault, the way out.
         One death counts once however many requests find it dead; after the window it tries again. (A fatal GPU error has its own
-        counter above, with its own words.)"""
-        pid = getattr(getattr(self.engine, "proc", None), "pid", None)
+        counter above, with its own words.)  With replicas the subjects are each dead replica's own process: a replica 1
+        crash loop is counted and stopped by its own deaths, not by whichever process the calling thread happened to hold."""
+        subjects = self._death_subjects()
         seen = self.__dict__.setdefault("_crash_pids", set())
         times = self.__dict__.setdefault("_crash_times", [])
         now = time.time()
         times[:] = [t for t in times if now - t < self.CRASH_LOOP_WINDOW_S]
-        if pid is None:                                         # no process ever existed (the program is missing or cannot be run): that start already
-            return                                              # fails at once with its own plain reason ("the engine could not be started: ...")
-        if pid not in seen:
+        pids = [d.get("pid") for d in subjects]
+        if not any(p is not None for p in pids):                # no process ever existed (the program is missing or cannot be run): that start
+            return                                              # already fails at once with its own plain reason ("the engine could not be started: ...")
+        for pid in pids:
+            if pid is None or pid in seen:
+                continue
             seen.add(pid)
             times.append(now)
         if len(times) >= self.CRASH_LOOP_MAX:
