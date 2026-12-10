@@ -529,6 +529,16 @@ in the chat page, in `chat.py` (`/think low`) or over the API:
 Without a setting the model uses its own default, **high** (Inkling-2-Mini: **low**, with its own numeric levels: [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels)). `none` answers at once. The levels are instructions the model was
 trained with, not a hard token limit.
 
+### Going on with an unfinished reply
+
+OpenAI requests may end with an assistant message the model has not finished and ask the model to go on from its last
+character: `"continue_final_message": true` (vLLM's name; vLLM's `"add_generation_prompt": false` is accepted with it).
+A last message with text goes on with the answer. A last message with an empty `content` and a `reasoning_content` goes
+on with the thinking, inside the same thinking block (thinking must be on). The reply holds only the new text. A last
+message from the user, one with tool calls or pictures, or a model whose chat template does not write the part to go on
+with, is a 400. Without the option nothing changes. Checked with the bundled Qwen template and the Qwen4-35B-A3B
+template (`serve/test_continue_final_message.py`); other families are not tested.
+
 ### Config keys (`strata-<model>.json`, outside `"args"`)
 
 All are optional. Setup rewrites the config when run again and keeps keys it does not manage. The About tab's Model settings
