@@ -1,7 +1,11 @@
 #define DPCT_PROFILING_ENABLED
+#include <initializer_list>
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "../qwen4_bmg.hpp"
+#include "../qwen4_hc.hpp"
+#include "../qwen4_hc_up_q6.hpp"
+#include "../qwen4_hc_down_q8.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -636,6 +640,8 @@ Verifier::~Verifier() try {
         kernels::native_q8_0_packed_unregister(native);
         sycl::free(packed, *cs_);
     }
+    if (qwen4_hc_up_) sycl::free(qwen4_hc_up_, *cs_);
+    if (qwen4_hc_down_) sycl::free(qwen4_hc_down_, *cs_);
     if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
     if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
     if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
@@ -665,7 +671,8 @@ void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
     if (!all_resident_ || !qwen4_bmg::verify(cs_->get_device())) return;
     const char* shared_stream = std::getenv("STRATA_SH_STREAM");
     const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
-    if (!want_moe) return;
+    const bool want_gdn = qwen4_bmg::dense_gdn();
+    if (!want_moe && !want_gdn) return;
 
     // Explicit STRATA_Q8_PACKED already registered eligible tensors in the loader.
     if (kernels::native_q8_0_packed_enabled()) {
@@ -723,8 +730,141 @@ void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
             budget = free > keep ? free - keep : 0;
         }
     }
+    if (want_gdn) {
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            const LayerView v(*wt_, l);
+            const auto* qkv = v.get("attn_qkv.weight");
+            const auto* gate = v.get("attn_gate.weight");
+            if (!qkv || !gate || qkv->native_type != 8 || gate->native_type != 8) continue;
+            const size_t bytes = kernels::native_mmvq_weight_bytes(8, qkv->ne0, qkv->ne1) +
+                                 kernels::native_mmvq_weight_bytes(8, gate->ne0, gate->ne1);
+            if (bytes <= budget && pack(qkv)) pack(gate);
+        }
+    }
     if (!qwen4_decode_packed_.empty())
         std::fprintf(stderr, "strata: packed %zu resident Qwen4 Q8_0 decode projections\n", qwen4_decode_packed_.size());
+}
+
+void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
+    using namespace strata::qwen4_bmg;
+    if (!hc() || !verify(cs_->get_device()) || g_->hc_lr != hc_up_columns ||
+        g_->hc != hc_streams || g_->hc * g_->n_embd != hc_up_rows) return;
+    if (const char* env = std::getenv("STRATA_SYCL_QWEN4_HC_PACK"); env && env[0] == '0') return;
+
+    struct Matrix {
+        const char* attn;
+        const char* ffn;
+        size_t columns, rows;
+    };
+    const bool down_q8_requested = qwen4_bmg::hc();
+    int source_q8_matrices = 0;
+    constexpr size_t late_workspace = size_t{512} << 20;
+    enum class Format { Exponents, UpQ6, DownQ8 };
+    auto upload = [&]<bool Striped>(std::initializer_list<Matrix> matrices, size_t stride,
+                                    Format format = Format::Exponents) -> uint8_t* {
+        const size_t bytes = size_t(2 * g_->n_layers) * stride;
+        size_t free_bytes = 0, total_bytes = 0;
+        dpct::get_current_device().get_memory_info(free_bytes, total_bytes);
+        size_t keep = reserve_bytes + late_workspace;
+#if defined(__linux__)
+        // Owned prefill, KV, verifier and drafter are already allocated at this
+        // call site. The smaller Q8 copy can use the existing reserve for
+        // first-use workspace instead of keeping a second 512 MiB allowance.
+        if (format == Format::DownQ8 && owned_prefill)
+            keep = std::max(reserve_bytes, late_workspace);
+#else
+        (void)owned_prefill;
+#endif
+        if (free_bytes < keep || bytes > free_bytes - keep) {
+            if (format == Format::DownQ8)
+                std::fprintf(stderr, "strata verify: Qwen4 Q8 HC down/inject skipped: %zu MiB free, "
+                                     "%zu MiB needed with reserve\n",
+                             free_bytes >> 20, (bytes + keep + ((size_t{1} << 20) - 1)) >> 20);
+            return nullptr;
+        }
+
+        // Publish a slab only after every matrix is packed and uploaded.
+        uint8_t* device = nullptr;
+        try {
+            std::vector<uint16_t> bf16(hc_up_elements);
+            std::vector<uint8_t> packed(stride);
+            std::vector<uint8_t> raw_q8;
+            device = sycl::malloc_device<uint8_t>(bytes, *cs_);
+            if (!device) throw std::bad_alloc();
+            for (int64_t l = 0; l < g_->n_layers; ++l) {
+                const LayerView view(*wt_, l);
+                for (int half = 0; half < 2; ++half) {
+                    size_t offset = 0;
+                    for (const auto& matrix : matrices) {
+                        const WeightRef* w = view.get(half == 0 ? matrix.attn : matrix.ffn);
+                        if (!w || !w->data || w->kind != WeightKind::Bf16InF32 ||
+                            (w->hc_q8 && !(Striped && down_q8_requested)) || w->q8_scale ||
+                            w->ne0 != matrix.columns || w->ne1 != matrix.rows || w->ne2 != 0)
+                            throw std::runtime_error("unsupported HC weight tensor");
+                        const size_t elements = matrix.columns * matrix.rows;
+                        cs_->memcpy(bf16.data(), w->data, elements * sizeof(uint16_t)).wait_and_throw();
+                        bool encoded;
+                        if (format == Format::DownQ8) {
+                            if (w->hc_q8) {
+                                raw_q8.resize(hc_q8_bytes(elements));
+                                cs_->memcpy(raw_q8.data(), w->hc_q8, raw_q8.size()).wait_and_throw();
+                            }
+                            encoded = pack_hc_down_q8(bf16.data(), elements, w->hc_q8 ? raw_q8.data() : nullptr,
+                                                     packed.data() + offset);
+                            source_q8_matrices += int(w->hc_q8 != nullptr);
+                        } else if (format == Format::UpQ6)
+                            encoded = pack_hc_up_q6(bf16.data(), elements, packed.data() + offset);
+                        else
+                            encoded = pack_hc_weight<Striped>(bf16.data(), elements, packed.data() + offset);
+                        if (!encoded)
+                            throw std::runtime_error("HC weight cannot be packed losslessly");
+                        offset += format == Format::DownQ8 ? hc_q8_bytes(elements) : format == Format::UpQ6 ? elements
+                            : hc_packed_bytes(elements, Striped ? hc_down_exponent_group : hc_exponent_group);
+                    }
+                    cs_->memcpy(device + (2 * l + half) * stride, packed.data(), stride).wait_and_throw();
+                }
+            }
+        } catch (const std::exception& error) {
+            if (format == Format::DownQ8)
+                std::fprintf(stderr, "strata verify: Qwen4 Q8 HC down/inject skipped: %s\n", error.what());
+            if (device) {
+                try { sycl::free(device, *cs_); } catch (const sycl::exception&) {}
+            }
+            return nullptr;
+        }
+        return device;
+    };
+
+    if (!qwen4_hc_up_) {
+        const std::initializer_list<Matrix> up{{"hc_attn_up.weight", "hc_ffn_up.weight", hc_up_columns, hc_up_rows}};
+        if (qwen4_bmg::iq4()) {
+            qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_elements, Format::UpQ6);
+            qwen4_hc_up_q6_ = qwen4_hc_up_ != nullptr;
+        }
+        if (!qwen4_hc_up_) qwen4_hc_up_ = upload.template operator()<false>(up, hc_up_packed_bytes);
+        if (qwen4_hc_up_)
+            std::fprintf(stderr, "strata verify: Qwen4 lossless HC up weights%s, %.1f MiB on the GPU\n",
+                         qwen4_hc_up_q6_ ? " (6-bit coefficients)" : "",
+                         double(2 * g_->n_layers * (qwen4_hc_up_q6_ ? hc_up_elements : hc_up_packed_bytes)) / (1024.0 * 1024.0));
+    }
+    // Check remaining capacity independently, preserving the up layout when
+    // only one slab fits.
+    if (!qwen4_hc_down_) {
+        const std::initializer_list<Matrix> down{{"hc_attn_down.weight", "hc_ffn_down.weight", hc_up_rows, hc_up_columns},
+            {"hc_attn_inject.weight", "hc_ffn_inject.weight", hc_up_rows, hc_streams}};
+        if (down_q8_requested) {
+            qwen4_hc_down_ = upload.template operator()<true>(down, hc_down_inject_q8_bytes, Format::DownQ8);
+            qwen4_hc_down_q8_ = qwen4_hc_down_ != nullptr;
+        }
+        if (!qwen4_hc_down_) qwen4_hc_down_ = upload.template operator()<true>(down, hc_down_inject_packed_bytes);
+        if (qwen4_hc_down_q8_)
+            std::fprintf(stderr, "strata verify: Qwen4 lossless Q8 HC down/inject, %d GGUF and %d reconstructed matrices, %.1f MiB\n",
+                         source_q8_matrices, int(4 * g_->n_layers) - source_q8_matrices,
+                         double(2 * g_->n_layers * hc_down_inject_q8_bytes) / (1024.0 * 1024.0));
+        else if (qwen4_hc_down_)
+            std::fprintf(stderr, "strata verify: Qwen4 lossless HC down and inject weights, %.1f MiB on the GPU\n",
+                         double(2 * g_->n_layers * hc_down_inject_packed_bytes) / (1024.0 * 1024.0));
+    }
 }
 
 bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
@@ -1345,6 +1485,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             pending = false;
         }
+        const bool qwen4_hc_quantize = qwen4_bmg::hc();
+        const bool fused_hc_quantize = qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device());
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::workload_trace::Scope gr_trace("decode.gr_read", cs, n, HC * N, g.hc_lr, HC, N, half);
             FusedGrArgs fa[kFusedGrMaxT];
@@ -1358,14 +1500,21 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr || (b60_gr_q8_requested() && n==1)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
+                if (fused_hc_quantize || qcnt_ != nullptr || (b60_gr_q8_requested() && n==1)) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
-            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
-                                (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+            const uint8_t* packed_up = qwen4_hc_up_ ?
+                qwen4_hc_up_ + (2 * l + half) * (qwen4_hc_up_q6_ ? strata::qwen4_bmg::hc_up_elements
+                                                                 : strata::qwen4_bmg::hc_up_packed_bytes) : nullptr;
+            const uint8_t* packed_down = qwen4_hc_down_ ?
+                qwen4_hc_down_ + (2 * l + half) * (qwen4_hc_down_q8_ ? strata::qwen4_bmg::hc_down_inject_q8_bytes
+                                                                     : strata::qwen4_bmg::hc_down_inject_packed_bytes) : nullptr;
+            return fused_gr_read_multi_packed(fa, n, xn_ + (size_t) tb * HC * N, cs,
+                (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
+                packed_up, packed_down, qwen4_hc_up_q6_, qwen4_hc_down_q8_);
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         if (tap_on_ && tap_block_ && !batch_rec_ && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
@@ -1395,7 +1544,22 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 if (!q8_attn) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                // The dummy GDN output is idle during these two projections.
+                float* gdn_scratch = y_dummy_ + size_t(tb) * ZV;
+                const bool prepared_q5 = wqkv->native_type == 13 && wg->native_type == 13 &&
+                    native_qwen4_prepare_gdn_q5(xq_, gdn_scratch, size_t(n) * ZV * sizeof(float), N, C, ZV, n, cs);
+                // Keep individual timestamps when STRATA_VERIFY_PROFILE is active.
+                const bool paired_q5 = prepared_q5 && !prof_on_;
+                const bool paired_q8 = !prof_on_ && wqkv->native_type == 8 && wg->native_type == 8 &&
+                    native_qwen4_gdn_q8_pair(wqkv->native_data, wg->native_data, xq_,
+                                            qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
+                if (paired_q5)
+                    native_qwen4_gdn_q5_pair(wqkv->native_data, wg->native_data, gdn_scratch,
+                                            qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
+                else if (prepared_q5)
+                    native_qwen4_gdn_q5_mmvq(wqkv->native_data, gdn_scratch, qkv + size_t(tb) * C, C, n, cs);
+                else if (!paired_q8)
+                    native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -1407,18 +1571,25 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0);
                     }
-                } else
-                // a one-token window keeps its token: it advances the conv history and the state itself (commit)
-                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
-                                  self_commit);
+                } else {
+                    // A one-token window advances its convolution history and state.
+                    gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
+                                      self_commit);
+                }
                 stamp(l, 3, grp);
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                             (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
-                             n, cs);
+                             (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                             (int) HV, n, cs);
                 stamp(l, 4, grp);
-                native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                if (!paired_q5 && !paired_q8) {
+                    if (prepared_q5)
+                        native_qwen4_gdn_q5_mmvq(wg->native_data, gdn_scratch, z_ + size_t(tb) * ZV, ZV, n, cs);
+                    else
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                }
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+                bool quantized_gdn_output = false;
                 static const bool gdn_groups_on = [] {   // STRATA_BATCH_GDN_GROUPS=1, all slots in one launch
                     const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return e != nullptr && std::atoi(e) != 0;
@@ -1448,11 +1619,20 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
                                             (int) HK, (int) HV, t - first, nullptr, cs, 0);
                     }
-                } else
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                } else {
+                    const bool qwen4_gdn_q8 = qwen4_bmg::dense_gdn() && !g_qfuse();
+                    if (qwen4_gdn_q8 && !self_commit && tb == 0)
+                        quantized_gdn_output = gdn_try_qwen4_readonly_norm(
+                            state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                            y_, (int) HK, (int) HV, te, cs, xq_);
+                    if (!quantized_gdn_output)
+                        gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                                            (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
+                                            g_qfuse() ? (void*) xq_ : nullptr);
+                }
                 stamp(l, 6, grp);
-                if (!g_qfuse()) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);   // STRATA_QFUSE: done above
+                if (!quantized_gdn_output && !g_qfuse())
+                    native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {
                 // ======================= QSA =======================
@@ -1490,8 +1670,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
-                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                auto* k_rows = kcur_ + tb * NKV * HD;
+                auto* v_rows = vcur_ + tb * NKV * HD;
+                if (!(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
+                      native_q8_0_packed_pair(wk->native_data, wv->native_data, xq_, k_rows, v_rows,
+                                              (int)N, (int)(NKV * HD), n, cs))) {
+                    native_mmvq(wk->native_type, wk->native_data, xq_, k_rows, (int)N, (int)(NKV * HD), n, cs);
+                    native_mmvq(wv->native_type, wv->native_data, xq_, v_rows, (int)N, (int)(NKV * HD), n, cs);
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -1704,18 +1890,31 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t) {
-                    if (native_qsa_enabled())
-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                              (int) NH, (int) HD, cs);
+                const bool gate_q8 = qwen4_bmg::qsa();
+                if (gate_q8 && (qb || native_qsa_enabled()) && (NH * HD) % 32 == 0 &&
+                    qwen4_bmg::verify(cs->get_device())) {
+                    static const bool note = [] {
+                        if (env_on("STRATA_TRACE")) std::fprintf(stderr, "strata trace: Qwen4 gated QSA output to Q8_1\n");
+                        return true;
+                    }();
+                    (void) note;
+                    native_qsa_gate_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                                 xq_, int(NH), int(HD), n, cs);
+                    stamp(l, 14, grp);
+                } else {
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
                     else
-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    for (int t = tb; t < te; ++t) {
+                        if (native_qsa_enabled())
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
+                    stamp(l, 14, grp);
+                    native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
                 }
-                stamp(l, 14, grp);
-                native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
         } catch (const std::exception& e) {
@@ -2630,9 +2829,68 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        static const bool batch_commit = [] {
+            const char* value = std::getenv("STRATA_COMMIT_BATCH");
+            return !value || value[0] != '0';
+        }();
+        static const bool state_only = [] {
+            const char* value = std::getenv("STRATA_SYCL_GDN_STATE_COMMIT");
+            return value && value[0] == '1';
+        }();
+        bool gdn_batched = false;
+        if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
+            qwen4_bmg::verify(cs_->get_device())) {
+            int n_gdn = 0;
+            for (int64_t l = lb_; l < le_ && ok; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    ++n_gdn;
+                    ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
+                }
+            }
+            if (ok && n_gdn > 0) {
+                const int64_t state_floats = g.ssm_state_size * HV * g.ssm_state_size;
+                gdn_batched = gdn_commit_layers(
+                    ss.gdn_state + size_t(gdn_index - ss.gdn_ord0) * gdn_floats, gdn_floats,
+                    state_floats, qkv_L_ + size_t(gdn_index) * MT * C, MT * C,
+                    h_L_ + size_t(gdn_index) * MT * C, MT * C, gate_L_ + size_t(gdn_index) * MT * HV,
+                    beta_L_ + size_t(gdn_index) * MT * HV, MT * HV,
+                    int(C), int(g.ssm_k_heads), int(HV), int(MT), n_gdn, commit_, cs_);
+            }
+        }
+        // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
+        bool qsa_batched = false;
+        if (gdn_batched && !g_no_batch_kv) {
+            QsaIndexerLayers il;
+            int nq = 0;
+            int64_t mc = -1;
+            bool fits = true;
+            for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn) { ok = false; fits = false; break; }
+                const QsaState& st = ss.qsa_states[qi];
+                if (nq >= QsaIndexerLayers::kMax || (mc >= 0 && st.max_cells != mc)) { fits = false; break; }
+                mc = st.max_cells;
+                il.gamma[nq] = (const float*) wikn->data;
+                il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
+                il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                il.block_pos[nq] = st.idx_block_pos;
+                ++nq;
+                ++qi;
+            }
+            if (ok && fits && nq > 0) {
+                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
+                                                       (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
+                qsa_batched = true;
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (gdn_batched) {
+                    ++gdn_index;
+                    continue;
+                }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
@@ -2651,6 +2909,8 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
                                     (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
                 }
                 ++gdn_index;
+            } else if (qsa_batched) {
+                ++qsa_index;
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);

@@ -10180,6 +10180,7 @@ int main(int argc, char **argv) try {
         };
         if (!multi_gpu && xcache.slots() >= g.n_layers * g.n_expert) {
             const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
             ver.pack_qwen4_decode_weights(reserve);
         }
         if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();

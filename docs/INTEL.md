@@ -429,6 +429,13 @@ The engine can keep the entire expert cache resident and use owned prompt buffer
 | `STRATA_SYCL_QWEN4_EXPERTS=0` | Disable the resident Qwen4 expert dequantization path. |
 | `STRATA_SYCL_QWEN4_IQ4=0` | Disable the resident IQ4_XS expert specialization. |
 | `STRATA_SYCL_QWEN4_MOE_DOWN=0` | Disable fused router planning, resident Q8_0 shared projection and ordered fused combine. |
+| `STRATA_SYCL_QWEN4_HC=0` | Disable the resident HC kernels. |
+| `STRATA_SYCL_QWEN4_HC_PACK=0` | Skip resident HC weight packing. |
+| `STRATA_SYCL_QWEN4_QSA=0` | Disable resident QSA indexer, selection and attention variants. |
+| `STRATA_SYCL_QWEN4_DENSE_GDN=0` | Disable the resident Dense/GDN kernels. |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT=1` | Opt in to resident FP16 prompt projections and 512-row numerical panels. This can change the output. For UD-Q4_K_XL, the first prompt adds a 2,680 MiB projection cache when enough VRAM is available. |
+
+The Qwen4 resident HC upmix uses the existing `STRATA_HC_UPMIX` setting and requires a source build with sycl-tla. It uses the same Battlemage eligibility on G21 and G31. `STRATA_GDN_XE` retains its upstream default. Batch commit is automatic on qualifying Qwen4 SYCL sessions. `STRATA_COMMIT_BATCH=0` selects per-layer commit.
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 

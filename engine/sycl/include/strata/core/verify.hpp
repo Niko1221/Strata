@@ -105,6 +105,7 @@ public:
               const NativeHead* head, int max_t, std::string& err);
 
     /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
+    void pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill);
     void pack_qwen4_decode_weights(size_t reserve_bytes);
     bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
@@ -486,6 +487,10 @@ private:
 
     std::vector<std::pair<const void*, uint8_t*>> qwen4_decode_packed_;
     bool qwen4_shared_packed_ = false;
+    uint8_t* qwen4_hc_up_ = nullptr;           ///< device slab indexed by layer and half
+    bool qwen4_hc_up_q6_ = false;
+    uint8_t* qwen4_hc_down_ = nullptr;         ///< adjacent down and inject images per layer and half
+    bool qwen4_hc_down_q8_ = false;
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;

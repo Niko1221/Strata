@@ -7,7 +7,38 @@
 #include <optional>
 #include <utility>
 
+namespace strata::prefill { class Gemm; }
+
 namespace strata::qwen4_bmg {
+// Preserve the reference prompt GEMM shapes while batching the remaining work over larger chunks.
+inline constexpr int prompt_panel_rows = 512;
+
+// The first physical chunk can cover the original short PLE chunk and several
+// 512-row panels. Only full-prompt projections on this Gemm use the short panel.
+class PromptPanelScope {
+public:
+    PromptPanelScope(const prefill::Gemm& gemm, int64_t rows, int64_t first)
+        : gemm_(gemm), rows_(rows), first_(first), previous_(current_) { current_ = this; }
+    ~PromptPanelScope() { current_ = previous_; }
+    PromptPanelScope(const PromptPanelScope&) = delete;
+    PromptPanelScope& operator=(const PromptPanelScope&) = delete;
+
+    static std::optional<int64_t> first_rows(const prefill::Gemm& gemm, int64_t rows) {
+        if (!current_ || &current_->gemm_ != &gemm) return std::nullopt;
+        return current_->rows_ == rows ? current_->first_ : 0;
+    }
+private:
+    const prefill::Gemm& gemm_;
+    int64_t rows_, first_;
+    const PromptPanelScope* previous_;
+    inline static thread_local const PromptPanelScope* current_ = nullptr;
+};
+
+inline int64_t next_prompt_panel(int64_t row, int64_t first) {
+    if (row < first) return first;
+    return first + ((row - first) / prompt_panel_rows + 1) * prompt_panel_rows;
+}
+
 inline bool supported(const sycl::device& device) {
     if constexpr (core::kCompiledGeometry.n_embd != 2048 || core::kCompiledGeometry.n_expert != 256 ||
                   core::kCompiledGeometry.n_expert_used != 8) return false;
@@ -21,6 +52,27 @@ inline std::atomic<bool> resident_serving{false};
 
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
+}
+inline bool hc() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SYCL_QWEN4_HC");
+        return !value || value[0] != '0';
+    }();
+    return enabled && resident();
+}
+inline bool qsa() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SYCL_QWEN4_QSA");
+        return !value || value[0] != '0';
+    }();
+    return enabled && resident();
+}
+inline bool dense_gdn() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_SYCL_QWEN4_DENSE_GDN");
+        return !value || value[0] != '0';
+    }();
+    return enabled && resident();
 }
 inline bool experts() {
     static const bool enabled = [] {

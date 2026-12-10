@@ -64,13 +64,13 @@ __dpct_inline__ void gdn_conv_l2_multi_kernel(float *hist,
                                               const float *__restrict__ w,
                                               float *__restrict__ h, int C,
                                               int qk_heads, float eps,
-                                              int t_begin, bool commit) {
+                                              int t_begin, bool commit, int head) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &part =
     *sycl::ext::oneapi::group_local_memory_for_overwrite<float[S / 32]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int t = t_begin + item_ct1.get_group(1);
-    const int c = item_ct1.get_group(2) * S + item_ct1.get_local_id(2);
+    const int c = head * S + item_ct1.get_local_id(2);
     // the window of token t: [hist0, hist1, hist2, x_0, ..., x_t], its last four entries
     float win[3];
 #pragma unroll
@@ -86,7 +86,7 @@ auto &part =
     }
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
     float y = sum / (1.0f + sycl::native::exp(-sum));
-    if ((int)item_ct1.get_group(2) < qk_heads) {
+    if (head < qk_heads) {
         float sq = y * y;
         /*
 DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
@@ -524,6 +524,173 @@ runtimes. You may need to adjust the code.
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
+}
+
+// Lanes in row group zero add the four row groups in their original order.
+inline float gdn_qwen4_ordered_row_sum(sycl::sub_group sg, float value) {
+    constexpr int columns = 16 / RG;
+    const float p1 = sycl::permute_group_by_xor(sg, value, columns);
+    const float p2 = sycl::permute_group_by_xor(sg, value, 2 * columns);
+    const float p3 = sycl::permute_group_by_xor(sg, value, 3 * columns);
+    return value + p1 + p2 + p3;
+}
+
+// A subgroup owns four state columns. All tokens finish their recurrent
+// updates before the workgroup reduces their output norms together.
+template <bool Quantize>
+void gdn_qwen4_readonly_norm(sycl::queue& q, const float* state, const float* h, const float* gate,
+                            const float* beta, const float* z, const float* gamma, float eps,
+                            float* y, int tokens, GdnQ81* xq) {
+    constexpr int K = 16, H = 32, C = (H + 2 * K) * S;
+    constexpr int width = 16, cols = width / RG, threads = S * RG;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> partial(size_t(tokens) * S, cgh);
+        sycl::local_accessor<float, 1> squares(size_t(tokens) * (S / 32), cgh);
+        cgh.parallel_for(sycl::nd_range<1>{H * threads, threads},
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(width)]] {
+                const auto sg = it.get_sub_group();
+                const int id = it.get_local_linear_id(), head = it.get_group_linear_id();
+                const int lane = sg.get_local_linear_id(), rg = lane / cols, c = lane % cols;
+                const int col = sg.get_group_linear_id() * cols + c;
+                const float* st0 = state + ((size_t(rg * RPG) * H + head) * S + col);
+                float st[RPG];
+#pragma unroll
+                for (int r = 0; r < RPG; ++r)
+                    st[r] = st0[r * H * S];
+                for (int t = 0; t < tokens; ++t) {
+                    const float* qrow = h + size_t(t) * C + (head % K) * S + rg * RPG;
+                    const float* krow = qrow + K * S;
+                    const float g = sycl::native::exp(gate[t * H + head]);
+                    const float b = beta[t * H + head];
+                    sycl::float8 keys[RPG / 8], queries[RPG / 8];
+#pragma unroll
+                    for (int i = 0; i < RPG / 8; ++i) {
+                        keys[i] = reinterpret_cast<const sycl::float8*>(krow)[i];
+                        queries[i] = reinterpret_cast<const sycl::float8*>(qrow)[i];
+                    }
+                    float kv = 0.f, out = 0.f;
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r)
+                        kv = sycl::fma(st[r], keys[r / 8][r % 8], kv);
+                    const float v = h[size_t(t) * C + (2 * K + head) * S + col];
+                    const float kv_col = sycl::select_from_group(sg, gdn_qwen4_ordered_row_sum(sg, kv), c);
+                    const float delta = (v - g * kv_col) * b;
+
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) {
+                        st[r] = sycl::fma(g, st[r], keys[r / 8][r % 8] * delta);
+                        out = sycl::fma(st[r], queries[r / 8][r % 8], out);
+                    }
+                    const float oc = gdn_qwen4_ordered_row_sum(sg, out) * sycl::rsqrt(float(S));
+                    if (rg == 0) partial[t * S + col] = oc;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int t = id / (S / 2), warp = (id / width) % (S / 32), l = id % width;
+                if (t < tokens) {
+                    const float u = partial[t * S + warp * 32 + l];
+                    const float v = partial[t * S + warp * 32 + l + width];
+                    // Round both squares before adding the original first butterfly pair.
+                    float sq = sycl::fma(u, u, 0.f) + sycl::fma(v, v, 0.f);
+#pragma unroll
+                    for (int off = width / 2; off; off /= 2)
+                        sq += sycl::permute_group_by_xor(sg, sq, off);
+                    if (l == 0) squares[t * (S / 32) + warp] = sq;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if constexpr (Quantize) {
+                    // Match the standalone Q8_1 quantizer's 32-column reduction.
+                    for (int pair = id; pair < tokens * S / 2; pair += threads) {
+                        const int t = pair / (S / 2);
+                        const int warp = (pair / width) % (S / 32), lane = pair % width;
+                        const int col = warp * 32 + lane, b = t * (S / 32);
+                        const float ss = squares[b] + squares[b + 1] + squares[b + 2] + squares[b + 3];
+                        const float scale = sycl::rsqrt(ss / float(S) + eps);
+                        const size_t index = (size_t(t) * H + head) * S + col;
+                        auto norm = [&](int offset) {
+                            return partial[t * S + col + offset] * scale * gamma[col + offset] *
+                                (1.0f / (1.0f + sycl::native::exp(-z[index + offset])));
+                        };
+                        const float lo = norm(0), hi = norm(width);
+                        y[index] = lo;
+                        y[index + width] = hi;
+                        {
+#pragma clang fp contract(off)
+                            float amax = sycl::fmax(sycl::fabs(lo), sycl::fabs(hi)), sum = lo + hi;
+#pragma unroll
+                            for (int off = width / 2; off; off /= 2) {
+                                amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, off));
+                                sum += sycl::permute_group_by_xor(sg, sum, off);
+                            }
+                            const float d = q8_1_finite(amax / 127.0f);
+                            auto& block = xq[index / 32];
+                            block.qs[lane] = q8_1_quant(lo, d, amax);
+                            block.qs[lane + width] = q8_1_quant(hi, d, amax);
+                            if (lane == 0) block.ds = q8_1_ds(d, sum);
+                        }
+                    }
+                } else {
+                    for (int pos = id; pos < tokens * S; pos += threads) {
+                        const int t = pos / S, d = pos % S;
+                        const int b = t * (S / 32);
+                        const float ss = squares[b] + squares[b + 1] + squares[b + 2] + squares[b + 3];
+                        const float scale = sycl::rsqrt(ss / float(S) + eps);
+                        const size_t index = (size_t(t) * H + head) * S + d;
+                        y[index] = partial[pos] * scale * gamma[d] *
+                                   (1.0f / (1.0f + sycl::native::exp(-z[index])));
+                    }
+                }
+            });
+    });
+}
+
+
+// Four row groups of the same state column share one subgroup. Each
+// token's state update keeps its original FMA and row reduction order.
+void gdn_qwen4_commit(sycl::queue& q, float* state, int64_t state_stride,
+                            const float* h, int64_t h_stride, const float* gate, const float* beta,
+                            int64_t gb_stride, int n_layers, const int32_t* n_keep) {
+    constexpr int H = 32, K = 16, C = (H + 2 * K) * S, Width = 16, Lanes = Width / RG;
+    constexpr int Columns = 32, Threads = Columns * RG;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(sycl::nd_range<1>(size_t(n_layers) * H * S * RG, Threads),
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(Width)]] {
+            const int n = *n_keep;
+            if (n <= 0) return;
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id(), row_group = lane / Lanes, c = lane % Lanes;
+            const size_t tile = it.get_group_linear_id();
+            const int layer = tile / (H * (S / Columns)), head = tile / (S / Columns) % H;
+            const int col = tile % (S / Columns) * Columns + sg.get_group_linear_id() * Lanes + c;
+            auto* base = state + layer * state_stride + (size_t(row_group * RPG) * H + head) * S + col;
+            const float* input = h + layer * h_stride;
+            const float* g = gate + layer * gb_stride + head;
+            const float* b = beta + layer * gb_stride + head;
+            float st[RPG];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) st[r] = base[r * H * S];
+            for (int t = 0; t < n; ++t) {
+                const float* ht = input + t * C;
+                const float* krow = ht + (K + head % K) * S + row_group * RPG;
+                sycl::float8 keys[RPG / 8];
+#pragma unroll
+                for (int i = 0; i < RPG / 8; ++i)
+                    keys[i] = reinterpret_cast<const sycl::float8*>(krow)[i];
+                const float decay = sycl::native::exp(g[t * H]);
+                float kv = 0.f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r)
+                    kv = sycl::fma(st[r], keys[r / 8][r % 8], kv);
+                const float sum = sycl::select_from_group(sg, gdn_qwen4_ordered_row_sum(sg, kv), c);
+                const float value = ht[(2 * K + head) * S + col];
+                const float delta = (value - decay * sum) * b[t * H];
+#pragma unroll
+                for (int r = 0; r < RPG; ++r)
+                    st[r] = sycl::fma(decay, st[r], keys[r / 8][r % 8] * delta);
+            }
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) base[r * H * S] = st[r];
+        });
 }
 
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
@@ -1991,7 +2158,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                     [[sycl::reqd_sub_group_size(32)]] {
                         gdn_conv_l2_multi_kernel(
                             const_cast<float *>(history), qkv, conv_w, h,
-                            channels, qk_heads, eps, t_begin, commit);
+                            channels, qk_heads, eps, t_begin, commit, int(item_ct1.get_group(2)));
                     });
     }
     check("gdn_conv_l2_multi");
@@ -2015,6 +2182,54 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+
+
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+    static const bool per_layer = [] {
+        const char* split = std::getenv("STRATA_GDN_SPLIT");
+        const char* commit = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* debug = std::getenv("STRATA_DBG_GDN");
+        return (split && split[0] == '1') || (commit && commit[0] == '0') || (debug && debug[0] == '1');
+    }();
+    if (per_layer || !n_keep || n_layers <= 0 || n_layers > 65535 ||
+        n_max < 1 || n_max > kVerifyLongT || conv_channels <= 0 || h_k <= 0 || h_v <= 0 || h_v % h_k)
+        return false;
+
+    auto* queue = strata::q_of(stream);
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    const sycl::range<3> conv_group(1, 1, 256), state_group(1, RG, 32);
+    const size_t conv_blocks = (size_t(conv_channels) + 255) / 256;
+    // The existing kernels ignore group dimension zero. Use it to select the
+    // corresponding layer without changing either kernel's in-layer layout.
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>{sycl::range<3>(n_layers, 1, conv_blocks) * conv_group, conv_group}, props,
+        [=](sycl::nd_item<3> it) {
+            const int64_t layer = it.get_group(0);
+            gdn_conv_commit_kernel(state + layer * state_stride + conv_off,
+                                   qkv + layer * qkv_stride, conv_channels, n_keep);
+        });
+    constexpr size_t vector_alignment = alignof(sycl::float8);
+    if (conv_channels == 8192 && h_k == 16 && h_v == 32 &&
+        reinterpret_cast<uintptr_t>(h) % vector_alignment == 0 &&
+        h_stride % (vector_alignment / sizeof(float)) == 0 &&
+        qwen4_bmg::dense_gdn() && qwen4_bmg::verify(queue->get_device())) {
+        gdn_qwen4_commit(*queue, state, state_stride, h, h_stride, gate, beta, gb_stride, n_layers, n_keep);
+        check("gdn_commit_layers");
+        return true;
+    }
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>{sycl::range<3>(n_layers, 4, h_v) * state_group, state_group}, props,
+        [=](sycl::nd_item<3> it) {
+            const int64_t layer = it.get_group(0);
+            gdn_step_commit_kernel(state + layer * state_stride, h + layer * h_stride, conv_channels,
+                                   gate + layer * gb_stride, beta + layer * gb_stride, h_k, h_v, n_keep);
+        });
+    check("gdn_commit_layers");
+    return true;
+}
+
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
@@ -2023,6 +2238,27 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     dpct::queue_ptr st = strata::q_of(stream);
+    const bool split_groups = strata::qwen4_bmg::dense_gdn();
+    if (split_groups && n_tok >= 4 && n_tok <= 8 && n_embd == 2048 && h_v == 32 &&
+        qwen4_bmg::verify(st->get_device())) {
+        // One or two tokens per group give the narrow GDN projections more
+        // independent work while retaining the original dot product and reduction.
+        const int rows = n_tok % 2 == 0 ? 2 : 1;
+        const sycl::range<3> local{1, 1, 64};
+        const sycl::range<3> groups{1, size_t(n_tok / rows), blocks};
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->parallel_for(
+            sycl::nd_range<3>{groups * local, local},
+            [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int first = it.get_group(1) * rows;
+                if (rows == 2)
+                    gdn_ab_multi_kernel<2, true>(x + first * n_embd, w_alpha, w_beta, dt, ssm_a,
+                        gate + first * h_v, beta + first * h_v, n_embd, h_v, 2);
+                else
+                    gdn_ab_multi_kernel<1, true>(x + first * n_embd, w_alpha, w_beta, dt, ssm_a,
+                        gate + first * h_v, beta + first * h_v, n_embd, h_v, 1);
+            });
+        return;
+    }
     switch (n_tok) {
     case 1: {
         auto exp_props = sycl::ext::oneapi::experimental::properties{};
@@ -2180,6 +2416,27 @@ void gdn_commit_state_multi(float* state, const float* h, int C, const float* ga
 void gdn_step_norm_qkreg(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out);
+
+
+bool gdn_try_qwen4_readonly_norm(const float* state, const float* h, int conv_channels, const float* gate,
+                                 const float* beta, const float* z, const float* gamma, float eps,
+                                 float* y, int h_k, int h_v, int n_tok, void* stream, void* xq_out) {
+    if (n_tok < 1 || n_tok > 8 || h_k != 16 || h_v != 32 || conv_channels != 8192 ||
+        reinterpret_cast<uintptr_t>(h) % alignof(sycl::float8) != 0)
+        return false;
+    auto& q = *strata::q_of(stream);
+    if (!qwen4_bmg::dense_gdn() || !qwen4_bmg::verify(q.get_device())) return false;
+    if (xq_out) {
+        static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+        if (split) return false;
+        gdn_qwen4_readonly_norm<true>(q, state, h, gate, beta, z, gamma, eps, y, n_tok,
+                                      static_cast<GdnQ81*>(xq_out));
+    } else {
+        gdn_qwen4_readonly_norm<false>(q, state, h, gate, beta, z, gamma, eps, y, n_tok, nullptr);
+    }
+    return true;
+}
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
@@ -2364,6 +2621,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dpct::dim3 g1((unsigned)h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+    if (all_out && !xq &&
+        gdn_try_qwen4_readonly_norm(state, h, conv_channels, gate, beta, z, gamma, eps,
+                                    y, h_k, h_v, n_tok, stream, nullptr))
+        return;
     if (xq && t_out_begin < n_tok) {
         /*
         DPCT1049: The work-group size passed to the SYCL kernel may exceed
