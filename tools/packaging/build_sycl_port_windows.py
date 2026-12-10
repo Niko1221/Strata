@@ -16,7 +16,7 @@ strata_tiers (the port that serves prints it).  Without --serves no "features" k
 packaged as serving).  The Control reads that word from the manifest (terminal/strata_control/qwen4_family.engine_declares), never by starting the engine.  Today's port has
 no --features (no --serve either), so the package it makes carries no features and the Control offers no Intel .strata tier.
 
-Without --strata-exe / --port-exe it builds them (icx 2026.x under the Visual Studio environment of --vcvars, AOT for --aot, default bmg-g31 = Arc Pro B70; the port with
+Without --strata-exe / --port-exe it builds them (icx 2026.x under the Visual Studio environment of --vcvars, AOT for --aot, default bmg-g31,bmg-g21 (the Battlemage cards the Control offers Windows Qwen4 to); the port with
 -DQ4LITE_SYCL=ON -DQ4LITE_SYCL_TARGETS=intel_gpu_<aot>, at most --jobs compile jobs, default 4: the AOT device code is memory hungry).  The packager then stages both programs, the
 Unified Runtime adapters (ur_*.dll, umf*.dll: loaded by name at run time), lets package_engine.py bundle everything either program imports, and checks the result with
 package_engine.py --verify and binary_deps.py.  `--smoke` runs both programs with PATH=System32 and an empty ONEAPI_ROOT (--version of the port, --help of strata.exe).
@@ -118,7 +118,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")
-    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70) or bmg-g31,bmg-g21 (adds the B580 class); the Windows package has no SPIR-V fallback")
+    ap.add_argument("--aot", default="bmg-g31,bmg-g21", help="the AOT device list of the GPU code (default bmg-g31,bmg-g21: every card the Control offers Windows Qwen4 to, B70/B65 and the B580 class; the Windows package has no SPIR-V fallback, so this list is the whole offer -- pass --aot bmg-g31 for a B70-only test build)")
     ap.add_argument("--strata-exe", type=Path, default=None, help="package this strata.exe (the q4_lite-shape engine of build_sycl_windows.py, SHAPE=q4_lite) instead of building it")
     ap.add_argument("--port-exe", type=Path, default=None, help="package this strata-q4-lite.exe (the SYCL port) instead of building it")
     ap.add_argument("--build-dir", type=Path, default=None, help="folder for the build trees (b-strata, b-port) of what is built here")
