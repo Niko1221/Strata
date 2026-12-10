@@ -26,6 +26,23 @@
 #include <set>
 #include <vector>
 
+#if defined(__linux__) && defined(__GLIBC__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// A MADV_WILLNEED hint cannot change a value, so on Linux with glibc the test counts the calls (#2281, #7930): this
+// definition replaces libc's madvise in this binary and passes every call on to the kernel.
+static std::atomic<long> g_willneed{0};
+extern "C" int madvise(void* addr, size_t len, int advice) noexcept {
+    if (advice == MADV_WILLNEED) g_willneed.fetch_add(1, std::memory_order_relaxed);
+    return (int) syscall(SYS_madvise, addr, len, advice);
+}
+#define PLE_HINTS_COUNTED 1
+#endif
+
 namespace ng = strata::ngram;
 namespace k = strata::kernels;
 using strata::platform::now_us;
@@ -589,8 +606,140 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     std::filesystem::remove(path, rm_ec);
 }
 
+// #2281, #7930: gather_batch sends no row hints for a locked table, and keeps them on the threaded path (2048 rows
+// or more) for a table that --ple-io ram touched but could not lock, whose pages can be reclaimed. A plain mapping
+// gets them on both paths. The refused lock runs in a child with RLIMIT_MEMLOCK at 0, soft and hard, because open()
+// raises the soft limit to the hard one.
+void row_hints_follow_the_lock(const std::string& dir) {
+#ifdef PLE_HINTS_COUNTED
+    const auto vmlck_kb = [] {
+        long kb = -1;
+        if (std::FILE* s = std::fopen("/proc/self/status", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof line, s))
+                if (std::sscanf(line, "VmLck: %ld", &kb) == 1) break;
+            std::fclose(s);
+        }
+        return kb;
+    };
+    {   // ASan and TSan replace mlock with a call that locks nothing and returns 0
+        alignas(4096) static char page[4096];
+        const long vm0 = vmlck_kb();
+        if (vm0 >= 0 && mlock(page, sizeof page) == 0) {
+            const bool real = vmlck_kb() > vm0;
+            munlock(page, sizeof page);
+            if (!real) {
+                std::fprintf(stderr, "note: mlock locks nothing here (a sanitizer?), the row hints are not tested\n");
+                return;
+            }
+        }
+    }
+    const k::PleFormatInfo& fmt = k::ple_format_info(k::PleFormat::IQ4_NL);
+    const uint32_t rows = 512;   // 45 KiB: lockable under the 64 KiB RLIMIT_MEMLOCK of older kernels and Docker
+    const std::string path = write_format_table(dir, fmt, rows);
+    if (path.empty()) { CHECK(false, "cannot write the hint table"); return; }
+    const bool threaded = std::thread::hardware_concurrency() > 1;
+    // the row hints of one gather_batch of `tokens` tokens, whose values are checked too; -1 when it fails
+    const auto hints = [&](k::PleTable& t, size_t tokens) -> long {
+        std::vector<uint32_t> br(tokens * (size_t) k::PLE_N_HEADS);
+        for (size_t i = 0; i < br.size(); ++i) br[i] = (uint32_t) (i * 13 % rows);
+        std::vector<float> out(br.size() * k::PLE_HEAD_DIM, -12345.5f);
+        std::string err;
+        const long h0 = g_willneed.load();
+        if (!t.gather_batch(br.data(), tokens, out.data(), err)) return -1;
+        const long n = g_willneed.load() - h0;
+        std::vector<uint8_t> raw(fmt.row_bytes);
+        float ref[k::PLE_HEAD_DIM];
+        for (size_t i = 0; i < br.size(); ++i) {
+            expected_row(br[i], fmt.row_bytes, raw.data());
+            fmt.dequant(raw.data(), 1.0f, ref);
+            if (std::memcmp(out.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0) return -1;
+        }
+        return n;
+    };
+    const size_t small = 4, large = 2048 / k::PLE_N_HEADS;   // the small-batch path, the threaded path
+    k::PleIoOptions io;
+    io.mode = k::PleIo::Mmap;
+    io.lock = true;
+    std::string err;
+    std::string done;
+    // locked() must say what VmLck says: the table's pages are locked, or none are
+    const long table_kb = (long) ((uint64_t) rows * fmt.row_bytes / 1024);
+    const auto lock_is_true = [&](const k::PleTable& t, long vm0) {
+        const long vm = vmlck_kb();
+        return vm0 < 0 || (t.locked() ? vm >= vm0 + table_kb : vm == vm0);
+    };
+    k::PleTable t;   // one table, opened with the lock and then again without it (close() must drop the lock)
+    const long vm_before = vmlck_kb();
+    {
+        const long vm0 = vm_before;
+        CHECK(t.open(path, err, io), "open with the lock: %s", err.c_str());
+        CHECK(lock_is_true(t, vm0), "locked() %d, but VmLck went from %ld to %ld kB", (int) t.locked(), vm0, vmlck_kb());
+        if (!t.locked()) {
+            std::fprintf(stderr, "note: mlock refused (raise `ulimit -l`), a locked table is not tested\n");
+        } else {
+            const long a = hints(t, small), b = hints(t, large);
+            CHECK(a == 0 && b == 0, "a locked table: gather_batch made %ld and %ld row hints, not 0", a, b);
+            done = "none on a locked table";
+        }
+    }
+    {
+        t.close();
+        CHECK(!t.locked() && (vm_before < 0 || vmlck_kb() == vm_before), "closed: locked() %d, VmLck %ld kB, was %ld",
+              (int) t.locked(), vmlck_kb(), vm_before);
+        io.lock = false;
+        CHECK(t.open(path, err, io), "open without the lock: %s", err.c_str());
+        CHECK(!t.locked() && lock_is_true(t, vm_before), "opened without the lock: locked() %d, VmLck %ld kB, was %ld",
+              (int) t.locked(), vmlck_kb(), vm_before);
+        const long a = hints(t, small), b = hints(t, large);
+        CHECK(a > 0 && b > 0, "a mapped table: gather_batch made %ld and %ld row hints", a, b);
+        done += std::string(done.empty() ? "" : ", ") + "some on a mapped one";
+    }
+    t.close();
+    if (!threaded) {
+        std::fprintf(stderr, "note: one hardware thread, a refused lock on the threaded path is not tested\n");
+    } else {
+        std::fflush(nullptr);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            struct rlimit zero {};
+            if (::setrlimit(RLIMIT_MEMLOCK, &zero) != 0) ::_exit(10);
+            k::PleTable c;
+            k::PleIoOptions rio;
+            rio.mode = k::PleIo::Mmap;
+            rio.lock = true;
+            std::string e;
+            const long vm0 = vmlck_kb();
+            if (!c.open(path, e, rio)) ::_exit(11);
+            if (!lock_is_true(c, vm0)) ::_exit(14);
+            if (c.locked()) ::_exit(3);   // CAP_IPC_LOCK locks past the limit: nothing to test
+            const long b = hints(c, large);
+            ::_exit(b < 0 ? 12 : b == 0 ? 13 : 0);
+        }
+        int status = 0;
+        CHECK(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status), "the refused-lock child did not run");
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (code == 3) {
+            std::fprintf(stderr, "note: locked with RLIMIT_MEMLOCK at 0 (CAP_IPC_LOCK), a refused lock is not tested\n");
+        } else {
+            CHECK(code == 0, "a refused lock: %s", code == 13 ? "gather_batch made no row hints on the threaded path"
+                                                  : code == 12 ? "gather_batch failed or gave other values"
+                                                  : code == 14 ? "locked() does not say what VmLck says"
+                                                               : "the child could not set the limit or open the table");
+            if (code == 0) done += ", some on a table whose lock was refused (threaded path)";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (g_fail == 0) std::printf("ple row hints (Linux): %s: OK\n", done.c_str());
+#else
+    (void) dir;
+#endif
+}
+
 void all_formats_round_trip(const std::string& dir) {
     ram_decode_batch_matches_mmap(dir);
+    row_hints_follow_the_lock(dir);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
