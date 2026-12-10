@@ -22918,7 +22918,7 @@ int main(int argc, char** argv) {
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(q));
 #endif
-                        run_ok = sp.run(ids.data() + q, r - q, q, e);
+                        run_ok = sp.run(ids.data() + q, r - q, q, e, admit_slot < 0);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());
