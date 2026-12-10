@@ -55,6 +55,8 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\
 # libsycl and the MKL SYCL libraries come through ldd; the Unified Runtime adapters (level zero, opencl) are dlopen'd, so they are named
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" \
     --also 'libur_adapter_level_zero*.so*' --also 'libur_adapter_opencl*.so*' --bundle-system 'libz.so.1' --out "$stage"
+pkg_sym="$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-sycl"
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata"   # strip BEFORE patchelf so objcopy never leaves .dynstr outside PT_LOAD (#7663)
 # RUNPATH $ORIGIN on the engine and on every bundled library (the same way tools/packaging/build_hip_linux.sh does it)
 for f in "$stage/strata" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
@@ -62,7 +64,9 @@ done
 for f in "$stage/strata" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && { readelf -d "$f" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "build_sycl_linux.sh: $(basename "$f") has no RUNPATH \$ORIGIN" >&2; exit 1; }; }
 done
-symbols_keep elf "$repo" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-sycl" "$stage/strata"   # (owner decision 2026-11-25: the symbol file, kept outside the package)
+if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; then
+  "$py" -c 'import hashlib, json, pathlib, sys; sj = pathlib.Path(sys.argv[1]); st = pathlib.Path(sys.argv[2]); d = json.loads(sj.read_text(encoding="utf-8")); [r.__setitem__("sha256", hashlib.sha256((st / r["file"]).read_bytes()).hexdigest()) for r in (d if isinstance(d, list) else d.get("files", [])) if (st / r.get("file", "")).is_file()]; sj.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")' "$SYMBOLS_DIR/$pkg_sym/symbols.json" "$stage"
+fi
 shape_check "$stage/strata"
 if [ -n "$aot" ]; then arch_args=$(echo "$aot" | tr ',' '\n' | sed 's/^/--arch /' | tr '\n' ' '); else arch_args="--arch intel-arc"; fi
 mkdir -p "$out"

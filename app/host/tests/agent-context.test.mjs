@@ -17,6 +17,31 @@ import { clipMessage, densityOf, estimateMessage, isContextOverflow, pressureNow
 const HARNESS = process.env.STRATA_HARNESS_DIR;
 const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARNESS_DIR is not set to a built Harness' : false;
 
+test('#8798 a compaction request only forces off when the exact model supports it', async () => {
+  for (const [label, info, compactionReasoning, expected] of [
+    ['no reasoning', {}, false, undefined],
+    ['high only', { reasoning: { efforts: [{ id: 'high' }] } }, false, undefined],
+    ['off available', { reasoning: { efforts: [{ id: 'off' }] } }, false, 'off'],
+    ['off available, reasoning enabled', { reasoning: { efforts: [{ id: 'off' }] } }, true, undefined],
+  ]) {
+    const calls = [];
+    const llm = {
+      async resolveModelInfo(provider, model) {
+        assert.equal(provider, 'api-remote~s0');
+        assert.equal(model, 'qwen4');
+        return info;
+      },
+      async *stream(options) {
+        calls.push(options.reasoningEffort);
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    };
+    applyContextPlugin({ llm, inject() {} }, { compactionReasoning });
+    for await (const _ of llm.stream({ purpose: 'compaction', provider: 'api-remote~s0', model: 'qwen4', messages: [] })) { /* drain */ }
+    assert.deepEqual(calls, [expected], label);
+  }
+});
+
 test('pressure compaction skips a tiny range and backs off only from unchanged non-shrinking work', async () => {
   const agent = { session: {} };
   const meter = { measure: () => ({ nodes: [{ seq: 1, tokens: 38 }, { seq: 2, tokens: 900 }, { seq: 3, tokens: 300 }] }) };
@@ -219,15 +244,20 @@ test('a late context refusal retries only the unsummarised messages', async t =>
 });
 
 /** The scripted model server counting like the engine (3 characters a token here: logs and code) in a 32K window. */
-async function rig(t, { window = 32768, charsPerToken = 3, noCount = false } = {}) {
+async function rig(t, { window = 32768, charsPerToken = 3, noCount = false, remote = false } = {}) {
   const worker = await startScriptedWorker({ window, charsPerToken, noCount });
   const dir = mkdtempSync(join(tmpdir(), 'strata-ctx-'));
   const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
-  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [{ id: 'i', label: 'S', baseUrl: worker.url, modelId: 'scripted-model', context: window, slots: 2 }], connections: () => [], env: process.env, startTimeoutMs: 90_000 });
+  const choice = remote ? { connectionId: 'summary-test', modelId: 'scripted-model' } : undefined;
+  const bridge = createAgentBridge({ dataDir: dir,
+    localInstances: () => remote ? [] : [{ id: 'i', label: 'S', baseUrl: worker.url, modelId: 'scripted-model', context: window, slots: 2 }],
+    connections: () => remote ? [{ id: 'summary-test', name: 'Summary test', protocol: 'openai-chat', baseUrl: worker.url,
+      models: [{ id: 'scripted-model', contextMax: window, reasoning: false }] }] : [],
+    env: process.env, startTimeoutMs: 90_000 });
   t.after(async () => { await bridge.close(); await worker.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
-  const send = async (message) => { const frames = []; await bridge.runTurn({ chatId: 'c', message, workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f) }); return frames; };
+  const send = async (message) => { const frames = []; await bridge.runTurn({ chatId: 'c', message, workspacePath: ws, mode: 'bypass', choice, onFrame: f => frames.push(f) }); return frames; };
   const harnessLog = () => { try { return readFileSync(join(dir, 'agent', 'harness.log'), 'utf8'); } catch { return ''; } };
-  return { worker, bridge, send, ws, harnessLog };
+  return { worker, bridge, send, ws, harnessLog, choice };
 }
 const answerOf = frames => frames.filter(f => f.type === 'delta' && !f.noteReason).map(f => f.text).join('');
 const dense = 'q=0x1f ok;';   // 10 characters: 2.5 tokens by the Harness price, 3.3 by the model server's count here
@@ -492,6 +522,17 @@ test('/compact leaves the chat free: the next message goes through at once, and 
   assert.match(answerOf(next), /after/);
   assert.ok(worker.requests.length > before, 'the model was asked');
   assert.equal(bridge.turnOf('c'), null, 'nothing is left running');
+});
+
+test('#8798 the real Harness summarizes a chat on a remote model without reasoning controls', { skip }, async t => {
+  const { worker, bridge, ws, send, choice } = await rig(t, { remote: true });
+  for (let i = 0; i < 3; i++) assert.equal((await send(`SCRIPT:echo r${i} ${dense.repeat(700)}`)).at(-1).type, 'done');
+  const frames = [];
+  await bridge.compactCommand({ chatId: 'c', workspacePath: ws, mode: 'bypass', choice, onFrame: f => frames.push(f) });
+  assert.equal(frames.find(f => f.type === 'delta')?.key, FIT_TEXT.summarized);
+  const summary = worker.requests.find(r => r.summary);
+  assert.ok(summary, 'the Harness sent its compaction request to the model');
+  assert.equal(summary.params.reasoning_effort, undefined);
 });
 
 test('the summary request asks for the language of the conversation and leaves the original messages alone (#4750)', () => {

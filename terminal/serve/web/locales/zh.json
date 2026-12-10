@@ -239,6 +239,7 @@
   "toast.keyFrom": "它是启动服务器时使用的密钥: --api-key、STRATA_API_KEY、运行配置中的 api_key，或向本机以外共享时 strata launch 生成的 sk-strata- 密钥。",
   "toast.keyNeeded": "此服务器需要 API 密钥: 请在“关于”>“设置”中填写。",
   "toast.requestFailed": "请求失败",
+  "toast.pictureDraft": "请从消息框中移除无法读取的图片，然后重新发送。",
   "tool.arguments": "参数",
   "tool.beingWritten": "(正在写入)",
   "tool.chars": "{n} 个字符",

@@ -695,7 +695,7 @@ struct InkSyRunner {
         const int nv = mod->man.c.n_visits;
         const size_t sc_slot_visit = (size_t)max_slots * (2 * 3ul * 1024 + 2 * 3ul * INK_D);
         if (!use_bf16_sc) {
-            if (!sc_hist_slab) return;
+            if (!sc_hist_slab || (max_slots > 1 && sc_hist_k.size() < (size_t)nv)) return;
             if (max_slots == 1) {
                 dzero(sc_hist_slab, (size_t)nv * sc_slot_visit * sizeof(float));
             } else {
@@ -708,7 +708,7 @@ struct InkSyRunner {
                 }
             }
         } else {
-            if (!sc_hist_slab16) return;
+            if (!sc_hist_slab16 || (max_slots > 1 && sc_hist_k16.size() < (size_t)nv)) return;
             if (max_slots == 1) {
                 dzero(sc_hist_slab16, (size_t)nv * sc_slot_visit * sizeof(uint16_t));
             } else {

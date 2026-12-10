@@ -9,6 +9,7 @@ set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 
 set(STRATA_GEOMETRY "q4_lite" CACHE STRING "")
 include(${engine_root}/cmake/strata_geometry.cmake)
+include(${engine_root}/cmake/strata_symbols.cmake)
 
 set(Q4LITE_VERSION "" CACHE STRING "override of the engine version (empty: read engine/CMakeLists.txt)")
 if(NOT Q4LITE_VERSION)
@@ -76,7 +77,7 @@ endif()
 if(Q4LITE_SYCL)
   set(_sy_root ${engine_root}/sycl)
   set(_sy_kc ${_sy_root}/src/kernels/cuda)
-  set(_q4_host_srcs q4_model.cu q4_engine.cu q4_mixers_fn.cu q4_loop.cu q4_mtp.cu q4_vision.cu ${engine_root}/src/kernels/cuda/qsa_pattn.cu)
+  set(_q4_host_srcs q4_model.cu q4_engine.cu q4_mixers_fn.cu q4_loop.cu q4_mtp.cu q4_vision.cu q4_dflash2_sy.cu ${engine_root}/src/kernels/cuda/qsa_pattn.cu)
   set_source_files_properties(${_q4_host_srcs} PROPERTIES LANGUAGE CXX)
 
   set(_q4_sy_srcs
@@ -92,6 +93,7 @@ if(Q4LITE_SYCL)
     sycl/q4_sy_moe.cpp
     sycl/q4_sy_gdn.cpp
     sycl/q4_sy_attn.cpp
+    ${_sy_kc}/dflash2.dp.cpp
     ${_sy_kc}/rope.dp.cpp
     ${_sy_kc}/native_rope.dp.cpp
     ${_sy_kc}/native_qsa.dp.cpp
@@ -103,6 +105,7 @@ if(Q4LITE_SYCL)
     ${_sy_kc}/qsa_prompt_attn.dp.cpp
     ${_sy_kc}/qsa_prompt_attn_esimd.dp.cpp
     ${_sy_kc}/qsa_prompt_attn_xmx.dp.cpp
+    ${_sy_kc}/qsa_prompt_attn_union.dp.cpp
     ${_sy_kc}/kv_q8.dp.cpp
     ${_sy_kc}/kv_q4.dp.cpp
     ${_sy_kc}/kv_stream.dp.cpp)
@@ -157,7 +160,7 @@ if(Q4LITE_SYCL)
       -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
       "-fsycl-targets=${Q4LITE_SYCL_TARGETS}")
   endif()
-  if(Q4LITE_SYCL_TARGETS STREQUAL "spir64")
+  if(Q4LITE_SYCL_TARGETS MATCHES "spir64")
     target_link_options(q4lite_gpu PUBLIC "-Xsycl-target-backend=spir64" "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
   endif()
   if(Q4LITE_SYCL_EXTRA_FLAGS)

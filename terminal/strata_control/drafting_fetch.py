@@ -41,9 +41,13 @@ def _mb(size: int) -> str:
     return f"{size / 1e6:.0f} MB"
 
 
-def offline_files_phrase(*, tuned: bool = False, variant: str | None = None, engine_reads_q4: bool | None = None) -> str:
+def offline_files_phrase(*, tuned: bool = False, variant: str | None = None, engine_reads_q4: bool | None = None, qwen4: bool = False) -> str:
     """The file(s) that make the drafter work without internet, by name and size: "this file: NAME (340 MB)" or "one of these files: A (522 MB), or the smaller B (340 MB)"."""
-    if tuned:
+    if qwen4:
+        files = [(drafting.QWEN4_PACK_NAME, drafting.QWEN4_PACK_BYTES)]
+        if (True if engine_reads_q4 is None else engine_reads_q4):
+            files.append((drafting.QWEN4_CONVERTED_NAME, drafting.QWEN4_CONVERTED_BYTES))
+    elif tuned:
         pin = drafting.tuned_pack(variant)
         files = [(pin.name, pin.size)]
     else:
@@ -55,13 +59,13 @@ def offline_files_phrase(*, tuned: bool = False, variant: str | None = None, eng
     return f"one of these files: {files[0][0]} ({_mb(files[0][1])}), or the smaller {files[1][0]} ({_mb(files[1][1])})"
 
 
-def offline_files_note(data_dir: str | Path | None, *, tuned: bool = False, variant: str | None = None, engine_reads_q4: bool | None = None) -> str:
+def offline_files_note(data_dir: str | Path | None, *, tuned: bool = False, variant: str | None = None, engine_reads_q4: bool | None = None, qwen4: bool = False) -> str:
     """D1 (0.2.16 retest): what to put in place when the computer cannot download the drafter, by file name and size.  Without internet the drafter works from
     ONE of two files copied into the model data folder's dflash2 folder (from another computer's Strata): the Q4_0 pack, or - for an engine that reads it
     (CUDA, AMD, Metal) - the smaller prepared file.  A set with a tuned drafter has its own file (`tuned`, `variant`).  Plain words, no jargon.
     The Save screen and the launch line say the same (0217 item 9: Save said "both .pack files")."""
     folder = (Path(data_dir) / drafting.FOLDER) if data_dir else Path(drafting.FOLDER)
-    what = offline_files_phrase(tuned=tuned, variant=variant, engine_reads_q4=engine_reads_q4)
+    what = offline_files_phrase(tuned=tuned, variant=variant, engine_reads_q4=engine_reads_q4, qwen4=qwen4)
     return f"To use it without internet, copy {what} into the folder {folder} (from a computer that has it) and start again."
 
 
@@ -70,6 +74,24 @@ def plan(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, 
     """What fetching would do, in numbers and words. ``gb`` is 0 when the drafter is already here. ``engine``: the installed engine program (None: not known); ``vram_gb`` is
     the graphics memory DFlash2 alone takes on this computer (0.72 with the Q4_0 selector, which the engine reads and setup makes, else 0.89) and ``selq4`` says which.
     For a set with a tuned drafter (drafting.SET_DEFAULTS) the download is that 0.34 GB file, and it counts as missing until it is here."""
+    if drafting.is_qwen4_model(model_name, args=args):
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        ready = drafting.qwen4_pack_ready(data_dir, engine, strata_tier=tier)
+        gb = 0.0 if ready else drafting.QWEN4_DOWNLOAD_GB
+        vram = drafting.qwen4_vram_gb(data_dir, engine, strata_tier=tier)
+        selq4 = drafting.qwen4_engine_reads_selq4(engine, strata_tier=tier)
+        pack = str(drafting.qwen4_pack_path(data_dir, engine, strata_tier=tier))
+        if ready:
+            text = "The DFlash2 drafter is already on this computer."
+        else:
+            packed_gb = round(drafting.QWEN4_CONVERTED_BYTES / 1e9, 2) if selq4 else drafting.QWEN4_PACK_GB
+            text = (f"The DFlash2 drafter is {drafting.QWEN4_DOWNLOAD_GB:.2f} GB to download (it is packed to {packed_gb:.2f} GB for the engine and the "
+                    f"download is removed), from {drafting.QWEN4_REPO}, {drafting.QWEN4_LICENSE}. It needs about {vram:.1f} GB of graphics memory, "
+                    "less than the MTP's layer, which is not loaded beside it.")
+        return {"ready": ready, "gb": gb, "drafter_gb": drafting.QWEN4_DOWNLOAD_GB, "tuned": False,
+                "file": drafting.QWEN4_CONVERTED_NAME if selq4 else drafting.QWEN4_PACK_NAME,
+                "vram_gb": vram, "selq4": selq4, "pack": pack,
+                "repo": drafting.QWEN4_REPO, "revision": drafting.QWEN4_REVISION, "text": text}
     tuned = drafting.tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib)
     variant = drafting.tuned_variant(backend, model_name)
     pin = drafting.tuned_pack(variant)
@@ -118,7 +140,7 @@ def online(url: str, timeout: float = REACH_SECONDS) -> bool:
         return bool(tls.is_certificate_error(exc))        # a certificate problem is an answer: the download explains it in its own words
 
 
-def _hub_snapshots() -> list[Path]:
+def _hub_snapshots(repo: str | None = None, revision: str | None = None) -> list[Path]:
     """Where the Hugging Face tools keep this repository's pinned revision, if the person already has it from them (nothing is created or changed)."""
     roots: list[Path] = []
     for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
@@ -127,7 +149,9 @@ def _hub_snapshots() -> list[Path]:
     if os.environ.get("HF_HOME"):
         roots.append(Path(os.environ["HF_HOME"]) / "hub")
     roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-    return [r / ("models--" + drafting.REPO.replace("/", "--")) / "snapshots" / drafting.REVISION for r in roots]
+    target_repo = repo or drafting.REPO
+    target_rev = revision or drafting.REVISION
+    return [r / ("models--" + target_repo.replace("/", "--")) / "snapshots" / target_rev for r in roots]
 
 
 def _present(folders: list[Path], spec) -> dict[str, Path]:
@@ -360,12 +384,138 @@ def ensure_tuned(data_dir: str | Path, *, progress: Progress | None = None, canc
     return out
 
 
+def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = None, prune_source: bool = True) -> Path | None:
+    """Convert the verified Qwen4 Q4_0 pack into the Q4_0-selector pack (`qwen4-35b-a3b-dflash2.q4_0-selq4.pack`, 222.7 MB) with `.ok` marker."""
+    report = progress or (lambda *_: None)
+    src = drafting.qwen4_target_path(data_dir)
+    out = drafting.qwen4_converted_path(data_dir)
+    if drafting.qwen4_converted_ok(data_dir):
+        if prune_source and drafting.pack_complete(out, drafting.QWEN4_CONVERTED_BYTES):
+            for p in (src, src.with_name(src.name + ".ok")):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return out
+    tmp = out.with_suffix(".tmp")
+    try:
+        if not src.is_file():
+            return None
+        if src.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(src) != drafting.QWEN4_PACK_SHA256:
+            return None
+        report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
+        _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
+        if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or transfer.sha256_file(tmp) != drafting.QWEN4_CONVERTED_SHA256:
+            tmp.unlink(missing_ok=True)
+            return None
+        os.replace(tmp, out)
+        out.with_name(out.name + ".ok").unlink(missing_ok=True)
+        if not drafting.qwen4_converted_ok(data_dir):
+            return None
+        if prune_source and drafting.pack_complete(out, drafting.QWEN4_CONVERTED_BYTES):
+            for p in (src, src.with_name(src.name + ".ok")):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        report("The DFlash2 drafter's smaller selector is ready.", 1, 1)
+        return out
+    except Exception:                                    # noqa: BLE001
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, cancel: threading.Event | None = None,
+                 base_url: str | None = None, files=None, engine: str | os.PathLike[str] | None = None,
+                 strata_tier: bool = False) -> Path:
+    """Download, SHA-256 verify, pack, and selq4-convert `RadixArk/Qwen4-35B-A3B-Dflash2` under `data_dir`."""
+    report = progress or (lambda *_: None)
+    wants_selq4 = drafting.qwen4_engine_reads_selq4(engine, strata_tier=strata_tier)
+    out = drafting.qwen4_target_path(data_dir)
+    if drafting.qwen4_pack_ready(data_dir, engine, strata_tier=strata_tier):
+        drafting.provide_vocab(data_dir)
+        if files is None and wants_selq4 and not drafting.qwen4_converted_ok(data_dir):
+            convert_qwen4_selector(data_dir, progress=report)
+        report("The DFlash2 drafter is ready.", 1, 1)
+        return drafting.qwen4_pack_path(data_dir, engine, strata_tier=strata_tier)
+    acquisition.require("the DFlash2 drafter", "strata drafting fetch")
+    folder = out.parent
+    src = folder / "src-qwen4"
+    spec = tuple(files if files is not None else drafting.QWEN4_FILES)
+    snaps = _hub_snapshots(drafting.QWEN4_REPO, drafting.QWEN4_REVISION) if files is None else []
+    have = _present([src, *snaps], spec)
+    if len(have) < len(spec) and not online(base_url or drafting.qwen4_base_url()):
+        offline = OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
+        offline.files_note = offline_files_note(data_dir, engine_reads_q4=wants_selq4, qwen4=True)
+        raise offline
+    src.mkdir(parents=True, exist_ok=True)
+    total = sum(size for _n, size, _h in spec)
+    done_before = 0
+    for name, size, sha in spec:
+        if name not in have:
+            base = done_before
+            partial = src / (name + ".part")
+            try:
+                transfer.download((base_url or drafting.qwen4_base_url()) + name, partial, size=size, sha256=sha, cancel=cancel, what="the DFlash2 drafter",
+                                  progress=lambda d, _s, base=base: report("Downloading the DFlash2 drafter…", base + d, total))
+            except transfer.Unreachable as exc:
+                raise DraftingError(str(exc)) from None
+            except transfer.ChecksumMismatch:
+                raise DraftingError("The downloaded DFlash2 file did not pass the safety check, so it was deleted. Try again; if it keeps "
+                                    "happening, use MTP for now.") from None
+            except transfer.TransferError as exc:
+                raise DraftingError(f"The DFlash2 download did not finish: {exc}. Try again; it continues where it stopped.") from None
+            os.replace(partial, src / name)
+            have[name] = src / name
+        done_before += size
+    report("Packing the DFlash2 drafter for the engine…", total, total)
+    tmp = out.with_suffix(".tmp")
+    try:
+        _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
+        if files is None:
+            if tmp.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(tmp) != drafting.QWEN4_PACK_SHA256:
+                tmp.unlink(missing_ok=True)
+                raise DraftingError("The DFlash2 drafter was prepared but did not pass the safety check, so it was deleted. The model keeps using the MTP. "
+                                    "Try again; if it keeps happening, update Strata.")
+        os.replace(tmp, out)
+        out.with_name(out.name + ".ok").unlink(missing_ok=True)
+        if files is None and not drafting.qwen4_pack_ok(data_dir):
+            out.unlink(missing_ok=True)
+            raise DraftingError("The DFlash2 drafter was prepared but did not pass the safety check, so it was deleted. The model keeps using the MTP.")
+    except DraftingError:
+        raise
+    except Exception as exc:                         # noqa: BLE001
+        tmp.unlink(missing_ok=True)
+        raise DraftingError("The DFlash2 drafter could not be prepared on this computer. The model keeps using the MTP.") from exc
+    for name, _size, _sha in spec:
+        if have[name].parent == src:
+            have[name].unlink(missing_ok=True)
+    try:
+        src.rmdir()
+    except OSError:
+        pass
+    drafting.provide_vocab(data_dir)
+    if files is None and wants_selq4:
+        selq4 = convert_qwen4_selector(data_dir, progress=report)
+        if selq4 is not None:
+            out = selq4
+    report("The DFlash2 drafter is ready.", total, total)
+    return out
+
+
 def ensure_for(data_dir: str | Path, *, model_name: str | None, backend: str | None, progress: Progress | None = None,
                cancel: threading.Event | None = None, feed: str | None = None, throttle: bool = False, archs=None, args: list | None = None,
                vram_mib: float | None = None) -> Path | None:
     """The drafter a set should start with, fetched if needed: the tuned pack where the set has one (drafting.SET_DEFAULTS), else, or when the tuned one cannot be had, the
     stock drafter (ensure). For such a set: None when nothing could be fetched because the network did not answer (the MTP runs: silent for the caller); DraftingError for a
     real fault (a safety check that failed, an interrupted download). A set with no tuned entry gets ensure() unchanged."""
+    if drafting.is_qwen4_model(model_name, args=args):
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        exe = drafting.installed_qwen4_engine_exe(model_name, backend)
+        return ensure_qwen4(data_dir, progress=progress, cancel=cancel, engine=exe, strata_tier=tier)
     if drafting.tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib):
         tuned_error: DraftingError | None = None
         try:
