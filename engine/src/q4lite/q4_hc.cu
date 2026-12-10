@@ -8,6 +8,7 @@
 #include "q4_hc.hpp"
 #include "q4_bw.hpp"
 #include "q4_gemv.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 
 #include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"
@@ -145,8 +146,8 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
     }
 }
 
-// The same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
-// 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together.  grid (D / DPB, N), block 256.
+// DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
+// 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together; bit-identical to k_hc_up_mix.  grid (D / DPB, N), block 256.
 template <int DPB>
 __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
                                                      float inv_hc, float* __restrict__ x_all) {
@@ -314,46 +315,42 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     }
 }
 
-#if !defined(STRATA_USE_HIP)
-// Multi-position-per-block version of k_hc_up_mix_r (bit-identical): amortises silu + FWHT over DPB positions while issuing IT = DPB / 2 weight loads before pdl_wait().
+// k_hc_up_mix_m<DPB> reading hn as h * rstd * (1 + w) (bit-identical to k_hc_up_mix_r), for k_hc_nd (default DPB=4 on CUDA; STRATA_Q4_HC_DPB=2 selects k_hc_up_mix_r)
 template <int DPB>
-__global__ void __launch_bounds__(256) k_hc_up_mix_rm(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
-                                                      const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
+__global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
+                                                       const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
     constexpr int IT = DPB / 2;
     __shared__ float trot[256];
     __shared__ float part[DPB * 4];
     const float* t = t_all;
     float* x = x_all;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int c = warp & 3, pj = warp >> 2;
+    const int dloc = warp >> 2, c = warp & 3;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
     uint2 wq[IT];
     float eff[IT];
+    uint32_t fence_dep = 0u;
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
-        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int d = blockIdx.x * DPB + it * 2 + dloc;
         const int row = c * D + d;
-        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
+        eff[it] = epu[static_cast<size_t>(row) * 4 + g];   // issue independent weight loads before pdl_wait
         wq[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+        fence_dep ^= wq[it].x ^ wq[it].y ^ __float_as_uint(eff[it]);
     }
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    uint32_t fence = 0u;
-#pragma unroll
-    for (int it = 0; it < IT; ++it) fence ^= wq[it].x ^ wq[it].y ^ __float_as_uint(eff[it]);
-    (void)bw::pdl_wait_fenced(fence);
+    (void)bw::pdl_wait_fenced(fence_dep);
 #else
+    (void)fence_dep;
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
 #endif
-    float hnv[IT] = {};
-    if (lane == 0) {
-        const float rc = rstd[c];
+    float hnv[IT];
 #pragma unroll
-        for (int it = 0; it < IT; ++it) {
-            const int d = blockIdx.x * DPB + it * 2 + pj;
-            hnv[it] = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rc), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
-        }
+    for (int it = 0; it < IT; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + dloc;
+        hnv[it] = lane == 0 ? __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d])) : 0.0f;
     }
-    if (warp < 2) {
+    if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
         float v[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
@@ -371,16 +368,16 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_rm(const float* __restrict__ 
         float acc = eff[it] * s;
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hnv[it];
+        if (lane == 0) part[(it * 2 + dloc) * 4 + c] = sigmoidf_(acc) * hnv[it];
     }
     __syncthreads();
     if (threadIdx.x < DPB) {
+        const int dd = blockIdx.x * DPB + threadIdx.x;
         float sum = 0.0f;
-        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];
-        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];   // fixed order over the branches (hc == 4)
+        x[dd] = sum / static_cast<float>(hc);
     }
 }
-#endif
 
 // ---- STRATA_Q4_D_S8F=1, one token, cards without packed copies: the same kernels as k_s8_split2 / k_hc_up_mix over the FILE form of the S8_K matrices (262-byte superblocks; see k_s8f_split in q4_gemv.cu)
 __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint32_t ww[2], float& eff) {
@@ -870,10 +867,11 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         return true;
     }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
-        k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
+        static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
         const float inv_hc_r = 1.0f / static_cast<float>(hc);
-        if (D % 4 == 0) strata::ling32::gpu::launch_pdl(k_hc_up_mix_rm<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
-        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
+        k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
+        if (dpb >= 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
+        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
         return;
     }
 #endif
@@ -900,20 +898,26 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
-    if (D % 4 == 0) {
+    static const bool hip_verify_n = strata::core::q4_arch_flag("STRATA_Q4_HC_DPB");
+    if (D % 4 == 0 && (!hip_verify_n || N == 1)) {
         k_hc_up_mix_m<4><<<dim3(D / 4, N), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: 6.4 us per call against 23.6 us for the 2-position kernel (R9700; 8 positions: 17 us, 16: 7.5 us)
         return;
     }
+#else
+    static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 8, 8);
+    if (N == 1) {
+        if (cuda_dpb >= 8 && D % 8 == 0) {
+            k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 8 positions per block: cuts silu+FWHT recomputation 4x on the 3-launch path
+            return;
+        }
+        if (cuda_dpb >= 4 && D % 4 == 0) {
+            k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
+            return;
+        }
+    }
 #endif
-    switch (N) {   // CUDA: a window of 2..4 tokens in one block (the up weights are read once for all tokens)
-        case 1:
-#if !defined(STRATA_USE_HIP)
-            if (D % 8 == 0) k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
-            else if (D % 4 == 0) k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
-            else
-#endif
-            k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
-            break;
+    switch (N) {   // CUDA and HIP (when verify reuse active): a window of 2..16 tokens in one block (the up weights are read once across all tokens)
+        case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 4: k_hc_up_mix_n<4><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
@@ -940,7 +944,8 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
     const float inv_hc_f = 1.0f / static_cast<float>(hc);
 #if !defined(STRATA_USE_HIP)
-    if (D % 4 == 0) k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
+    static const int f_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
+    if (f_dpb >= 4 && D % 4 == 0) k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
     else
 #endif
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);

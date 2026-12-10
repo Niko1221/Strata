@@ -77,6 +77,24 @@ class ArcChoice(unittest.TestCase):
             best, _ = self.pick(hw)
             self.assertEqual(best.backend, want, vendors)
 
+    def test_nouveau_bound_nvidia_card_does_not_hide_an_intel_arc_beside_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de", "0x8086")
+            (root / "card0" / "device" / "driver").write_text("")
+            (root / "card1" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau",
+                       str(root / "card1" / "device" / "driver"): "/sys/bus/pci/drivers/xe"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "sycl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de")
+            (root / "card0" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "cuda")
+
     def test_windows_has_no_intel_package_in_this_feed_and_a_mac_is_not_a_sycl_platform(self):
         hw = self.detect("0x8086", platform=WIN)
         best, why = self.pick(hw)
@@ -116,6 +134,8 @@ class Recipe(unittest.TestCase):
         for needed in ("collect_libs.py", "libur_adapter_level_zero", "libur_adapter_opencl", "patchelf --set-rpath",
                        "package_engine.py --verify", "binary_deps.py", "env -i", "--version", "--backend sycl", "intel-arc"):
             self.assertIn(needed, text)
+        self.assertLess(text.index("symbols_keep elf"), text.index("patchelf --set-rpath"),
+                        "#7663: symbols_keep (objcopy --strip-debug) must run before patchelf so .dynstr stays mapped in PT_LOAD")
         self.assertNotIn("\r", text, "a shell script with CRLF endings does not run on Linux")
 
     def test_a_sycl_package_needs_an_arch_tag_and_only_linux(self):

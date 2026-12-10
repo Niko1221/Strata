@@ -19,8 +19,11 @@
 #include <thread>
 #include <vector>
 
-#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64)) && (!defined(_MSC_VER) || defined(__clang__))
+#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>   // _mm_pause only (SSE2)
+#if defined(_MSC_VER)
+#include <intrin.h>      // __cpuidex, _xgetbv (rdna23_avx512_supported on cl.exe, clang-cl, icx)
+#endif
 #define Q4_RDNA23_USE_AVX512 1
 #else
 #define Q4_RDNA23_USE_AVX512 0
@@ -137,7 +140,22 @@ struct Align64FloatBuf {
 bool rdna23_avx512_supported() {
 #if Q4_RDNA23_USE_AVX512
     static const bool ok = []() -> bool {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__SYCL_DEVICE_ONLY__)   // engine/sycl compiles this host-only file with -fsycl: the SPIR-V pass has no x86 CPU builtins
+        return false;
+#elif defined(_MSC_VER)
+        // clang-cl / icx on Windows: no compiler-rt cpu-model runtime there (__cpu_model, __cpu_indicator_init are unresolved
+        // at link), so read cpuid as the engine's own dispatch does (expert_layout.cpp): AVX-512 F / DQ / BW / VL / VNNI and
+        // the OS saving the opmask / ZMM state.
+        int r[4];
+        __cpuidex(r, 0, 0);
+        if (r[0] < 7) return false;
+        __cpuidex(r, 1, 0);
+        if (!(((unsigned) r[2] >> 27) & 1u)) return false;   // OSXSAVE
+        if ((_xgetbv(0) & 0xE6) != 0xE6) return false;
+        __cpuidex(r, 7, 0);
+        const unsigned ebx = (unsigned) r[1], ecx = (unsigned) r[2];
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u);
+#elif defined(__GNUC__) || defined(__clang__)
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&

@@ -4,7 +4,10 @@
 // and Ultra.strata's resident embed_tokens + q4_vhead_bw bit-plane S8_K head (0 MiB extra draft head VRAM!).
 #include "q4_dflash2_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_spec_sample_gpu.cuh"
 #include "ling32_kernels.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
@@ -15,12 +18,14 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 #if !defined(STRATA_USE_HIP)
 namespace strata::q4lite {
@@ -646,15 +651,46 @@ void Q4Dflash2::gemm(std::initializer_list<const char*> names,
     K::df2_gemm(mats, n, xq, xd, n_in, ncols, s);
 }
 
+void Q4Dflash2::set_tap_style(const std::string& style) {
+    if (style == "output" || style == "0") tap_block_input_ = false;
+    else if (style == "block-input" || style == "block_input" || style == "block" || style == "1") tap_block_input_ = true;
+}
+
 bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err) {
     destroy();
-    if (!bw::df2_on(device)) {
-        err = "q4_dflash2: requires Blackwell sm_120 with STRATA_BW_Q4=1 (and STRATA_BW_Q4_DF2!=0)";
+    if (!bw::env_flag_set("STRATA_BW_Q4_DF2", true)) {
+        err = "q4_dflash2: disabled by STRATA_BW_Q4_DF2=0";
+        return false;
+    }
+    if (device < 0) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            err = "q4_dflash2: cudaGetDevice failed";
+            return false;
+        }
+    }
+    cudaDeviceProp dp{};
+    if (cudaGetDeviceProperties(&dp, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "q4_dflash2: cudaGetDeviceProperties failed";
+        return false;
+    }
+    if (dp.major < 7 || (dp.major == 7 && dp.minor < 5)) {
+        err = "q4_dflash2: requires NVIDIA sm_75 or newer (Turing / RTX 20 series or newer); device is sm_" +
+              std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
     device_ = device;
     if (cudaSetDevice(device_) != cudaSuccess) {
+        (void)cudaGetLastError();
         err = "q4_dflash2: cudaSetDevice failed";
+        return false;
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, k_q4_df2_attn_part_gqa) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "q4_dflash2: this strata-q4-lite binary has no compiled CUDA image for sm_" +
+              std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
 
@@ -662,9 +698,25 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     if (!f) { err = "q4_dflash2: cannot open " + pack_path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
 
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
+    const long long fsz = _ftelli64(f);
+    if (fsz < 16 || _fseeki64(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
+    const long long fsz = static_cast<long long>(ftello(f));
+    if (fsz < 16 || fseeko(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
+#endif
+    const uint64_t file_size = static_cast<uint64_t>(fsz);
+
     uint32_t hdr[3] = {};
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) {
         err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack";
+        return false;
+    }
+    constexpr uint32_t kMaxIndexBytes = 4u << 20;   // 4 MiB max index (81 tensors is ~8 KiB)
+    if (hdr[2] == 0 || hdr[2] > kMaxIndexBytes || 12ULL + static_cast<uint64_t>(hdr[2]) >= file_size) {
+        err = "q4_dflash2: invalid or truncated DF2P index length in " + pack_path;
         return false;
     }
     std::string index(hdr[2], ' ');
@@ -673,11 +725,19 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
         return false;
     }
     const long long data_off = 12LL + static_cast<long long>(hdr[2]);
+    const uint64_t udata_off = static_cast<uint64_t>(data_off);
+    const uint64_t payload_avail = file_size - udata_off;
     uint64_t total = 0;
     tensors_.clear();
     taps_.clear();
+    N_ = 2048; L_ = 5; NH_ = 16; NKV_ = 2; HD_ = 128; I_ = 6144;
+    window_ = 2048; group_ = 16; rank_ = 256; mask_token_ = 0; vocab_ = 0;
+    theta_ = 10000.0f; eps_ = 1e-6f;
+    q4_ = false;
+    int block_sz = kRows, conv_kernel = 2, top_k = K::kDf2TopK;
     tap_block_input_ = true;   // Qwen4-35B-A3B DFlash2 packs use block-input taps (layer_of(r) = r + 1)
-    causal_attn_ = false;      // DFlash2 8-token draft block attention is bidirectional by default (matches dflash2.cu)
+    causal_attn_ = strata::core::dflash2_causal_attention("", "q4_lite");   // Qwen4-35B-A3B-Dflash2 uses causal 5-layer GQA attention
+    std::unordered_set<std::string> seen_names;
 
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -698,6 +758,9 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
             else if (key == "rope_theta") theta_ = static_cast<float>(std::atof(c));
             else if (key == "eps")        eps_ = static_cast<float>(std::atof(c));
             else if (key == "conv_group") group_ = std::atoi(c);
+            else if (key == "conv_kernel") conv_kernel = std::atoi(c);
+            else if (key == "block")      block_sz = std::atoi(c);
+            else if (key == "top_k")      top_k = std::atoi(c);
             else if (key == "rank")       rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab")      vocab_ = std::atoll(c);
@@ -714,22 +777,145 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
                 }
             }
         } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
+            if (v1 <= 0 || v1 > INT_MAX || v2 <= 0 || v2 > INT_MAX || v3 < 0 || (v3 & 15LL) != 0 || v4 <= 0) {
+                err = std::string("q4_dflash2: invalid tensor dimensions or offset for ") + a;
+                return false;
+            }
+            const uint64_t urows = static_cast<uint64_t>(v1);
+            const uint64_t ucols = static_cast<uint64_t>(v2);
+            const uint64_t uoff = static_cast<uint64_t>(v3);
+            const uint64_t ubytes = static_cast<uint64_t>(v4);
+            if (urows > (1ULL << 32) / ucols) {
+                err = std::string("q4_dflash2: tensor size overflow for ") + a;
+                return false;
+            }
+            const std::string dt = b;
+            uint64_t want_bytes = 0;
+            if (dt == "q8_0") {
+                if ((ucols & 31ULL) != 0) { err = std::string("q4_dflash2: q8_0 cols not a multiple of 32 for ") + a; return false; }
+                want_bytes = urows * (ucols / 32ULL) * 34ULL;
+            } else if (dt == "q4_0") {
+                if ((ucols & 31ULL) != 0) { err = std::string("q4_dflash2: q4_0 cols not a multiple of 32 for ") + a; return false; }
+                want_bytes = urows * (ucols / 32ULL) * 18ULL;
+            } else if (dt == "bf16") {
+                want_bytes = urows * ucols * 2ULL;
+            } else if (dt == "f32") {
+                want_bytes = urows * ucols * 4ULL;
+            } else {
+                err = std::string("q4_dflash2: unsupported tensor dtype '") + dt + "' for " + a;
+                return false;
+            }
+            if (ubytes != want_bytes) {
+                err = std::string("q4_dflash2: byte length mismatch for ") + a;
+                return false;
+            }
+            if (uoff > payload_avail || ubytes > payload_avail - uoff) {
+                err = std::string("q4_dflash2: tensor lies past end of file for ") + a;
+                return false;
+            }
+            if (!seen_names.insert(a).second) {
+                err = std::string("q4_dflash2: duplicate tensor ") + a;
+                return false;
+            }
             Tensor t;
-            t.name = a; t.dtype = b;
+            t.name = a; t.dtype = dt;
             t.rows = v1; t.cols = v2;
-            t.off = static_cast<uint64_t>(v3);
-            t.bytes = static_cast<uint64_t>(v4);
+            t.off = uoff;
+            t.bytes = ubytes;
             tensors_.push_back(std::move(t));
-            total = std::max(total, static_cast<uint64_t>(v3) + static_cast<uint64_t>(v4));
+            total = std::max(total, uoff + ubytes);
         }
     }
 
-    if (tensors_.empty() || N_ != 2048 || NH_ != 16 || NKV_ != 2 || HD_ != 128 ||
-        L_ <= 0 || L_ > 8 || group_ <= 0 || (N_ % group_) != 0 || window_ + 16 > kRing) {
+    if (taps_.empty()) taps_ = {19, 23, 27, 31, 35};
+    {
+        std::vector<int> st = taps_;
+        std::sort(st.begin(), st.end());
+        if (st.size() > 16 || st.front() < 0 || std::adjacent_find(st.begin(), st.end()) != st.end()) {
+            err = "q4_dflash2: invalid target tap layers in pack";
+            return false;
+        }
+    }
+    if (tensors_.empty() || total == 0 || N_ != 2048 || NH_ != 16 || NKV_ != 2 || HD_ != 128 ||
+        L_ <= 0 || L_ > 8 || I_ < 512 || (I_ % 512) != 0 || group_ <= 0 || (N_ % group_) != 0 ||
+        (dyn_stride() % 16) != 0 || window_ < 1 || window_ + 16 > kRing ||
+        block_sz != kRows || conv_kernel != 2 || top_k != K::kDf2TopK ||
+        mask_token_ < 0 || vocab_ < 0 || vocab_ > INT_MAX) {
         err = "q4_dflash2: pack geometry mismatch (expected Qwen4-35B-A3B 16/2/128/2048, L<=8)";
         return false;
     }
-    if (taps_.empty()) taps_ = {19, 23, 27, 31, 35};
+
+    // Verify non-overlapping tensor ranges inside blob_ before GPU allocation/tiling
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(tensors_.size());
+        for (const Tensor& t : tensors_) spans.emplace_back(t.off, t.off + t.bytes);
+        std::sort(spans.begin(), spans.end());
+        for (size_t k = 1; k < spans.size(); ++k) {
+            if (spans[k].first < spans[k - 1].second) {
+                err = "q4_dflash2: overlapping tensor offsets in pack";
+                return false;
+            }
+        }
+    }
+
+    // Validate all required matrices and vectors before allocating GPU memory
+    auto check_mat = [&](const std::string& name, int64_t r, int64_t c) -> bool {
+        const Tensor* t = find_opt(name);
+        if (!t || (t->dtype != "q4_0" && t->dtype != "q8_0") || t->rows != r || t->cols != c) {
+            err = "q4_dflash2: missing or misshapen matrix " + name;
+            return false;
+        }
+        return true;
+    };
+    auto check_vec = [&](const std::string& name, int64_t n_elem) -> bool {
+        const Tensor* t = find_opt(name);
+        if (!t || t->dtype != "f32" || t->rows * t->cols != n_elem) {
+            err = "q4_dflash2: missing or misshapen vector " + name;
+            return false;
+        }
+        return true;
+    };
+    if (!check_mat("fc.weight", N_, static_cast<int64_t>(taps_.size()) * N_) ||
+        !check_vec("hidden_norm.weight", N_) ||
+        !check_vec("norm.weight", N_)) {
+        return false;
+    }
+    const int64_t ds = dyn_stride();
+    for (int l = 0; l < L_; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        if (!check_mat(p + "attention_conv.kernel_projection.weight", ds, N_) ||
+            !check_mat(p + "mlp_conv.kernel_projection.weight", ds, N_) ||
+            !check_mat(p + "self_attn.q_proj.weight", static_cast<int64_t>(NH_) * HD_, N_) ||
+            !check_mat(p + "self_attn.k_proj.weight", static_cast<int64_t>(NKV_) * HD_, N_) ||
+            !check_mat(p + "self_attn.v_proj.weight", static_cast<int64_t>(NKV_) * HD_, N_) ||
+            !check_mat(p + "self_attn.o_proj.weight", N_, static_cast<int64_t>(NH_) * HD_) ||
+            !check_mat(p + "mlp.gate_proj.weight", I_, N_) ||
+            !check_mat(p + "mlp.up_proj.weight", I_, N_) ||
+            !check_mat(p + "mlp.down_proj.weight", N_, I_) ||
+            !check_vec(p + "input_layernorm.weight", N_) ||
+            !check_vec(p + "post_attention_layernorm.weight", N_) ||
+            !check_vec(p + "self_attn.q_norm.weight", HD_) ||
+            !check_vec(p + "self_attn.k_norm.weight", HD_) ||
+            !check_vec(p + "attention_conv.base_kernel", 4LL * N_) ||
+            !check_vec(p + "mlp_conv.base_kernel", 4LL * N_)) {
+            return false;
+        }
+    }
+    const Tensor* hp_chk = find_opt("candidate_selector.hidden_projection.weight");
+    const Tensor* pc_chk = find_opt("candidate_selector.predecessor_codebook");
+    const Tensor* sc_chk = find_opt("candidate_selector.successor_codebook");
+    if (hp_chk || pc_chk || sc_chk) {
+        if (!hp_chk || !pc_chk || !sc_chk || rank_ != 256 ||
+            !check_mat("candidate_selector.hidden_projection.weight", rank_, N_) ||
+            pc_chk->dtype != sc_chk->dtype || (pc_chk->dtype != "bf16" && pc_chk->dtype != "q4_0") ||
+            pc_chk->cols != rank_ || sc_chk->cols != rank_ || pc_chk->rows != sc_chk->rows ||
+            (vocab_ > 0 && pc_chk->rows != vocab_)) {
+            err = "q4_dflash2: invalid candidate_selector tensors in pack";
+            return false;
+        }
+        if (vocab_ == 0) vocab_ = pc_chk->rows;
+    }
 
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) {
         err = "q4_dflash2: failed to allocate pack blob (" + std::to_string(total >> 20) + " MiB)";
@@ -737,11 +923,16 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     }
     vram_ += total;
 
-    uint64_t max_bytes = 0;
-    for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
+    uint64_t max_bytes = 0, max_tile_bytes = 0;
+    for (const Tensor& t : tensors_) {
+        max_bytes = std::max(max_bytes, t.bytes);
+        if (t.dtype == "q8_0" || (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos)) {
+            max_tile_bytes = std::max(max_tile_bytes, t.bytes);
+        }
+    }
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) {
+    if (max_tile_bytes > 0 && cudaMalloc((void**) &tmp, max_tile_bytes) != cudaSuccess) {
         err = "q4_dflash2: upload staging cudaMalloc failed";
         destroy();
         return false;
@@ -824,16 +1015,43 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         err = "q4_dflash2: target hidden dim mismatch (" + std::to_string(target.cfg.D) + " vs " + std::to_string(N_) + ")";
         return false;
     }
-    if (!target.embed.p) {
-        err = "q4_dflash2: requires GPU-resident embed_tokens (disable --embed-on-host)";
+    if (vocab_ > 0 && target.cfg.V != vocab_) {
+        err = "q4_dflash2: target vocab mismatch (" + std::to_string(target.cfg.V) + " vs " + std::to_string(vocab_) + ")";
         return false;
     }
-    if (cudaSetDevice(device_) != cudaSuccess) { err = "q4_dflash2: cudaSetDevice failed"; return false; }
+    if (mask_token_ < 0 || mask_token_ >= target.cfg.V) {
+        err = "q4_dflash2: mask_token out of range for target vocab";
+        return false;
+    }
+    if (capture_layers(target.cfg.n_layers).size() != taps_.size()) {
+        err = "q4_dflash2: tap layers out of range for target model layers (" + std::to_string(target.cfg.n_layers) + ")";
+        return false;
+    }
+    if (cudaSetDevice(device_) != cudaSuccess) { (void)cudaGetLastError(); err = "q4_dflash2: cudaSetDevice failed"; return false; }
+
+    d_embed_ = target.embed.p;
+    if (!d_embed_ && target.h_embed) {
+        void* mapped = nullptr;
+        if (cudaHostGetDevicePointer(&mapped, const_cast<uint8_t*>(target.h_embed), 0) == cudaSuccess && mapped != nullptr) {
+            d_embed_ = static_cast<const uint8_t*>(mapped);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (!d_embed_) {
+        err = "q4_dflash2: embed_tokens is not accessible on device";
+        return false;
+    }
 
     target_ = &target;
     vocab_ = target.cfg.V;
+    int cc_maj = 0;
+    if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, device_) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cc_maj = 0;
+    }
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
-    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && bw::device_profile(device_).has_tc_sm80;
+    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && (cc_maj >= 8);
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.45f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
@@ -957,6 +1175,7 @@ void Q4Dflash2::destroy() {
     tensors_.clear();
     taps_.clear();
     target_ = nullptr;
+    d_embed_ = nullptr;
     vram_ = 0;
     ready_ = false;
     device_ = -1;
@@ -1010,8 +1229,8 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
         const int B = kRows;
         K::df2_rope_table_inv(d_blk_pos, B, rope_inv_, rt_blk_, s);
 
-        // Reuse Ultra.strata's GPU-resident S8_K embed_tokens (FWHT-128 domain -> true domain)
-        L::embed_s8k(target_->embed.p, N_, d_blk_toks, B, h_rot_, s);
+        // Reuse target .strata's S8_K embed_tokens (GPU-resident or UVA-mapped host-pinned, FWHT-128 domain -> true domain)
+        L::embed_s8k(d_embed_, N_, d_blk_toks, B, h_rot_, s);
         L::fwht128(h_rot_, h_, B, N_, s);
 
         K::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, s);
@@ -1068,8 +1287,13 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
             // Fallback full head projection + df2_topk
             if (!gpu::bw_verify_dense(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
                                       target_->head.qp, target_->head.ep, fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), device_, s)) {
-                L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
-                           fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                if (!target_->head.p && target_->head.qp && target_->head.ep) {
+                    gpu::gemv_s8_split(target_->head.qp, target_->head.ep, target_->head.rows, target_->head.cols,
+                                       fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), s);
+                } else {
+                    L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
+                               fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                }
             }
             K::df2_topk(logits_, static_cast<int>(vocab_), nullptr, ndraft_, topscratch_, topval_, toptok_, s);
         }
@@ -1179,8 +1403,9 @@ bool Q4Dflash2::record_round_dev(const float* d_taps_win,
 std::string Q4Dflash2::report() const {
     const std::vector<int> cap = capture_layers();
     std::ostringstream oss;
-    oss << "DFlash2(q4lite sm_120): L=" << L_ << " H=" << NH_ << "/" << NKV_ << "/" << HD_
+    oss << "DFlash2 drafter on (q4lite): L=" << L_ << " H=" << NH_ << "/" << NKV_ << "/" << HD_
         << " D=" << N_ << " fmt=" << (q4_ ? "Q4_0" : "Q8_0")
+        << (cb_q4_ ? " (selector codebooks: Q4_0 rows)" : "")
         << " attn=" << (causal_attn_ ? "causal" : "noncausal")
         << " head=" << (use_vhead_bp_ ? "vhead_bp(0MiB)" : "full_s8k")
         << " chain=" << (chain_on_ ? "on" : "off")
@@ -1253,14 +1478,19 @@ bool Q4Dflash2Runner::prefill(Q4Engine& eng, Q4Dflash2& df2, const int* prompt, 
 
 bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
                                     const std::vector<int>& stops, int tree_n, float draft_conf,
-                                    std::vector<int>& out, Stats& stats, std::string& err) {
+                                    std::vector<int>& out, Stats& stats, std::string& err,
+                                    const std::function<bool(int)>& on_token,
+                                    const std::function<bool()>& should_stop,
+                                    bool* out_need_plain) {
+    if (out_need_plain) *out_need_plain = false;
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     stats = Stats{};
     out.clear();
     if (max_new <= 0) return true;
 
     const int N_max = std::max(2, std::min(16, tree_n));
-    const bool use_cond = !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
+    const bool streaming = static_cast<bool>(on_token) || static_cast<bool>(should_stop);
+    const bool use_cond = !streaming && !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
     const bool adaptive = !use_cond && (N_max > 8) && bw::adapt_tree_on(eng.opt.device);
     cudaStream_t st = eng.stream();
     auto is_stop = [&](int tok) -> bool {
@@ -1348,6 +1578,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
 
     int prev_anchor = first_tok;
     while (static_cast<int>(out.size()) < max_new) {
+        if (should_stop && should_stop()) break;
         const int rem = max_new - static_cast<int>(out.size());
         const bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
                               (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
@@ -1383,14 +1614,16 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             bool stopped = false;
             for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
                 out.push_back(h_am[i]);
+                if (on_token && !on_token(h_am[i])) { stopped = true; break; }
                 if (is_stop(h_am[i])) { stopped = true; break; }
             }
             prev_anchor = h_am[keep - 1];
-            if (stopped || static_cast<int>(out.size()) >= max_new) break;
-
-            // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 is lossless when novel text begins!
+            // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 or multi-turn RESUME is lossless!
             if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
             suffix_.ingest_host_dyn(h_am, keep, st);
+            if (stopped || static_cast<int>(out.size()) >= max_new) break;
+            if (should_stop && should_stop()) break;
+
             suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
             if (cudaMemcpyAsync(&suf_len, suffix_.d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                 cudaMemcpyAsync(&suf_ctx, suffix_.d_out_ctx_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
@@ -1420,7 +1653,10 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             cur_N = std::max(2, std::min(N_max, static_cast<int>(h_cur_n)));
             tree_ready = true;
         }
-        if (eng.pos() + cur_N > eng.opt.max_ctx) break;
+        if (eng.pos() + cur_N > eng.opt.max_ctx) {
+            if (out_need_plain) *out_need_plain = true;
+            break;
+        }
 
         auto post_commit = make_post_commit(cur_N);
         if (!eng.spec_launch_tree(tree_, cur_N, h_ids, h_par, post_commit, err, 0)) return false;
@@ -1442,9 +1678,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         bool stopped = false;
         for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
             out.push_back(acc[i]);
+            if (on_token && !on_token(acc[i])) { stopped = true; break; }
             if (is_stop(acc[i])) { stopped = true; break; }
         }
         if (stopped) break;
+        if (should_stop && should_stop()) break;
         prev_anchor = next_anc;
         cur_N = std::max(2, std::min(N_max, static_cast<int>(h_rb_[50])));
         suf_len = h_rb_[51];
@@ -1458,14 +1696,133 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     return true;
 }
 
+bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
+                                     const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                                     const std::function<bool(int)>& on_token,
+                                     const std::function<bool()>& should_stop,
+                                     Stats& stats, bool& out_need_plain, std::string& err) {
+    out_need_plain = false;
+    stats = Stats{};
+    if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
+    if (made >= limit || seq.empty()) return true;
+
+    const int V = eng.vocab();
+    const int N_max = std::max(2, std::min({8, tree_n, eng.opt.logits_rows}));
+    if (!eng.window_ok(N_max)) { out_need_plain = true; return true; }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaStream_t st = eng.stream();
+    const int32_t ft32 = seq.back();
+    suffix_.ingest_host_dyn(&ft32, 1, st);
+
+    static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
+    const bool use_gpu_sample = gpu_sample_on && N_max <= gpu::SpecGpuSamplerWs::kMaxN;
+    std::vector<float> win_lg, copy;
+    if (!use_gpu_sample) win_lg.resize(static_cast<size_t>(N_max) * static_cast<size_t>(V));
+    std::vector<int> scratch, hist;
+    std::vector<gpu::SpecPenEntry> pen_host;
+    gpu::SpecGpuSamplerWs gpu_ws;
+    struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
+    int32_t h_tok[8] = {};
+    float h_prob[8] = {};
+    int win[16] = {};
+
+    while (made < limit) {
+        if (should_stop && should_stop()) break;
+        if (eng.pos() + 2 > eng.opt.max_ctx || limit - made < 2) {
+            out_need_plain = true;
+            break;
+        }
+        const int room = std::min({N_max, limit - made, eng.opt.max_ctx - eng.pos()});
+        if (!df2.draft_initial(seq.back(), eng.pos(), st, err)) return false;
+        const int max_nd = std::max(1, std::min(df2.ndraft(), room - 1));
+        if (cudaMemcpyAsync(h_tok, df2.d_b1_tok(), static_cast<size_t>(max_nd) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(h_prob, df2.d_b1_prob(), static_cast<size_t>(max_nd) * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            err = "q4_dflash2_runner: sampled draft D2H failed";
+            return false;
+        }
+        int nd = max_nd;
+        if (draft_conf > 0.0f) {
+            float cum = 1.0f;
+            int keep_d = 0;
+            while (keep_d < max_nd && cum * h_prob[keep_d] >= draft_conf) {
+                cum *= h_prob[keep_d++];
+            }
+            nd = std::max(1, keep_d);
+        }
+        while (nd > 1 && !eng.window_ok(nd + 1)) --nd;
+        if (!eng.window_ok(nd + 1)) { out_need_plain = true; break; }
+
+        const int N = nd + 1;
+        win[0] = seq.back();
+        for (int j = 0; j < nd; ++j) win[1 + j] = h_tok[j];
+
+        const int pos0 = eng.pos();
+        int keep = 1, next_tok = -1;
+        if (use_gpu_sample) {
+            double u_rand[32] = {};
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+            for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+            if (!eng.spec_launch(win, N, err, true)) return false;
+            if (!gpu::spec_sample_window_gpu(gpu_ws, eng.logits_dev(), V, N, win,
+                                             sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                             sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                             seq, scratch, pen_host, u_rand, eng.keep_dev(), eng.argmax_dev(), st)) {
+                err = "q4_dflash2_runner: spec_sample_window_gpu failed";
+                return false;
+            }
+            if (!eng.spec_commit_dev(err)) return false;
+            int32_t h_keep_am[17] = {};
+            if (cudaMemcpyAsync(&h_keep_am[0], eng.keep_dev(), sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(&h_keep_am[1], eng.argmax_dev(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: spec_sample D2H failed";
+                return false;
+            }
+            keep = h_keep_am[0];
+            if (keep < 1 || keep > N) { err = "q4_dflash2_runner: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = h_keep_am[keep];
+        } else {
+            if (!eng.spec_launch(win, N, err, true)) return false;
+            if (!eng.spec_logits(win_lg.data(), N, err)) return false;
+            spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
+            if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        }
+        eng.spec_finish(keep);
+        if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
+
+        int32_t emitted[16] = {};
+        for (int j = 1; j <= keep; ++j) emitted[j - 1] = (j < keep) ? win[j] : next_tok;
+        suffix_.ingest_host_dyn(emitted, keep, st);
+
+        ++stats.rounds;
+        stats.tokens += keep;
+        if (keep > stats.max_accept) stats.max_accept = keep;
+        bool stopped = false;
+        for (int j = 0; j < keep; ++j) {
+            const int t = emitted[j];
+            seq.push_back(t);
+            ++made;
+            if (on_token && !on_token(t)) { stopped = true; break; }
+            if (made >= limit) { stopped = true; break; }
+        }
+        if (stopped) break;
+    }
+    stats.ms_decode = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
 }  // namespace strata::q4lite
 
-#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only (bw::df2_on is off on HIP); --draft-model fails at load with a message
+#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only; --draft-model fails at load with a message
 namespace strata::q4lite {
 
 static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
 
 bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipMsg; return false; }
+void Q4Dflash2::set_tap_style(const std::string&) {}
 bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
 void Q4Dflash2::destroy() {}
 void Q4Dflash2::reset(cudaStream_t) {}
@@ -1481,7 +1838,15 @@ std::string Q4Dflash2::report() const { return kDf2HipMsg; }
 bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
 void Q4Dflash2Runner::destroy() {}
 bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err) {
+bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
+                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
+    if (out_need_plain) *out_need_plain = false;
+    err = kDf2HipMsg;
+    return false;
+}
+bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
+                                     const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
+    out_need_plain = false;
     err = kDf2HipMsg;
     return false;
 }

@@ -53,6 +53,7 @@ gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n
 
 S = q4s.Strata(A.strata)
 OUT = A.out
+TMP_OUT = OUT + ".part"
 NL = A.layers
 LM = "model.language_model."
 JP = np.array([2 * (p % 16) + p // 16 for p in range(32)])   # GGUF (tiled) value head p holds HF head JP[p]
@@ -76,7 +77,7 @@ if A.check_template:
     if bad:
         sys.exit("the header differs from the template in %d keys" % len(bad))
     print("header: every key equals the template's (%d keys)" % len(ents))
-w = gguf.GGUFWriter(OUT, arch="qwen4exp")
+w = gguf.GGUFWriter(TMP_OUT, arch="qwen4exp")
 w.data_alignment = int(A.alignment)
 meta.write(w, ents)
 w.add_key_value("qwen4exp.strata_experts", os.path.abspath(A.strata), gguf.GGUFValueType.STRING)
@@ -250,8 +251,30 @@ put_bf16("token_embd.weight", unrot(S.get(LM + "embed_tokens.weight")))
 print("embed done %.0f s" % (time.time() - t0), flush=True)
 put_mat("output.weight", unrot(S.get("lm_head.weight")), q8=True)
 print("head done %.0f s" % (time.time() - t0), flush=True)
-w.write_header_to_file()
-w.write_kv_data_to_file()
-w.write_tensors_to_file()
-w.close()
+try:
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    os.replace(TMP_OUT, OUT)
+except BaseException:
+    try:
+        w.close()
+    except Exception:
+        pass
+    try:
+        if os.path.exists(TMP_OUT):
+            os.remove(TMP_OUT)
+    except OSError:
+        pass
+    raise
+finally:
+    try:
+        S.mm.close()
+    except Exception:
+        pass
+    try:
+        S.f.close()
+    except Exception:
+        pass
 print("wrote %s: %d tensors, %.0f s" % (OUT, n_t, time.time() - t0))

@@ -840,7 +840,11 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes) {
         note += "; STRATA_NUMA_ARENA=1: the pack layout is not one this placement can serve (native expert blobs "
                 "required), the switch was ignored";
@@ -917,7 +921,11 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes)
         return;
     cpu_set_t allowed;

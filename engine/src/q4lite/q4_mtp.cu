@@ -8,12 +8,15 @@
 #include "q4_moe.hpp"
 #include "q4_mtp_bw.hpp"
 #include "q4_spec.hpp"
+#include "q4_spec_sample_gpu.cuh"
 #include "q4_tree_bw.hpp"
 #include "q4_vhead_bw.hpp"
 #include "q4_rdna23.hpp"
+#include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
 #include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
@@ -78,12 +81,62 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
 // low nibbles of bytes 0..3 hold q[0..3]+8, high nibbles of bytes 0..3 hold q[4..7]+8 (2-op borrow-free unpack for __dp4a!).
 struct MtpMat {
     const float* f32 = nullptr;
+    const uint16_t* bf16 = nullptr;
     const uint32_t* q4 = nullptr;
     const int8_t* q8 = nullptr;
     const float* sc = nullptr;
     gpu::BwMtpQ8Mat bw;   // the Blackwell Q8_G64 trunk matrix (bw::mtp_q8_on); valid() false everywhere else
     int rows = 0, cols = 0, bits = 32;
 };
+
+inline uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// Coalesced BF16 GEMV (K % 256 == 0, 128-bit uint4 = 8 BF16 weights per lane), halving MTP trunk weight VRAM and bandwidth.
+template <int WPR>
+__global__ void __launch_bounds__(128) k_mtp_gemv_bf16(const uint16_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_blk = warp / WPR, part = warp % WPR;
+    const int row = blockIdx.x * RPB + row_in_blk, tok = blockIdx.y;
+    const int n8 = K >> 3;
+    float acc = 0.0f;
+    if (row < rows) {
+        const uint4* wr = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+        const float4* xr = reinterpret_cast<const float4*>(x + static_cast<size_t>(tok) * K);
+        for (int i = part * 32 + lane; i < n8; i += WPR * 32) {
+            const uint4 w4 = wr[i];
+            const float4 x0 = xr[2 * i], x1 = xr[2 * i + 1];
+            const uint32_t u[4] = {w4.x, w4.y, w4.z, w4.w};
+            const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc = fmaf(__uint_as_float(u[j] << 16), xs[2 * j], acc);
+                acc = fmaf(__uint_as_float(u[j] & 0xFFFF0000u), xs[2 * j + 1], acc);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+    if (WPR == 1) {
+        if (lane == 0 && row < rows) out[static_cast<size_t>(tok) * rows + row] = acc;
+    } else {
+        __shared__ float ps[4];
+        if (lane == 0) ps[warp] = acc;
+        __syncthreads();
+        if (lane == 0 && part == 0 && row < rows) {
+            float s = ps[warp];
+#pragma unroll
+            for (int p = 1; p < WPR; ++p) s += ps[warp + p];
+            out[static_cast<size_t>(tok) * rows + row] = s;
+        }
+    }
+}
 
 __device__ __forceinline__ int mtp_dp4a(int a, int b, int c) {
 #if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
@@ -509,6 +562,12 @@ void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* ou
         else launch_mtp_q8<16>(m.q8, m.sc, rows, K, x, N, out, s);
         return;
     }
+    if (m.bits == 16 && m.bf16 && (K & 255) == 0) {
+        if (K >= 4096) k_mtp_gemv_bf16<4><<<dim3(rows, N), 128, 0, s>>>(m.bf16, rows, K, x, N, out);
+        else if (rows >= 256) k_mtp_gemv_bf16<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(m.bf16, rows, K, x, N, out);
+        else k_mtp_gemv_bf16<4><<<dim3(rows, N), 128, 0, s>>>(m.bf16, rows, K, x, N, out);
+        return;
+    }
     L::gemv_f32(m.f32, rows, K, x, N, out, s);
 }
 
@@ -727,6 +786,9 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     if (I.halo) {
         const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
+    } else if (!I.use_q8_trunk) {
+        const bool force_f32 = strata::core::q4_arch_env_on("STRATA_Q4_MTP_F32");
+        if (!force_f32 && strata::core::q4_arch_flag("STRATA_Q4_MTP_BF16")) I.mtp_bits = 16;
     }
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
@@ -775,6 +837,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         const size_t numel = static_cast<size_t>(it.rows) * static_cast<size_t>(it.cols);
         if (b == 4) total_q += al((numel >> 3) * 4) + al((numel >> 6) * 4);
         else if (b == 8) total_q += al(numel) + al((numel >> 6) * 4);
+        else if (b == 16) total_f32 += al(numel * 2);
         else if (nv_q8(it)) total_f32 += gpu::bw_mtp_q8_bytes(it.rows, it.cols);
         else total_f32 += al(numel * 4);
     }
@@ -794,6 +857,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
         at += al(v.size() * 4);
     }
+    std::vector<uint16_t> hbf16;
     std::vector<uint32_t> hq4;
     std::vector<int8_t> hq8;
     std::vector<float> hsc;
@@ -836,6 +900,13 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             qat += al(ns * 4);
             dm.q8 = reinterpret_cast<const int8_t*>(qp);
             dm.sc = reinterpret_cast<const float*>(sp);
+        } else if (b == 16) {
+            hbf16.resize(v.size());
+            for (size_t i = 0; i < v.size(); ++i) hbf16[i] = f32_to_bf16_rne(v[i]);
+            const size_t nb = v.size() * 2;
+            if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, hbf16.data(), nb, cudaMemcpyHostToDevice), "MTP BF16 H2D", err)) return false;
+            dm.bf16 = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+            at += al(nb);
         } else {
             if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
             dm.f32 = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
@@ -1040,9 +1111,9 @@ uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_-
 std::string Q4Mtp::report() const {
     char b[256];
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
-    const char* fmt = p_->qarena_bytes == 0 ? (p_->use_q8_trunk ? "q8_g64" : "fp32") : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
-    std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
-                  p_->load_seconds);
+    const char* fmt = p_->qarena_bytes == 0 ? (p_->use_q8_trunk ? "q8_g64" : (p_->mtp_bits == 16 ? "bf16" : "fp32")) : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
+    std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+                  p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
     return b;
 }
 
@@ -1548,6 +1619,34 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 }
 }  // namespace
 
+void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
+                              const std::vector<int>& seq, std::mt19937_64& rng,
+                              std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
+                              int& keep_out, int& next_tok_out) {
+    const int nd = N - 1;
+    int keep = 1, next_tok = -1;
+    Dist dist;
+    hist = seq;
+    for (int j = 0; j < nd; ++j) {
+        make_dist(win_lg + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+        const int d = win[1 + j];
+        const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+        if (u < dist.prob_of(d)) {
+            ++keep;
+            hist.push_back(d);
+            continue;
+        }
+        next_tok = dist.draw(rng, d);
+        break;
+    }
+    if (next_tok < 0) {
+        make_dist(win_lg + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+        next_tok = dist.draw(rng);
+    }
+    keep_out = keep;
+    next_tok_out = next_tok;
+}
+
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
@@ -1639,11 +1738,20 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
     }
     const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
+    const bool dyn_k_on = !host_src && lk_.mtp_tau <= 0.0f && specmoeoff::dyn_draft_k_on() &&
+                          (eng_.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && K >= 2;
+    specmoeoff::DynDraftKController dyn_k(/*is_block_drafter=*/false);
+    if (dyn_k_on) dyn_k.reset(K);
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((gpu_suf.d_ring || halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
+    static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
+    const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
-    if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
+    std::vector<gpu::SpecPenEntry> pen_host;
+    gpu::SpecGpuSamplerWs gpu_ws;
+    struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
+    if (sampled && !use_gpu_sample) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
     auto win_cap_ok = [&](int wn) { return use_graph ? eng_.window_ok(wn) : eng_.eager_spec_ok(wn); };
@@ -1701,6 +1809,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
                 use = std::max<int>(1, use);
                 N = use + 1;
+            } else if (dyn_k_on) {
+                const int k_cap = std::min<int>(K, std::max<int>(2, room - 1));
+                int k_pick = dyn_k.choose_k(eng_.pos(), k_cap);
+                while (k_pick > 2 && !win_cap_ok(k_pick + 1)) --k_pick;
+                use = std::min<int>(k_pick, k_cap);
+                N = use + 1;
             }
             for (int j = 0; j < use; ++j) win[1 + j] = dr_[j];
             mtp_used = use;
@@ -1715,6 +1829,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 }
             }
         }
+        // SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH=1): all k+1 candidate tokens [t_0..t_k] are known right now!
+        // Kick off ONE batched NVMe Direct-IO prefetch for Layer-2 PLE BEFORE Layer 0 starts!
+        if (specmoeoff::ple_spec_batch_on()) eng_.ple_spec_prefetch(win, N);
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
         if (use_graph) {
@@ -1724,6 +1841,30 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 keep = rep[0];
                 if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
                 next_tok = rep[keep];   // the target's token of window row keep - 1
+                if (st && src == kSrcMtp) {
+                    const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
+                    for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
+                    const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
+                    for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
+                }
+            } else if (use_gpu_sample) {
+                double u_rand[32] = {};
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+                for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+                if (!eng_.spec_launch(win, N, err, true)) return false;
+                if (!gpu::spec_sample_window_gpu(gpu_ws, eng_.logits_dev(), V, N, win,
+                                                 sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                                 sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                                 seq, scratch, pen_host, u_rand, eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                    err = "spec_sample_window_gpu failed";
+                    return false;
+                }
+                if (!eng_.spec_commit_dev(err)) return false;
+                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                keep = rep[0];
+                if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+                next_tok = rep[keep];
                 if (st && src == kSrcMtp) {
                     const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
                     for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
@@ -1808,9 +1949,13 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 mtp_pos_ = eng_.pos();
             }
         }
+        const double round_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        if (dyn_k_on && src == kSrcMtp) {
+            dyn_k.observe(mtp_used, keep, 0.0, round_ms, eng_.pos());
+        }
         if (st) {
             ++st->rounds;
-            st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            st->verify_ms += round_ms;
             st->tokens += keep;
             st->width_sum += N;
             st->src_rounds[src]++;
@@ -1840,8 +1985,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000) or STRATA_RDNA23 MTP (owner/gpu-rdna23); 3 otherwise, as before
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0) ? 8 : 3;
+    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000), STRATA_RDNA23 MTP (owner/gpu-rdna23), Halo, or STRATA_Q4_DYN_DRAFT_K; 3 otherwise, as before
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     // Blackwell adaptive confidence-gated MTP boost: when user didn't force --spec 1, expand K -> 4
     // with cumulative confidence threshold tau=0.25 (stops early on hard tokens, hits 4-5 tok/rd on confident spans;
@@ -1851,6 +1996,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     if (bw::spec_boost_on(eng.opt.device) && graphs && K >= 2 && K < 4 && eng.window_ok(5)) {
         eff_K = 4;
         adaptive_boost = true;
+    } else if (specmoeoff::dyn_draft_k_on() && (eng.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && graphs && K >= 2 && K < 6 && eng.window_ok(7)) {
+        eff_K = 6;
     }
     st = SpecStats();
     st.K = eff_K;
@@ -1967,7 +2114,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     return true;
 }
 
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0) ? 8 : 3;
@@ -1984,7 +2131,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     std::vector<float> lg, copy;
     const int maxt = eng.opt.max_tokens;
     SpecDecoder dec(eng, mtp, K);
-    dec.force_host = true;
+    dec.force_host = force_host;
     int cur = -1;
     Dist dist;
     for (int done = 0; done < P;) {

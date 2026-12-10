@@ -30,7 +30,7 @@ struct BwVheadBitplane {
     int K = 0;
     uint64_t bytes = 0;
 
-    bool valid() const { return hi_nibbles != nullptr && ep_view != nullptr && wire_s8k != nullptr && K == 2048 && V > 0; }
+    bool valid() const { return hi_nibbles != nullptr && ep_view != nullptr && (wire_s8k != nullptr || qp_view != nullptr) && K == 2048 && V > 0; }
 };
 
 struct BwVheadScratch {
