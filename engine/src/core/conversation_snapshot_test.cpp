@@ -152,6 +152,8 @@ struct Fixture {
             for (size_t j=0;j<data.size();++j) data[j]=(uint8_t)(salt+i*31+j*7+j/257);
             if (!data.empty()) cuda_check(cudaMemcpy(sources[i],data.data(),data.size(),cudaMemcpyDefault));
         }
+        // Pageable H2D copies can return before DMA completes. Snapshot reads use a separate nonblocking stream.
+        cuda_check(cudaStreamSynchronize(nullptr));
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
         for (size_t i=0;i<sources.size();++i) {
@@ -357,7 +359,7 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
 }
 
 void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
+    Fixture main(fmt, mode, true), draft(fmt==3?kKvInt8:fmt, 2, true);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -421,6 +423,106 @@ void full_session(int fmt, int mode, int experts) {
               x.checkpoints.size()==y.checkpoints.size() && equal(x.kv[0],y.kv[0]) && equal(x.kv.back(),y.kv.back()),
               "streamed file equals captured file");
         check(slurp(p1)==slurp(p2),"streamed file is byte-identical to the captured file");
+#ifdef STRATA_SESSION_SHA256
+        auto stream_draft = [&](size_t at, bool cancel_after_write = false, bool deny = false,
+                                size_t expected_live = 65) {
+            SessionReadLimits limit;
+            check(conversation_session_read_limits(limit, ss, g, &draft.state, 96, 1, err), "MTP read limits");
+            uint64_t metadata = 0;
+            check(conversation_stream_host_bytes(limit, metadata, err) &&
+                  metadata >= (16u << 20), "fixed staged slabs and metadata accounted");
+            ConversationStreamStats stats;
+            SavedConversation staged;
+            bool read_started = false, wrote = false;
+            SessionStatus status;
+            auto read = [&](SessionReadTarget& target, SavedConversation& out, std::string& why) {
+                read_started = true;
+                limit.target = &target;
+                if (deny) limit.admit = [](uint64_t, std::string&) { return false; };
+                if (cancel_after_write) limit.cancelled = [&] { return wrote; };
+                const auto transfer = target.transfer;
+                target.transfer = [&, transfer](const SessionPart& part, size_t offset, const uint8_t* p,
+                                               size_t bytes, size_t block) {
+                    wrote = true;
+                    return transfer(part, offset, p, bytes, block);
+                };
+                return session_file_read(p2, id, out, n2, why, limit, &status);
+            };
+            const auto result = conversation_snapshot_stream(ss, g, &draft.state, expected_live, at, read, staged, stats, err);
+            if (deny) check(read_started && !wrote && status.error == SessionError::memory,
+                            "staged RAM refusal is transient and never writes a destination");
+            if (cancel_after_write) check(wrote && status.error == SessionError::cancelled,
+                                         "staged cancellation after writing is not file corruption");
+            if (expected_live > (size_t) ss.max_cells)
+                check(!read_started && !stats.pinned_bytes, "bad local extent refuses before file read or slabs");
+            if (result == ConversationRestore::restored) {
+                check(stats.pinned_bytes <= (16u << 20) && stats.draft_kv_bytes > 0,
+                      "MTP shares the existing pinned budget");
+                check(staged.kv.empty(), "staged MTP restore publishes no host K/V image");
+            } else {
+                check(staged.live.ids.empty(), "failed staged MTP restore publishes no metadata");
+            }
+            return result;
+        };
+        auto check_draft_ring = [&](size_t tokens) {
+            const auto& st = draft.state;
+            const std::array<const void*, 4> dev = st.kv_q4 ?
+                std::array<const void*, 4>{st.k_q4, st.v_q4, nullptr, nullptr} :
+                st.kv_int8 ? std::array<const void*, 4>{st.k_q, st.v_q, st.k_scale, st.v_scale} :
+                             std::array<const void*, 4>{st.k_pool, st.v_pool, nullptr, nullptr};
+            const size_t page = (size_t) strata::kernels::qsa_real_shapes().page_size;
+            const size_t end = (tokens + page - 1) / page;
+            const size_t first = end > (size_t) st.n_slots ? end - (size_t) st.n_slots : 0;
+            for (size_t part = 0; part < dev.size(); ++part) {
+                const size_t stride = draft.sizes[part] / (size_t) st.n_pages;
+                if (!stride) continue;
+                std::vector<uint8_t> authoritative(stride), resident(stride);
+                for (size_t block = first; block < end; ++block) {
+                    cuda_check(cudaMemcpy(authoritative.data(), static_cast<const uint8_t*>(draft.sources[part]) +
+                                          block * stride, stride, cudaMemcpyDefault));
+                    cuda_check(cudaMemcpy(resident.data(), static_cast<const uint8_t*>(dev[part]) +
+                                          (block % st.n_slots) * stride, stride, cudaMemcpyDefault));
+                    check(authoritative == resident, "draft ring contains the selected prefix's resident pages");
+                }
+            }
+        };
+        SavedConversation staged_mtp;
+        fill(43);
+        check(stream_draft(0) == ConversationRestore::restored, "stream main and draft live state");
+        check_draft_ring(ids.size());
+        check(snap_save(staged_mtp, view, ss, g, &draft.state, err) && staged_mtp.live.gdn == b.live.gdn &&
+              equal(staged_mtp.kv[0], b.kv[0]) && equal(staged_mtp.kv.back(), b.kv.back()),
+              "streamed live snapshot matches its saved main and MTP K/V bytes");
+        const auto& mtp_checkpoint = b.checkpoints.front();
+        fill(43);
+        check(stream_draft(mtp_checkpoint.ids.size()) == ConversationRestore::restored, "stream MTP checkpoint prefix");
+        check_draft_ring(mtp_checkpoint.ids.size());
+        ConversationCheckpoint mounted_mtp;
+        mounted_mtp.ids = mtp_checkpoint.ids;
+        check(ckpt_save(mounted_mtp, ss, g, err) && mounted_mtp.gdn == mtp_checkpoint.gdn &&
+              mounted_mtp.ple == mtp_checkpoint.ple && ss.ple_prev[1] == mtp_checkpoint.ids.back(),
+              "staged MTP selects the earlier running checkpoint");
+        check(stream_draft(0, false, true) != ConversationRestore::restored, "staged MTP honors RAM refusal");
+        check(stream_draft(0, true) != ConversationRestore::restored, "staged MTP honors cancellation after a copy");
+        check(stream_draft(0, false, false, 97) != ConversationRestore::restored, "unavailable target capacity is local");
+        auto* saved_alias = draft.state.host_device_base;
+        draft.state.host_device_base = nullptr;
+        check(stream_draft(0) != ConversationRestore::restored, "draft host alias missing: local refusal before read");
+        draft.state.host_device_base = saved_alias;
+        check(stream_draft(0) == ConversationRestore::restored, "same staged fixture can be retried after refusals");
+        {
+            std::fstream damage(p2, std::ios::in | std::ios::out | std::ios::binary);
+            damage.seekg(-16, std::ios::end);
+            const char checksum = (char) damage.get();
+            damage.seekp(-16, std::ios::end);
+            damage.put(checksum ^ 1);
+        }
+        check(stream_draft(0) != ConversationRestore::restored, "damaged MTP snapshot fails closed");
+        // Staged failure publishes no metadata, but deliberately leaves its destination poisoned.
+        // Restore the original fixture before using it as the no-MTP snapshot source below.
+        check(conversation_snapshot_restore(b, ss, g, &draft.state, err) == ConversationRestore::restored,
+              "reset fixture after staged checksum rejection");
+#endif
         SavedConversation no_draft, meta_no_draft, loaded;
         std::vector<SessionKvSource> no_draft_sources;
         check(snap_save(no_draft,view,ss,g,nullptr,err),"capture without MTP");
@@ -428,6 +530,9 @@ void full_session(int fmt, int mode, int experts) {
         check(no_draft_sources.size()==no_draft.kv.size() && no_draft_sources.size()+1==b.kv.size(),"no phantom draft source");
         check(session_file_write(p1,meta_no_draft,no_draft_sources,id,n1,err) && session_file_write(p2,no_draft,id,n2,err),"write no-MTP sessions");
         check(slurp(p1)==slurp(p2),"streamed no-MTP file equals captured file");
+#ifdef STRATA_SESSION_SHA256
+        check(stream_draft(0) != ConversationRestore::restored, "staged MTP rejects a missing draft K/V layer");
+#endif
         SessionReadLimits limits;
         check(conversation_session_read_limits(limits,ss,g,nullptr,96,1,err),"no-MTP runtime read bounds");
         check(session_file_read(p1,id,loaded,n1,err,limits),"read no-MTP file under runtime bounds");
@@ -437,6 +542,51 @@ void full_session(int fmt, int mode, int experts) {
         SavedConversation checked;
         check(snap_save(checked,view,ss,g,nullptr,err) && checked.live.gdn==no_draft.live.gdn &&
               checked.live.dead==no_draft.live.dead && equal(checked.kv[0],no_draft.kv[0]),"no-MTP disk round trip exact");
+#ifdef STRATA_SESSION_SHA256
+        auto streamed_restore = [&](size_t at) {
+            ConversationStreamStats stats;
+            SavedConversation staged;
+            auto read = [&](SessionReadTarget& target, SavedConversation& out, std::string& why) {
+                auto bounded = limits;
+                bounded.target = &target;
+                return session_file_read(p1, id, out, n1, why, bounded);
+            };
+            const auto result = conversation_snapshot_stream(ss, g, nullptr, ids.size(), at, read, staged, stats, err);
+            if (result == ConversationRestore::restored)
+                check(stats.pinned_bytes <= (16u << 20) && stats.h2d_bytes >= sizes.gdn,
+                      "device copies use bounded staging");
+            return result;
+        };
+        fill(91);
+        check(streamed_restore(0) == ConversationRestore::restored, "stream a complete live state");
+        check(snap_save(checked,view,ss,g,nullptr,err) && checked.live.gdn==no_draft.live.gdn &&
+              checked.live.ple==no_draft.live.ple && equal(checked.kv[0],no_draft.kv[0]),
+              "pinned restore matches the synchronous live state");
+        const auto& boundary = no_draft.checkpoints[0];
+        fill(91);
+        check(streamed_restore(boundary.ids.size()) == ConversationRestore::restored, "stream an earlier checkpoint");
+        ConversationCheckpoint mounted;
+        mounted.ids = boundary.ids;
+        check(ckpt_save(mounted, ss, g, err) && mounted.gdn == boundary.gdn && mounted.ple == boundary.ple &&
+              mounted.dead == boundary.dead && ss.ple_prev[1] == boundary.ids.back(),
+              "earlier checkpoint owns running state and PLE token window");
+        const std::vector<ConversationCheckpoint> no_checks;
+        const ConversationView prefix{boundary.ids, boundary.imgs, no_checks, true};
+        SavedConversation prefix_state;
+        std::vector<SessionKvSource> prefix_kv;
+        check(conversation_snapshot_sources(prefix_state, prefix_kv, prefix, ss, g, nullptr, err, &boundary),
+              "materialize an independent prefix-only image");
+        check(session_file_write(p1, prefix_state, prefix_kv, id, n1, err) && n1 < n2,
+              "prefix-only V1 holds a shorter K/V extent");
+        {
+            std::fstream damage(p1, std::ios::in | std::ios::out | std::ios::binary);
+            damage.seekg(-16, std::ios::end);
+            const char checksum = (char) damage.get();
+            damage.seekp(-16, std::ios::end);
+            damage.put(checksum ^ 1);
+        }
+        check(streamed_restore(0) != ConversationRestore::restored, "corrupt staged image cannot be committed");
+#endif
         check(conversation_snapshot_restore(b,ss,g,draft.state,err)==ConversationRestore::restored,"restore original fixture after no-MTP disk check");
         std::error_code ec;
         fs::remove_all(dir,ec);
@@ -611,7 +761,6 @@ int main() {
             std::string err;
             f.fill(13);
             ConversationKv a,b,restored;
-            cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);

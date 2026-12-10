@@ -731,7 +731,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
-                                   const QsaState* draft, std::string& error) {
+                                   const QsaState* draft, std::string& error, const ConversationCheckpoint* boundary) {
     if (!view_validate(view, ss, g, error) || !sync(error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -743,7 +743,12 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
 #else
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #endif
-    if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    if (boundary) {
+        if (boundary->ids != view.ids || boundary->imgs != view.images ||
+            !conversation_checkpoint_validate(*boundary, ss, g, error)) return false;
+        conversation_checkpoint_join(boundary->gdn.data());
+        captured.live = *boundary;
+    } else if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
     conversation_checkpoint_join(captured.live.gdn.data());
     const int64_t upto = (int64_t) view.ids.size();
@@ -813,6 +818,182 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
+
+#ifdef STRATA_SESSION_SHA256
+bool conversation_stream_enabled() {
+    const char* mode = std::getenv("STRATA_SESSION_READ");
+    return mode && (!std::strcmp(mode, "async") || !std::strcmp(mode, "pread"));
+}
+
+bool conversation_stream_host_bytes(const SessionReadLimits& limits, uint64_t& bytes, std::string& error) {
+    size_t tokens_and_images = 0, checkpoints = 0;
+    size_t per_checkpoint = sizeof(ConversationCheckpoint);
+    // The decoder limits image keys and token IDs independently for each checkpoint.
+    if (!product(tokens_and_images, {limits.max_tokens, sizeof(int32_t) + sizeof(ConversationImageKey)}) ||
+        !add(per_checkpoint, tokens_and_images)) return fail(error, "staged metadata size overflow");
+    for (auto n : limits.max_state_bytes)
+        if (n > SIZE_MAX || !add(per_checkpoint, (size_t) n))
+            return fail(error, "staged metadata size overflow");
+    if (limits.max_checkpoints == UINT64_MAX ||
+        !product(checkpoints, {limits.max_checkpoints + 1, per_checkpoint}) ||
+        !add(checkpoints, SessionReadTarget::max_blocks * SessionReadTarget::block_bytes))
+        return fail(error, "staged metadata size overflow");
+    bytes = checkpoints;
+    return true;
+}
+
+namespace {
+class StreamStaging {
+public:
+    ~StreamStaging() {
+        if (stream_) (void) cudaStreamSynchronize(stream_);
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            if (begin_[i]) (void) cudaEventDestroy(begin_[i]);
+            if (end_[i]) (void) cudaEventDestroy(end_[i]);
+            if (blocks_[i]) (void) cudaFreeHost(blocks_[i]);
+        }
+        if (stream_) (void) cudaStreamDestroy(stream_);
+    }
+    bool init(SessionReadTarget& target, ConversationStreamStats& stats) {
+        stats_ = &stats;
+        const char* depth = std::getenv("STRATA_SESSION_READ_QD");
+        target.depth = depth && depth[0] == '2' ? 2 : 4;
+        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (size_t i = 0; i < target.depth; ++i) {
+            if (cudaMallocHost((void**) &blocks_[i], SessionReadTarget::block_bytes) != cudaSuccess ||
+                cudaEventCreate(&begin_[i]) != cudaSuccess ||
+                cudaEventCreateWithFlags(&end_[i], cudaEventBlockingSync) != cudaSuccess) return false;
+            target.blocks[i] = blocks_[i];
+        }
+        stats.pinned_bytes = target.depth * SessionReadTarget::block_bytes;
+        target.recycle = [&](size_t block) { return wait(block); };
+        target.transfer = [&](const SessionPart& part, size_t offset, const uint8_t* src, size_t n, size_t block) {
+            auto* dst = (uint8_t*) part.data + offset;
+            if (!part.device) {
+                std::memcpy(dst, src, n);
+                return true;
+            }
+            if (!pending_[block] && cudaEventRecord(begin_[block], stream_) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, stream_) != cudaSuccess) return false;
+            pending_[block] = true;
+            stats_->h2d_bytes += n;
+            return true;
+        };
+        return true;
+    }
+    bool finish(size_t depth) {
+        for (size_t i = 0; i < depth; ++i) if (!wait(i)) return false;
+        return cudaStreamSynchronize(stream_) == cudaSuccess;
+    }
+private:
+    bool wait(size_t i) {
+        if (!pending_[i]) return true;
+        if (cudaEventRecord(end_[i], stream_) != cudaSuccess ||
+            cudaEventSynchronize(end_[i]) != cudaSuccess) return false;
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, begin_[i], end_[i]) == cudaSuccess) stats_->dma_ms += ms;
+        pending_[i] = false;
+        return true;
+    }
+    cudaStream_t stream_ = nullptr;
+    std::array<uint8_t*, SessionReadTarget::max_blocks> blocks_{};
+    std::array<cudaEvent_t, SessionReadTarget::max_blocks> begin_{}, end_{};
+    std::array<bool, SessionReadTarget::max_blocks> pending_{};
+    ConversationStreamStats* stats_ = nullptr;
+};
+} // namespace
+
+ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGeometry& g,
+    const QsaState* draft, size_t expected_live_tokens, size_t checkpoint_tokens,
+    const std::function<bool(SessionReadTarget&, SavedConversation&, std::string&)>& read,
+    SavedConversation& image, ConversationStreamStats& stats, std::string& error) {
+    SessionReadTarget target;
+    StreamStaging staging;
+    ConversationStateSizes z;
+    const size_t layers = owned_qsa(ss);
+    // Check this runtime's write targets before touching the SSD entry. An unavailable alias or extent is a local
+    // refusal, not grounds for the file reader to quarantine an otherwise valid snapshot.
+    if (expected_live_tokens == 0 || checkpoint_tokens > expected_live_tokens ||
+        !checkpoint_targets(ss, g, expected_live_tokens, z, error)) {
+        if (error.empty()) error = "invalid staged restore extent";
+        return ConversationRestore::transfer_failed;
+    }
+    std::array<SessionPart, 5> expected{};
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_stream_targets(owned(ss, j), g, (int64_t) expected_live_tokens, true, nullptr, expected, error)) {
+            if (error.empty()) error = "staged target K/V is unavailable";
+            return ConversationRestore::transfer_failed;
+        }
+    if (draft && !conversation_kv_stream_targets(*draft, g, (int64_t) expected_live_tokens, false, nullptr, expected, error)) {
+        if (error.empty()) error = "staged MTP draft K/V is unavailable";
+        return ConversationRestore::transfer_failed;
+    }
+    // The staged GDN writes replace its saved recurrence, not deferred updates from the outgoing request.
+    if (!sync(error) || !prepare_deferred(nullptr, &ss, error) || !staging.init(target, stats)) {
+        if (error.empty()) error = "pinned staging allocation failed";
+        return ConversationRestore::transfer_failed;
+    }
+    target.restore_live = checkpoint_tokens == 0;
+    target.restore_checkpoint = checkpoint_tokens;
+    target.live_state = {SessionPart{ss.gdn_state, z.gdn, true}, SessionPart{ss.ple_hist, ss.ple_hist ? z.ple : 0, true}};
+    target.kv = [&](size_t j, size_t tokens, const ConversationKv& k, std::array<SessionPart, 5>& parts) {
+        if (tokens != expected_live_tokens) return false;  // the payload must agree with the committed index
+        if (j < layers)
+            return conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, &k, parts, error);
+        if (!draft || j != layers ||
+            !conversation_kv_stream_targets(*draft, g, (int64_t) tokens, false, &k, parts, error)) return false;
+        for (const auto& p : parts) if (!add(stats.draft_kv_bytes, p.bytes)) return false;
+        return true;
+    };
+    SavedConversation parsed;
+    const bool read_ok = read(target, parsed, error);
+    const bool copies_ok = staging.finish(target.depth);
+    stats.backend = std::move(target.backend);
+    stats.wait_ms = (double) target.wait_us / 1000.0;
+    if (!copies_ok) {
+        error = "pinned staging DMA failed";
+        return ConversationRestore::transfer_failed;
+    }
+    if (!read_ok) return ConversationRestore::transfer_failed; // the file reader classifies and quarantines invalid data
+#ifdef STRATA_WITH_LOOP
+    const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec, parsed.loop_key};
+#else
+    const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec};
+#endif
+    if (parsed.live.ids.size() != expected_live_tokens || parsed.kv.size() != layers + (draft ? 1 : 0) ||
+        !view_validate(view, ss, g, error) ||
+        parsed.live.tails.size() != owned_qsa(ss) * z.tail ||
+        parsed.live.dead.size() != owned_qsa(ss) * z.dead ||
+        parsed.live.block_pos.size() != owned_qsa(ss) * z.block_pos) return ConversationRestore::invalid;
+    const ConversationCheckpoint* installed = checkpoint_tokens == 0 ? &parsed.live : nullptr;
+    for (const auto& c : parsed.checkpoints)
+        if (checkpoint_tokens == c.ids.size()) installed = &c;
+    if (!installed) {
+        error = "missing selected checkpoint";
+        return ConversationRestore::invalid;
+    }
+    const size_t tokens = installed->ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const auto& st = owned(ss, j);
+        if (!conversation_kv_stream_finish(st, g, (int64_t) tokens, error)) return ConversationRestore::transfer_failed;
+        const auto* dead = installed->dead.data() + j * z.dead;
+        const size_t row = tokens / strata::kernels::qsa_real_shapes().idx_block;
+        if (!copy(st.idx_tail, installed->tails.data() + j * z.tail, z.tail, error) ||
+            !copy(st.idx_dead, dead, z.dead, error) ||
+            !copy(st.idx_block_pos, installed->block_pos.data() + j * z.block_pos, z.block_pos, error) ||
+            !copy(st.idx_pooled + row * g.idx_key_dim, dead, z.dead, error)) return ConversationRestore::transfer_failed;
+    }
+    // Rebuild the MTP ring from the authoritative pool at the selected prefix, not the saved live tail.
+    if (draft && !conversation_kv_stream_finish(*draft, g, (int64_t) tokens, error))
+        return ConversationRestore::transfer_failed;
+    if (!sync(error)) return ConversationRestore::transfer_failed;
+    ss.ple_prev[0] = tokens >= 2 ? installed->ids[tokens - 2] : -1;
+    ss.ple_prev[1] = installed->ids[tokens - 1];
+    parsed.kv.clear();
+    image = std::move(parsed);
+    return ConversationRestore::restored;
+}
+#endif
 
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                         const ConversationView& active, const SessionState& ss,

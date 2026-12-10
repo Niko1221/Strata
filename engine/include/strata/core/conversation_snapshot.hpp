@@ -147,7 +147,8 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
                                    const ModelGeometry& g, const QsaState& draft, std::string& error);
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
-                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                   const ModelGeometry& g, const QsaState* draft, std::string& error,
+                                   const ConversationCheckpoint* boundary = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 /// #2409: true when a restore (or a copy) on CUDA device `device` from the calling thread creates no copy stream: this
@@ -202,6 +203,26 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
                                  SavedConversation& outgoing, const ModelGeometry& g);
 
 enum class ConversationRestore { restored, invalid, transfer_failed };
+#ifdef STRATA_SESSION_SHA256
+struct ConversationStreamStats {
+    std::string backend;
+    size_t pinned_bytes = 0, h2d_bytes = 0, draft_kv_bytes = 0;
+    double wait_ms = 0, dma_ms = 0;
+};
+bool conversation_stream_enabled();
+// Upper bound for retained metadata and fixed slabs; authoritative K/V is already allocated.
+bool conversation_stream_host_bytes(const SessionReadLimits& limits, uint64_t& bytes, std::string& error);
+bool conversation_kv_stream_targets(const QsaState& state, const ModelGeometry& g, int64_t upto, bool index,
+                                    const ConversationKv* file, std::array<SessionPart, 5>& parts,
+                                    std::string& error);
+bool conversation_kv_stream_finish(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
+// Draft, when present, is the final non-indexed K/V layer on the same device.
+// On failure the destination may contain partial writes and must be reset before use.
+ConversationRestore conversation_snapshot_stream(SessionState& session, const ModelGeometry& g,
+    const QsaState* draft, size_t expected_live_tokens, size_t checkpoint_tokens,
+    const std::function<bool(SessionReadTarget&, SavedConversation&, std::string&)>& read,
+    SavedConversation& image, ConversationStreamStats& stats, std::string& error);
+#endif
 // Invalid images are rejected before any CUDA call/write. Transfer failure may
 // leave partial state: caller MUST NOT continue inference from that session.
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
