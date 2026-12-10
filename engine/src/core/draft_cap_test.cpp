@@ -31,6 +31,31 @@ int main() {
     CHECK(dflash2_small_nvidia(true, (size_t) 12 << 30));
     CHECK(!dflash2_small_nvidia(true, (size_t) 16 << 30));
     CHECK(!dflash2_small_nvidia(false, (size_t) 8 << 30));
+    // RDNA4 (gfx12): cap=4, conf=0.10 (guarded by STRATA_GFX12_DEFAULTS=0 and STRATA_DEFAULTS=026)
+    CHECK(dflash2_auto_cap(false, 0, 0, 0, true) == 4);
+    CHECK(dflash2_auto_cap(true, 0, 0, 0, true) == 8);         // UMA (gfx1151) keeps 8
+#if defined(_WIN32)
+    _putenv_s("STRATA_GFX12_DEFAULTS", "");
+#else
+    unsetenv("STRATA_GFX12_DEFAULTS");
+#endif
+    CHECK(dflash2_gfx12_auto_conf(true, false) == 0.10);
+    CHECK(dflash2_gfx12_auto_conf(false, false) == 0.0);
+    CHECK(dflash2_gfx12_auto_conf(true, true) == 0.0);
+    CHECK(dflash2_gfx12_auto_enabled(true, false));
+    CHECK(!dflash2_gfx12_auto_enabled(true, true));
+#if defined(_WIN32)
+    _putenv_s("STRATA_GFX12_DEFAULTS", "0");
+#else
+    setenv("STRATA_GFX12_DEFAULTS", "0", 1);
+#endif
+    CHECK(dflash2_gfx12_auto_conf(true, false) == 0.0);
+    CHECK(!dflash2_gfx12_auto_enabled(true, false));
+#if defined(_WIN32)
+    _putenv_s("STRATA_GFX12_DEFAULTS", "");
+#else
+    unsetenv("STRATA_GFX12_DEFAULTS");
+#endif
     if (fails == 0) std::printf("draft_cap_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

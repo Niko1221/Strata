@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 
 namespace strata::core {
 
@@ -25,10 +26,25 @@ inline bool dflash2_blackwell_w8(int cc_major, int cc_minor, size_t vram_bytes) 
 ///  - Desktop Blackwell cc 12.0 with >= 15 GB (RTX 5080 16 GB, RTX 5090 32 GB): 8, measured +10.5% (5K prompt) and +89% (review 8K temp 0.7).
 ///  - other Blackwell (cc 12.1 DGX Spark, or cards under 15 GB like RTX 5070 12 GB): 6.
 ///  - everything else: unmeasured, --spec as given.
-inline int dflash2_auto_cap(bool uma, int cc_major, int cc_minor, size_t vram_bytes) {
+inline int dflash2_auto_cap(bool uma, int cc_major, int cc_minor, size_t vram_bytes, bool gfx12 = false) {
     if (uma) return 8;
+    if (gfx12) return 4;
     if (cc_major == 12) return dflash2_blackwell_w8(cc_major, cc_minor, vram_bytes) ? 8 : 6;
     return 0;
+}
+
+/// Default --draft-conf for Linux RDNA4 (gfx1200 / gfx1201) when the user did not pass --draft-conf:
+/// 0.10 (measured +14.9% to +64.8% decode with 100% token-for-token exact parity on R9700 gfx1201,
+/// paired with dflash2_auto_cap(..., gfx12=true) == 4).  Off with STRATA_GFX12_DEFAULTS=0 or STRATA_DEFAULTS=026.
+inline double dflash2_gfx12_auto_conf(bool gfx12, bool defaults026) {
+    if (!gfx12 || defaults026) return 0.0;
+    const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
+    if (off != nullptr && off[0] == '0') return 0.0;
+    return 0.10;
+}
+
+inline bool dflash2_gfx12_auto_enabled(bool gfx12, bool defaults026) {
+    return dflash2_gfx12_auto_conf(gfx12, defaults026) > 0.0;
 }
 
 /// A 12 GB NVIDIA card (< 13 GiB, CUDA): the MTP drafter was faster in most measurements, which the engine says once.
