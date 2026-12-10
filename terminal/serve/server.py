@@ -333,7 +333,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
-from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.mcp import MAX_RESULT_IMAGES, McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
@@ -6002,6 +6002,65 @@ class Service:
         finally:
             self.fifo.release()
 
+    # A client that runs the MCP server itself (Chatbox, and other clients built on the AI SDK) hands a tool's
+    # picture back as text: for a chat-completions upstream the SDK JSON-stringifies a `content` tool output, so the
+    # base64 of the picture lands in the tool message and costs ~1.4 tokens a character - one photo of a chat was
+    # 1,491,022 tokens, a prompt no context holds.  A long enough base64 run in a tool's text that decodes to a
+    # picture therefore goes to the encoder as a picture, the way serve/mcp.py's cache_images sends a picture on
+    # Strata's own MCP path.  (#2343 added that path but dropped this one, which v0.1.42 had: such a client's picture
+    # is now ~3.1M characters of text for a 2 MB photo, and the conversation dies.)  The text keeps the line naming
+    # it, so the model still knows what it is looking at, and the caps are the MCP ones (serve/mcp.py's
+    # MAX_RESULT_IMAGES, this file's IMAGE_URL_MAX).
+    BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{1024,}={0,2}")   # 1024 characters: a 32x32 PNG and everything bigger
+    IMAGE_MAGICS = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"BM", "image/bmp"),
+                    (b"GIF89a", "image/gif"), (b"GIF87a", "image/gif"))
+
+    @classmethod
+    def _picture_kind(cls, data: bytes) -> str | None:
+        """These bytes' image type, or None when they are not a picture.  The magic is checked rather than a
+        client's label, because the run may be any long base64 a tool printed: a checksum, a font, a zip."""
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"                             # the encoder converts it (needs Pillow)
+        for magic, mime in cls.IMAGE_MAGICS:
+            if data.startswith(magic):
+                return mime
+        return None
+
+    def _lift_pictures_from_tool_text(self, messages) -> int:
+        """`messages` in place: a tool message whose text hides a picture gets that picture as the prompt's image
+        part, its base64 replaced by the line naming it; -> how many pictures were taken.  Only a tool's own text:
+        a user who writes base64 into a message means the text, and a client that can send a picture already does."""
+        taken = 0
+        for i, m in enumerate(messages):
+            text = m.get("content")
+            if m.get("role") != "tool" or not isinstance(text, str) or len(text) < 1024:
+                continue
+            parts, pos, kept = [], 0, 0
+            for run in self.BASE64_RUN.finditer(text):
+                blob = run.group(0)
+                try:
+                    data = base64.b64decode(blob + "=" * (-len(blob) % 4))
+                except ValueError:                          # not a whole base64 group: ordinary text
+                    continue
+                mime = self._picture_kind(data)
+                if mime is None:
+                    continue
+                kept += 1
+                why = (f"is over {IMAGE_URL_MAX >> 20} MiB" if len(data) > IMAGE_URL_MAX else
+                       f"is past the {MAX_RESULT_IMAGES} pictures one result may carry"
+                       if kept > MAX_RESULT_IMAGES else "")
+                note = f"[image ({mime}, {len(data):,} bytes)" + (f": {why}, not shown to the model]" if why else "]")
+                parts.append({"type": "text", "text": text[pos:run.start()] + note})
+                pos = run.end()
+                if not why:
+                    parts.append({"type": "image", "source": f"data:{mime};base64,{blob}"})
+                    taken += 1
+            if not parts:
+                continue
+            parts.append({"type": "text", "text": text[pos:]})
+            messages[i] = {**m, "content": [p for p in parts if p["type"] == "image" or p["text"]]}
+        return taken
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -6071,6 +6130,9 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        lifted = self._lift_pictures_from_tool_text(messages)
+        if lifted:
+            print(f"[strata] {lifted} picture(s) a tool had left as base64 text were taken out of its text", flush=True)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
