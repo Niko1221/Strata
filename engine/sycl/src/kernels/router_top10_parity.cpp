@@ -162,9 +162,17 @@ int f32_vs_double(const char* name, const std::vector<float>& logits, int n_toke
         worst = std::max(worst, std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30));
     }
     std::printf("  %-26s fp32 vs double: ids differ %lld of %zu   weights max rel %.3e  max abs %.3e\n", name, id_diff, ids[0].size(), worst, worst_abs);
+    bool exact = true;
+    if (n_expert == 256 && k == 8) {
+        strata::kernels::router_top10(d_l, n_tokens, n_expert, k, d_i[1], d_w[1], &q);
+        q.memcpy(ids[1].data(), d_i[1], ids[1].size() * sizeof(int)).wait();
+        q.memcpy(w[1].data(), d_w[1], w[1].size() * sizeof(float)).wait();
+        exact = ids[0] == ids[1] && std::memcmp(w[0].data(), w[1].data(), w[0].size() * sizeof(float)) == 0;
+        std::printf("  %-26s dispatched 256 x top-8 IDs and weight bits vs serial reference: %s\n", name, exact ? "exact" : "FAIL");
+    }
     sycl::free(d_l, q);
     for (int v = 0; v < 2; ++v) { sycl::free(d_i[v], q); sycl::free(d_w[v], q); }
-    return id_diff ? 1 : 0;
+    return id_diff || !exact ? 1 : 0;
 }
 
 }  // namespace

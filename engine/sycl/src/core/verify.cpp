@@ -1,7 +1,8 @@
+#define DPCT_PROFILING_ENABLED
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
+#include "../qwen4_bmg.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
-#define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_doorbell.hpp"
@@ -34,6 +35,8 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "router_projection.hpp"
+#include "../kernels/qwen4_moe_down.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -61,6 +64,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <map>
@@ -147,7 +151,10 @@ const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
-inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+inline bool g_qdedup(sycl::queue* queue) {
+    static const char* v = std::getenv("STRATA_VERIFY_QDEDUP");
+    return v ? std::atoi(v) != 0 : strata::qwen4_bmg::moe() && strata::qwen4_bmg::verify(queue->get_device());
+}
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
@@ -625,6 +632,10 @@ Verifier::~Verifier() try {
         if (kv.second) delete (kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) delete (kv.second);
+    for (const auto& [native, packed] : qwen4_decode_packed_) {
+        kernels::native_q8_0_packed_unregister(native);
+        sycl::free(packed, *cs_);
+    }
     if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
     if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
     if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
@@ -649,6 +660,72 @@ Verifier::~Verifier() try {
 } catch (...) {
 }
 
+
+void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
+    if (!all_resident_ || !qwen4_bmg::verify(cs_->get_device())) return;
+    const char* shared_stream = std::getenv("STRATA_SH_STREAM");
+    const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
+    if (!want_moe) return;
+
+    // Explicit STRATA_Q8_PACKED already registered eligible tensors in the loader.
+    if (kernels::native_q8_0_packed_enabled()) {
+        qwen4_shared_packed_ = want_moe;
+        return;
+    }
+    constexpr size_t workspace = size_t{512} << 20;
+    const size_t keep = std::max(reserve_bytes, workspace);
+    size_t free = device_free_bytes();
+    size_t budget = free > keep ? free - keep : 0;
+    const auto pack = [&](const WeightRef* w) {
+        if (!w || !w->native_data || w->native_type != 8 || kernels::b60_has_mtp_q8_cache(w->native_data) ||
+            !kernels::native_q8_0_packed_eligible(w->ne0, w->ne1)) return false;
+        const size_t bytes = kernels::native_mmvq_weight_bytes(8, w->ne0, w->ne1);
+        if (bytes > budget) return false;
+        std::vector<uint8_t> original(bytes), packed(bytes);
+        uint8_t* dev = nullptr;
+        try {
+            dev = sycl::aligned_alloc_device<uint8_t>(64, bytes, *cs_);
+        } catch (const sycl::exception& e) {
+            if (e.code() != sycl::errc::memory_allocation) throw;
+        }
+        if (!dev) return false;
+        try {
+            cs_->memcpy(original.data(), w->native_data, bytes).wait_and_throw();
+            kernels::native_q8_0_pack_host(original.data(), packed.data(), w->ne0, w->ne1);
+            cs_->memcpy(dev, packed.data(), bytes).wait_and_throw();
+            qwen4_decode_packed_.emplace_back(w->native_data, dev);
+            kernels::native_q8_0_packed_register(w->native_data, dev, w->ne0, w->ne1);
+        } catch (...) {
+            if (!qwen4_decode_packed_.empty() && qwen4_decode_packed_.back().second == dev)
+                qwen4_decode_packed_.pop_back();
+            sycl::free(dev, *cs_);
+            throw;
+        }
+        budget -= bytes;
+        return true;
+    };
+    if (want_moe) {
+        qwen4_shared_packed_ = true;
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            const LayerView v(*wt_, l);
+            if (!pack(v.get("ffn_gate_shexp.weight")) || !pack(v.get("ffn_up_shexp.weight")) ||
+                !pack(v.get("ffn_down_shexp.weight"))) {
+                qwen4_shared_packed_ = false;
+                break;
+            }
+        }
+        if (!qwen4_shared_packed_) {
+            for (const auto& [native, packed] : qwen4_decode_packed_) {
+                kernels::native_q8_0_packed_unregister(native);
+                sycl::free(packed, *cs_);
+            }
+            qwen4_decode_packed_.clear();
+            budget = free > keep ? free - keep : 0;
+        }
+    }
+    if (!qwen4_decode_packed_.empty())
+        std::fprintf(stderr, "strata: packed %zu resident Qwen4 Q8_0 decode projections\n", qwen4_decode_packed_.size());
+}
 
 bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                     SessionState &ss, const VerifyHits &hits,
@@ -1047,7 +1124,9 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
-    strata::kernels::b60_build_dense_q8_caches();
+    // Resident Qwen4 serving first reserves any packed decode copies from
+    // the canonical GGUF blocks. Repacking the remaining tensors follows.
+    if (!qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1114,6 +1193,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
                shared_expert_native_bf16_enabled();
     };
+    const bool merge_down_env = qwen4_shared_packed_;
+    Qwen4SharedDown merged_down[2]{};
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
@@ -1649,7 +1730,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && !g_stepped &&
+        const bool sh_fork = sh_stream_on() && !merge_down_env && !prof_on_ && !g_stepped &&
                              sh_cs_ != &dpct::get_in_order_queue() &&
                              ev_fork_ != nullptr && ev_join_ != nullptr;
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
@@ -1665,7 +1746,20 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
+        const bool fuse_route = qwen4_bmg::moe();
+        const bool route_planned = fuse_route && (n == 1 || (dec_batch && n <= 8)) && NE == 256 && K == 8 &&
+            ar_on() && !ep_on() && w_router && m_plan_err_ && native_router_enabled() &&
+            qwen4_bmg::verify(cs->get_device()) && !resident_plan_has_aux(hits_.d_res + l * NE) &&
+            !std::getenv("STRATA_RESIDENT_PLAN_COMPACT");
+        auto resident_route_plan = [&]() -> Qwen4RoutePlan {
+            return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
+                    plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
+        };
+        if (route_planned && n == 1) {
+            project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
+                                  logits_ + tb * NE, N, NE, cs);
+            native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
+        } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
             native_router_topk_supported((int) NE, (int) K)) {
             try {   // SYCL port: the fused multi-token router for 256 experts (top-10 / top-8) as well
                 if (w_sgi != nullptr)
@@ -1675,8 +1769,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                if (route_planned) {
+                    native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
+                } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else if (fuse_route && dec_batch && n > 1 && NE == 256 && K == 8 && qwen4_bmg::verify(cs->get_device())) {
+            if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                                  n, cs, err)) return false;
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
@@ -1702,7 +1801,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
                              (long long) max_t_ * K, cs, m_plan_err_);
         } else if (ar_on()) {
-            resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+            if (!route_planned) resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
@@ -1754,9 +1853,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
                                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+            qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
 #else
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
@@ -1764,10 +1863,25 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                merged_down[grp] = {};
+                const auto& layout = strata::kernels::cpu::expert_layout();
+                if (merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork && !sg_ready &&
+                    !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && layout.native &&
+                    N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
+                    shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8) {
+                    const auto& f = layout.fmt[size_t(l)];
+                    if (!f.had_gu && !f.had_d && qwen4_merge_down_supported(
+                            native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), cs)) {
+                        qwen4_shared_prepare(xm, nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
+                            nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
+                            sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
+                    }
+                }
+                if (!merged_down[grp].codes)
+                    shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
+                                        sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
+                                        qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                        (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -1903,7 +2017,22 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         };
         if (ar_on()) {
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+            if (merged_down[grp].codes) {
+                const auto& f = lay.fmt[size_t(l)];
+                const auto shape = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                const bool scatter = qwen4_bmg::iq4();
+                const bool iq4 = f.gu_type == 23 && f.d_type == 12;
+                if (scatter && n >= 4 && n <= 8 && iq4 && !f.had_gu && !f.had_d &&
+                    !env_on("STRATA_GROUPED_V1") && hits_.d_res) {
+                  merged_down[grp].expert_ids = ids_ + tb * K;
+                  merged_down[grp].resident_slots = hits_.d_res + l * NE;
+                  merged_down[grp].direct_cache = hits_.cache_base;
+                  merged_down[grp].slot_offsets = slot_off_d_;
+                  merged_down[grp].blob_stride = hits_.blob;
+                }
+                qwen4_grouped_merge_down(shape, p_ptr, p_start, p_counts, p_dst, p_tok, n,
+                    nat_xq_ + size_t(tb) * (N / 32) * 36, hit_scratch_, merged_down[grp], w_ + tb * K, bo_ + tb * N, cs);
+            } else grouped(p_ptr, p_start, p_counts, 0, parts_out);
             static const bool ep_self = [] { const char* v = std::getenv("STRATA_EP_SELF"); return v && v[0] == '1'; }();
             if (ep_on() && ep_verify_) {   // the check: this card computed every row; compare the peer's with them
                 ep_wait(ep_ret0_ + (size_t) ring * 16, ep_ctr0_, ep_spin_, ep_err0_, ring, cs);
@@ -1963,20 +2092,22 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             ev_join_ != nullptr) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
         }
-        if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
-            try {
-                native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
-            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-        } else
-        if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
-            try {
-                native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
-            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-        } else
-        for (int t = tb; t < te; ++t) {
-            MoEBuffers mb = ss.moe;
-            mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
-            if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
+        if (!merged_down[grp].codes) {
+            if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
+                try {
+                    native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
+                } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+            } else
+            if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
+                try {
+                    native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+            } else
+            for (int t = tb; t < te; ++t) {
+                MoEBuffers mb = ss.moe;
+                mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
+                if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
+            }
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);

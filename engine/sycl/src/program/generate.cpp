@@ -79,6 +79,8 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "../bmg_window_session.hpp"
+#include "../qwen4_bmg.hpp"
+#include "b60_mtp_q8_cache.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -361,6 +363,16 @@ static void print_start_refusal(const char* who, const std::string& err) {
 static const char* pipe_dbg_env(const char* name) {
     static const bool on = [] { const char* v = std::getenv("STRATA_PIPELINE_DEBUG"); return v != nullptr && v[0] != 0 && v[0] != '0'; }();
     return on ? std::getenv(name) : nullptr;
+}
+
+// The Qwen4 Battlemage resident paths are measured on GGUF experts from a native pack.
+// Other expert formats, including .strata Q4S, keep the default prompt and serving paths.
+static bool qwen4_gguf_experts() {
+    const auto& layout = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (layout.sk) return false;
+#endif
+    return layout.native;
 }
 
 // The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
@@ -5046,22 +5058,15 @@ int main(int argc, char **argv) try {
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
-    if (o.expert_cache < 0) {
-        size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
-        // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
-        // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
-        // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is
-        // the predicate a local `borrow` was here, hoisted above so both cache-size branches read the same one)
-        int64_t prefill_mib = owned_prefill_mib();
-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+    // The drafter's weights are loaded; its head, logits and late workspaces
+    // bind after the expert cache and prompt buffers.
+    const auto drafter_bind_bytes = [&] {
+        int64_t bytes_to_bind = (!o.mtp.empty() && native_head.loaded())
                                ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
         // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
         if (stages.empty())
             for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                bytes_to_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
         if (use_df2 && native_head.loaded()) {   // DFlash2's draft head rows and ids (from the vocabulary file), its logits, 48 MiB of margin
             int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyMaxT) * n_vocab * (int64_t) sizeof(float);
             if (FILE* vf = std::fopen(df2_vocab_file.c_str(), "rb")) {
@@ -5070,8 +5075,19 @@ int main(int argc, char **argv) try {
                 std::fclose(vf);
                 if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
             }
-            mtp_bind += bytes + (48 << 20);
+            bytes_to_bind += bytes + (48 << 20);
         }
+        return bytes_to_bind;
+    };
+    if (o.expert_cache < 0) {
+        size_t free_b = 0, total_b = 0;
+        free_b = strata::core::device_free_bytes(); (void) total_b;
+        // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
+        // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
+        // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is
+        // the predicate a local `borrow` was here, hoisted above so both cache-size branches read the same one)
+        int64_t prefill_mib = owned_prefill_mib();
+        const int64_t mtp_bind = drafter_bind_bytes();
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -7128,6 +7144,39 @@ int main(int argc, char **argv) try {
         int64_t nonres = 0;
         for (const int32_t r : host_res) nonres += r < 0;
         strata::prefill::set_nonresident_share(host_res.empty() ? 1.0 : (double) nonres / (double) host_res.size());
+        // Lending would evict resident experts and force the prompt to stage their weights.
+        // Price the owned layout after the cache is populated and its ring size is known.
+        if (pf_borrow && !borrow_explicit && !multi_gpu && !o.vram_elastic &&
+            !host_res.empty() && nonres == 0 && qwen4_gguf_experts() &&
+            strata::qwen4_bmg::supported(dpct::get_in_order_queue().get_device())) {
+            const uint64_t owned = strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk);
+            const uint64_t free = strata::core::device_free_bytes();
+            // Keep the configured reserve plus room for the verifier, drafter and BLAS workspaces.
+            constexpr uint64_t mib = uint64_t{1} << 20;
+            uint64_t late = uint64_t(std::max<int64_t>(1536, kDrafterMib)) * mib;
+#if defined(__linux__)
+            if (o.serve && !o.batch) {
+                // At this point the drafter's weights and session KV are
+                // resident. The measured single-request path needs only its
+                // remaining binding and verifier/first-use workspace.
+                constexpr uint64_t verifier_and_staging = 128 * mib;
+                late = std::max(256 * mib, uint64_t(drafter_bind_bytes()) + verifier_and_staging);
+            }
+#endif
+            const uint64_t keep = uint64_t(std::max(0, o.vram_reserve_mib)) * mib + late + pipe_first;
+            if (std::getenv("STRATA_TRACE"))
+                std::fprintf(stderr, "strata trace: owned Qwen4 prefill requires %llu MiB, "
+                                     "free %llu MiB, reserve %llu MiB\n",
+                             (unsigned long long)(owned >> 20), (unsigned long long)(free >> 20),
+                             (unsigned long long)(keep >> 20));
+            if (free >= keep && owned <= free - keep) {
+                o.no_prefill_borrow = true;
+                o.prefill_auto = false;  // the full requested chunk already fits
+                std::fprintf(stderr, "strata generate: keeping all %zu Qwen4 experts resident; "
+                             "prefill owns %llu MiB for its %lld-token chunk\n", host_res.size(),
+                             (unsigned long long)(owned >> 20), (long long)o.prefill_chunk);
+            }
+        }
     }
     // bytes -> slots for CUDA0's cache: exact when it knows its per-slot offsets (a native pack's blobs differ
     // per layer), otherwise max_blob each.
@@ -7735,6 +7784,12 @@ int main(int argc, char **argv) try {
     }
     if (o.adapt_async && !src.complement_ready()) adapt_async_off("the resident RAM mode is not running");
     if (o.serve) {
+        const bool resident_bmg = !multi_gpu && !o.batch && !o.vram_elastic && o.no_prefill_borrow && qwen4_gguf_experts() &&
+            !host_res.empty() && std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; }) &&
+            strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+        strata::qwen4_bmg::resident_serving.store(resident_bmg, std::memory_order_relaxed);
+        if (resident_bmg)
+            std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%zu expert slots)\n", host_res.size());
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
@@ -7813,7 +7868,7 @@ int main(int argc, char **argv) try {
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
-        if (pf_borrow && d_res != nullptr) {
+        if (!o.no_prefill_borrow && d_res != nullptr && !o.expert_profile.empty()) {
             pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
             for (auto& st : stages)
                 pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
@@ -8042,7 +8097,7 @@ int main(int argc, char **argv) try {
                              (long long) pf_parts[i].cache->slots(),
                              (double) part_bytes(pf_parts[i], pf_parts[i].first) / 1073741824.0);
         } else {
-            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers\n");
         }
         rss_probe("the prompt path set up");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
@@ -10123,6 +10178,11 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata trace: %s %lld %lld\n", what, a, b);
             std::fflush(stderr);
         };
+        if (!multi_gpu && xcache.slots() >= g.n_layers * g.n_expert) {
+            const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+            ver.pack_qwen4_decode_weights(reserve);
+        }
+        if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good

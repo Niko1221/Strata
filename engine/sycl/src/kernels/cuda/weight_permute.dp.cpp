@@ -1,4 +1,5 @@
 #include "b60_layout_state.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 // Private phase-boundary adapter for the measured same-payload layouts.
 #include <sycl/sycl.hpp>
 #include <cstdint>
@@ -270,7 +271,8 @@ void b60_build_dense_q8_caches(){
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
   if(!b60_dense_q8_keys.empty()||b60_dense_q8_cands.empty())return;
-  cands=b60_dense_q8_cands;
+  for(const auto& c:b60_dense_q8_cands)
+   if(!native_q8_0_packed_registered(c.raw))cands.push_back(c);
  }
  size_t max_bytes=0,total_bytes=0;
  for(const auto& c:cands){
