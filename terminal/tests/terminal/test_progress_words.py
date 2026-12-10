@@ -115,6 +115,12 @@ class StepWords(unittest.TestCase):
                          ("Preparing the model data for the engine (one time)", "pack"))
         self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > python tools/strata_pack.py --gguf x --out y"])[2], "pack")
 
+    def test_qwen4_trunk_view_write_is_preparation_not_verification(self):
+        # A local Qwen4 GGUF needs a large derived trunk file. The writer emits no byte progress,
+        # but the setup log names the active preparation tool and should not call it a file check.
+        lines = HEAD + STEP5 + STEP6 + ["  > python tools/qwen4_split_gguf.py --gguf shard1.gguf --out trunk40.gguf"]
+        self.assertEqual(prog(lines)[1:], ("Preparing the model data for the engine (one time)", "pack"))
+
     def test_step_six_with_everything_already_there(self):
         lines = HEAD + STEP5 + STEP6 + ["  [ok] model prepared: y", "  [ok] MTP draft layer: z"]
         self.assertEqual(prog(lines)[2], "draft")
