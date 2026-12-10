@@ -1228,6 +1228,7 @@ struct Options {
     /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
     /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
     bool draft_tap_block = false;
+    bool draft_tap_explicit = false;
     /// --draft-fallback mtp|none (with --draft dflash2): none = the MTP layer is NOT loaded, DFlash2 is the only drafter (the draft vocabulary still comes
     /// from <mtp>/draft_vocab.bin).  A DFlash2 that cannot start then ends the start with an error: nothing drafts instead.  A per-run choice, not a per-round one.
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
@@ -1426,9 +1427,9 @@ void usage() {
 #endif
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
-                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default output: the layer's completed output, the\n"
-                 "                       mean of the hc streams, every pinned pack; block-input: the next layer's input after its hyper-connection mix\n"
-                 "                       and per-stream norm, before attention - the RadixArk/Qwen4-DFlash2 tap) (CUDA / HIP)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default auto: block-input\n"
+                 "                       for Qwen4 / cfg tap block-input packs, output for Flash-Next and other packs;\n"
+                 "                       passing --draft-tap output or block-input always overrides) (CUDA / HIP)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
@@ -4379,6 +4380,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
+            o.draft_tap_explicit = true;
             if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
             else if (v != "output") {
                 std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
@@ -8982,6 +8984,18 @@ int main(int argc, char** argv) {
                 };
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr && !df2_first ? last_st->dev : 0, err) && df2_matches_target(err)) {
                     use_df2 = true;
+#if !defined(STRATA_GPU_METAL)
+                    if (!o.draft_tap_explicit) {
+                        const auto auto_tap = strata::core::tap_plan::resolve_default(
+                            df2.pack_tap(), df2.pack_source(), (int) g.n_embd, (int) g.n_layers);
+                        if (auto_tap == strata::core::tap_plan::Style::BlockInput &&
+                            strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) == (int) df2.tap_layers().size()) {
+                            o.draft_tap_block = true;
+                            std::fprintf(stderr, "strata generate: --draft-tap auto: block-input (%s; pass --draft-tap output to override)\n",
+                                         !df2.pack_tap().empty() ? "pack cfg tap" : (!df2.pack_source().empty() ? df2.pack_source().c_str() : "Qwen4 geometry"));
+                        }
+                    }
+#endif
                     // --draft-tap block-input reads the NEXT layer's input, so every pack tap needs a layer after it; the drafter allocated a landing row
                     // for each tap and the verifier must keep exactly those (core/tap_plan.hpp).  A pack whose last target layer is the model's last-but-one
                     // cannot be served this way: said once, and the start ends rather than the drafter silently reading a stale tap row.
