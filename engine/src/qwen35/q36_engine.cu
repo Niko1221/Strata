@@ -2726,7 +2726,7 @@ struct Engine {
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
-               const float* wn, float* hout) {
+               const float* wn, float* hout, const uint8_t* sb_override = nullptr) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
@@ -2968,7 +2968,7 @@ struct Engine {
                     for (int x = 0; x < ne; ++x) hy[li].score[(size_t) x] += h_cnt[li * g.n_expert + x];
                 maxr = hpin[10];
             }
-            const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
+            const uint8_t* wbase = sb_override ? sb_override : (lhy(li) ? stream_take((int) li) : L.blobs);
             if (fz) {
                 // the layer's input to int8 once per token, the rows of each expert grouped on the device (no host wait),
                 // then per batch of experts gate/up + SwiGLU + H to int8 + down into the entries' rows (f_slot)
@@ -3010,7 +3010,7 @@ struct Engine {
                 mctx->run(dn, st);
                 prow = rinv;
             }
-            if (lhy(li)) stream_done();
+            if (lhy(li) && !sb_override) stream_done();
         } else {
             group_entries(L, nullptr, T);
             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
@@ -3068,7 +3068,6 @@ struct Engine {
     void forward_super(int T, int64_t p0, int chunk, int heads) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
-        if (profile) cudaEventRecord(prof_c, st);
         if (main_hybrid && use_mmq) {
             std::vector<int> seq;
             for (size_t l = 0; l < m->layers.size(); ++l)
@@ -3096,13 +3095,6 @@ struct Engine {
             if (sb) stream_done();
         }
         if (heads > 0) head_rows(hsuper + (size_t) (T - heads) * N, heads, logits, pick);
-        if (profile) {
-            cudaEventRecord(prof_d, st);
-            cudaEventSynchronize(prof_d);
-            float ms = 0.f;
-            cudaEventElapsedTime(&ms, prof_c, prof_d);
-            t_total += (double) ms;
-        }
     }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
