@@ -175,6 +175,7 @@ class Sensors(unittest.TestCase):
             d.sensors[sid].supported, d.sensors[sid].value = 1, v
         r._read_pmlog = lambda: d
         r._call = lambda *a: 1                       # every other ADL call fails: no VRAM numbers
+        r._fill_gaps = lambda out: None              # the PMLog sensors alone (the PDH gap filling is tested apart)
         self.addCleanup(lambda: setattr(r, "lib", None))
         return r
 
@@ -190,6 +191,26 @@ class Sensors(unittest.TestCase):
             apu = self.reader({23: 45}, integrated=True).read()
             self.assertEqual(apu["power"], 45.0)
             self.assertFalse(any(k.startswith("pcie") for k in apu))
+
+
+class GapFill(unittest.TestCase):
+    """What ADL2 leaves None comes from the PDH counters and the registry's VRAM size; power is never filled in."""
+
+    def test_fills_only_the_gaps(self):
+        r = t._AmdWin(0)
+        r.display_name = "AMD Radeon(TM) 890M Graphics"
+        pdh = mock.Mock()
+        pdh.read.return_value = {"util": 37.5, "mem_used": 3 << 30}
+        pdh.temp.return_value = 51.0
+        cards = [{"name": "AMD Radeon(TM) 890M Graphics", "provider": "AMD", "driver": "1", "vram_bytes": 16 << 30}]
+        with mock.patch.object(t, "win_gpu_counters", return_value=pdh), mock.patch.object(t, "windows_amd_cards", return_value=cards):
+            out = {"util": None, "temp": None, "power": None}
+            r._fill_gaps(out)
+            self.assertEqual(out, {"util": 37.5, "mem_used": 3 << 30, "mem_total": 16 << 30, "temp": 51.0, "power": None})
+            out = {"util": 5, "temp": 44.0, "power": 9.0, "mem_used": 1, "mem_total": 2}
+            r._fill_gaps(out)                                                    # ADL2 answered everything: untouched
+            self.assertEqual(out, {"util": 5, "temp": 44.0, "power": 9.0, "mem_used": 1, "mem_total": 2})
+        r.close()
 
 
 class Stall(unittest.TestCase):
