@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from './client';
-import { boardCards, boardNeedCount, type BoardPending, type BoardResult } from './board';
+import { boardCards, boardNeedCount, type BoardPending, type BoardPendingItem, type BoardResult } from './board';
 import { liveChatIds, loopChatIds, useStore } from './store';
 import type { Task } from './tasks';
 
@@ -21,12 +21,18 @@ async function refresh() {
   try {
     const [tasks, waiting] = await Promise.all([
       api.get<{ tasks: Task[] }>('/api/tasks'),
-      api.get<{ chats: { chatId: string; folder: string | null; pending: { callId: string; at: number }[] }[] }>('/api/agent/pending').catch(() => null),
+      api.get<{ chats: { chatId: string; folder: string | null; pending: BoardPendingItem[] }[] }>('/api/agent/pending').catch(() => null),
     ]);
     shared = {
       tasks: tasks.tasks,
       // Unknown (the host did not answer) is not the same as "nothing waits": the chats' own cards are trusted then.
-      pending: waiting ? waiting.chats.map(c => ({ chatId: c.chatId, folder: c.folder, callIds: c.pending.map(p => p.callId), at: Math.min(...c.pending.map(p => p.at)) })) : null,
+      pending: waiting ? waiting.chats.map(c => ({
+        chatId: c.chatId,
+        folder: c.folder,
+        callIds: c.pending.map(p => p.callId),
+        at: Math.min(...c.pending.map(p => p.at ?? Date.now())),
+        items: c.pending,
+      })) : null,
       ready: true, error: '',
     };
   } catch (e) {
@@ -65,28 +71,28 @@ function subscribe(listener: () => void) {
 export function useBoardNeed(): number {
   const [, tick] = useState(0);
   useEffect(() => subscribe(() => tick(n => n + 1)), []);
-  const sessions = useStore(s => s.sessions), live = useStore(s => s.liveChats);
+  const sessions = useStore(s => s.sessions), live = useStore(s => s.liveChats), agentAsks = useStore(s => s.agentAsks);
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => { const t = setInterval(() => { if (!isHidden()) setMinute(Math.floor(Date.now() / 60_000)); }, 30_000); return () => clearInterval(t); }, []);
   return useMemo(
-    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, now: Date.now() }),
+    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, agentAsks, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shared, sessions, live, minute],
+    [shared, sessions, live, minute, agentAsks],
   );
 }
 
 export function useBoard(): { board: BoardResult; ready: boolean; error: string; tasks: Task[] } {
   const [, tick] = useState(0);
   useEffect(() => subscribe(() => tick(n => n + 1)), []);
-  const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats);
+  const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats), agentAsks = useStore(s => s.agentAsks);
   // The clock moves the "waiting 4 min" labels and the seven-day window on, without needing a new fetch.
   const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => { const t = setInterval(() => setMinute(Math.floor(Date.now() / 60_000)), 30_000); return () => clearInterval(t); }, []);
   const board = useMemo(
-    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, activeSession, now: Date.now() }),
+    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, activeSession, agentAsks, now: Date.now() }),
     // `live` (how many chats are mid-turn) changes whenever a turn starts or ends; the shared snapshot changes by object identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shared, sessions, activeSession, live, minute],
+    [shared, sessions, activeSession, live, minute, agentAsks],
   );
   return { board, ready: shared.ready, error: shared.error, tasks: shared.tasks };
 }

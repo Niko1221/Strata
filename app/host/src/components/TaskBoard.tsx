@@ -102,7 +102,7 @@ function ReasonText({ reason }: { reason: BoardReason }) {
     case 'task-closed': text = tr('Strata closed while this was running, so it did not finish.'); break;
     case 'task-needs-yes': text = tr('Finished, but wanted to change something and could not ask. Nothing was changed.'); break;
     case 'loop-failed': text = tr('Stopped: {0} runs in a row did not work.', [LOOP_MAX_FAILURES]); break;
-    default: text = reason.ask ? askQuestion(reason.ask) : reason.fallback ?? '';
+    default: text = reason.ask ? askQuestion(reason.ask) : reason.fallback ? tr(reason.fallback) : '';
   }
   return <span>{text}{raw ? <details className="bcard__detail"><summary>{tr('Details')}</summary><pre>{raw}</pre></details> : null}</span>;
 }
