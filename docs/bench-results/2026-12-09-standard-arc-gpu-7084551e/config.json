@@ -1,0 +1,36 @@
+{
+  "engine_options": {
+    "--pack": "coder-q4kxl",
+    "--native": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--ple-gguf": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+    "--expert-profile": "expert-profile.bin",
+    "--expert-cache": "auto",
+    "--spec": "4",
+    "--spec-min-p": "0.5",
+    "--mtp": "rt",
+    "--max-context": "131072",
+    "--kv": "int8",
+    "--ple-io": "ram",
+    "--kv-resident": "32768",
+    "--prefill": "4096",
+    "--resident-budget-gib": "70",
+    "--vram-reserve-mib": "300"
+  },
+  "other_engine_options": {
+    "--pack": "coder-q4kxl",
+    "--native": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--ple-gguf": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+    "--max-context": "131072",
+    "--ple-io": "ram",
+    "--resident-budget-gib": "70"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 131072,
+  "source": "effective engine arguments of the profile"
+}
