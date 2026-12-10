@@ -71,6 +71,21 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
     };
+    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1100")) {
+        // Decode, measured on gfx1100 only (RX 7900 XTX, Linux, Qwen3.8-Flash-Next UD-Q4_K_XL native pack, --spec 4): the four
+        // together against the list above, 12 requests per cell in 12 alternating loads: decode 4K +12.3%, 32K +16.6%;
+        // prompt and draft acceptance unchanged.  Also run on two cards as a layer split with --pipeline-windows 2: every
+        // reply correct, no grid-barrier timeout.
+        t.push_back({"STRATA_QSA_ROWS", "1"});        // the window's block scores with the queries in registers (exact)
+        t.push_back({"STRATA_VERIFY_QDEDUP", "1"});   // the shared expert reads the routed experts' q8_1 image of its input (same bytes)
+        if (!windows) {
+            // the adaptive tier's copies land while the next window runs (same tokens); Windows HIP refuses it (STRATA_WIN_HIP_RISKY)
+            t.push_back({"STRATA_ADAPT_OVERLAP", "1"});
+            // the HC read's down and up passes in one launch with a grid barrier (bitwise); Windows never fuses
+            // (compute_safe_persistent_grid), so it is not listed there
+            t.push_back({"STRATA_GR_FUSED", "1"});
+        }
+    }
     if (windows) {
         // Helper thread launches the verify window while the main thread serves CPU doorbells (prevents WDDM first-window launch stalls),
         // and PAL SDMA enables async DMA copy engines on Windows WDDM so H2D expert transfers overlap compute waves.
