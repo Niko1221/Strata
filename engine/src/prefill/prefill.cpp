@@ -10928,9 +10928,17 @@ bool Prefill::photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std
     // ends and ABSORBS the alignment remainder (>= the 1024-token minimum), so no token of
     // the prompt is ever skipped.
     constexpr int64_t kTail = 1024;
+    // PHOTON front anchor (nefon photon_prefix_layout.hpp PHOTON_FRONT_ANCHOR_*): the BOS +
+    // attention-sink tokens at the very start run at exact 1x on EVERY layer before the
+    // compressed prefix. Compressing them removes the sinks the decode queries lean on, and
+    // the first decode window's attention over the prefix then goes non-finite.
+    constexpr int64_t kFrontAnchor = 512;
+    constexpr int64_t kAnchorMargin = 2048;   // exact tokens that must follow the anchor
     int64_t n_pre = n - kTail;
     n_pre -= n_pre % 8;
-    if (n_pre < 8) {   // degenerate: everything exact
+    int64_t anchor = (n - kFrontAnchor >= kAnchorMargin) ? kFrontAnchor : 0;
+    anchor -= anchor % 8;
+    if (n_pre - anchor < 8) {   // degenerate: everything exact
         return run_impl(tokens, n, pos0, err);
     }
     const int64_t n_tail = n - n_pre;   // >= kTail by construction
@@ -10939,7 +10947,14 @@ bool Prefill::photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std
     auto restore = [&] { stage_lb_ = save_lb; stage_le_ = save_le; photon_phase_ = PhotonPhase::Off; };
     auto save_on_chunk = on_chunk;
 
-    for (int64_t w = 0; w < n_pre; ) {
+    // 0. The exact front anchor: [0, anchor) at the full layer range (stage_lb_/stage_le_ are
+    //    still the caller's saved values here), the drafter tapping it like the tail.
+    if (anchor > 0) {
+        photon_phase_ = PhotonPhase::Off;
+        if (!run_impl(tokens, anchor, pos0, err)) { restore(); return false; }
+    }
+
+    for (int64_t w = anchor; w < n_pre; ) {
         const int64_t win = std::min(win_max, n_pre - w);
         const int64_t m_c = win / 8;
 
