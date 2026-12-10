@@ -791,6 +791,57 @@ void Q4Engine::reset() {
     cudaStreamSynchronize(I.s);
 }
 
+bool Q4Engine::save_checkpoint(PromptCheckpoint& out, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix || pos_ <= 0 || I.nslots != 1 || opt.loop_passes >= 2) {
+        err = "save_checkpoint: unavailable";
+        return false;
+    }
+    auto snap = std::make_shared<Mixers::StateSnapshot>();
+    if (!I.mix->save_state(pos_, *snap, I.s, err)) return false;
+    out.pos = pos_;
+    out.ple_ctx[0] = I.ple_ctx[0];
+    out.ple_ctx[1] = I.ple_ctx[1];
+    out.ids_hist = I.ids_hist;
+    if (I.ple_hist) {
+        const size_t n_floats = static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram;
+        out.ple_hist.resize(n_floats);
+        if (!cu_ok(cudaMemcpyAsync(out.ple_hist.data(), I.ple_hist, n_floats * sizeof(float), cudaMemcpyDeviceToHost, I.s), "ckpt ple_hist D2H", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(I.s), "ckpt sync", err)) return false;
+    } else {
+        out.ple_hist.clear();
+    }
+    out.mix_state = std::move(snap);
+    return true;
+}
+
+bool Q4Engine::restore_checkpoint(const PromptCheckpoint& in, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix || !in.valid() || I.nslots != 1 || opt.loop_passes >= 2) {
+        err = "restore_checkpoint: invalid checkpoint";
+        return false;
+    }
+    const auto* snap = static_cast<const Mixers::StateSnapshot*>(in.mix_state.get());
+    if (!I.mix->restore_state(*snap, I.s, err)) return false;
+    if (I.ple_hist) {
+        const size_t n_floats = static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram;
+        if (in.ple_hist.size() != n_floats) {
+            err = "restore_checkpoint: ple_hist size mismatch";
+            return false;
+        }
+        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, in.ple_hist.data(), n_floats * sizeof(float), cudaMemcpyHostToDevice, I.s), "ckpt ple_hist H2D", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(I.s), "ckpt restore sync", err)) return false;
+    }
+    pos_ = in.pos;
+    I.ple_ctx[0] = in.ple_ctx[0];
+    I.ple_ctx[1] = in.ple_ctx[1];
+    I.ids_hist = in.ids_hist;
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;
+    return true;
+}
+
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }
 
 bool Q4Engine::enable_mm(std::string& err) {

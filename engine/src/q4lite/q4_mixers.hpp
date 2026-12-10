@@ -95,6 +95,21 @@ public:
     virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
     virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
     virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
+    // Prompt-end checkpoint (host-memory snapshot of slot-0 recurrent/indexer state; KV pools stay in VRAM)
+    struct StateSnapshot {
+        int pos = 0;
+        std::vector<int> layer_pos;
+        std::vector<uint8_t> gdn_blob;    // packed per-GDN-layer S (or S_bf16) + hist
+        std::vector<uint8_t> attn_blob;   // packed per-Attn-layer ix_tail + ix_block_pos (+ seal aux if active)
+        bool valid() const { return pos > 0 && !layer_pos.empty(); }
+        void clear() { pos = 0; layer_pos.clear(); gdn_blob.clear(); attn_blob.clear(); }
+    };
+    virtual bool save_state(int pos, StateSnapshot& out, cudaStream_t s, std::string& err) {
+        (void)pos; (void)out; (void)s; err = "save_state: not supported"; return false;
+    }
+    virtual bool restore_state(const StateSnapshot& in, cudaStream_t s, std::string& err) {
+        (void)in; (void)s; err = "restore_state: not supported"; return false;
+    }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

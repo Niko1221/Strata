@@ -374,6 +374,25 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    struct SavedCkpt {
+        Q4Engine::PromptCheckpoint state;
+        std::vector<int> ids;
+        bool bypass = false;
+    };
+    size_t ckpt_max = 0;
+    if (const char* env_ckpt = std::getenv("STRATA_Q4_PROMPT_CKPT")) {
+        std::string v(env_ckpt);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!v.empty() && v != "0" && v != "false" && v != "off" && v != "no") {
+            ckpt_max = 4;
+            if (const char* env_slots = std::getenv("STRATA_Q4_PROMPT_CKPT_SLOTS")) {
+                const int n = std::atoi(env_slots);
+                if (n >= 1 && n <= 8) ckpt_max = static_cast<size_t>(n);
+            }
+            std::fprintf(stderr, "q4lite ckpt: prompt-end checkpoint pool enabled (%zu slots, STRATA_Q4_PROMPT_CKPT=1)\n", ckpt_max);
+        }
+    }
+    std::vector<SavedCkpt> ckpts;
     std::vector<float> lg;
     std::vector<int> cnt;
     if (spec && cfg.lookup.enabled()) {
@@ -418,8 +437,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
-        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
-        // ---- prefix reuse
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; ckpts.clear(); } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        // ---- prefix reuse (exact resident stream first, else longest matching prompt-end checkpoint)
         int common = 0;
         {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0);
@@ -428,8 +447,33 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
+        if (start == 0 && ckpt_max > 0 && !mm_req && !df2_dev && !ckpts.empty()) {
+            int best_idx = -1, best_pos = 0;
+            for (int ci = 0; ci < static_cast<int>(ckpts.size()); ++ci) {
+                const SavedCkpt& sc = ckpts[ci];
+                if (!sc.state.valid() || sc.bypass != bypass) continue;
+                if (sc.state.pos > E.pos() || sc.state.pos >= T0 || sc.state.pos <= best_pos) continue;
+                int ccommon = 0;
+                const int cm = std::min<int>(static_cast<int>(sc.ids.size()), T0);
+                while (ccommon < cm && sc.ids[ccommon] == q.ids[ccommon]) ++ccommon;
+                if (ccommon >= sc.state.pos) { best_idx = ci; best_pos = sc.state.pos; }
+            }
+            if (best_idx >= 0) {
+                std::string cerr;
+                if (E.restore_checkpoint(ckpts[best_idx].state, cerr)) {
+                    start = best_pos;
+                    fed = best_pos;
+                    // Discard checkpoints beyond the restored position since future tokens will overwrite VRAM KV >= best_pos
+                    ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const SavedCkpt& c) { return c.state.pos > best_pos; }), ckpts.end());
+                    std::fprintf(stderr, "q4lite ckpt: restored %d tokens (resident %d diverged at %d)\n", start, static_cast<int>(tok.size()), common);
+                } else {
+                    std::fprintf(stderr, "q4lite ckpt: restore failed (%s), resetting\n", cerr.c_str());
+                }
+            }
+        }
         if (start == 0) {
             E.reset();
+            ckpts.clear();
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
             fed = 0;
@@ -488,6 +532,23 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
             continue;
+        }
+        // Opt-in prompt-end checkpoint pool (STRATA_Q4_PROMPT_CKPT=1; ~63 MiB host RAM per slot, ~5 ms D2H copy):
+        // preserves prefix reuse across multi-turn follow-ups that strip/trim thinking, repair JSON, or follow a wrap-up pass.
+        if (ckpt_max > 0 && !mm_req && !df2_dev && T0 >= 64 && cfg.loop_passes < 2) {
+            std::string cerr;
+            SavedCkpt entry;
+            if (E.save_checkpoint(entry.state, cerr)) {
+                entry.ids.assign(q.ids.begin(), q.ids.end());
+                entry.bypass = bypass;
+                ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const SavedCkpt& c) { return c.state.pos >= T0; }), ckpts.end());
+                ckpts.push_back(std::move(entry));
+                if (ckpts.size() > ckpt_max) ckpts.erase(ckpts.begin());
+            } else {
+                std::fprintf(stderr, "q4lite ckpt: disabled at %d (%s)\n", T0, cerr.c_str());
+                ckpts.clear();
+                ckpt_max = 0;
+            }
         }
 
         // ---- decode
@@ -616,6 +677,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") {
             tok.clear();
             fed = 0;
+            ckpts.clear();
             E.reset();
             if (spec) spec->reset();
             if (df2_dev) df2_dev->reset(E.stream());
