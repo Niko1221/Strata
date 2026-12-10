@@ -80,6 +80,7 @@ strata launch --family qwen --model iq3_xxs --context 128k --parallel 4 --vision
 strata launch --model-path /data/models/IQ3_XXS --no-tui               # files you already have
 strata launch --preset Office --set prefill=65536 --set STRATA_PIN_BY_NEED=1 --no-tui
 strata launch --family qwen --model q2_0 --context 64k --restart --no-tui
+strata launch --family qwen --model q2_0 --mac-memory max --no-tui     # Apple silicon 16 GB+: aim for 12 GB resident
 strata launch --list-presets
 strata launch --show-key
 ```
@@ -95,6 +96,7 @@ strata launch --show-key
 | `--kv FORMAT` | Conversation memory format: `int8` (default), `q4_0` (half the memory), `k8v4`, `fp16`. |
 | `--vision off\|on\|gpu\|cpu` | Picture reading. Default: on when the model and the engine can. |
 | `--parallel N` | Requests answered at the same time, 1 to 64. Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere (a layer split over several cards can run more); Hy4-Flash answers one. Launch says in plain words when a family or a card cannot hold N (Inkling: when the slots do not fit the card at the chosen context, or leave less of the model in graphics memory). Default: fit to your card; one at a time with DFlash2 (the Auto drafter where the engine has it). |
+| `--mac-memory max\|safe\|off` | Apple silicon with 16 GB or more only. `max` aims for 12 GB of resident model memory (about 5 GB kept for macOS), `safe` keeps about 7 GB and aims for about 10 GB, `off` keeps the engine default. Saved with the preset. The app shows the same choices in Full performance; the measured result is RSS, not swap or file size. |
 | `--mtp on\|off` | The draft layer. `off` saves about 1 GB of graphics memory and is slower. Default: on. |
 | `--drafting auto\|mtp\|dflash2\|off` | Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why. |
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
