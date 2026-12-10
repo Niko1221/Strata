@@ -87,6 +87,80 @@ class FakeEngine:
 
 
 class RouteChoice(unittest.TestCase):
+    def test_single_resident_q4_lite_drops_evicted_conversations(self):
+        class Resident(FakeEngine):
+            q4s_engine = True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.last = {"generated": 1, "prompt_tokens": len(ids), "finish": "length"}
+                yield 7
+
+        a = [1] * (4 * BLOCK)
+        b = [2] * (3 * BLOCK)
+        for slots in (0, 4):
+            with self.subTest(slots=slots):
+                replicas = ReplicaEngine([Resident(slots), Resident(slots)])
+                for k, ids in ((1, a), (0, a), (0, b)):
+                    with mock.patch.object(replicas, "route", return_value=k):
+                        replicas.inflight[k] += 1
+                        self.assertEqual(list(replicas.generate(ids, 1, {}, None)), [7])
+                self.assertEqual(replicas.router.matched(a), [len(a) if slots else 0, len(a)])
+                self.assertEqual(replicas.router.matched(b), [len(b), 0])
+                if not slots:
+                    self.assertEqual(replicas.route(a + [7, 8]), 1)
+
+    def test_single_resident_q4_lite_does_not_index_an_unconfirmed_native_turn(self):
+        class Resident(FakeEngine):
+            q4s_engine = True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                if max_new:
+                    self.last = {"generated": 1, "prompt_tokens": len(ids), "finish": "length"}
+                    yield 7
+                else:
+                    self.last = {"generated": 0, "prompt_tokens": len(ids), "finish": "cancel"}
+
+        replicas = ReplicaEngine([Resident(0), Resident(0)])
+        old = [4] * (2 * BLOCK)
+        ids = [3] * (2 * BLOCK)
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch.object(replicas, "route", return_value=0):
+            replicas.inflight[0] += 1
+            self.assertEqual(list(replicas.generate(old, 1, {}, None)), [7])
+            replicas.inflight[0] += 1
+            self.assertEqual(list(replicas.generate(ids, 1, {}, cancel)), [])
+            self.assertEqual(replicas.router.matched(old), [len(old), 0])
+            replicas.inflight[0] += 1
+            self.assertEqual(list(replicas.generate(ids, 0, {}, None)), [])
+        self.assertEqual(replicas.router.matched(old), [0, 0])
+        self.assertEqual(replicas.router.matched(ids), [0, 0])
+
+    def test_single_resident_q4_lite_commits_drained_eos_under_native_lock(self):
+        class Resident(FakeEngine):
+            q4s_engine = True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                try:
+                    yield 7
+                finally:
+                    self.last = {"generated": 1, "prompt_tokens": len(ids), "finish": "stop"}
+
+        replicas = ReplicaEngine([Resident(0), Resident(0)])
+        ids = [3] * (2 * BLOCK - 1)
+        original = replicas.router.replace_resident
+
+        def verify_lock(k, resident):
+            self.assertTrue(replicas.run_locks[k].locked())
+            original(k, resident)
+
+        with mock.patch.object(replicas.router, "replace_resident", side_effect=verify_lock):
+            gen = replicas.generate(ids, 1, {}, None)
+            self.assertEqual(next(gen), 7)
+            gen.close()
+        self.assertEqual(replicas.router.matched([*ids, 7]), [BLOCK, 0])
+        self.assertEqual(replicas.inflight, [0, 0])
+
     def test_least_loaded_then_affinity(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
         picks = [e.route([i] * 100) for i in range(4)]             # nothing cached: spread
