@@ -20,6 +20,14 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-03: 2x RTX 3080 20 GB (sm_86, PHB, no NVLink), Ryzen Threadripper PRO 5955WX, 125 GiB RAM](bench-results/2026-12-03-community-2x-rtx3080-20g-p620-engine-ab/README.md):
+  self-built harness (not `strata bench run`), Qwen3.8-Flash-Next Unsloth UD-Q4_K_XL (103.7 GiB) and UD-Q6_K_XL
+  (157.5 GiB) on engine 0.1.69 against 0.1.72: decode 121.7 -> 120.4 tok/s (medians of six repetitions), no Qwen
+  prefill case moving by more than 3 %, the 120k prompt +1.4 %; Inkling-2-Mini SQ-20 on 0.1.70 against 0.1.72, and a
+  Hy4-Flash 0.1.64/0.1.67 pair as older context; four configuration contrasts on 0.1.72 (`--pipeline-windows` is a
+  net gain, `--kv-resident 131072` loses 7.8 % on 32k decode). Also reports that decode has two modes under
+  speculative decoding inside one run (109.2-172.7 tok/s over twelve repetitions, tracking that run's draft
+  acceptance), so an A/B with one or two repetitions per arm reads a mode rather than a version.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
