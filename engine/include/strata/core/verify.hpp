@@ -682,6 +682,9 @@ private:
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+    int32_t* h_kv_status_ = nullptr;
+    int32_t* m_kv_status_ = nullptr;
+    bool check_kv_status(std::string& err) const;
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
@@ -774,6 +777,7 @@ private:
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
+    KvGraphKey kv_graph_key_{};
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
     mutable bool split_logits_materialized_ = false;

@@ -71,8 +71,9 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    const auto role = q_hi > q_lo ? KvPoolRole::Target : KvPoolRole::Placeholder;
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        n += qsa_state_bytes(g, max_cells, role) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, role, false);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -103,6 +104,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
 #endif
     s.qsa_ord0 = layer_lo / I;
+    s.owned_qsa_count = q_n_range;
 #ifdef STRATA_WITH_LOOP
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
 #else
@@ -123,13 +125,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
+    const auto role = s.owned_qsa_count ? KvPoolRole::Target : KvPoolRole::Placeholder;
+    const uint64_t first = qsa_state_bytes(g, max_cells, role), rest = qsa_state_bytes(g, max_cells, role, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
 #else
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_states = new QsaState[(size_t) std::max(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc)]();
 #endif
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
@@ -138,7 +141,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j < s.owned_qsa_count ? KvPoolRole::Target : KvPoolRole::Placeholder,
+                           j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -304,9 +308,50 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
     }
 }
 
+bool session_extended_kv_ok(const SessionState& s, std::string& err) {
+#if defined(STRATA_HAS_KV_EXT)
+    if (!qsa_kv_extended()) return true;
+    for (int64_t i = s.qsa_ord0; i < s.qsa_ord0 + s.owned_qsa_count; ++i) {
+        if (!s.qsa_states || !s.qsa_states[i].extended || !s.qsa_states[i].host_step) {
+            err = "extended KV binding is missing at QSA layer " + std::to_string(i);
+            return false;
+        }
+        const auto& layer = s.qsa_states[i];
+        const auto status = layer.host_step[strata::kernels::kStepCount];
+        if (status) {
+            err = "extended KV status " + std::to_string(status) + " at QSA layer " + std::to_string(i);
+            return false;
+        }
+    }
+#else
+    (void) s;
+    (void) err;
+#endif
+    return true;
+}
+
+KvGraphKey session_kv_graph_key(const SessionState& s) {
+#if defined(STRATA_HAS_KV_EXT)
+    if (!s.qsa_states || s.owned_qsa_count <= 0) return {};
+    const auto& x = s.qsa_states[s.qsa_primary()].extended;
+    if (!x) return {};
+    const auto& d = x->binding;
+    return {x->desc, d.format, d.basis_flags, d.tail_tokens, d.rewind_horizon, d.iterations};
+#else
+    (void) s;
+    return {};
+#endif
+}
+
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
-    if (gr.captured) return true;
+    const auto kv_key = session_kv_graph_key(s);
+    if (gr.captured) {
+        if (gr.kv_key == kv_key) return true;
+        err = "session_capture: extended KV graph binding changed";
+        return false;
+    }
+    gr.kv_key = kv_key;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -394,6 +439,10 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_replay: extended KV graph binding changed";
+        return false;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
     stage_token(g, pos, pos_base, s);
@@ -411,6 +460,10 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
                          SessionGraphs& gr, void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
+        return false;
+    }
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_replay_full: extended KV graph binding changed";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -438,6 +491,10 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
                                      double& ms_ffn, double& ms_post, std::string& err) {
     if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr) {
         err = "session_replay_stages: not captured with the split";
+        return false;
+    }
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_replay_stages_per_layer: extended KV graph binding changed";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -498,6 +555,10 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         return false;
     }
     if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_replay_stage_sweep: extended KV graph binding changed";
+        return false;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
     stage_token(g, pos, pos_base, s);
@@ -537,6 +598,10 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
                                    std::vector<double>& mixer_per_layer, std::string& err) {
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
+        return false;
+    }
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_replay_stage_prefixes: extended KV graph binding changed";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -703,6 +768,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
 
+    if (!(gr.kv_key == session_kv_graph_key(s))) {
+        err = "session_loop: extended KV graph binding changed";
+        return false;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
     const int64_t k = s.k;
@@ -908,7 +977,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
-    return true;
+    return session_extended_kv_ok(s, err);
 }
 
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
@@ -953,7 +1022,14 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
             }
         }
     }
-    return true;
+    if (qsa_kv_extended() && !sync_every_layer) {
+        const auto e = cudaStreamSynchronize(cs);
+        if (e != cudaSuccess) {
+            err = std::string("session_token: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return session_extended_kv_ok(s, err);
 }
 
 }  // namespace strata::core
@@ -964,7 +1040,13 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                            const float* y_miss_host, size_t parts_bytes, TokenGraph& tg, std::string& err,
                            const TokenHits* hits) {
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
-    if (tg.captured) return true;
+    const auto kv_key = session_kv_graph_key(s);
+    if (tg.captured) {
+        if (tg.kv_key == kv_key) return true;
+        err = "session_capture_token: extended KV graph binding changed";
+        return false;
+    }
+    tg.kv_key = kv_key;
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;
@@ -1037,6 +1119,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
+    if (!(tg.kv_key == session_kv_graph_key(s))) { err = "session_run_token: extended KV graph binding changed"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     s.flush_gdn_deferred(stream);
@@ -1093,6 +1176,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     progress_at("token: waiting for the GPU to finish the token");
     const cudaError_t se = cudaStreamSynchronize(cs);
     if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    if (!session_extended_kv_ok(s, err)) return false;
     progress_at("decode");
     progress_beat();
     return true;

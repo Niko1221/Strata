@@ -70,6 +70,7 @@ struct SessionState {
     // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
     int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
     int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
+    int64_t owned_qsa_count = 0;          ///< real QSA layers in the stage
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
@@ -148,7 +149,20 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 /// cannot execute for 28 us.  That is what a null-stream launch costs on this driver, and `gdn_layer` makes ~19
 /// of them while a block makes ~45.  Replaying the 43-node block graph measured **1.585 ms against 2.393 ms**
 /// for the same work as direct launches - a 1.51x that is pure launch overhead.
+struct KvGraphKey {
+    const strata::kernels::KvExtDesc* binding = nullptr;
+    uint32_t format = 0, basis = 0, tail = 0, rewind = 0, iterations = 0;
+    bool operator==(const KvGraphKey& other) const {
+        return binding == other.binding && format == other.format && basis == other.basis &&
+               tail == other.tail && rewind == other.rewind && iterations == other.iterations;
+    }
+};
+KvGraphKey session_kv_graph_key(const SessionState& s);
+// Consume the extended KV status copies after synchronizing the producing stream.
+bool session_extended_kv_ok(const SessionState& s, std::string& err);
+
 struct SessionGraphs {
+    KvGraphKey kv_key{};
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
     int64_t n = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
@@ -411,6 +425,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 // Same kernels, same order per layer as `session_loop`, so the token is bitwise the same.  No VRAM expert tier
 // yet (the hit decision is a host step between ring and post); the caller falls back to `session_loop` then.
 struct TokenGraph {
+    KvGraphKey kv_key{};
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
     int64_t n_layers = 0;

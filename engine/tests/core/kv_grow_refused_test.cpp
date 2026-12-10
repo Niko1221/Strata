@@ -54,9 +54,9 @@ int main(int argc, char** argv) {
     qsa_set_kv_elastic(true, init);
     CHECK(qsa_kv_elastic());
     void* base = nullptr;
-    CHECK(cudaMalloc(&base, qsa_state_bytes(g, max_cells)) == cudaSuccess);
+    CHECK(cudaMalloc(&base, qsa_state_bytes(g, max_cells, KvPoolRole::Target)) == cudaSuccess);
     QsaState st;
-    CHECK(qsa_state_init(g, max_cells, base, st) > 0);
+    CHECK(qsa_state_init(g, max_cells, base, st, KvPoolRole::Target) > 0);
     CHECK(st.kv_elastic >= 0 && st.k_q != nullptr && st.v_scale != nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     const int64_t cells0 = qsa_kv_elastic_cells();

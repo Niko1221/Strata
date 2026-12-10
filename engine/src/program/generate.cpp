@@ -71,9 +71,12 @@
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_ext_attn.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/kv_ext_runtime.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
@@ -786,6 +789,7 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    std::string dump_follow_logits;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
@@ -846,6 +850,7 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    strata::core::KvExtOptions kv_ext;
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
@@ -1280,6 +1285,9 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv kvarn2..kvarn8  CUDA Qwen4-35B KVarN records with a 128-token exact tail by default\n"
+                 "  --kv-tail N          exact tail, zero or a multiple of 128 (alias --kv-tail-tokens)\n"
+                 "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -1328,6 +1336,7 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --dump-follow-logits PATH  write full-vocabulary STRLOGIT rows for forced tokens in --serve\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -1466,7 +1475,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -4088,6 +4097,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--dump-follow-logits") o.dump_follow_logits = next("--dump-follow-logits");
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -4109,6 +4119,12 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
+        else if (a == "--kv-tail" || a == "--kv-tail-tokens" || a == "--kv-kvarn-iters") {
+            if (!o.kv_ext.parse(a, next(a.c_str()))) {
+                std::fprintf(stderr, "strata generate: %s needs a non-negative decimal integer\n", a.c_str());
+                return 2;
+            }
+        }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -5426,35 +5442,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-    if (o.kv == "q4") o.kv = "q4_0";
-#if defined(STRATA_KV_FP8)
-    // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
-        return 2;
-    }
-    strata::kernels::kv_set_fp8(o.kv == "fp8");
-    strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
+    strata::kernels::KvExtPolicy kv_policy{};
+    const strata::core::KvExtRoutes kv_routes{
+        o.batch, o.pipeline_windows, o.native_flash_attn_short,
+#if defined(STRATA_WITH_LOOP)
+        !o.loop_adapter.empty(),
 #else
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
-        return 2;
-    }
-    strata::core::qsa_set_kv_int8(o.kv == "int8");
+        false,
 #endif
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
-    // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
-    const char* kv_rot = std::getenv("STRATA_KV_ROT");
-    strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
-    if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
-        std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
-    strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
-    if (o.kv_resident < 0) {
-        std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
+        strata::core::kv_ext_tree_requested(),
+    };
+    if (const char* why = strata::core::configure_kv_ext(o.kv, o.kv_ext, o.max_context, o.kv_resident,
+                                                       primary_device, split_devs, kv_routes, kv_policy)) {
+        std::fprintf(stderr, "strata generate: --kv %s: %s\n", o.kv.c_str(), why);
         return 2;
     }
-    strata::core::qsa_set_kv_resident(o.kv_resident);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -5643,6 +5645,10 @@ int main(int argc, char** argv) {
 #endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    if (!o.dump_follow_logits.empty() && (!o.serve || o.batch || o.pipeline_windows > 0)) {
+        std::fprintf(stderr, "strata generate: --dump-follow-logits requires single-slot --serve without pipelined windows\n");
+        return 2;
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -6128,6 +6134,13 @@ int main(int argc, char** argv) {
                 if (!mismatch.empty()) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
+                }
+                if (strata::core::qsa_kv_extended()) {
+                    if (const char* why = strata::core::validate_kv_ext_capability(
+                            strata::core::kGeometryName, g, strata::core::qsa_shapes(g), kv_policy, kv_routes)) {
+                        std::fprintf(stderr, "strata generate: --kv %s: %s\n", o.kv.c_str(), why);
+                        return 2;
+                    }
                 }
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
@@ -8123,6 +8136,11 @@ int main(int argc, char** argv) {
         // smaller one (the rest of the K/V streams from pinned RAM), so the search runs again at 20480, 8192, 4096 cells a layer (the engine's smallest) and keeps the first window
         // that has a startable placement.  The context and the number of requests are not touched.  Never reached by a start that has a placement.
         if (best.empty() && std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            if (strata::core::qsa_kv_extended()) {
+                std::fprintf(stderr, "strata generate: --kv %s: no layer split fits with full GPU residency; extended KV cannot spill to RAM\n",
+                             o.kv.c_str());
+                return 2;
+            }
             const int64_t kv_asked = o.kv_resident;
             for (int64_t w; (w = strata::program::split_walk::next_kv_window(o.kv_resident, o.max_context, strata::core::qsa_kv_resident_min())) > 0;) {
                 o.kv_resident = w;
@@ -8375,7 +8393,9 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool on = asked && !multi_gpu &&
+                            (strata::core::qsa_kv_extended() ? !strata::core::qsa_kv_streams(g, o.max_context)
+                                                             : o.kv_resident <= 0) &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
@@ -14926,6 +14946,7 @@ int main(int argc, char** argv) {
                 c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
                 const char* rot = std::getenv("STRATA_KV_ROT");
                 c.kv_rot = rot != nullptr && rot[0] == '1';
+                strata::core::set_kv_ext_snapshot_config(c, kv_policy);
                 c.rope = {(int64_t) rope_cfg.type, rope_cfg.freq_base, rope_cfg.factor, rope_cfg.freq_scale(),
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
@@ -17219,6 +17240,11 @@ int main(int argc, char** argv) {
 #else
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
 #endif
+            if (strata::core::qsa_kv_extended()) {
+                std::vector<const strata::core::SessionState*> owners{&ss};
+                for (const auto& stage : stages) owners.push_back(&stage->ss);
+                strata::core::report_kv_ext_allocation(g, owners);
+            }
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -17391,6 +17417,11 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        strata::core::FollowLogitDump follow_dump;
+        if (!o.dump_follow_logits.empty() && !follow_dump.open(o.dump_follow_logits, static_cast<uint32_t>(ver.vocab()))) {
+            std::printf("ERR cannot open follow logit dump: %s\n", o.dump_follow_logits.c_str());
+            return 1;
+        }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -20146,20 +20177,49 @@ int main(int argc, char** argv) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
                         continue;
                     }
-                    conversations.take_reuse();   // retained K/V described the outgoing session
-                    live_ok = false;
+                    const bool extended = strata::core::qsa_kv_extended();
+                    std::optional<strata::core::SavedConversation> rollback;
+                    if (!extended) {
+                        conversations.take_reuse();   // retained K/V described the outgoing session
+                        live_ok = false;
+                    } else if (live_ok) {
+                        const std::vector<ConvCheckpoint> none;
+#ifdef STRATA_WITH_LOOP
+                        const strata::core::ConversationView current{live, live_imgs, none, cvec_cached, loop_key_cached};
+#else
+                        const strata::core::ConversationView current{live, live_imgs, none, cvec_cached};
+#endif
+                        auto kind = strata::core::SessionError::invalid;
+                        if (!strata::core::kv_ext_snapshot_backup(
+                                rollback, current, ss, g, session_draft,
+                                (uint64_t) o.conversation_cache_min_free_mib << 20, blocking, kind, err)) {
+                            refuse(err, kind);
+                            continue;
+                        }
+                    }
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
                     if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
                         strata::core::ConversationRestore::restored) {
-                        // validated above: a failure here is a transfer failure, after device writes began - never
-                        // decode from a partial state; the server starts the engine again
+                        if (extended) {
+                            const std::string why = err;
+                            if (strata::core::kv_ext_snapshot_rollback(rollback, ss, g, session_draft,
+                                                                       main_cs, blocking, err)) {
+                                refuse(why, strata::core::SessionError::io);
+                                continue;
+                            }
+                        }
+                        // A device failure that prevented rollback invalidates this session.
                         std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
                                      err.c_str());
                         std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
                                     err.c_str());
                         std::fflush(stdout);
                         return 1;
+                    }
+                    if (extended) {
+                        conversations.take_reuse();
+                        live_ok = false;
                     }
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
@@ -21117,6 +21177,10 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
                 if (donor == nullptr ||
+                    (strata::core::qsa_kv_extended() &&
+                     std::any_of(donor->kv.begin(), donor->kv.end(), [&](const auto& layer) {
+                         return !strata::core::conversation_kv_can_restore_prefix(layer, (uint32_t) parked.tokens);
+                     })) ||
                     !strata::core::conversation_snapshot_validate(*donor, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                                                                   err)) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
@@ -21556,6 +21620,31 @@ int main(int argc, char** argv) {
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
+            if (strata::core::qsa_kv_extended() && resume > 0 && !from_live) {
+                auto available = [&](int64_t extent) {
+                    auto stage_available = [&](const strata::core::SessionState& owner) {
+                        std::string why;
+                        return strata::core::conversation_kv_rewind_session(owner, (uint32_t) extent, false, why);
+                    };
+                    if (!stage_available(ss)) return false;
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on(st->dev);
+                        if (!stage_available(st->ss)) return false;
+                    }
+                    return true;
+                };
+                if (!available(resume)) {
+                    const int64_t wanted = resume;
+                    resume = 0;
+                    for (const auto& c : checks) {
+                        const auto extent = (int64_t) c.ids.size();
+                        if (extent < wanted && extent > resume && c.stage_parts.size() == stages.size() &&
+                            starts_with(c.ids, c.imgs) && available(extent)) resume = extent;
+                    }
+                    std::fprintf(stderr, "strata serve: extended KV prefix %lld needs recycled rows; replaying from %lld\n",
+                                 (long long) wanted, (long long) resume);
+                }
+            }
             auto off_path = [&](const ConvCheckpoint& c) {
                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
             };
@@ -24623,6 +24712,10 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    if (strata::core::qsa_kv_extended() && !ver.commit(0, err)) {
+                        std::printf("ERR rolling back extended KV: %s\n", err.c_str());
+                        return 1;
+                    }
                     finish = "cancel";
                     break;
                 }
@@ -24658,6 +24751,24 @@ int main(int argc, char** argv) {
                                                        outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1;
+                if (follow_dump && fol != nullptr) {
+                    // A merged window scores just its last prompt row against the forced continuation.
+                    const int first = merged ? T - 1 : 0;
+                    int64_t cap = cap_now();
+                    for (int i = first; i <= a && produced_n + i - first < cap; ++i) {
+                        const size_t fi = static_cast<size_t>(produced_n + i - first);
+                        if (fi >= fol->size()) break;
+                        if (!ver.copy_logits(i, follow_dump.row_data()) ||
+                            !follow_dump.append(static_cast<uint64_t>(p + i), (*fol)[fi])) {
+                            std::printf("ERR writing follow logits at position %lld: %s\n",
+                                        (long long) (p + i), o.dump_follow_logits.c_str());
+                            return 1;
+                        }
+                        const int64_t token = outv[static_cast<size_t>(i)];
+                        if (std::find(o.eos_ids.begin(), o.eos_ids.end(), token) != o.eos_ids.end()) break;
+                        if (hold_on && token == req_hold_id) cap = max_new;
+                    }
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
@@ -25192,6 +25303,16 @@ int main(int argc, char** argv) {
                     std::fprintf(f, "\n");
                     std::fclose(f);
                 }
+            }
+#if defined(STRATA_HAS_KV_EXT)
+            if (strata::core::qsa_kv_extended() && std::getenv("STRATA_PREFILL_TIMING")) {
+                strata::core::report_kv_ext_attention(primary_device);
+                for (const auto& stage : stages) strata::core::report_kv_ext_attention(stage->dev);
+            }
+#endif
+            if (follow_dump && !follow_dump.flush_count()) {
+                std::printf("ERR finalizing follow logit dump: %s\n", o.dump_follow_logits.c_str());
+                return 1;
             }
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
@@ -26211,7 +26332,7 @@ int main(int argc, char** argv) {
             int ureq = 0;
             if (const char* ue = std::getenv("STRATA_UBTREE"); ue != nullptr && ue[0] != '\0') {
                 ureq = std::atoi(ue);
-            } else if (!g_deterministic) {
+            } else if (!g_deterministic && !strata::core::qsa_kv_extended()) {
                 int dev = 0, maj = 0, min = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

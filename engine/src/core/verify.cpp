@@ -4,6 +4,9 @@
 #if !defined(STRATA_HIP_GFX906)
 #define STRATA_VERIFY_HGL 1
 #endif
+#if defined(STRATA_HAS_KV_EXT)
+#include "strata/kernels/kv_ext.hpp"
+#endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -95,6 +98,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_ext_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
@@ -901,9 +905,9 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_, h_kv_status_};
 #else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_kv_status_};
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -1060,6 +1064,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
+    kv_graph_key_ = session_kv_graph_key(ss);
     hits_ = hits;
     head_ = head;
     max_t_ = max_t;
@@ -1128,7 +1133,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    attn_scratch_floats_ = (int64_t) qsa_layer_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -1166,6 +1171,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+#if defined(STRATA_HAS_KV_EXT)
+    if (ok && qsa_kv_extended() &&
+        (le_ - lb_ + g.qsa_interval - 1) / g.qsa_interval <= strata::kernels::KvExtStatusSources::capacity)
+        ok = mapped(sizeof(*h_kv_status_), (void**) &h_kv_status_, (void**) &m_kv_status_);
+#endif
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
@@ -1699,6 +1709,65 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+namespace {
+#if defined(STRATA_HAS_KV_EXT)
+bool collect_extended_status(const SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
+                             int32_t* status, cudaStream_t stream, std::string& err) {
+    using namespace strata::kernels;
+    KvExtStatusSources sources{};
+    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        const auto& ext = ss.qsa_states[qi++].extended;
+        if (!ext || !ext->binding.state || sources.count == KvExtStatusSources::capacity) {
+            err = "verify: invalid extended KV status sources";
+            return false;
+        }
+        sources.state[sources.count] = ext->binding.state;
+        sources.layer[sources.count++] = static_cast<int>(l);
+    }
+    if (kv_ext_collect_status(sources, status, stream) == cudaSuccess) return true;
+    err = "verify: extended KV status collection failed";
+    return false;
+}
+#endif
+
+bool commit_extended_rows(SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
+                          const int32_t* step, uint32_t rows, cudaStream_t stream,
+                          const int32_t* commit, std::string& err) {
+    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        auto& layer = ss.qsa_states[qi++];
+        if (!layer.extended || !qsa_extended_commit(layer, step, rows, stream, commit)) {
+            err = "verify: extended KV commit failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rollback_extended_indexer(const SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
+                               const float* tail_snap, int64_t position, cudaStream_t stream, std::string& err) {
+    const int64_t stride = (shapes_of(g).idx_block - 1) * g.idx_key_dim;
+    for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        const QsaState& layer = ss.qsa_states[qi];
+        if (!layer.extended) {
+            err = "verify: missing extended KV indexer binding";
+            return false;
+        }
+        strata::kernels::copy_from_mapped(layer.idx_tail, tail_snap + (size_t) qi * stride, stride, stream);
+        if (!qsa_extended_restore_indexer(layer, g, position, stream)) {
+            err = "verify: restoring the extended KV indexer failed";
+            return false;
+        }
+        ++qi;
+    }
+    if (cudaStreamSynchronize(stream) == cudaSuccess) return true;
+    err = "verify: rolling back the extended KV window failed";
+    return false;
+}
+} // namespace
+
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -1719,7 +1788,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = T == 1 && !qsa_kv_extended() && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -2647,7 +2716,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
                                                  slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
                     } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (grp == 0) {
+                        float* tail_copy = tail_snap_ + (size_t) qi * TS;
+#if defined(STRATA_HAS_KV_EXT)
+                        if (st.extended) {
+                            if (kv_ext_snapshot_indexer(tail_copy, st.idx_tail, TS, st.extended->verify_dead,
+                                                        st.idx_dead, ID, st.extended->verify_block_pos,
+                                                        st.idx_block_pos, ns) != cudaSuccess)
+                                throw std::runtime_error("extended KV indexer checkpoint failed");
+                        } else
+#endif
+                            copy_from_mapped(tail_copy, st.idx_tail, TS, ns);
+                    }
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (tree_rec_) return;
@@ -2943,7 +3023,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
-                if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
+                const bool kvarn = st.extended && kv_ext_group_size(st.extended->binding);
+                if (st.kv_rot && !kvarn) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
@@ -2984,7 +3065,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
 #endif
-                if (appended_q8_groups) {
+                if (st.extended && !qsa_extended_prepare(st, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
+                                                         step_, (uint32_t) te, cs, (uint32_t) tb, kvarn && st.kv_rot)) {
+                    err = "verify: extended KV append failed";
+                    return false;
+                }
+                if (kvarn) {
+                    // KVarN has no standard packed body.
+                } else if (appended_q8_groups) {
                     // Already appended all slot runs in one launch.
                 } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
@@ -3236,6 +3324,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+#if defined(STRATA_HAS_KV_EXT)
+                if (st.extended)
+                    qsa_ext_decode_batch(qcur_ + tb * NH * HD, st.extended->query, sel_ + (size_t) tb * cap_, cap_, s,
+                                         attn_ + tb * NH * HD, attn_scratch_ + (size_t) tb * attn_scratch_floats_, n, cs,
+                                         static_cast<KvExtFormat>(st.extended->binding.format));
+                else
+#endif
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           attn_step, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -3247,6 +3342,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
+                if (st.extended && !m_kv_status_ && !qsa_extended_copy_status(st, cs)) {
+                    err = "verify: extended KV status copy failed";
+                    return false;
+                }
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
@@ -3923,6 +4022,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
 #endif
         }
+#if defined(STRATA_HAS_KV_EXT)
+    if (m_kv_status_ && !collect_extended_status(ss, g, lb_, le_, m_kv_status_, cs, err)) return false;
+#endif
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];
@@ -4211,7 +4313,12 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
+    if (!(kv_graph_key_ == session_kv_graph_key(*ss_))) {
+        err = "verify: extended KV graph binding changed";
+        return false;
+    }
     const bool is_tree = active_tree_ != nullptr;
+    if (is_tree && qsa_kv_extended()) { err = "verify: extended KV does not support tree windows"; return false; }
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -4386,6 +4493,10 @@ bool Verifier::capture(int T, std::string& err) {
 }
 
 bool Verifier::capture_commit(std::string& err) {
+    if (!(kv_graph_key_ == session_kv_graph_key(*ss_))) {
+        err = "verify: extended KV commit graph binding changed";
+        return false;
+    }
     if (commit_exec_ != nullptr) return true;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -4404,6 +4515,7 @@ bool Verifier::capture_commit(std::string& err) {
     try {
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
+        if (qsa_kv_extended()) ok = commit_extended_rows(ss, g, lb_, le_, step_, (uint32_t) MT, cs_, commit_, err);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -5273,6 +5385,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+        if (!check_kv_status(err)) return false;
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -5301,6 +5414,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (!check_kv_status(err)) return false;
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -5890,18 +6004,42 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
 #endif
 }
 
+bool Verifier::check_kv_status(std::string& err) const {
+    if (!qsa_kv_extended()) return true;
+    int64_t failed = h_kv_status_ ? *h_kv_status_ - 1 : -1;
+    if (!h_kv_status_) {
+        for (int64_t l = lb_, qi = lb_ / g_->qsa_interval; l < le_; ++l) {
+            if (!is_qsa_layer(*g_, l)) continue;
+            const auto& layer = ss_->qsa_states[qi++];
+            if (!layer.extended || !layer.host_step || layer.host_step[strata::kernels::kStepCount] != 0) {
+                failed = l;
+                break;
+            }
+        }
+    }
+    if (failed < 0) return true;
+    err = "verify: extended KV state or exact history is invalid at layer " + std::to_string(failed);
+    return false;
+}
+
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
 #endif
     const OnDevice on_device(device_);
+    if (n_keep == 0 && last_t_ > 0 && qsa_kv_extended()) {
+        if (!rollback_extended_indexer(*ss_, *g_, lb_, le_, tail_snap_, last_pos0_, cs_, err)) return false;
+        last_t_ = 0;
+        return next_ == nullptr || next_->commit(0, err);
+    }
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (!capture_commit(err)) return false;
     const Clock::time_point t0 = Clock::now();
+    const bool overlap_kv_commit = qsa_kv_extended() && next_ != nullptr;
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+    if (last_t_ == 1 && !qsa_kv_extended() && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -5932,10 +6070,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        if ((!g_commit_async || next_ != nullptr) && !overlap_kv_commit) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
-        } else {
+        } else if (!overlap_kv_commit) {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
             (void) cudaStreamQuery(cs_);
@@ -5955,7 +6093,19 @@ bool Verifier::commit(int n_keep, std::string& err) {
     }
 #endif
     ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit(n_keep, err);
+    const bool downstream_ok = next_ == nullptr || next_->commit(n_keep, err);
+    if (overlap_kv_commit) {
+        // Accepted rows are already known. The stages commit disjoint layer
+        // state, so submit both before waiting on this stage.
+        const auto wait_start = Clock::now();
+        const auto status = cudaStreamSynchronize(cs_);
+        ms_commit += ms_since(wait_start);
+        if (status != cudaSuccess && downstream_ok) {
+            err = std::string("verify: commit: ") + cudaGetErrorString(status);
+            return false;
+        }
+    }
+    return downstream_ok;
 }
 
 bool Verifier::commit_deferred() const {
@@ -5963,7 +6113,7 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
+    const bool self = last_t_ == 1 && !qsa_kv_extended() && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }
@@ -6715,6 +6865,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err, bool allow_ple_overlap) {
     using namespace strata::kernels;
+    if (qsa_kv_extended()) { err = "verify: extended KV does not support multi-slot windows"; return false; }
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
     // batch window keeps kVerifyMaxT rows (the row tables below) when max_t is longer (--lookup-max-t)
@@ -7414,8 +7565,13 @@ bool Verifier::copy_logits(int t, float* host) const {
     return strata::metal_engine::window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0) return false;
+    const OnDevice on_device(device_);
     ensure_full_logits(last_t_, true);
+    if (head_bitplane_used_) {
+        const_cast<Verifier*>(this)->ensure_head_logits(last_t_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) return false;
+    }
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -7447,6 +7603,7 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
 bool Verifier::capture_all(std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
+    if (qsa_kv_extended()) { err = "verify: extended KV does not support pipelined windows"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     struct NoEvict {   // every size is wanted at once here: a capture must not free another size's graph

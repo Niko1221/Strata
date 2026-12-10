@@ -181,6 +181,134 @@ int main() {
         if (golden) std::printf("golden size %zu hash %016llx\n", g.size(), (unsigned long long)h);
         check(g.size() == kGoldenSize && h == kGoldenHash, "golden: the fixed sample's file bytes are unchanged");
     }
+    using namespace strata::kernels;
+    for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4,
+                        KvExtFormat::Kvarn2, KvExtFormat::Kvarn3, KvExtFormat::Kvarn4, KvExtFormat::Kvarn5,
+                        KvExtFormat::Kvarn6, KvExtFormat::Kvarn7, KvExtFormat::Kvarn8}) {
+        const uint32_t bits = kv_ext_kvarn_bits((uint32_t) format);
+        const bool records = bits != 0;
+        const uint32_t end = records ? 665 : 2713;
+        SavedConversation ext;
+        ext.live = checkpoint(end, 1);
+        ext.layer_hi = 40;
+        ConversationKv& layer = ext.kv.emplace_back();
+        layer.format = kExtendedConversationKv;
+        layer.cells = (end + 3) & ~3u; layer.heads = 2; layer.head_dim = 256; layer.page_size = 4;
+        layer.pooled_rows = end / 4 + 1; layer.idx_dim = 128;
+        ExtendedKvMetadata m;
+        m.record_version = records ? kv_ext_kvarn_record_version : 0u;
+        m.format = (uint32_t) format;
+        m.basis = format == KvExtFormat::K8V4 ? 2 : 3; m.iterations = records ? 16 : 0;
+        m.tail = records ? 128 : 2048;
+        m.rewind = 128;
+        m.group = records ? 128 : 0;
+        m.end = end; m.sealed = records ? 512 : 0;
+        m.valid_from = kv_ext_retained_lower_bound(end, m.tail, m.rewind, m.group);
+        m.k_body = records ? 16 * kv_ext_kvarn_record_bytes(bits) :
+            layer.cells * (format == KvExtFormat::Q4_0 ? 288 : 528);
+        m.v_body = format == KvExtFormat::K8V4 ? layer.cells * 288 : m.k_body;
+        const std::array<uint64_t, 4> sizes{m.k_body, m.v_body,
+                                            (m.end - m.valid_from) * 1024, (m.end - m.valid_from) * 1024};
+        ExtendedKvView::allocate(layer, m, sizes, layer.pooled_rows * 128 * sizeof(float));
+        ExtendedKvView view;
+        check(view.bind(layer, m.end), "extended layer binds validated v2 metadata");
+        for (size_t i = 0; i < sizes.size() + 1; ++i) {
+            const auto [part, offset] = view.part(layer, i);
+            const auto n = i < sizes.size() ? sizes[i] : layer.pooled.size();
+            const_cast<ConversationBuffer*>(part)->visit(offset, n, [&](uint8_t* p, size_t count, size_t) {
+                std::memset(p, (int) i + 1, count);
+                return true;
+            });
+        }
+        const fs::path v2 = dir / (records ? "kvarn" + std::to_string(bits) + "-v2.bin" : "pt-v2.bin");
+        size_t size = 0, read = 0;
+        check(session_file_write(v2.string(), ext, id, size, error), "write v2");
+        const auto raw = slurp(v2);
+        SavedConversation meta = ext;
+        meta.kv.clear();
+        SessionKvSource source;
+        source.format = layer.format; source.cells = layer.cells; source.heads = layer.heads;
+        source.head_dim = layer.head_dim; source.page_size = layer.page_size;
+        source.pooled_rows = layer.pooled_rows; source.idx_dim = layer.idx_dim;
+        source.extended = m;
+        std::copy(sizes.begin(), sizes.end(), source.sizes.begin());
+        source.sizes[4] = layer.pooled.size();
+        source.read = [&](size_t part, size_t offset, void* dst, size_t count) {
+            const auto [buffer, base] = view.part(layer, part);
+            return buffer->read(dst, base + offset, count);
+        };
+        const auto streamed = dir / "streamed-v2.bin";
+        size_t streamed_size = 0;
+        check(session_file_write(streamed.string(), meta, std::vector<SessionKvSource>{source}, id, streamed_size, error) &&
+              streamed_size == size && slurp(streamed) == raw, "streaming and RAM encoding produce identical v2 bytes");
+        if (std::getenv("STRATA_SESSION_GOLDEN_PRINT"))
+            std::printf("v2 format %u size %zu hash %016llx\n", m.format, size,
+                        (unsigned long long) session_hash64(raw.data(), raw.size(), 0));
+        check(raw.size() == size && raw[8] == 2, "v2 uses version 2 and the existing envelope");
+        SessionReadLimits limits;
+        limits.extended_policy = m;
+        limits.max_kv_extension_bytes = {size};
+        SavedConversation loaded;
+        check(session_file_read(v2.string(), id, loaded, read, error, limits) && read == size &&
+              same(ext, loaded), "typed v2 extension round trip");
+        limits.max_kv_extension_bytes = {1};
+        check(!session_file_read(v2.string(), id, loaded, read, error, limits) &&
+              error.find("layer allocation cap") != std::string::npos && same(ext, loaded),
+              "v2 rejects an allocation exceeding the per-layer extension cap");
+        limits.max_kv_extension_bytes = {size};
+        if (records)
+            limits.extended_policy->format = (uint32_t) kv_ext_kvarn_format_for_bits(bits == 8 ? 2 : bits + 1);
+        else
+            limits.extended_policy->tail = 128;
+        check(!session_file_read(v2.string(), id, loaded, read, error, limits) && same(ext, loaded),
+              "v2 policy mismatch does not publish a replacement image");
+        auto corrupt = raw;
+        const auto marker = reinterpret_cast<const char*>(&m);
+        const auto start = std::search(corrupt.begin(), corrupt.end(), marker, marker + sizeof(m));
+        check(start != corrupt.end(), "v2 contains the exact extended metadata");
+        const auto extent = (size_t) (start - corrupt.begin());
+        corrupt[extent + offsetof(ExtendedKvMetadata, sealed)] ^= 1;
+        const uint64_t digest = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
+        std::memcpy(corrupt.data() + corrupt.size() - 16, &digest, sizeof(digest));
+        {
+            std::ofstream out(v2, std::ios::binary | std::ios::trunc);
+            out.write(corrupt.data(), (std::streamsize) corrupt.size());
+        }
+        check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
+              "v2 rejects a wrong seal frontier with a valid digest");
+        corrupt = raw;
+        const uint32_t old_extension = records ? kv_ext_kvarn_record_version : 1u;
+        std::memcpy(corrupt.data() + extent, &old_extension, sizeof(old_extension));
+        const uint64_t old_digest = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
+        std::memcpy(corrupt.data() + corrupt.size() - 16, &old_digest, sizeof(old_digest));
+        spit(v2, corrupt);
+        check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
+              "v2 rejects the old extended metadata layout with a valid digest");
+        if (records) {
+            corrupt = raw;
+            const uint16_t legacy_layout = 1;
+            std::memcpy(corrupt.data() + extent + offsetof(ExtendedKvMetadata, record_version),
+                        &legacy_layout, sizeof(legacy_layout));
+            const uint64_t legacy_digest = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
+            std::memcpy(corrupt.data() + corrupt.size() - 16, &legacy_digest, sizeof(legacy_digest));
+            spit(v2, corrupt);
+            check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
+                  "v2 rejects feature-major K records with a valid digest");
+        }
+        if (records) {
+            for (size_t offset : {0u, 256u, 512u}) {
+                corrupt = raw;
+                const size_t half = extent + sizeof(m) + 2048 * bits + offset;
+                corrupt[half] = 0;
+                corrupt[half + 1] = 0x7c;
+                const uint64_t hash = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
+                std::memcpy(corrupt.data() + corrupt.size() - 16, &hash, sizeof(hash));
+                spit(v2, corrupt);
+                check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
+                      "v2 rejects nonfinite binary16 record metadata");
+            }
+        }
+    }
     check(written == fs::file_size(good), "write reports the file size");
     check(no_temp(dir), "no temporary left behind");
     {
@@ -244,7 +372,7 @@ int main() {
     // wrong version: header field patched and header hash recomputed so only the version differs
     {
         auto d = image;
-        uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
+        uint32_t v = 3; std::memcpy(d.data() + 8, &v, 4);
         const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
         const fs::path p = dir / "ver.bin"; spit(p, d);
         check(rejects(p, id, "version"), "unknown version rejected");

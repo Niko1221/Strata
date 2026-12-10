@@ -1,0 +1,40 @@
+include_guard(GLOBAL)
+
+function(strata_kv_ext_enabled result)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    set(${result} TRUE PARENT_SCOPE)
+  else()
+    set(${result} FALSE PARENT_SCOPE)
+  endif()
+endfunction()
+
+function(strata_add_kv_ext_sources target)
+  strata_kv_ext_enabled(_enabled)
+  if(NOT _enabled)
+    return()
+  endif()
+
+  set(_cuda "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../src/kernels/cuda")
+  set(_precise "${_cuda}/kv_ext.cu" "${_cuda}/kv_kvarn.cu")
+  target_sources(${target} PRIVATE ${_precise}
+    "${_cuda}/qsa_ext_decode_attn.cu" "${_cuda}/qsa_ext_prompt_attn.cu")
+  set_source_files_properties(${_precise} PROPERTIES
+    COMPILE_OPTIONS "--fmad=false;$<$<NOT:$<BOOL:${MSVC}>>:-Xcompiler=-ffp-contract=off>")
+  target_compile_definitions(${target} PUBLIC STRATA_HAS_KV_EXT=1)
+endfunction()
+
+function(strata_add_kv_ext_tests kernels runtime includes)
+  strata_kv_ext_enabled(_enabled)
+  if(NOT _enabled)
+    return()
+  endif()
+
+  foreach(_test IN ITEMS kv_kvarn_codec_test.cpp kv_ext_cuda_parity.cu kv_ext_attn_parity.cu)
+    get_filename_component(_target "${_test}" NAME_WE)
+    add_executable(${_target} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/${_test}")
+    target_include_directories(${_target} PRIVATE ${includes})
+    target_link_libraries(${_target} PRIVATE ${kernels} ${runtime})
+    add_test(NAME ${_target} COMMAND ${_target})
+    set_tests_properties(${_target} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+endfunction()
