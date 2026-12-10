@@ -318,8 +318,7 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
-AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
-UI and fall back cleanly to MTP if a config requests it.
+Control offers Qwen4 GGUF DFlash 2 on supported Intel Arc builds. A named launch on Battlemage uses the linear verifier. AMD (`hip`), Mac (`metal`) and pre-Turing NVIDIA (`sm_70` V100) fall back to MTP if a config requests DFlash 2.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
 `"drafting": "dflash2"` with either `"draft_model": "<path>"` or

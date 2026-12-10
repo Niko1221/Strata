@@ -439,6 +439,8 @@ The Qwen4 resident HC upmix uses the existing `STRATA_HC_UPMIX` setting and requ
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
+On qualifying Battlemage GGUF builds, Control's named DFlash 2 launch uses linear verification with a six-row window. Explicit draft models and window sizes are preserved. Auto retains its plain plus lookup policy for Unsloth builds.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.
