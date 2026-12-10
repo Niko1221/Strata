@@ -36,4 +36,12 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) 
     return std::min<int64_t>(max_context, (cells + step - 1) / step * step);
 }
 
+/// Whether `kvg_trim` should move a tail slot's current occupant back into a reclaimed front slot (`m.src`):
+/// only when the tail slot is strictly larger than the front slot (`dst_room > src_room`, avoiding wasted D2D
+/// copies on uniform-layer models and preventing capacity downgrades across repeated grow/trim cycles) and the
+/// current occupant's blob fits inside the reclaimed front slot.
+inline bool kv_trim_should_undo_move(uint64_t src_room, uint64_t dst_room, uint64_t occupant_blob_bytes) {
+    return dst_room > src_room && occupant_blob_bytes > 0 && occupant_blob_bytes <= src_room;
+}
+
 }  // namespace strata::core
