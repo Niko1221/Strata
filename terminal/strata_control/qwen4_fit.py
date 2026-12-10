@@ -275,17 +275,22 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
 
 
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
-            metal: bool = False, backend: str | None = None, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
+            metal: bool = False, backend: str | None = None, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False, on_main: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "drive": where the build lives on this PC.  "drive": the build does not fit the memory it may use, so the least-used parts are read from the drive (slower, never wrong);
-    nothing is refused for it (owner ruling: the app never blocks a download or a run)."""
+    nothing is refused for it (owner ruling: the app never blocks a download or a run).
+    When `on_main=True` (a `.strata` build running on the main `strata` engine on CUDA/HIP/SYCL), spilled experts live in the OS RAM page cache (not pinned RAM) and are computed by the CPU pool."""
     if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
         return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
-    need = vram_need_gib(build, ctx, vision, mtp, loop, kv)
+    need = main_vram_need_gib(build, ctx, vision, mtp, loop, kv) if (on_main and build in BUILD_BYTES) else vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
         budget = strix_card_budget_gib(vram_gib or ram_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
         ple_pool = 0.0 if (ple_on_ssd or gpu_cap_gib is not None) else ple_gib(ple)
         return "unified" if need + ple_pool <= budget else "drive"
     spill = max(0.0, need - float(vram_gib or 0.0))
+    if on_main and build in BUILD_BYTES:                      # main `strata` engine: spilled .strata experts stay in the RAM page cache and run on the CPU pool (no pinned arena, PLE read direct from SSD)
+        if spill <= 0.0:
+            return "resident"
+        return "hybrid" if float(ram_gib or 0.0) >= spill + OS_RESERVE_GIB else "drive"
     if build in BUILD_BYTES and str(backend or "cuda").lower() in ("cuda", "hip"):      # a .strata build on NVIDIA or AMD: the engine reads the PLE table from the drive and tiers the experts (card, pinned RAM, drive); HIP launches the same way with the engine defaults
         if spill <= 0.0:
             return "resident"
@@ -386,6 +391,69 @@ def kv_step_note(build: str, wanted: str, used: str, ctx: int | None) -> str:
     return f"The conversation memory (K/V cache) is {used} instead of {wanted} so that {int(ctx or DEFAULT_CONTEXT) // 1024}K tokens fit in this PC's memory."
 
 
+STRATA_SPILL_GGUF_ENV = "STRATA_QWEN4_SPILL_GGUF"
+
+
+def spill_gguf_enabled(env: dict | None = None) -> bool:
+    """Opt-in stopgap switch (`STRATA_QWEN4_SPILL_GGUF=1`): when running on `strata-q4-lite` (`on_main=False`)
+    and a `.strata` build would spill VRAM on a 12-16 GB discrete card, recommend a fast GGUF build
+    (`UD-Q4_K_XL` / `GSQ-RCO-IQ3_S`) instead of PCIe-thrashing `.strata`. Off by default."""
+    import os
+    raw = (os.environ if env is None else env).get(STRATA_SPILL_GGUF_ENV)
+    return raw is not None and str(raw).strip().lower() not in ("", "0", "false", "off", "no")
+
+
+def main_vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
+    """Total VRAM (GiB) to keep `build` resident on the main `strata` engine (converted dense GGUF + mapped `.strata` experts + optional MTP/Loop/Vision + K/V + work)."""
+    n = (BUILD_BYTES[build] - STRATA_TRUNK_BYTES) + METAL_DENSE_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
+    return n / GIB + (VISION_GPU_GIB if vision else 0.0) + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+def main_spilled_expert_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
+    """How many GiB of `.strata` experts spill to RAM page cache (computed by the CPU pool) on the main `strata` engine."""
+    need = main_vram_need_gib(build, ctx, vision, mtp, loop, kv)
+    return max(0.0, need - float(vram_gib or 0.0))
+
+
+def recommend_build(
+    vram_gib: float | None,
+    ram_gib: float,
+    *,
+    unified: bool = False,
+    ctx: int | None = None,
+    backend: str | None = None,
+    on_main: bool = False,
+    spill_gguf: bool | None = None,
+    env: dict | None = None,
+    gpu_cap_gib: float | None = None,
+    ple_on_ssd: bool = False,
+) -> dict:
+    """Extended recommendation rule supporting the main-engine `.strata` route (`on_main=True`) and the §3.2
+    spill stopgap (`STRATA_QWEN4_SPILL_GGUF=1` / `spill_gguf=True`).
+
+    - When `on_main=False` and `spill_gguf` is off (the default): returns the exact result of `recommend(...)`.
+    - When `on_main=True`: spilled `.strata` experts live in the RAM page cache (`RAM >= spilled_expert_bytes + OS_RESERVE_GIB`)
+      and run on the CPU pool instead of PCIe thrashing; returns `{"build", "ple", "mode", "on_main": True, "spilled_gib"}`.
+    - When `on_main=False` and `spill_gguf` is on: if a discrete CUDA/HIP card in the 12-16 GB spill band would spill `.strata`
+      experts off VRAM, recommends `UD-Q4_K_XL` (when RAM >= 32 GiB) or `GSQ-RCO-IQ3_S` (tighter RAM/16 GB card); cards where
+      the `.strata` build fits completely keep `.strata`."""
+    rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
+    if on_main:
+        b = rec["build"]
+        spilled = 0.0 if unified else main_spilled_expert_gib(b, vram_gib, ctx, mtp=True, kv="int8")
+        m = mode_of(b, vram_gib, ram_gib, rec["ple"], unified=unified, ctx=ctx, mtp=True, kv="int8", backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd, on_main=True)
+        return {**rec, "mode": m, "on_main": True, "spilled_gib": round(spilled, 2)}
+    use_stopgap = spill_gguf_enabled(env) if spill_gguf is None else bool(spill_gguf)
+    be = str(backend or "cuda").lower()
+    if use_stopgap and not unified and be in ("cuda", "hip") and vram_gib is not None and 0 < float(vram_gib) < 22.0:
+        v = float(vram_gib)
+        need = vram_need_gib(rec["build"], ctx, mtp=True, kv="int8")
+        if v < need:
+            pick = "UD-Q4_K_XL" if float(ram_gib or 0.0) >= 32.0 else "GSQ-RCO-IQ3_S"
+            return {"build": pick, "ple": rec["ple"], "stopgap": True}
+    return rec
+
+
 def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, backend: str | None = None,
               gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
     """{"build", "ple"}: what this PC gets by default (the rule above).  `backend` "metal": the Mac's .strata tiers (metal_pool_gib)."""
@@ -400,7 +468,7 @@ def recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False, 
 
 def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: int | None = None, disk_free_gb: float | None = None, build: str | None = None,
            ple: str | None = None, vision: bool = True, mtp: bool = True, loop: bool = False, backend: str | None = None, kv: str | None = None, kv_auto: bool = False,
-           gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> dict:
+           gpu_cap_gib: float | None = None, ple_on_ssd: bool = False, on_main: bool = False) -> dict:
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
@@ -413,29 +481,32 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if kv_auto:                                           # nobody named a K/V format: the build's default, stepped down while the context does not fit (int8 -> k8v4 -> q4_0)
         from strata_control import qwen4_family
         kv, kv_stepped = kv_step_down(b, ctx, vram_gib, ram_gib, kv=kv, unified=unified, ple=p, mtp=mtp, loop=loop, ready=qwen4_family.kv_choices(b, backend))      # a Mac has int8 only: nothing to step to
-    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
-    need = metal_pool_gib(b, ctx, mtp, kv) if metal else vram_need_gib(b, ctx, False, mtp, loop, kv)
+    mode = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, vision=False, mtp=mtp, loop=loop, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd, on_main=on_main)
+    need = metal_pool_gib(b, ctx, mtp, kv) if metal else (main_vram_need_gib(b, ctx, False, mtp, loop, kv) if on_main else vram_need_gib(b, ctx, False, mtp, loop, kv))
     warnings: list[str] = []
     if metal:
         ram_need = need + UMA_RESERVE_GIB
     elif unified:
         ram_need = (need + IGPU_CAP_RESERVE_GIB) if strix_ssd else (need + ple_gib(p) + UMA_RESERVE_GIB)
+    elif on_main:
+        spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
+        ram_need = spill + OS_RESERVE_GIB
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
     if mode == "drive":
         have = float(ram_gib or 0.0) if (unified or metal) else float(vram_gib or 0.0) + float(ram_gib or 0.0)
         warnings.append(f"{b} needs about {ram_need:.0f} GB; this PC has {have:.0f} GB.")
-    elif strata_below_floor(b, vram_gib, unified, backend):
+    elif not on_main and strata_below_floor(b, vram_gib, unified, backend):
         warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
-    elif not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
+    elif not on_main and not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of Compact; the rest of the model is read from RAM, which is slower.")
     if build in BUILD_BYTES and build != rec["build"] and ORDER.index(build) > ORDER.index(rec["build"]):
         warnings.append(f"{build} is bigger than this PC's memory suits (the rule recommends {rec['build']}).")
     if p == "Q8" and ple not in PLE_BYTES and mode == "drive":
         p = "Q4"
     files = [model_file_of(b), ple_file_of(p)] + (["Qwen4-35B-A3B-Vision.strata"] if vision else []) + (["Qwen4-35B-A3B-MTP.strata"] if mtp else []) + (["Qwen4-35B-A3B-Loop.safetensors"] if loop else [])
-    dl = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0)       # (a Mac also writes the converted dense GGUF)
+    dl = disk_gb(b, p, vision, mtp, loop) + (METAL_STRATA_DISK_EXTRA_GB[b] if (metal or on_main) else 0.0)       # (Mac and main-engine routes also write the converted dense GGUF)
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),

@@ -47,5 +47,8 @@
  "ui46": "Omitir esta pregunta y dejar que el asistente continúe",
  "ui47": "Omitiendo…",
  "ui48": "Enviando…",
- "ui49": "Responde la pregunta de arriba para continuar…"
+ "ui49": "Responde la pregunta de arriba para continuar…",
+ "ui50": "Pregunta a la espera de su respuesta",
+ "ui51": "Expandir pregunta",
+ "ui52": "Minimizar pregunta"
 }

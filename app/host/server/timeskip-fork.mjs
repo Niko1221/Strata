@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath } from './timeskip.mjs';
+import { copyTree } from './copy-tree.mjs';
 import { isViewStep } from './agent/plan.mjs';
 
 /** The note both agents carry on every step: the work is in a copy, unattended, on whatever machine this is. */
@@ -27,7 +28,7 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
 /** Copy a project folder for a trial, without dependency/VCS folders. */
 export function copyProject(from, to) {
   mkdirSync(to, { recursive: true });
-  cpSync(from, to, { recursive: true, force: true, filter: src => !SKIP.has(src.split(sep).pop()) || resolve(src) === resolve(from) });
+  copyTree(from, to, { force: true, filter: src => !SKIP.has(src.split(sep).pop()) || resolve(src) === resolve(from) });      // (not cpSync: #8466, copy-tree.mjs)
 }
 
 /** The question that picks the lever. */
@@ -380,7 +381,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       const back = join(dir, r.id, 'rollback');
       if (restore) {
         if (!existsSync(back)) throw new Error('There is nothing to put back.');
-        cpSync(back, r.workspace, { recursive: true, force: true });
+        copyTree(back, r.workspace, { force: true });
         for (const rel of readIndex(back).created) { try { rmSync(join(r.workspace, rel), { force: true }); } catch { /* gone */ } }
         rmSync(back, { recursive: true, force: true });
         r.decision = null;

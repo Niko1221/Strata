@@ -131,5 +131,7 @@
  "q472": "Décharger au repos",
  "q473": "Cache de prompt",
  "q474": "Niveau de raisonnement",
- "q475": "Mémoire graphique laissée libre"
+ "q475": "Mémoire graphique laissée libre",
+ "q476": "Utiliser le moteur strata principal",
+ "q477": "Optionnel\u00a0: convertit une fois la partie dense de Compact/Balanced/Ultra et exécute les experts routés sur place dans le moteur strata principal avec déchargement sur le pool CPU (définit STRATA_QWEN4_ON_MAIN=1)."
 }
