@@ -1181,6 +1181,15 @@ every turn, is encoded once.
 On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU encoder takes ~850 expert slots of a 16 GB card's ~4,500
 (about 5% of decode). `--vision gpu` is kept with a note.
 
+**Fused attention on NVIDIA (opt-in).** With `"env": {"STRATA_VIT_FA": "1"}` in this section, the GPU encoder computes its
+attention in one kernel instead of the cuBLAS products and needs no VRAM for the attention scores. It needs a card with compute
+capability 7.5 or newer and an encoder built with code for it: the released cuda12 and cuda13 packages carry it for RTX 20, 30,
+40 and 50 cards, the cuda12 package also for the A100 and as PTX for the H100 (an RTX 2080 Ti and an RTX 3090 ran it so far). On
+Turing (RTX 20), it accumulates two FP16 K=8 matrix operations in place of Ampere's K=16 operation. It rounds in other places
+than the cuBLAS path, so its results are close to the default's, not bit for bit the same. On an unsupported card or build, or
+with a head size greater than 96 or not a multiple of 8, the encoder prints one line and keeps the cuBLAS path. Unset or `0`,
+nothing changes.
+
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
