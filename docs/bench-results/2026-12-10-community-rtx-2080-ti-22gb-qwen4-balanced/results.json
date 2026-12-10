@@ -1,0 +1,345 @@
+{
+  "report_date": "2026-12-10",
+  "contributor": "olayying",
+  "protocol": "custom-4-arm-ab (not strata bench run standard-v1)",
+  "evidence_status": "custom source build (Strata v0.2.29 3f72fa282604, strata-q4-lite 0.1.77 + PR #9152 + PR #9153), greedy temperature=0, 1 run per arm",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 2080 Ti (22 GB modified)",
+    "gpu_arch": "sm_75",
+    "gpu_sms": 68,
+    "gpu_vram_mib": 22528,
+    "gpu_vram_reported_gib": 21.5,
+    "pcie": "PCIe 3.0 x16",
+    "power_limit_w": 250,
+    "max_power_limit_w": 280,
+    "cooling_note": "Custom modded fan; hits 85-88 C software thermal throttle under sustained load",
+    "cpu": "AMD EPYC 7F72 24-Core Processor (1 socket, 24C/48T)",
+    "ram_gib": 125,
+    "storage": "ZFS pool (local model files)"
+  },
+  "software": {
+    "os": "Ubuntu 24.04.2 LTS",
+    "kernel": "7.0.0-38-generic",
+    "nvidia_driver": "595.99.02",
+    "cuda_toolkit": "13.0.48",
+    "compiler": "gcc-13 / g++-13",
+    "strata_base_commit": "3f72fa282604 (v0.2.29)",
+    "engine_version": "strata-q4-lite 0.1.77",
+    "cmake_flags": "-DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=75 -DQ4LITE_BW_Q4=ON",
+    "patches": [
+      "https://github.com/Niko1221/Strata/pull/9152",
+      "https://github.com/Niko1221/Strata/pull/9153"
+    ]
+  },
+  "model": {
+    "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+    "tier": "Balanced",
+    "files": {
+      "trunk_and_experts": {
+        "filename": "Qwen4-35B-A3B-Balanced.strata",
+        "sha256": "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"
+      },
+      "ple": {
+        "filename": "Qwen4-35B-A3B-PLE-Q8_0.gguf",
+        "sha256": "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"
+      },
+      "mtp": {
+        "filename": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
+        "sha256": "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"
+      }
+    }
+  },
+  "common_settings": {
+    "max_ctx": 131072,
+    "kv": "int8",
+    "spec": 2,
+    "embed_host": "on",
+    "ple_io": "mmap",
+    "env": {
+      "STRATA_SM75_PERF": "1",
+      "STRATA_Q4_NO_CHUNK": "1"
+    },
+    "sampling": {
+      "temperature": 0.0,
+      "reasoning_effort": "low"
+    },
+    "runs_per_arm": 1,
+    "ttft_s": null
+  },
+  "arms": [
+    {
+      "name": "stock_c256",
+      "env_extra": {},
+      "chunk_requested": null,
+      "chunk_effective": 256,
+      "vram_reserve_requested_mib": 1150,
+      "vram_reserve_effective_mib": 1259,
+      "lookup_args": [],
+      "start_temp_c": 47,
+      "ready_s": 15.1,
+      "ready_gpu": { "temp_c": 51, "power_w": 55.7, "vram_mib": 21648 },
+      "mixers_state_arena_mib": 368.7,
+      "experts_vram": 9550,
+      "experts_vram_gib": 17.10,
+      "experts_host": 690,
+      "experts_host_gib": 1.10,
+      "mtp_scratch_kv_mib": 309,
+      "gpu_lru": null,
+      "dma_stager": null,
+      "warmup": { "in_tokens": 26, "out_tokens": 3, "tg_tps": 45.7 },
+      "requests": {
+        "fresh_4k": {
+          "in_tokens": 9169,
+          "reused_tokens": 0,
+          "out_tokens": 200,
+          "wall_s": 20.85,
+          "pp_tps": 485.8,
+          "tg_tps": 104.4,
+          "ttft_s": null,
+          "draft_accepted": 129,
+          "draft_offered": 134,
+          "draft_accept_pct": 96.3
+        },
+        "quant_json_dsl": {
+          "in_tokens": 209,
+          "reused_tokens": 0,
+          "out_tokens": 700,
+          "wall_s": 8.79,
+          "pp_tps": 430.3,
+          "tg_tps": 85.0,
+          "ttft_s": null,
+          "draft_accepted": 385,
+          "draft_offered": 531,
+          "draft_accept_pct": 72.5
+        },
+        "fresh_16k": {
+          "in_tokens": 33055,
+          "reused_tokens": 0,
+          "out_tokens": 160,
+          "wall_s": 71.08,
+          "pp_tps": 478.9,
+          "tg_tps": 81.5,
+          "ttft_s": null,
+          "draft_accepted": 100,
+          "draft_offered": 112,
+          "draft_accept_pct": 89.3
+        }
+      },
+      "end_gpu": { "temp_c": 85, "power_w": 208.3, "vram_mib": 21692 },
+      "checkpoint_test": {
+        "turn1_in_tokens": 5273,
+        "turn1_out_tokens": 48,
+        "turn1_pp_tps": 460.5,
+        "turn1_tg_tps": 76.8,
+        "turn1_reasoning_chars": 163,
+        "turn2_in_tokens": 5302,
+        "turn2_cached_tokens": 5273,
+        "turn2_cached_pct": 99.5,
+        "turn2_restored_wall_s": 1.29,
+        "turn2_cold_wall_s": 12.83,
+        "exact_match": true
+      }
+    },
+    {
+      "name": "bw_fast_c512_r1950",
+      "env_extra": { "STRATA_BW_Q4": "1" },
+      "chunk_requested": 512,
+      "chunk_effective": 512,
+      "vram_reserve_requested_mib": 1950,
+      "vram_reserve_effective_mib": 1950,
+      "lookup_args": [],
+      "start_temp_c": 64,
+      "ready_s": 16.6,
+      "ready_gpu": { "temp_c": 66, "power_w": 61.3, "vram_mib": 21070 },
+      "mixers_state_arena_mib": 265.6,
+      "experts_vram": 9053,
+      "experts_vram_gib": 16.24,
+      "experts_host": 1187,
+      "experts_host_gib": 1.96,
+      "mtp_scratch_kv_mib": 420,
+      "gpu_lru": "64 slots x 2.58 MiB = 165.0 MiB",
+      "dma_stager": "2 x 151 MiB",
+      "warmup": { "in_tokens": 26, "out_tokens": 3, "tg_tps": 40.4 },
+      "requests": {
+        "fresh_4k": {
+          "in_tokens": 9169,
+          "reused_tokens": 0,
+          "out_tokens": 200,
+          "wall_s": 12.47,
+          "pp_tps": 893.1,
+          "tg_tps": 93.1,
+          "ttft_s": null,
+          "draft_accepted": 119,
+          "draft_offered": 141,
+          "draft_accept_pct": 84.4
+        },
+        "quant_json_dsl": {
+          "in_tokens": 209,
+          "reused_tokens": 0,
+          "out_tokens": 700,
+          "wall_s": 8.03,
+          "pp_tps": 451.6,
+          "tg_tps": 93.2,
+          "ttft_s": null,
+          "draft_accepted": 396,
+          "draft_offered": 528,
+          "draft_accept_pct": 75.0
+        },
+        "fresh_16k": {
+          "in_tokens": 33055,
+          "reused_tokens": 0,
+          "out_tokens": 160,
+          "wall_s": 40.20,
+          "pp_tps": 873.2,
+          "tg_tps": 70.9,
+          "ttft_s": null,
+          "draft_accepted": 93,
+          "draft_offered": 116,
+          "draft_accept_pct": 80.2
+        }
+      },
+      "end_gpu": { "temp_c": 85, "power_w": 156.0, "vram_mib": 21704 },
+      "checkpoint_test": {
+        "turn1_in_tokens": 5273,
+        "turn1_out_tokens": 48,
+        "turn1_pp_tps": 805.5,
+        "turn1_tg_tps": 77.7,
+        "turn1_reasoning_chars": 163,
+        "turn2_in_tokens": 5302,
+        "turn2_cached_tokens": 5273,
+        "turn2_cached_pct": 99.5,
+        "turn2_restored_wall_s": 1.20,
+        "turn2_cold_wall_s": 7.71,
+        "exact_match": true
+      }
+    },
+    {
+      "name": "bw_fast_c1024_r2100",
+      "env_extra": { "STRATA_BW_Q4": "1" },
+      "chunk_requested": 1024,
+      "chunk_effective": 1024,
+      "vram_reserve_requested_mib": 2100,
+      "vram_reserve_effective_mib": 2100,
+      "lookup_args": [],
+      "start_temp_c": 65,
+      "ready_s": 17.6,
+      "ready_gpu": { "temp_c": 68, "power_w": 61.6, "vram_mib": 21142 },
+      "mixers_state_arena_mib": 379.4,
+      "experts_vram": 8776,
+      "experts_vram_gib": 15.76,
+      "experts_host": 1464,
+      "experts_host_gib": 2.45,
+      "mtp_scratch_kv_mib": 641,
+      "gpu_lru": "64 slots x 2.58 MiB = 165.0 MiB",
+      "dma_stager": "1 x 230 MiB",
+      "warmup": { "in_tokens": 26, "out_tokens": 3, "tg_tps": 44.1 },
+      "requests": {
+        "fresh_4k": {
+          "in_tokens": 9169,
+          "reused_tokens": 0,
+          "out_tokens": 200,
+          "wall_s": 10.04,
+          "pp_tps": 1148.0,
+          "tg_tps": 100.2,
+          "ttft_s": null,
+          "draft_accepted": 127,
+          "draft_offered": 137,
+          "draft_accept_pct": 92.7
+        },
+        "quant_json_dsl": {
+          "in_tokens": 209,
+          "reused_tokens": 0,
+          "out_tokens": 700,
+          "wall_s": 8.34,
+          "pp_tps": 411.5,
+          "tg_tps": 90.1,
+          "ttft_s": null,
+          "draft_accepted": 396,
+          "draft_offered": 528,
+          "draft_accept_pct": 75.0
+        },
+        "fresh_16k": {
+          "in_tokens": 33055,
+          "reused_tokens": 0,
+          "out_tokens": 160,
+          "wall_s": 33.68,
+          "pp_tps": 1058.8,
+          "tg_tps": 67.6,
+          "ttft_s": null,
+          "draft_accepted": 94,
+          "draft_offered": 114,
+          "draft_accept_pct": 82.5
+        }
+      },
+      "end_gpu": { "temp_c": 85, "power_w": 133.9, "vram_mib": 21734 },
+      "checkpoint_test": null
+    },
+    {
+      "name": "bw_fast_c1024_r2100_lk6c4",
+      "env_extra": { "STRATA_BW_Q4": "1" },
+      "chunk_requested": 1024,
+      "chunk_effective": 1024,
+      "vram_reserve_requested_mib": 2100,
+      "vram_reserve_effective_mib": 2100,
+      "lookup_args": ["--lookup", "6", "--lookup-max-t", "6", "--lookup-cons", "4"],
+      "start_temp_c": 65,
+      "ready_s": 17.1,
+      "ready_gpu": { "temp_c": 67, "power_w": 119.4, "vram_mib": 21388 },
+      "mixers_state_arena_mib": 379.4,
+      "experts_vram": 8772,
+      "experts_vram_gib": 15.76,
+      "experts_host": 1468,
+      "experts_host_gib": 2.45,
+      "mtp_scratch_kv_mib": 641,
+      "gpu_lru": "64 slots x 2.58 MiB = 165.0 MiB",
+      "dma_stager": "1 x 176 MiB",
+      "warmup": { "in_tokens": 26, "out_tokens": 3, "tg_tps": 77.1 },
+      "requests": {
+        "fresh_4k": {
+          "in_tokens": 9169,
+          "reused_tokens": 0,
+          "out_tokens": 200,
+          "wall_s": 10.25,
+          "pp_tps": 1146.7,
+          "tg_tps": 90.9,
+          "ttft_s": null,
+          "draft_accepted": 121,
+          "draft_offered": 171,
+          "draft_accept_pct": 70.8
+        },
+        "quant_json_dsl": {
+          "in_tokens": 209,
+          "reused_tokens": 0,
+          "out_tokens": 700,
+          "wall_s": 7.82,
+          "pp_tps": 408.8,
+          "tg_tps": 96.6,
+          "ttft_s": null,
+          "draft_accepted": 434,
+          "draft_offered": 601,
+          "draft_accept_pct": 72.2
+        },
+        "fresh_16k": {
+          "in_tokens": 33055,
+          "reused_tokens": 0,
+          "out_tokens": 160,
+          "wall_s": 33.52,
+          "pp_tps": 1061.2,
+          "tg_tps": 70.2,
+          "ttft_s": null,
+          "draft_accepted": 94,
+          "draft_offered": 118,
+          "draft_accept_pct": 79.7
+        }
+      },
+      "end_gpu": { "temp_c": 85, "power_w": 172.2, "vram_mib": 21734 },
+      "checkpoint_test": null
+    }
+  ],
+  "observational_systemd_note": {
+    "description": "Separate live multi-turn workload under systemd with LimitMEMLOCK=infinity and --ple-io ram (not part of the controlled 4-arm A/B table)",
+    "ple_locked_ram_gib": 20.3,
+    "max_elastic_kv_cells_observed": 102403,
+    "checkpoint_restores_observed_tokens": [36971, 51180, 73217, 76874, 76874]
+  }
+}
