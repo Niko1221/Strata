@@ -14,6 +14,8 @@
 #include "pf_ring_plan.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
+#elif FNX_CUDA_PEER
+#include "cuda_nccl.h"
 #endif
 
 #include <cublas_v2.h>
@@ -156,6 +158,24 @@ __global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restri
 // w_inj[r] . xn[t]: warps 4 r .. 4 r + 3 take a quarter of D each, their sums added in order. xn = R wn rs,
 // recomputed with k_hcb_prep's operations (so its values) rather than kept as a copy
 constexpr int HCM_THREADS = 512, HCM_WPR = HCM_THREADS / 32 / HC;   // warps per inject row
+__global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj_f16(const float* __restrict__ R, const float* __restrict__ wn,
+                                                                const float* __restrict__ rs, const __half* __restrict__ up,
+                                                                float* __restrict__ mixed, __half* __restrict__ mixh) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float* Rt = R + (size_t) t * D;
+    float r_s[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) r_s[c] = rs[t * HC + c];
+    for (int i = tid; i < N; i += HCM_THREADS) {
+        float g[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) g[c] = pf_sigm(__half2float(up[(size_t) t * D + c * N + i])) * (Rt[c * N + i] * wn[c * N + i] * r_s[c]);
+        const float m = (g[0] + g[1] + g[2] + g[3]) / (float) HC;
+        mixed[(size_t) t * N + i] = m;
+        mixh[(size_t) t * N + i] = __float2half(m);
+    }
+}
+
 __global__ void __launch_bounds__(HCM_THREADS) k_hcb_mixinj(const float* __restrict__ R, const float* __restrict__ wn,
                                                             const float* __restrict__ rs, const float* __restrict__ up,
                                                             float* __restrict__ mixed, __half* __restrict__ mixh,
@@ -350,7 +370,7 @@ struct Engine::Pf {
     std::vector<std::function<void()>> post;
     int dev = 0;
     unsigned seq = 0;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
     // FNX_PF_PEER small-chunk sum (pf_common.cuh k_pfa_*): this card's mailbox [2 sets][NCARD senders][a2a_rows * N] f32 and flags [NCARD], the peers' pointers, the push kernel's counter
     int a2a_rows = 0;
     float4* a2a_box = nullptr;
@@ -373,7 +393,10 @@ struct Engine::Pf {
     unsigned att_seq[2] = {};         // a set's exchange's sequence number
     int att_pend = -1, att_pend_rows = 0;   // the chunk whose merge waits (-1: none), its rows
     float* parecv[2][NCARD];
+    float* parecv_dev[2][NCARD] = {};
     unsigned* paflags[2][NCARD];
+    bool attn_p2p = false;
+    int short_call = 0;
     // FNX_PFX_ATTN_DMA (default on): the other cards' partials are copied from the host receive buffer into device memory by the copy engine on st3, piece by
     // piece as their flags arrive, so the merge reads device memory (reading the mapped host buffer from the merge kernel stalls its SMs at PCIe speed)
     bool attn_dma = false;
@@ -498,6 +521,14 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
 // out = W . x, f32 weights [rows][cols] and activations
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
     const float one = 1.0f, zero = 0.0f;
+#if !FNX_HIP
+    static const bool pf_tf32 = env_int("FNX_PF_TF32", 1) != 0;
+    if (pf_tf32) {
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_32F, cols, x, CUDA_R_32F, cols,
+                         &zero, out, CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "sgemm tf32");
+        return;
+    }
+#endif
     ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, cols, x, cols, &zero, out, ldo), "sgemm");
 }
 #if !FNX_HIP
@@ -631,18 +662,30 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
     k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
     k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
+    static const bool hc_up_f16 = env_int("FNX_PF_HC_UP_F16", 1) != 0;
     if (p.f16acc) {
-        // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.xh,
                          CUDA_R_16F, D, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16 (hc up)");
-        k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
+        if (hc_up_f16) {
+            k_hcb_mixinj_f16<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.xh, mixed, mixh ? mixh : reinterpret_cast<__half*>(p.up32));
+            if (!mixh) ckc(cudaMemcpyAsync(p.xh, p.up32, (size_t) C * N * sizeof(__half), cudaMemcpyDeviceToDevice, s), "hc mixh");
+        } else {
+            k_f16_f32<<<grid_for((size_t) D * C), 256, 0, s>>>(p.xh, C, D, p.up32, D);
+            k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);
+        }
+    } else if (hc_up_f16) {
+        const float one = 1.0f, zero = 0.0f;
+        __half* up16 = reinterpret_cast<__half*>(p.up32);
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, up16,
+                         CUDA_R_16F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm f16out (hc up)");
+        k_hcb_mixinj_f16<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, up16, mixed, mixh ? mixh : p.xh);
     } else {
         const float one = 1.0f, zero = 0.0f;
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
+        k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);
     }
-    k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
     static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
     if (check && w_inj) {
@@ -722,8 +765,19 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool own_out = false) {
     const unsigned seq = ++p.seq;
+#if !FNX_HIP
+    static const bool short_p2p = env_int("FNX_PF_SHORT_P2P", 1) != 0;
+    if (short_p2p && p.ring.hier_p2p && !own_out && C <= 2 * MAXT && p.short_call + 2 <= 256) {
+        if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C);
+        for (int r0 = 0; r0 < C; r0 += MAXT) {
+            const int nr = std::min(MAXT, C - r0);
+            ring_sum(p.ring, x + (size_t) r0 * N, nr, (const unsigned*) (p.ctl + 1), p.short_call++, s);
+        }
+        return;
+    }
+#endif
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C);
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
     if (p.rccl) {
         const RcclApi& api = *(const RcclApi*) p.rc_api;
         const size_t n = (size_t) C * N;
@@ -741,7 +795,7 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
         return;
     }
 #endif
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
     if (p.a2a_rows > 0 && C <= p.a2a_rows && !own_out) {   // a small chunk: all-to-all and a local sum, one cross-card latency (bit-identical to the ring)
         const size_t slot4 = (size_t) p.a2a_rows * N / 4, set_off4 = (size_t) (seq & 1u) * NCARD * slot4;
         const int n4 = C * N / 4;
@@ -763,8 +817,14 @@ void pf_attn_send(Engine::Pf& p, int set, int g, int C, int r0, int nr, int i, u
     const size_t blk = attn_prompt_block_floats(C), off = attn_prompt_block_floats(r0);
     for (int d = 1; d < NCARD; ++d) {
         const int k = (g + d) % NCARD, slot = (g - k + NCARD) % NCARD - 1;
-        ckc(cudaMemcpyAsync(p.parecv[set][k] + slot * blk + off, p.apart[set] + k * blk + off,
-                            attn_prompt_block_floats(nr) * sizeof(float), cudaMemcpyDefault, s), "attn copy");   // device -> host buffer
+        if (p.attn_p2p) {
+            ckc(cudaMemcpyPeerAsync(p.parecv_dev[set][k] + slot * blk + off, p.pdev[k],
+                                    p.apart[set] + k * blk + off, p.dev,
+                                    attn_prompt_block_floats(nr) * sizeof(float), s), "attn p2p copy");
+        } else {
+            ckc(cudaMemcpyAsync(p.parecv[set][k] + slot * blk + off, p.apart[set] + k * blk + off,
+                                attn_prompt_block_floats(nr) * sizeof(float), cudaMemcpyDefault, s), "attn copy");   // device -> host buffer
+        }
         cud(cuStreamWriteValue32((CUstream) s, (CUdeviceptr) (p.paflags[set][k] + slot * ATT_PIECES_MAX + i), seq, 0), "attn flag");
     }
 }
@@ -782,7 +842,7 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
         pf_attn_send(p, set, g, C, r0, r1 - r0, i, seq, b.st2);
     }
     ckc(cudaEventRecord(p.ev_j[set], b.st2), "attn event");
-    if (p.attn_dma) {
+    if (p.attn_dma && !p.attn_p2p) {
         const size_t blk = attn_prompt_block_floats(C);
         ckc(cudaStreamWaitEvent(p.st3, p.ev_m[set], 0), "attn recv reuse");
         for (int i = 0; i < n; ++i) {
@@ -800,6 +860,16 @@ void pf_attn_start(Engine::Pf& p, CardBuf& b, uint16_t* kc, uint16_t* vc, int g,
 // its merge into att once the other cards' pieces are here and this card's sends are done; qg must still be the
 // chunk's (the merge reads its gates)
 void pf_attn_finish(Engine::Pf& p, int g, int C, int set, cudaStream_t s) {
+    if (p.attn_p2p) {
+        for (int slot = 0; slot < NCARD - 1; ++slot)
+            for (int i = 0; i < p.att_pieces; ++i)
+                cud(cuStreamWaitValue32((CUstream) s, (CUdeviceptr) (p.aflags[set] + slot * ATT_PIECES_MAX + i), p.att_seq[set],
+                                        CU_STREAM_WAIT_VALUE_GEQ),
+                    "attn wait p2p");
+        ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
+        attn_prompt_merge(p.apart[set] + (size_t) g * attn_prompt_block_floats(C), p.arecv_dev[set], p.qg, p.att, C, g, s);
+        return;
+    }
     if (p.attn_dma) {
         ckc(cudaStreamWaitEvent(s, p.ev_r[set], 0), "attn recv join");
         ckc(cudaStreamWaitEvent(s, p.ev_j[set], 0), "attn join");
@@ -837,7 +907,7 @@ void Engine::pf_seq_reset(unsigned start) {
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
         ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (p.a2a_flag) ckc(cudaMemset(p.a2a_flag, 0, NCARD * sizeof(unsigned)), "small-chunk sum flags");
 #endif
         for (unsigned* f : p.aflags) ckc(cudaMemset(f, 0, ATT_FLAG_ROWS * ATT_PIECES_MAX * sizeof(unsigned)), "attention exchange flags");
@@ -978,7 +1048,7 @@ void Engine::prefill_alloc() {
             const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD * N;   // a card's share of the rows
             r.send = palloc<__half>(share);
             for (int k = 0; k < 2; ++k) {
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
                 if (pf_peer_) {   // device memory on this card: the previous card's kernels store into it
                     for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = ppalloc<__half>(share);
                     r.ag[k] = ppalloc<__half>((size_t) pf_c_ * N);
@@ -996,7 +1066,7 @@ void Engine::prefill_alloc() {
             else
 #endif
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
             if (pf_peer_) {   // the small-chunk sum: FNX_PF_A2A_ROWS rows at most (0: always the ring)
                 const long long ar = env_int("FNX_PF_A2A_ROWS", 256);
                 p->a2a_rows = (int) std::min<long long>(std::max<long long>(ar, 0), pf_c_);
@@ -1011,7 +1081,7 @@ void Engine::prefill_alloc() {
 #endif
         }
         p->dev = b.dev;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (rccl_on_) {
             p->rccl = true;
             p->rc_f32 = env_int("FNX_PF_RCCL_F32", 0) != 0;
@@ -1158,14 +1228,23 @@ void Engine::prefill_alloc() {
         else if (all)
             std::fprintf(stderr, "fnx: prompt path: the hyper-connection read is split between the cards (%s)\n", pf_[0]->hcs_mode == 1 ? "same results as the unsplit read" : "results differ in the last bits");
     }
-    for (int c = 0; c < NCARD; ++c)
+#if !FNX_HIP
+    const bool att_p2p_en = cb_[0]->ring.hier_p2p && pf_[0]->attn_dma && env_int("FNX_PF_ATTN_P2P", 1) != 0;
+#else
+    const bool att_p2p_en = false;
+#endif
+    for (int c = 0; c < NCARD; ++c) {
+        pf_[c]->attn_p2p = att_p2p_en;
         for (int k = 0; k < NCARD; ++k) {
             for (int s = 0; s < 2; ++s) {
                 pf_[c]->parecv[s][k] = pf_[k]->arecv[s];
+                pf_[c]->parecv_dev[s][k] = pf_[k]->arecv_dev[s];
                 pf_[c]->paflags[s][k] = pf_[k]->aflags[s];
             }
             pf_[c]->pdev[k] = pf_[k]->dev;
         }
+    }
+    if (att_p2p_en) std::fprintf(stderr, "fnx: prompt path: attention partials pushed directly via CUDA P2P DMA\n");
     for (int c = 0; c < NCARD; ++c) {
         Pf& p = *pf_[c];
         const Pf& n = *pf_[(c + 1) % NCARD];
@@ -1179,7 +1258,7 @@ void Engine::prefill_alloc() {
         }
         r.nflags = n.ring_ce.flags;
         r.next_dev = n.dev;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (p.a2a_rows > 0) {
             ckc(cudaSetDevice(p.dev), "set");
             float4* boxes[NCARD];
@@ -1300,6 +1379,25 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    static const int short_graph = (int) env_int("FNX_PF_SHORT_GRAPH", 16);
+    if (short_graph > 0 && !df2_ && !tokens.empty() && (int) tokens.size() <= short_graph && pos_ + (int) tokens.size() <= max_ctx_) {
+        for (size_t off = 0; off < tokens.size(); ) {
+            const size_t k = std::min((size_t) MAXT, tokens.size() - off);
+            std::vector<int> seg(tokens.begin() + off, tokens.begin() + off + k);
+            const int pos0 = pos_;
+            verify(seg);
+            if (mtp_) {
+                std::vector<int> nxt(k);
+                for (size_t j = 0; j < k; ++j)
+                    nxt[j] = (off + j + 1 < tokens.size()) ? tokens[off + j + 1] : after;
+                draft((int) k, true, 0, nxt, pos0);
+            }
+            commit((int) k);
+            off += k;
+            if (on_prefill_chunk) on_prefill_chunk((int) off);
+        }
+        return;
+    }
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1390,6 +1488,7 @@ void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const fl
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
     const auto t_pass = std::chrono::steady_clock::now();
+    for (int c = 0; c < NCARD; ++c) pf_[c]->short_call = 0;
     const int nk = (int) chunks.size();
     int rows = 0;
     std::vector<int> pos0((size_t) nk);
@@ -1411,7 +1510,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         }
     }
     auto each = [&](auto&& f) {
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         const RcclApi* rc = rccl_on_ ? &static_cast<RcclState*>(rccl_.get())->api : nullptr;
         if (rc) rc->GroupStart();
 #endif
@@ -1419,7 +1518,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaSetDevice(cb_[c]->dev), "set");
             f(c, *cb_[c], m_.cards[c], *pf_[c]);
         }
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (rc) {   // the group's collectives launch now; what follows each sum on its stream is enqueued after them
             const int r = rc->GroupEnd();
             if (r != RCCL_SUCCESS) throw std::runtime_error(std::string("prefill: ncclGroupEnd: ") + rc->ErrorString(r));

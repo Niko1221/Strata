@@ -358,14 +358,14 @@ void Engine::warm_graphs() {
             if (!D.mrope_buf) D.mrope_buf = dalloc<int>((size_t) max_ctx_ * 3);
     }
     std::fprintf(stderr, "fnx: warm: verify windows ...\n");
-    for (int T = 1; T <= MAXT; ++T) {
+    for (int T : {1, 4, 5}) {
         verify(std::vector<int>((size_t) T, tok));
         commit(1);
-        if (T == 1 || T == MAXT) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
+        if (T == 1 || T == 5) std::fprintf(stderr, "fnx: warm: verify %d rows done\n", T);
     }
     if (mtp_)
-        for (int T = 1; T <= MAXT; ++T) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
-    for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
+        for (int T : {1, 4}) draft(T, true, 0, std::vector<int>((size_t) T, tok), 0);
+    for (int n : {1, std::min((int) lanes.size(), MAXT)})
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
     // batched windows with drafts (they share step()'s graph slots, one per row count): 2 .. MAXT rows over as many lanes
     // as there are, up to the rows, dealt out evenly

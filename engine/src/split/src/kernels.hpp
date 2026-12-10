@@ -340,6 +340,14 @@ struct Ring {
     void* pk = nullptr;
     void* peer_pk[NCARD] = {};
     bool peer = false;
+    // Slice-independent 2-stage hierarchical uint4 P2P AllReduce (NCARD == 4)
+    void* h_box = nullptr;
+    void* h_p1 = nullptr;
+    void* h_p2 = nullptr;
+    unsigned* h_fl = nullptr;
+    unsigned* h_p1_fl = nullptr;
+    unsigned* h_p2_fl = nullptr;
+    bool hier_p2p = false;
     unsigned* err;       // bit 1: a peer's value never came; bit 2: a NaN or inf (on the fp16 ring: a value past its
                          // range); bit 4: an hc read's grid barrier timed out; bit 16: a NaN or inf among the head's
                          // logits (the window's argmax)

@@ -26,6 +26,9 @@
 #if FNX_HIP
 #include "hip/peer.h"
 #include "hip/rccl.h"
+#elif FNX_CUDA_PEER
+#include "cuda_peer.h"
+#include "cuda_nccl.h"
 #endif
 
 namespace fnx {
@@ -122,7 +125,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
     {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
@@ -142,13 +145,18 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             rccl_on_ = rd.use;
         }
         // the prompt chunk sums through the peers' device memory (needs the peer push; RCCL, when it is in use, does the sums instead): FNX_PF_PEER=0 keeps the host exchange
-        pf_peer_ = peer_on && !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
+        pf_peer_ = peer_on && !rccl_on_ && env_int("FNX_PF_PEER", FNX_CUDA_PEER ? 0 : 1) != 0;
         if (pf_peer_) std::fprintf(stderr, "fnx: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
     }
     auto pxalloc = [&](size_t bytes) -> void* {
         void* p = nullptr;
+#if FNX_HIP
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+#else
+        if (cudaMalloc(&p, bytes) != cudaSuccess) throw std::runtime_error("FNX_PEER: device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+        ck(cudaMemset(p, 0, bytes), "peer mailbox clear");
+#endif
         own_dev(p);
         return p;
     };
@@ -287,6 +295,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
+#elif FNX_CUDA_PEER
+        if (peer_on && (peer_parts & 1) && NCARD == 4 && env_int("FNX_HIER_P2P", 1) != 0) {
+            b->ring.h_box = pxalloc((size_t) 4 * MAXT * (N / 8) * sizeof(uint4));
+            b->ring.h_fl = (unsigned*) pxalloc(32 * sizeof(unsigned));
+        } else if (peer_on && (peer_parts & 1)) {
+            b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+        }
+        b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
+                                                     : hxalloc<unsigned long long>(att_ring_words());
 #else
         b->att_ring.in = hxalloc<unsigned long long>(att_ring_words());
 #endif
@@ -311,6 +328,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
+        if (NCARD == 4 && cb_[c]->ring.h_box != nullptr && !cb_[c]->ring.f32) {
+            const int p1 = c ^ 1, p2 = c ^ 2;
+            cb_[c]->ring.h_p1 = cb_[p1]->ring.h_box;
+            cb_[c]->ring.h_p2 = cb_[p2]->ring.h_box;
+            cb_[c]->ring.h_p1_fl = cb_[p1]->ring.h_fl;
+            cb_[c]->ring.h_p2_fl = cb_[p2]->ring.h_fl;
+            cb_[c]->ring.hier_p2p = true;
+        }
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
@@ -467,6 +492,7 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+        if (b.ring.h_fl) ck(cudaMemset(b.ring.h_fl, 0, 32 * sizeof(unsigned)), "hier flag clear");
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }
@@ -639,8 +665,10 @@ void Engine::arena_reclaim(double hold_s) {
     if (!arena_cap_ || arena_w_ == arena_base_) return;
     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_last_lend_).count() < hold_s) return;
     int top = arena_base_;
-    for (const LaneHost& L : lanes_)
+    for (const LaneHost& L : lanes_) {
+        if (L.block0 >= 0) top = std::max(top, L.block0 + L.block_n);
         for (int pg : L.pages) top = std::max(top, pg + 1);
+    }
     if (top < arena_w_) arena_set(top);
 }
 
@@ -650,8 +678,10 @@ void Engine::arena_churn() {
     static const bool on = env_flag("FNX_ARENA_CHURN");
     if (!on || !arena_cap_) return;
     int top = arena_base_;
-    for (const LaneHost& L : lanes_)
+    for (const LaneHost& L : lanes_) {
+        if (L.block0 >= 0) top = std::max(top, L.block0 + L.block_n);
         for (int pg : L.pages) top = std::max(top, pg + 1);
+    }
     arena_set(std::min(arena_cap_, std::max(arena_w_, top) + ARENA_STEP));
     arena_set(top);
 }
