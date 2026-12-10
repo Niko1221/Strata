@@ -305,11 +305,15 @@ def _mem_available() -> int:
 
 
 def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", platform: str | None = None,
-                      environ=None, free_bytes=None, use_memfd: bool | None = None) -> tuple[str | None, str]:
+                      environ=None, free_bytes=None, use_memfd: bool | None = None,
+                      engine_versions=None, strata_build: bool = False) -> tuple[str | None, str]:
     """(the file for --shared-expert-arena or None, a line for the log).  Opt-in: "replica_shared_arena": true (or
     STRATA_REPLICA_SHARED_ARENA=1).  Only on Linux (the engine's MAP_SHARED backing), for Qwen's arena (not
     the mapped or budgeted RAM modes, which have no arena), and with room in /dev/shm.  The engine checks the real
-    size and reserves it before it loads (a tmpfs that is too small is an error at start, not a bus error later)."""
+    size and reserves it before it loads (a tmpfs that is too small is an error at start, not a bus error later).
+    `engine_versions`: the replicas' resolved engine versions (a None entry is unknown); different known versions
+    get no arena - the header hashes the model pack, not the engine, and versions may format it differently.
+    `strata_build`: the build runs on strata-q4-lite, whose engine does not take --shared-expert-arena at all."""
     environ = os.environ if environ is None else environ
     platform = sys.platform if platform is None else platform
     want = cfg.get("replica_shared_arena")
@@ -319,6 +323,21 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         return None, ""
     if cfg.get("arch") == "hy4-flash":
         return None, "hy4-flash replicas use their own expert placement"
+    if strata_build:
+        return None, ("shared expert arena: the .strata build runs on strata-q4-lite, whose engine does not take "
+                      "--shared-expert-arena; each replica keeps its own copy of the experts in RAM")
+    versions = sorted({str(v) for v in (engine_versions or []) if v})
+    if len(versions) > 1:
+        return None, ("shared expert arena: the replicas' engines are different versions (" + ", ".join(versions) +
+                      "); the arena's experts are read by one engine and mapped by the others, which versions may "
+                      "format differently, so each replica keeps its own copy of the experts in RAM")
+    args = [str(a) for a in cfg.get("args") or []]
+    if isinstance(cfg.get("replicas"), list):
+        for e in cfg["replicas"]:
+            if isinstance(e, dict):
+                args += [str(a) for a in e.get("args") or []]
+    if any(a in args for a in ARENA_INCOMPATIBLE):      # before the Windows section: the engine refuses the start with these
+        return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if platform.startswith("win"):
         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
         name = f"Local{chr(92)}strata-replicas-{os.getpid()}"
@@ -326,13 +345,6 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
                                "the experts are in RAM once")
     if not platform.startswith("linux"):
         return None, "shared expert arena: Linux and Windows only; each replica keeps its own copy of the experts in RAM"
-    args = [str(a) for a in cfg.get("args") or []]
-    if isinstance(cfg.get("replicas"), list):
-        for e in cfg["replicas"]:
-            if isinstance(e, dict):
-                args += [str(a) for a in e.get("args") or []]
-    if any(a in args for a in ARENA_INCOMPATIBLE):
-        return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if use_memfd is None:
         use_memfd = hasattr(os, "memfd_create") and str(cfg.get("replica_shared_arena")).lower() != "devshm"
     if use_memfd:
@@ -640,9 +652,57 @@ class ReplicaEngine:
         return out
 
     def replica_view(self) -> list[dict]:
-        """For /metrics: each replica's state, requests running, and requests routed to it so far."""
-        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
-                 "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
+        """For /metrics and /v1/status: each replica's state, requests running, requests routed to it so far, and what
+        it is - its engine family, its engine's version and its VRAM.  The server's top-level fields stay replica 0's
+        (the established contract); the other replicas' are only here."""
+        backs = self.__dict__.get("backends") or [None] * len(self.engines)
+        out = []
+        for k, e in enumerate(self.engines):
+            info = getattr(e, "info", None) or {}
+            out.append({"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
+                        "batch": int(getattr(e, "batch", 0) or 0), "backend": backs[k],
+                        "version": info.get("version"), "vram": info.get("vram")})
+        return out
+
+    def replica_logs(self) -> list[tuple]:
+        """(log path, log start) of every replica's own log: the conversation-cache counters and the crash diagnostics
+        read each replica's log, not only replica 0's."""
+        return [(getattr(e, "log_path", None), getattr(e, "log_start", None)) for e in self.engines]
+
+    def dead_diagnostics(self) -> list[dict]:
+        """The dead replicas' own words: each one's last error, crash tail, process id, log and exit code.  Crash
+        diagnostics name the replica that died, not replica 0's."""
+        out = []
+        for k, e in enumerate(self.engines):
+            if e.alive():
+                continue
+            tail = ""
+            try:
+                tail = str(e._crash_tail() or "").strip() if hasattr(e, "_crash_tail") else ""
+            except Exception:                           # noqa: BLE001 - a message about a crash never fails on reading a log
+                tail = ""
+            out.append({"replica": k,
+                        "last_err": str(getattr(e, "last_err", None) or "").strip(),
+                        "crash_tail": tail,
+                        "pid": getattr(getattr(e, "proc", None), "pid", None),
+                        "log_path": getattr(e, "log_path", None),
+                        "exit_code": e.exit_code() if hasattr(e, "exit_code") else None})
+        return out
+
+    def arena_mibs(self) -> list[int]:
+        """The expert arena each replica's engine reports (INFO arena_mib), in replica order; 0 where it reports none."""
+        out = []
+        for e in self.engines:
+            try:
+                out.append(int((getattr(e, "info", None) or {}).get("arena_mib") or 0))
+            except (TypeError, ValueError):
+                out.append(0)
+        return out
+
+    def reads_images(self) -> bool:
+        """Any replica's engine reads pictures (they all serve the same model, so one flag; the check looks at every
+        replica, so one that has not reported cannot hide the others')."""
+        return any((getattr(e, "info", None) or {}).get("images") == 1 for e in self.engines)
 
     # ---- life cycle
     def restart(self, tries: int = 3):

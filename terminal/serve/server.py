@@ -5065,10 +5065,12 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1` (with replicas: any replica)."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        reads = getattr(self.engine, "reads_images", None)
+        images = reads() if callable(reads) else bool((getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and images)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5294,26 +5296,54 @@ class Service:
     FATAL_GPU_MAX = 3            # fatal GPU errors of one engine within FATAL_GPU_WINDOW_S: after that it is not started again
     FATAL_GPU_WINDOW_S = 600.0
 
+    def _death_subjects(self) -> list[dict]:
+        """What the crash diagnostics speak about: the engine itself (one entry, as before), or - with replicas - every
+        replica that has died, each with its own last error, crash tail, process id, log and exit code.  A dead
+        replica's message must name its own log and pid, not replica 0's."""
+        dead = getattr(self.engine, "dead_diagnostics", None)
+        if callable(dead):
+            return dead()
+        eng = self.engine
+        tail = ""
+        if hasattr(eng, "_crash_tail"):
+            try:
+                tail = str(eng._crash_tail() or "").strip()
+            except Exception:                           # noqa: BLE001 - a message about a crash never fails on reading the log
+                tail = ""
+        return [{"replica": None,
+                 "last_err": str(getattr(eng, "last_err", None) or "").strip(),
+                 "crash_tail": tail,
+                 "pid": getattr(getattr(eng, "proc", None), "pid", None),
+                 "log_path": getattr(eng, "log_path", None),
+                 "exit_code": eng.exit_code() if hasattr(eng, "exit_code") else None}]
+
     def _note_fatal_gpu_exit(self, code) -> None:
         """#4350: the engine ends itself after a fatal GPU error (the device context cannot be used again) and says so in its last
         ERR line.  The next request starts it again, like any engine death, with one plain line here; the request that was in
         flight already failed with a 503.  Three such deaths within ten minutes mean a restart will not help (a bad card, driver or
-        model state): then the server stops starting it and says so (503), until the ten minutes have passed."""
-        why = getattr(self.engine, "last_err", None) or ""
-        if "fatal GPU error" not in why:
+        model state): then the server stops starting it and says so (503), until the ten minutes have passed.  With replicas each
+        dead replica is its own subject: its own ERR line, its own process id and its own words in the message."""
+        subjects = [d for d in self._death_subjects() if "fatal GPU error" in (d.get("last_err") or "")]
+        if not subjects:
             return
-        pid = getattr(getattr(self.engine, "proc", None), "pid", None)
         seen = self.__dict__.setdefault("_fatal_gpu_pids", set())
         times = self.__dict__.setdefault("_fatal_gpu_times", [])
         now = time.time()
-        if pid not in seen:                              # one death counts once, however many requests find it dead
-            seen.add(pid)
-            times.append(now)
+        for d in subjects:
+            pid = d.get("pid")
+            if pid not in seen:                          # one death counts once, however many requests find it dead
+                seen.add(pid)
+                times.append(now)
         times[:] = [t for t in times if now - t < self.FATAL_GPU_WINDOW_S]
-        print(f"[strata] the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); the engine ended "
-              f"(exit code {code}) and is started again; the request that was running failed and can be sent again "
-              f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
+        for d in subjects:
+            why = d.get("last_err") or ""
+            who = f"replica {d['replica']}" if d.get("replica") is not None else "the engine"
+            rc = d.get("exit_code") if d.get("exit_code") is not None else code
+            print(f"[strata] the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); {who} ended "
+                  f"(exit code {rc}) and is started again; the request that was running failed and can be sent again "
+                  f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
         if len(times) >= self.FATAL_GPU_MAX:
+            why = subjects[-1].get("last_err") or ""
             raise EngineDied(f"the GPU reported a fatal error {len(times)} times in {self.FATAL_GPU_WINDOW_S / 60:g} minutes, so "
                              "the engine is not started again (the last: " + why[:160] + "). Check the graphics driver, the "
                              "card's temperature and power, and the log; a request after "
@@ -5325,33 +5355,33 @@ class Service:
     LAYER0_WORDS = ("layer 0 never rang", "operation not supported on global/shared address space")
 
     def _engine_last_words(self) -> str:
-        """The last error line the engine left: its own ERR line, else the end of its log since this start; '' when there is none."""
-        eng = self.engine
-        why = str(getattr(eng, "last_err", None) or "").strip()
-        if not why and hasattr(eng, "_crash_tail"):
-            try:
-                why = str(eng._crash_tail() or "").strip()
-            except Exception:                                   # noqa: BLE001 - a message about a crash never fails on reading the log
-                why = ""
-        lines = [x.strip() for x in why.splitlines() if x.strip()]
-        return lines[-1][:300] if lines else ""
+        """The last error line the engine left: its own ERR line, else the end of its log since this start; '' when there is none.
+        With replicas: the dead replica that left words, so the message quotes what actually died, not replica 0's."""
+        for d in self._death_subjects():
+            why = str(d.get("last_err") or "").strip() or str(d.get("crash_tail") or "").strip()
+            lines = [x.strip() for x in why.splitlines() if x.strip()]
+            if lines:
+                return lines[-1][:300]
+        return ""
 
     def _crash_loop_text(self, count: int, why: str) -> str:
-        eng = self.engine
-        log = getattr(eng, "log_path", None)
+        subjects = self._death_subjects()
         window = f"{self.CRASH_LOOP_WINDOW_S / 60:g} minutes"
         text = (f"The engine stopped {count} times in {window}, so it is not started again for now (restarting does not help when the same fault "
                 f"repeats). The last thing it said: {why or 'nothing (see the log)'}. ")
-        if log:
-            text += f"Its log: {log}. "
         seen = why
-        try:                                                    # the fault's own line may be above the last one
-            with open(log, "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - 16384))
-                seen += " " + f.read().decode("utf-8", "replace")
-        except (OSError, TypeError, ValueError):
-            pass
+        for d in subjects:                                     # every dead replica names its own log (a replica 1 crash is not replica 0's)
+            log = d.get("log_path")
+            if not log:
+                continue
+            text += f"Replica {d['replica']}'s log: {log}. " if d.get("replica") is not None else f"Its log: {log}. "
+            try:                                               # the fault's own line may be above the last one
+                with open(log, "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 16384))
+                    seen += " " + f.read().decode("utf-8", "replace")
+            except (OSError, TypeError, ValueError):
+                pass
         if any(w in seen for w in self.LAYER0_WORDS):
             text += ("This is the known fault of the Q8_0 tensor-core kernels (#6713, fixed in Strata 0.2.21): update to 0.2.21, or put "
                      "STRATA_HC_Q8_TC=0 and STRATA_HC_Q8_BF16TC=0 (both) in the model's run config \"env\" and start the model again. ")
@@ -5911,7 +5941,7 @@ class Service:
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
-        parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        parked = self._conv_cache_state()
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
@@ -5958,7 +5988,7 @@ class Service:
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
-        cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        cc = self._conv_cache_state()
         rows += [
             ("strata:conversation_cache_parked", "gauge", "Conversations parked now", cc["parked"]),
             ("strata:conversation_cache_parks_total", "counter", "Conversations parked", cc["parks"]),
@@ -5969,6 +5999,47 @@ class Service:
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+
+    @staticmethod
+    def _merge_conv_states(states: list[dict]) -> dict:
+        """One conversation-cache state from every replica's log: the events and refusals add, the parked counts and
+        the bytes sum (each replica parks its own conversations), and the last event is the newest of the replicas."""
+        out = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
+               "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+               "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+        newest = None
+        for st in states:
+            for key in ("parked", "bytes", "evictions", "parks", "restores", "refused_total",
+                        "disk_files", "disk_writes", "disk_reads"):
+                out[key] += int(st.get(key) or 0)
+            out["disk_mib"] += float(st.get("disk_mib") or 0.0)
+            out["disk_cap_mib"] += float(st.get("disk_cap_mib") or 0.0)
+            out["disk_on"] = out["disk_on"] or bool(st.get("disk_on"))
+            for reason, n in (st.get("refused") or {}).items():
+                out["refused"][reason] = out["refused"].get(reason, 0) + int(n)
+            at = st.get("last_at")
+            if at is not None and (newest is None or at >= newest):
+                newest = at
+                out["last_event"], out["last_tokens"], out["last_at"] = st.get("last_event"), st.get("last_tokens"), at
+                out["last_refused"] = st.get("last_refused")
+        return out
+
+    def _conv_cache_state(self) -> dict:
+        """The conversation-cache state for /metrics and the Prometheus lines (#596): one engine's log as before; with
+        replicas, every replica's own log - each replica parks and restores in its own log, so all are read and the
+        counters added, or replicas 1..n would never be counted."""
+        engine = self.engine
+        logs = getattr(engine, "replica_logs", None)
+        if not callable(logs):
+            return self.conv_log.poll(getattr(engine, "log_path", None), getattr(engine, "log_start", None))
+        polls = self.__dict__.setdefault("_conv_logs", {})
+        states = []
+        for k, (path, start) in enumerate(logs()):
+            cl = polls.get(k)
+            if cl is None:
+                cl = polls[k] = ConvCacheLog()
+            states.append(cl.poll(path, start))
+        return self._merge_conv_states(states)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -5992,6 +6063,9 @@ class Service:
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            # replicas (opt-in): what each replica's engine is - index, family, version, VRAM, alive - beside the
+            # top-level fields, which stay replica 0's (the established contract); absent without replicas
+            **({"replicas": self.engine.replica_view()} if hasattr(self.engine, "replica_view") else {}),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
@@ -9717,7 +9791,17 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, 
               flush=True)
     engines: list = [None] * n
     errors = []
-    arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
+    # the replicas' resolved engine versions (their package's BUILD.json, the way the engine reads it) and whether the
+    # build runs on strata-q4-lite (whose engine does not take --shared-expert-arena): the plan refuses a shared arena
+    # when the versions differ or the flag cannot reach the engine
+    versions = []
+    for (_, _, exe_i, _) in plans:
+        try:
+            versions.append(json.loads((Path(exe_i).parent / "BUILD.json").read_text()).get("version"))
+        except (OSError, ValueError):
+            versions.append(None)
+    arena, arena_note = rp.shared_arena_plan(cfg, n, engine_versions=versions,
+                                             strata_build=any(qwen4_kind.is_strata_build(rc) for (_, rc, _, _) in plans))
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
 
@@ -9770,6 +9854,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, 
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
+    eng.__dict__["backends"] = [b or cfg.get("backend") for b in backends]   # each replica's engine family (for /metrics and /v1/status)
     if arena:
         eng.__dict__["arena_file"] = arena
         import atexit
@@ -10423,7 +10508,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
-        warn_tight_ram(engine.info.get("arena_mib"))
+        arena_mibs = engine.arena_mibs() if hasattr(engine, "arena_mibs") else None
+        if arena_mibs is None:
+            warn_tight_ram(engine.info.get("arena_mib"))
+        else:                                           # replicas: every replica's arena (one copy when they share one)
+            warn_tight_ram(max(arena_mibs) if engine.__dict__.get("arena_file") and arena_mibs else sum(arena_mibs))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
         if note:                                        # #560 #516: before --open starts a browser on that card

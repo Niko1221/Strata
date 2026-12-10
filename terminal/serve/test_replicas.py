@@ -829,11 +829,13 @@ class StartReplicasMixed(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.started = []
+        self.arg_lists = []
         outer = self
 
         class FakeEngine:
             def __init__(self, exe, args, cwd=None, log=None, env=None, lazy=False, **kw):
                 outer.started.append((exe, dict(env or {})))
+                outer.arg_lists.append(list(args))
                 self.info = {}
                 self.batch = 0
 
@@ -871,6 +873,18 @@ class StartReplicasMixed(unittest.TestCase):
         self.assertEqual(env1.get("HIP_VISIBLE_DEVICES"), "0")        # numbered as HIP numbers them
         self.assertNotIn("CUDA_VISIBLE_DEVICES", env1)
         self.assertNotIn("HIP_VISIBLE_DEVICES", env0)
+
+    def test_replicas_of_different_engine_versions_get_no_shared_arena(self):
+        cfg = {**self.cfg(), "replica_shared_arena": True}     # the fake packages are 0.1.45 (cuda) and 0.1.46 (hip)
+        groups = gpu_groups(cfg)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.S.start_replicas(cfg, groups, "/e/primary", False, exe_ref=cfg["exe"])
+        text = out.getvalue()
+        self.assertIn("different versions", text)              # the reason is logged, not a silent refusal
+        self.assertIn("0.1.45", text)
+        self.assertIn("0.1.46", text)
+        self.assertFalse(any("--shared-expert-arena" in args for args in self.arg_lists))
 
     def test_a_missing_package_refuses_before_any_engine_starts(self):
         import shutil

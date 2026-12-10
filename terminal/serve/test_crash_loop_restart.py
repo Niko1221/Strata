@@ -39,7 +39,7 @@ def service(engine):
                                 loaded=lambda: False, _vision_down=lambda: False)
     for name in ("FATAL_GPU_MAX", "FATAL_GPU_WINDOW_S", "CRASH_LOOP_MAX", "CRASH_LOOP_WINDOW_S", "LAYER0_WORDS"):
         setattr(svc, name, getattr(S.Service, name))
-    for name in ("_note_fatal_gpu_exit", "_note_crash_loop", "_engine_last_words", "_crash_loop_text", "ensure_loaded"):
+    for name in ("_death_subjects", "_note_fatal_gpu_exit", "_note_crash_loop", "_engine_last_words", "_crash_loop_text", "ensure_loaded"):
         setattr(svc, name, getattr(S.Service, name).__get__(svc))
     return svc
 
