@@ -44,6 +44,51 @@ class CheckNoMmq(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("no MMQ symbol in 1 of 1 files", r.stdout)
 
+    # opt-in HIP build option: dense MMQ restored default-off; its files are an allowed, listed exception, everything else still fails
+    def test_dense_mmq_allowed_accepts_the_dense_kernels_but_not_the_k_quant_library(self):
+        kern = b"ELF.._Z9mul_mat_qIL9ggml_type23ELi8ELb0EEvPKc..quantize_mmq_q8_1..ggml_cuda_info..load_tiles_q4_K.."
+        p = self.write("eng", kern)
+        self.assertEqual(run(p).returncode, 1)                                                      # a default build: still found
+        r = subprocess.run([sys.executable, str(TOOL), "--nm", "", "--cuobjdump", "", "--dense-mmq-allowed", p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)                                                   # the dense build: accepted
+        q = self.write("eng2", kern + b"..libstrata_kq.so..")
+        r = subprocess.run([sys.executable, str(TOOL), "--nm", "", "--cuobjdump", "", "--dense-mmq-allowed", q], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("libstrata_kq x1", r.stdout)
+
+    def test_sources_only_the_listed_dense_files_pass(self):
+        sys.path.insert(0, str(TOOL.parent))
+        import check_no_mmq as C
+        listed = list(C.DENSE_MMQ_FILES)
+        self.assertEqual(C.source_hits(listed), [])
+        self.assertIn("engine/src/prefill/moe_mmq.cu", listed)
+        other = ["engine/src/prefill/moe_mmq_tab.cuh", "engine/src/prefill/mmq_kq_lib.cu", "engine/src/prefill/mmq_nvfp4_w4a4.cu",
+                 "engine/src/prefill/moe_iq4_w4a8.cu", "engine/src/prefill/moe_ws_down.cu",
+                 "engine/third_party/strata-ggml/ggml/src/ggml-cuda/mmq-instance-x.cu",
+                 "engine/third_party/strata-ggml/ggml/src/ggml-cuda/fattn.cu", "engine/third_party/strata-ggml/ggml/src/ggml-cuda-tq/mmq.cuh",
+                 "engine/third_party/strata-ggml/ggml/src/ggml-cuda/template-instances/mmq-instance-tqk6.cu"]
+        self.assertEqual(C.source_hits(listed + other), sorted(other))
+        # Strata's own stubs, interface headers and the notice are not MMQ code
+        stubs = ["engine/src/prefill/mmq_absent.cpp", "engine/src/prefill/moe_mmq_stub.cpp", "engine/include/strata/prefill/moe_mmq.hpp",
+                 "engine/include/strata/prefill/dense_mmq_notice.hpp", "engine/include/strata/prefill/moe_ws.hpp"]
+        self.assertEqual(C.source_hits(stubs), [])
+
+    def test_the_tree_itself_holds_no_mmq_source_outside_the_list(self):
+        r = subprocess.run([sys.executable, str(TOOL), "--sources"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_ninja_graph_default_build_names_no_mmq_source(self):
+        c = self.write("clean.ninja", b"build CMakeFiles/strata_pf_own.dir/src/prefill/mmq_absent.cpp.o: CXX_COMPILER__x /r/engine/src/prefill/mmq_absent.cpp\n"
+                                      b"build CMakeFiles/strata_prefill.dir/src/prefill/gemm.cu.o: HIP_COMPILER__x /r/engine/src/prefill/gemm.cu\n")
+        d = self.write("dense.ninja", b"build a/moe_mmq.cu.o: HIP_COMPILER__x /r/engine/src/prefill/moe_mmq.cu\n"
+                                      b"build a/mmq-instance-q4_k.cu.o: HIP_COMPILER__x /r/engine/third_party/strata-ggml/ggml/src/ggml-cuda/template-instances/mmq-instance-q4_k.cu\n")
+        e = self.write("bad.ninja", b"build a/moe_mmq_tab.cu.o: HIP_COMPILER__x /r/engine/src/prefill/moe_mmq_tab.cuh\n")
+        run_n = lambda *a: subprocess.run([sys.executable, str(TOOL), "--root", "/r", "--ninja", *a], capture_output=True, text=True)
+        self.assertEqual(run_n(c).returncode, 0)
+        self.assertEqual(run_n(d).returncode, 1)                                  # a default build must name none
+        self.assertEqual(run_n(d, "--dense-mmq-allowed").returncode, 0)            # the dense build names exactly the listed ones
+        self.assertEqual(run_n(e, "--dense-mmq-allowed").returncode, 1)
+
     def test_a_missing_file_is_a_usage_error(self):
         self.assertEqual(run(os.path.join(self.dir, "nothing")).returncode, 2)
 

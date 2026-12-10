@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <math.h>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_COUPLED_HD __host__ __device__
@@ -101,6 +102,18 @@ STRATA_COUPLED_HD inline int coupled_hist_start(int cap, int j, int h) { return 
 inline void coupled_hist_base(const int32_t* tail, int64_t n_tail, int32_t next, int h, int32_t* out) {
     if (h <= 0) return;
     strata::kernels::penalty_rows(tail, n_tail, &next, 1, h, out);
+}
+
+/// Gumbel-max coupling noise: E ~ Exp(1) keyed by (seed, counter, token id) via SplitMix64.
+/// Shared by sampler.cu (verifier + MTP) and dflash2.cu (DFlash-2 selector) so the two cannot drift.
+STRATA_COUPLED_HD inline double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);   // (0, 1), never 0 or 1
+    return -log(u);
 }
 
 }  // namespace strata::core

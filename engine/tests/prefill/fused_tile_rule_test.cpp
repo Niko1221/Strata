@@ -707,6 +707,23 @@ int main() {
             CHECK(!q36_takes_gfx12(q36_start_env(false, env), false, true));
         }
     }
+    // STRATA_Q36_FUSED_W11 (the Qwen3.6 engine on gfx11, default off): only gfx11 + switch '1' + STRATA_PF_FUSED on + a covered pair; gfx12 and every other state unchanged
+    {
+        using namespace strata::prefill::fused_tile;
+        CHECK(q36_w11_env(nullptr) == 0 && q36_w11_env("") == 0 && q36_w11_env("0") == 0 && q36_w11_env("2") == 0 && q36_w11_env("1") == 1 && q36_w11_env("1x") == 1);
+        for (int pf = -1; pf <= 1; ++pf)
+            for (int w11 = 0; w11 <= 1; ++w11)
+                for (int g11 = 0; g11 <= 1; ++g11)
+                    for (int g12 = 0; g12 <= 1; ++g12)
+                        for (int cov = 0; cov <= 1; ++cov) {
+                            const bool want = cov && g11 && !g12 && w11 && pf == 1;
+                            CHECK(q36_takes_w11(pf, w11, g11 != 0, g12 != 0, cov != 0) == want);
+                            // the switch off (default): the answer is exactly the gfx12 rule's
+                            CHECK(q36_takes_any(pf, 0, g11 != 0, g12 != 0, cov != 0) == q36_takes_gfx12(pf, g12 != 0, cov != 0));
+                            // gfx12 never reads it
+                            if (g12) CHECK(q36_takes_any(pf, w11, g11 != 0, true, cov != 0) == q36_takes_gfx12(pf, true, cov != 0));
+                        }
+    }
     // Turing (t75_pick): an i-quant gate/up takes 128 rows from above 56 rows an expert with no upper end; a Q2_0 gate/up keeps the band of pick (the rule as it was for it)
     {
         using strata::prefill::fused_tile::t75_pick;

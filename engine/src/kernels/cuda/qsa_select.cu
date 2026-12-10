@@ -913,6 +913,116 @@ __global__ void __launch_bounds__(128) block_scores_wmma_kernel(const float* __r
     }
 }
 
+
+typedef _Float16 sel_h16 __attribute__((ext_vector_type(SEL_KL)));
+
+__device__ __forceinline__ sel_f8 wmma_f16_sel(const sel_h16& a, const sel_h16& b, const sel_f8& c) {
+#if STRATA_SEL_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif STRATA_SEL_GFX11
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    __trap();
+    return c;
+#endif
+}
+
+// FP16 WMMA block scorer:
+// TWO_PART = true:  2-part FP16 (hi + lo = 22-bit mantissa, FP32-level), 3 WMMAs/head/k-step (2x fewer WMMAs, 34 KB LDS).
+// TWO_PART = false: 1-part FP16 (STRATA_SELECT_F16=1), 1 WMMA/head/k-step (6x fewer WMMAs, 17 KB LDS).
+template <bool TWO_PART>
+__global__ void __launch_bounds__(128) block_scores_wmma_f16_kernel(const float* __restrict__ pooled,
+                                                                    const float* __restrict__ q_idx,
+                                                                    const int32_t* __restrict__ steps, int64_t nq,
+                                                                    int64_t max_blocks, int64_t reach,
+                                                                    float* __restrict__ out) {
+    __shared__ __align__(16) _Float16 sq[TWO_PART ? 2 : 1][IDX_HEADS][WQT][WQS];
+    __shared__ int s_nbid[WQT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.y * WQT;
+    for (int i = t; i < WQT * IDX_HEADS * IDX_DIM / 4; i += 128) {
+        const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+        const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + qr < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM)[h * (IDX_DIM / 4) + c];
+        const float x[4] = {v.x, v.y, v.z, v.w};
+        _Float16 hh[4], ll[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            hh[j] = (_Float16) x[j];
+            if constexpr (TWO_PART) ll[j] = (_Float16) (x[j] - (float) hh[j]);
+        }
+        sq[0][h][qr][c * 4 + 0] = hh[0]; sq[0][h][qr][c * 4 + 1] = hh[1];
+        sq[0][h][qr][c * 4 + 2] = hh[2]; sq[0][h][qr][c * 4 + 3] = hh[3];
+        if constexpr (TWO_PART) {
+            sq[1][h][qr][c * 4 + 0] = ll[0]; sq[1][h][qr][c * 4 + 1] = ll[1];
+            sq[1][h][qr][c * 4 + 2] = ll[2]; sq[1][h][qr][c * 4 + 3] = ll[3];
+        }
+    }
+    if (t < WQT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    __syncthreads();
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < WQT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+    const int64_t qi = q0 + l16;
+    const int nb_q = s_nbid[l16];
+    for (int it = 0; it < WITER; ++it) {
+        const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < hi_nbid && row < max_blocks;
+        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            acc[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if constexpr (TWO_PART) cor[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+#pragma unroll 2
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            sel_h16 Ah, Al;
+#pragma unroll
+            for (int j = 0; j < SEL_KL / 4; ++j) {
+                float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (rv) kv = *reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j);
+                const float x0 = kv.x, x1 = kv.y, x2 = kv.z, x3 = kv.w;
+                const _Float16 h0 = (_Float16) x0, h1 = (_Float16) x1, h2 = (_Float16) x2, h3 = (_Float16) x3;
+                Ah[4 * j + 0] = h0; Ah[4 * j + 1] = h1; Ah[4 * j + 2] = h2; Ah[4 * j + 3] = h3;
+                if constexpr (TWO_PART) {
+                    Al[4 * j + 0] = (_Float16) (x0 - (float) h0);
+                    Al[4 * j + 1] = (_Float16) (x1 - (float) h1);
+                    Al[4 * j + 2] = (_Float16) (x2 - (float) h2);
+                    Al[4 * j + 3] = (_Float16) (x3 - (float) h3);
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const sel_h16 Bh = *reinterpret_cast<const sel_h16*>(&sq[0][h][l16][kk * 16 + SEL_KOFF(g)]);
+                if constexpr (TWO_PART) {
+                    const sel_h16 Bl = *reinterpret_cast<const sel_h16*>(&sq[1][h][l16][kk * 16 + SEL_KOFF(g)]);
+                    cor[h] = wmma_f16_sel(Al, Bh, cor[h]);
+                    cor[h] = wmma_f16_sel(Ah, Bl, cor[h]);
+                }
+                acc[h] = wmma_f16_sel(Ah, Bh, acc[h]);
+            }
+        }
+        if (qi < nq) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t b = b0 + SEL_ROW(i, g);
+                if (b >= nb_q || b >= max_blocks) continue;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = TWO_PART ? (acc[h][i] + cor[h][i]) : acc[h][i];
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
     static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
@@ -1985,7 +2095,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if ((unsigned) __ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -2684,7 +2794,13 @@ bool scores_early_exit() {
     return on;
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
+#define STRATA_SELECT_LONG_BUILT 1
+#else
+#define STRATA_SELECT_LONG_BUILT 0
+#endif
+
+#if STRATA_SELECT_LONG_BUILT
 // STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long.
 // ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
 // 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
@@ -2928,11 +3044,11 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
         const int64_t b = m.row0 + 32 * (j0 + u) + lane;
         const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
         // the scores share their top bits: the lanes on the first lane's bin in one atomic (no __match_any_sync on 6.x)
-        const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);
+        const unsigned pend = (unsigned) __ballot_sync(0xffffffffu, bin >= 0);
         if (pend) {
             const int leader = __ffs(pend) - 1;
             const int lb = __shfl_sync(0xffffffffu, bin, leader);
-            const unsigned same = __ballot_sync(0xffffffffu, bin == lb);
+            const unsigned same = (unsigned) __ballot_sync(0xffffffffu, bin == lb);
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
             else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
         }
@@ -3038,7 +3154,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
         const int w = b < m.hi ? (b == m.n_bid ? m.wtail : R) : 0;
         const uint32_t k = key[u];
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if ((unsigned) __ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                                  // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -3061,7 +3177,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // STRATA_SELECT_LONG_BUILT
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -3456,7 +3572,22 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
         const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        static const int sel_f16 = [] {
+            const char* v = std::getenv("STRATA_SELECT_F16");
+            // opt-in on HIP: 2 = 2-part FP16 (3 WMMAs), 1 = 1-part FP16 (1 WMMA); unset / other = upstream's 6-WMMA BF16 kernel
+            const int m = (!v || v[0] == '\0') ? 0 : std::atoi(v);
+            if (m == 1 || m == 2)
+                std::fprintf(stderr, "[strata] STRATA_SELECT_F16=%d: HIP QSA block scorer on %s FP16 WMMA (LOSSY: scores round differently)\n",
+                             m, m == 2 ? "2-part" : "1-part");
+            return m;
+        }();
+        if (sel_f16 == 1) {
+            block_scores_wmma_f16_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else if (sel_f16 == 2) {
+            block_scores_wmma_f16_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        } else {
+            block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        }
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -4247,7 +4378,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
         return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
-    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 7168);
+    // STRATA_TOPK_REG_MIN_BLOCKS_FAST=1 (opt-in): the register kernel from 2,048 blocks instead of 7,168 (the same ids)
+    static const bool kRegMinFast = [] {
+        const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS_FAST");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) std::fprintf(stderr, "[strata] STRATA_TOPK_REG_MIN_BLOCKS_FAST=1: QSA register top-k from 2048 blocks (was 7168)\n");
+        return on;
+    }();
+    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (kRegMinFast ? (int64_t) 2048 : (int64_t) 7168));
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
     if (old || too_small) {
@@ -4326,8 +4464,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_SCORES_DX: 0 off, 1 on for any CUDA card; unset: on for compute capability 6.x (block_scores_dx_kernel).
+#if STRATA_SELECT_LONG_BUILT
+// STRATA_SCORES_DX: 0 off, 1 on for any CUDA/HIP card; unset: on for compute capability 6.x (off on HIP so SELECT_WMMA stays active).
 // `sms`: the device's multiprocessors (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
     static const int env = [] {
@@ -4335,6 +4473,19 @@ static bool scores_dx_device(int& sms) {
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
     if (env == 0) return false;
+#if defined(__HIPCC__)
+    if (env <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    static thread_local int cached_device = -1, cached_sms = 0;
+    if (dev != cached_device) {
+        if (cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cached_sms = 0;
+        cudaGetLastError();
+        cached_device = dev;
+    }
+    sms = cached_sms;
+    return sms > 0;
+#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
     static thread_local int cached_device = -1, cached_sms = 0;
@@ -4350,6 +4501,7 @@ static bool scores_dx_device(int& sms) {
     }
     sms = cached_sms;
     return sms > 0 && (env > 0 || pascal);
+#endif
 }
 
 template <int NQ>
@@ -4392,15 +4544,20 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 }
 #endif
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA card and capacity; unset: on for compute capability 6.x past the register
-// kernel's reach (GP100: 0.39 -> 0.04 ms per call at 300K cells; see block_topk_multi_hist_kernel)
+#if STRATA_SELECT_LONG_BUILT
+// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA/HIP card and capacity; unset: on for HIP (under opt-in STRATA_SELECT_LONG=1) and sm_6x.
+// On HIP qsa_block_topk_long is only entered past verify.cpp's STRATA_SELECT_LONG_AT (default 64K, tunable to 16K), so short
+// contexts already stay on the single-CTA graph; mode 1 ensures multi-CTA runs across 16K-135K (below TK_T*TK_PER = 33,792 blocks)
+// where 1 CTA/query severely under-occupies wide RDNA3 GPUs.
 static int topk_multi_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
     if (env >= 0) return env != 0 ? 1 : 0;
+#if defined(__HIPCC__)
+    return 1;
+#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return 0; }
     static thread_local int cached_device = -1;
@@ -4414,6 +4571,7 @@ static int topk_multi_mode() {
         cached_device = dev;
     }
     return mode;
+#endif
 }
 
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4440,7 +4598,7 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 // ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
 // these are the plain calls; the scratch is never asked for.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
 #else
     (void) nq;
@@ -4450,7 +4608,7 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
@@ -4468,7 +4626,7 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R && scores_multi_on() &&
         nq <= MQ && active_blocks <= 0 &&
         qsa_block_scores_dx(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream))

@@ -28,6 +28,7 @@
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
+#include "ink_lookup.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
 #include "ink_vision.h"
@@ -500,6 +501,7 @@ struct ActiveReq {
     double decode_t0 = 0.0;
     int drafts_offered = 0;
     int drafts_accepted = 0;
+    ink2::LookupReq lk;      // STRATA_INK_LOOKUP: n-gram index of hist + cool-off state of this request (ink_lookup.h)
     bool cancelled = false;
     bool admitted = false;
     bool slot_read = false;
@@ -575,6 +577,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
+    // STRATA_INK_LOOKUP=N (default off): prompt-lookup drafts (ink_lookup.h) in the single-stream drafting block. When the last N tokens of the history occurred before, the tokens that
+    // followed them then are the draft and the neural drafter is not called that step; no match = the neural drafter exactly as before. Every token is still verified by the target.
+    // STRATA_INK_LOOKUP_MAX=K: at most K drafts per window (default 6). Works with the drafter off too (lookup-only).
+    const ink2::LookupCfg lk_cfg = ink2::lookup_cfg(std::getenv("STRATA_INK_LOOKUP"), std::getenv("STRATA_INK_LOOKUP_MAX"));
+    ink2::LookupStats lk_stats;
+    if (lk_cfg.on()) {
+        std::fprintf(stderr, "[ink-lookup] STRATA_INK_LOOKUP=%d: prompt-lookup drafts (match the last %d tokens of the history, up to %d draft tokens per window) replace the neural draft on a hit; "
+                             "every token is verified by the target (same tokens as drafting off or the neural drafter; only the verify-window shape differs); a cool-off of %d steps follows %d windows "
+                             "without an accepted draft token\n",
+                     lk_cfg.match, lk_cfg.match, lk_cfg.max_draft, ink2::kLookupCoolSteps, ink2::kLookupCoolAfter);
+    }
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -1035,6 +1048,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
         rq.hist = rq.prompt_ids;
+        rq.lk.reset();
         rq.next_tok = -1;
         rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0; rq.gov_fail = 0;
         rq.gov_calib_left = (spec_adapt && gov_t_plain <= 0.0) ? 4 : 0;
@@ -1202,14 +1216,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
 
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
-        if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
+        if ((use_dspark || lk_cfg.on()) && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
             auto& rq = reqs[sole_slot];
             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
-            if (spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
+            if (use_dspark && spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
                 int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
@@ -1257,7 +1271,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
             }
             // 2a-sampled. Optional on-GPU lossless stochastic tree speculative step (temperature > 0, no penalties)
-            if (spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
+            if (use_dspark && spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
                 int32_t emitted[16]{};
                 int drafted = 0;
                 std::string serr;
@@ -1312,11 +1326,24 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             std::string derr;
             const int max_d = std::min(7, rq.max_new - rq.generated - 1);
             const double gov_b0 = now_s();
-            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
+            int nd = 0;
+            bool from_lookup = false;
+            if (lk_cfg.on()) {
+                // STRATA_INK_LOOKUP: the history ends with the anchor token (next_tok); anything else = no lookup this step
+                ++lk_stats.steps;
+                if (!rq.lk.gov.allow()) {
+                    ++lk_stats.paused;
+                } else if (!rq.hist.empty() && rq.hist.back() == rq.next_tok && max_d > 0) {
+                    nd = rq.lk.idx.draft(rq.hist, lk_cfg.match, std::min(max_d, lk_cfg.max_draft), draft_ids);
+                    from_lookup = (nd > 0);
+                }
+            }
+            const int acc_before = rq.drafts_accepted;
+            if (nd == 0 && use_dspark) nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
-                batch.capture_taps = true;
+                batch.capture_taps = use_dspark;
                 batch.push(rq.slot, rq.cur_pos, rq.next_tok, true);
                 for (int i = 0; i < nd; ++i) {
                     batch.push(rq.slot, rq.cur_pos + 1 + i, draft_ids[i], true);
@@ -1366,6 +1393,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         ++accepted;
                         break;
                     }
+                }
+                if (from_lookup) {
+                    const int got = rq.drafts_accepted - acc_before;
+                    ++lk_stats.hits;
+                    lk_stats.drafted += nd;
+                    lk_stats.accepted += got;
+                    if (got == 0) ++lk_stats.zero_windows;
+                    rq.lk.gov.feedback(got);
                 }
                 if (!done) {
                     if (accepted <= nd) {
@@ -1746,6 +1781,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
         }
     }
+    if (lk_cfg.on()) std::fprintf(stderr, "%s\n", lk_stats.line().c_str());     // STRATA_INK_LOOKUP: what the lookup did over this serve loop
     // 0.2.25 item 1: the engine is stopping (QUIT or the client closed): every slot's conversation that is not running goes to the conversation cache, so the first turn after the restart reads
     // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
     // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).
