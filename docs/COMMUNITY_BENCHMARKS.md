@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-09: NVIDIA RTX 5060 Ti 16 GB (sm_120), Xeon E5-2697 v4, 62 GB RAM, Ubuntu 26.04](bench-results/2026-12-09-standard-rtx-5060-ti-0d205bc6/README.md):
+  `strata bench run` standard-v1 draft results on `Qwen4-35B-A3B` GSQ-RCO `IQ3_XXS`, `262,144`-token context, engine `0.1.77` (dflash2 draft spec 6, int8 KV) measured against the live server on the host LAN — status **nonconforming** (not loopback); decode 210.4 tok/s short chat, prompt 2,934.1 / 3,583.0 tok/s at 4K / 16K, decode 182.0 / 182.1 tok/s there; sanity 10/12.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
