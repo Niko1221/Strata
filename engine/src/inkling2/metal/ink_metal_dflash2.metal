@@ -77,7 +77,8 @@ kernel void df2_bf16_to_q8row(
     }
 }
 
-// Quantize target unembed_w (Q8_ROW layout [V_pad floats][V_pad * 2304 chars]) -> split dst_q/dst_sc for V rows
+// Quantize target unembed_w (Q8_ROW layout [V_pad floats][V_pad * 2304 chars]) -> split dst_q/dst_sc for V rows.
+// V_pad is the row count the tensor stores (the manifest's), which need not be the config's padded vocabulary.
 kernel void df2_copy_q8row_unembed(
     device const uchar* W [[buffer(0)]],
     device char* dst_q    [[buffer(1)]],
