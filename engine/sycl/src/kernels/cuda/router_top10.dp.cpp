@@ -58,6 +58,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/sycl_doorbell.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "../../qwen4_bmg.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -825,7 +826,9 @@ void router_top10(const float *logits, int n_tokens, int n_expert, int k,
         return;
     }
 #endif
-    if (strata::a770_fast() && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+    const bool qwen4_fast = n_expert == 256 && k == 8 && strata::qwen4_bmg::moe() &&
+        strata::qwen4_bmg::verify(strata::q_of(stream)->get_device());
+    if ((strata::a770_fast() || qwen4_fast) && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
         auto& q = *strata::q_of(stream);
         launch_sycl_fast<false>(q, logits, n_tokens, n_expert, k, ids, weights);
         if (stream == nullptr) q.wait_and_throw();

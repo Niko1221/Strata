@@ -1,0 +1,180 @@
+#pragma once
+#include "../qwen4_bmg.hpp"
+#include "../qwen4_hc.hpp"
+#include "../qwen4_hc_up_q6.hpp"
+#include "../qwen4_hc_down_q8.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include <dpct/dpct.hpp>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_gguf = nullptr) {
+    using namespace strata::kernels;
+    using namespace strata::qwen4_bmg;
+    auto& q = dpct::get_in_order_queue();
+    if (!verify(q.get_device())) return 77;
+    constexpr int M = 8, N = 2048, HC = 4, LR = 256, D = N * HC, qbytes = N / 32 * 36;
+    auto gguf = q8_gguf ? std::make_unique<strata::GgufFile>(q8_gguf) : nullptr;
+    const char* name = gguf ? "HC Q8 down/inject" : "HC Q6";
+    std::ifstream index(pack / "index.txt"), dense(pack / "dense.bin", std::ios::binary);
+    if (!index || !dense) throw std::runtime_error("real HC weights require index.txt and dense.bin");
+    std::map<std::string, std::pair<size_t, size_t>> locations;
+    for (std::string line; std::getline(index, line);) {
+        std::istringstream row(line);
+        int file, kind;
+        std::string name;
+        size_t at, bytes;
+        if (row >> name >> file >> kind >> at >> bytes && file == 0) locations[name] = {at, bytes};
+    }
+    std::vector<void*> buffers;
+    auto allocate = [&]<class T>(size_t count) {
+        auto* ptr = sycl::malloc_device<T>(count, q);
+        if (!ptr) throw std::bad_alloc();
+        buffers.push_back(ptr);
+        return ptr;
+    };
+    auto load = [&]<class T>(const std::string& key, std::vector<T>& host) {
+        const auto [at, bytes] = locations.at(key);
+        if (bytes != host.size() * sizeof(T))
+            throw std::runtime_error("dense pack tensor " + key + " has " + std::to_string(bytes) +
+                                     " bytes, expected " + std::to_string(host.size() * sizeof(T)));
+        dense.clear();
+        dense.seekg(static_cast<std::streamoff>(at), std::ios::beg);
+        if (!dense) throw std::runtime_error("failed to seek to dense pack tensor " + key +
+                                             " at " + std::to_string(at));
+        if (!dense.read(reinterpret_cast<char*>(host.data()), static_cast<std::streamsize>(bytes)))
+            throw std::runtime_error("short read of dense pack tensor " + key + " at " + std::to_string(at) +
+                                     ": read " + std::to_string(dense.gcount()) + " of " + std::to_string(bytes));
+    };
+    auto f32 = [&](int count) { return allocate.template operator()<float>(count); };
+    auto u16 = [&](int count) { return allocate.template operator()<uint16_t>(count); };
+    std::vector<uint8_t> host_packed(gguf ? hc_down_inject_q8_bytes : hc_up_elements);
+    std::vector<uint16_t> host_down(LR * D), host_up(D * LR), host_inject(HC * D);
+    std::vector<float> host_norm(D);
+    auto* packed = allocate.template operator()<uint8_t>(host_packed.size());
+    auto *wd = u16(LR * D), *wu = u16(D * LR), *wi = u16(HC * D);
+    auto *wn = f32(D), *R = f32(M * D), *bo = f32(M * N), *inj = f32(M * HC), *xn = f32(M * D);
+    std::mt19937 random(20261207);
+    std::uniform_real_distribution<float> sample(-.5f, .5f);
+    std::vector<float> host_r(M * D), host_bo(M * N), host_inj(M * HC);
+    for (auto& v : host_r) v = sample(random);
+    for (auto& v : host_bo) v = sample(random);
+    for (auto& v : host_inj) v = sample(random);
+    constexpr size_t row_words = LR + 2 * HC + N + D;
+    float *ref = f32(M * row_words), *got = f32(M * row_words);
+    auto *ref_q8 = allocate.template operator()<uint8_t>(M * qbytes), *got_q8 = allocate.template operator()<uint8_t>(M * qbytes);
+    std::vector<float> host_ref(M * row_words), host_got(M * row_words);
+    std::vector<uint8_t> host_ref_q8(M * qbytes), host_got_q8(M * qbytes);
+    uint16_t rejected[16]{0x3f80, 0x3b80};
+    uint8_t scratch[16];
+    float scale;
+    if (fit_hc_up_q6(rejected, scratch, scale)) throw std::runtime_error("inconsistent scale was accepted");
+    int checked = 0;
+    for (int bank = 0; bank < 16; ++bank) {
+        const std::string p = "blk." + std::to_string(bank / 2) + (bank % 2 ? ".hc_ffn_" : ".hc_attn_");
+        load(p + "up.weight", host_up);
+        load(p + "down.weight", host_down);
+        load(p + "inject.weight", host_inject);
+        load(p + "norm.weight", host_norm);
+        if (gguf) {
+            auto check_down = [&](const std::string& key, const uint16_t* bf, size_t words, uint8_t* dst) {
+                const auto* tensor = gguf->find(key);
+                if (!tensor || tensor->type != 8 || tensor->elements() != words)
+                    throw std::runtime_error("missing Q8_0 tensor " + key);
+                std::vector<uint8_t> raw(hc_q8_bytes(words)), from_bf16(raw.size());
+                if (!gguf->pread_at(gguf->data_start() + tensor->offset, raw.data(), raw.size()) ||
+                    !pack_hc_down_q8(bf, words, raw.data(), dst) ||
+                    !pack_hc_down_q8(bf, words, nullptr, from_bf16.data()) ||
+                    std::memcmp(dst, from_bf16.data(), from_bf16.size()))
+                    throw std::runtime_error("GGUF and recovered HC Q8 layouts disagree: " + key);
+                raw[2] ^= 127u;
+                if (pack_hc_down_q8(bf, words, raw.data(), from_bf16.data()))
+                    throw std::runtime_error("modified GGUF weight accepted: " + key);
+            };
+            check_down(p + "down.weight", host_down.data(), hc_up_elements, host_packed.data());
+            check_down(p + "inject.weight", host_inject.data(), hc_inject_elements,
+                       host_packed.data() + hc_q8_bytes(hc_up_elements));
+        } else if (!pack_hc_up_q6(host_up.data(), hc_up_elements, host_packed.data()))
+            throw std::runtime_error("HC pack rejected " + p);
+        if (bank == 0) {
+            std::fprintf(stderr, "%s: first weight bank read and packed on host\n", name);
+            q.memcpy(R, host_r.data(), host_r.size() * sizeof(float));
+            q.memcpy(bo, host_bo.data(), host_bo.size() * sizeof(float));
+            q.memcpy(inj, host_inj.data(), host_inj.size() * sizeof(float));
+        }
+        q.memcpy(wu, host_up.data(), host_up.size() * sizeof(uint16_t));
+        q.memcpy(wd, host_down.data(), host_down.size() * sizeof(uint16_t));
+        q.memcpy(wi, host_inject.data(), host_inject.size() * sizeof(uint16_t));
+        q.memcpy(wn, host_norm.data(), host_norm.size() * sizeof(float));
+        q.memcpy(packed, host_packed.data(), host_packed.size());
+        q.wait_and_throw();
+        if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
+        for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
+            for (int mode = 0; mode < 3; ++mode) {
+                float* output = mode ? got : ref;
+                auto* q8 = mode ? got_q8 : ref_q8;
+                q.memset(output, mode ? 0x3c : 0x38, n * row_words * sizeof(float));
+                q.memset(q8, mode ? 0x5b : 0xab, n * qbytes);
+                FusedGrArgs args[M]{};
+                for (int t = 0; t < n; ++t) {
+                    auto& a = args[t];
+                    a.R = R + t * D; a.apply = apply; a.bo_prev = bo + t * N; a.inj_prev = inj + t * HC;
+                    a.w_norm = wn; a.w_down = wd; a.w_up = wu; a.w_inject = wi; a.eps = 1.e-6f;
+                    if (mode == 2) {
+                        // Verification uses consecutive tokens in each output plane.
+                        a.lo = output + t * LR;
+                        a.rs = output + n * LR + t * HC;
+                        a.inject_out = output + n * (LR + HC) + t * HC;
+                        a.mixed = output + n * (LR + 2 * HC) + t * N;
+                        a.R_out = output + n * (LR + 2 * HC + N) + t * D;
+                    } else {
+                        a.lo = output + t * row_words; a.rs = a.lo + LR; a.inject_out = a.rs + HC;
+                        a.mixed = a.inject_out + HC; a.R_out = a.mixed + N;
+                    }
+                    a.q8_mixed = quant ? q8 + t * qbytes : nullptr;
+                }
+                const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
+                    mode && !gguf ? packed : nullptr, mode && gguf ? packed : nullptr, mode && !gguf, mode && gguf);
+                if (produced != quant) throw std::runtime_error("unexpected HC output format");
+                if (mode == 2) {
+                    for (int t = 0; t < n; ++t) {
+                        float* dst = host_got.data() + t * row_words;
+                        const auto& a = args[t];
+                        q.memcpy(dst, a.lo, LR * sizeof(float)); dst += LR;
+                        q.memcpy(dst, a.rs, HC * sizeof(float)); dst += HC;
+                        q.memcpy(dst, a.inject_out, HC * sizeof(float)); dst += HC;
+                        q.memcpy(dst, a.mixed, N * sizeof(float)); dst += N;
+                        if (apply) q.memcpy(dst, a.R_out, D * sizeof(float));
+                    }
+                } else {
+                    q.memcpy(mode ? host_got.data() : host_ref.data(), output, n * row_words * sizeof(float));
+                }
+                if (quant) q.memcpy(mode ? host_got_q8.data() : host_ref_q8.data(), q8, n * qbytes);
+                q.wait_and_throw();
+                if (mode == 0) continue;
+                for (int t = 0; t < n; ++t) {
+                    const size_t words = apply ? row_words : row_words - D;
+                    if (std::memcmp(host_got.data() + t * row_words, host_ref.data() + t * row_words, words * sizeof(float)) ||
+                        (quant && std::memcmp(host_got_q8.data() + t * qbytes, host_ref_q8.data() + t * qbytes, qbytes))) {
+                        std::fprintf(stderr, "%s mismatch %s rows=%d apply=%d quant=%d token=%d layout=%d\n",
+                                     name, p.c_str(), n, apply, quant, t, mode);
+                        return 1;
+                    }
+                }
+                ++checked;
+            }
+        }
+    }
+    for (void* ptr : buffers) sycl::free(ptr, q);
+    std::printf("%s: %d real-weight cases match the original BF16 projections\n", name, checked);
+    return 0;
+}
