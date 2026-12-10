@@ -17,6 +17,11 @@ namespace strata::core {
 constexpr double kAdaptMidCoverageLow = 0.15;    ///< share of the routed experts the VRAM cache holds: lower bound
 constexpr double kAdaptMidCoverageHigh = 0.65;   ///< ...and upper bound of the mid-coverage band
 
+/// Adaptive swaps index the host residency table, which is absent on the on-demand cache path.
+constexpr bool adapt_cache_tracking_allowed(bool has_residency, int every, int swaps) noexcept {
+    return has_residency && every > 0 && swaps > 0;
+}
+
 /// The build's default for the mid-coverage curve: on for CUDA, off for HIP (measured, see above).
 constexpr bool adapt_mid_default_on() noexcept {
 #if defined(STRATA_USE_HIP)

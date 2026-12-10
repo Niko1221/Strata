@@ -9,6 +9,10 @@ static int fails = 0;
 
 int main() {
     using namespace strata::core;
+    CHECK(!adapt_cache_tracking_allowed(false, 4, 96));  // a cache without a profile or graph residency
+    CHECK(adapt_cache_tracking_allowed(true, 4, 96));
+    CHECK(!adapt_cache_tracking_allowed(true, 0, 96));
+    CHECK(!adapt_cache_tracking_allowed(true, 4, 0));
 #if defined(STRATA_USE_HIP)
     CHECK(!adapt_mid_default_on());
 #else
