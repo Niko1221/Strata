@@ -85,3 +85,6 @@ the set.
   of another capability, a P100 (`sm_60`) or a newer card needs its own build.
 - The Windows package's Visual C++ runtime is taken from the build machine along with the CUDA DLLs
   (`package_engine.py`), so it does not need a separately installed redistributable.
+- A `SHAPE=q4_lite` build also compiles the standalone `strata-q4-lite` host (`engine/src/q4lite`), which has no floor switch
+  of its own: it is built for the build machine. The GGUF engine (`strata`) and the picture reader in that package are the
+  floor builds; a `.strata` model run by the standalone host needs a host built on the old CPU.
