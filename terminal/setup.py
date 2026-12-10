@@ -4259,7 +4259,7 @@ def drop_bad(dst: Path) -> None:
         pass
 
 
-def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = ()) -> None:
+def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = (), also_note: str | None = None) -> None:
     """A shard's size and SHA-256 against the pinned values (the Unsloth file); the result is kept in its finish mark,
     so the ~5 minutes of hashing 111 GB happen once.  A wrong file is deleted, so the next run downloads it again.
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
@@ -4293,7 +4293,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         else:
             say("  The damaged parts could not be found this way.")
     if digest != sha and digest in also:
-        say(f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
+        say(also_note or f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
         mark(s, f"sha256 {digest}")
         return
     if digest != sha:
@@ -11903,7 +11903,9 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if last is not None:
             raise last
     if size is not None and sha:
-        verify_sha256(dst, size, sha, own=own)
+        also = qwen4_family.gguf_shard1_also(build) if role == "shard1" else ()
+        also_note = f"  {base} is Unsloth's 2026-12-07 published revision (same 40-layer trunk); it is used as it is" if also else None
+        verify_sha256(dst, size, sha, own=own, also=also, also_note=also_note)
     elif size is not None and dst.stat().st_size != size and not own:
         fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
     else:

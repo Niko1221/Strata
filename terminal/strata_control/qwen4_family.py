@@ -1030,6 +1030,18 @@ GGUF_QUANTS = {
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
 }
+#: Other published SHA-256 values of a GGUF build's shard 1 that have the same byte size and the same 40-layer trunk
+#: (2026-12-07 Unsloth revision 9bf175881f7277a5721b020e78d42b0983b07cb1, "Official Qwen4 MTP update": only blk.40 changed,
+#: which qwen4_split_gguf.py strips for the 40-block trunk view).  Accepted by model_scan and setup alongside the pinned
+#: 2026-12-04 GGUF_REVISION hashes so users who downloaded the latest Unsloth shards are not rejected as "not the published file".
+GGUF_SHARD1_ALSO = {
+    "UD-Q4_K_XL": ("df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",),
+    "UD-IQ4_XS": ("9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",),
+    "UD-IQ3_XXS": ("baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30",),
+    "UD-Q5_K_XL": ("22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3",),
+    "UD-Q6_K_XL": ("106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33",),
+    "UD-Q8_K_XL": ("30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8",),
+}
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
 #: ENGINE_FEATURE_MIN["gsq_rco"] is the first engine that has the IQ2_XXS / IQ2_XS / IQ2_S down and IQ1_S gate/up kernels of the GSQ-RCO files (the released 0.1.75.2 refuses their IQ2 downs at start: "layer 0's experts are
@@ -1543,6 +1555,11 @@ def gguf_files(build=None) -> dict:
         out["shard1"] = GGUF_QUANTS[q]["shard1"]
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
     return out
+
+
+def gguf_shard1_also(build=None) -> tuple[str, ...]:
+    """Other published SHA-256 values accepted for this GGUF build's shard 1 (same size and 40-layer trunk)."""
+    return GGUF_SHARD1_ALSO.get(_quant(build), ())
 
 
 def gguf_remote(build=None) -> dict:
