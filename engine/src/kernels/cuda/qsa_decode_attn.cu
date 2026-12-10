@@ -69,9 +69,20 @@ __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
 #if defined(STRATA_KV_FP8)
     if (qsa_pools_fp8(p)) {   // --kv fp8: E4M3 bytes in the int8 layout (kv_fp8.hpp); uniform per launch
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
+        const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(kv_fp8x2_to_half2(pairs[j]));
+            out[2 * j] = f.x * sc;
+            out[2 * j + 1] = f.y * sc;
+        }
+        return;
+#else
 #pragma unroll
         for (int j = 0; j < 8; ++j) out[j] = kv_fp8_to_f32((uint8_t) c[j]) * sc;
         return;
+#endif
     }
 #endif
 #pragma unroll
