@@ -124,6 +124,42 @@ int main() {
     // the report's host (7,830 MiB available, 0 MiB pinned, reserve 3,072): 32768 needs 4,685 + 3,072 = 7,757 and fits; with the old full count 12,443 it stepped down twice
     CHECK(7830 >= prefill_loan_ram_mib(9371, false) + prefill_ram_reserve_mib(nullptr, false));
     CHECK(7830 < 9371 + prefill_ram_reserve_mib(nullptr, false));
+    // Linux gfx12 exact decode extras (STRATA_ROUTE_WIN, STRATA_Q8_PACKED) and parallel batch-slot stack (batch_slots >= 2)
+    unset("STRATA_GFX12_DEFAULTS"); unset("STRATA_DEFAULTS");
+    unset("STRATA_ROUTE_WIN"); unset("STRATA_Q8_PACKED");
+    CHECK(has(gfx12_exact_extra_env("gfx1201", false, true), "STRATA_ROUTE_WIN", "1"));
+    CHECK(has(gfx12_exact_extra_env("gfx1201", false, true), "STRATA_Q8_PACKED", "1"));
+    CHECK(!has(gfx12_exact_extra_env("gfx1201", false, false), "STRATA_ROUTE_WIN", "1"));
+    CHECK(!has(gfx12_exact_extra_env("gfx1201", false, false), "STRATA_Q8_PACKED", "1"));
+    CHECK(gfx12_exact_extra_env("gfx1201", true, true).empty());
+    CHECK(gfx12_parallel_env("gfx1201", 4, false, true).size() == 9);
+    CHECK(gfx12_parallel_env("gfx1200:sramecc-:xnack-", 2, false, true).size() == 9);
+    CHECK(gfx12_parallel_env("gfx1201", 1, false, true).empty());
+    CHECK(gfx12_parallel_env("gfx1201", 0, false, true).empty());
+    CHECK(gfx12_parallel_env("gfx1201", 4, false, false).empty());
+    CHECK(gfx12_parallel_env("gfx1201", 4, true, true).empty());
+    for (const char* other : {"gfx1100", "gfx1151", "gfx1030", "gfx906", "", "gfx12010"}) {
+        CHECK(gfx12_parallel_env(other, 4, false, true).empty());
+    }
+    put("STRATA_GFX12_DEFAULTS", "0");
+    CHECK(gfx12_parallel_env("gfx1201", 4, false, true).empty());
+    unset("STRATA_GFX12_DEFAULTS");
+#if !defined(_WIN32)
+    for (const auto& kv : gfx12_parallel_env("gfx1201", 4, false, true)) unset(kv.first.c_str());
+    put("STRATA_ROUTE_WIN", "0");
+    put("STRATA_CKPT_POOL", "0");
+    apply_arch_defaults("gfx1201", false, 4);
+    CHECK(std::string(std::getenv("STRATA_ROUTE_WIN")) == "0");
+    CHECK(std::getenv("STRATA_Q8_PACKED") != nullptr && std::string(std::getenv("STRATA_Q8_PACKED")) == "1");
+    CHECK(std::string(std::getenv("STRATA_CKPT_POOL")) == "0");
+    CHECK(std::getenv("STRATA_QSA_SLOTS") != nullptr && std::string(std::getenv("STRATA_QSA_SLOTS")) == "1");
+    CHECK(std::getenv("STRATA_BATCH_SELF_COMMIT") != nullptr && std::string(std::getenv("STRATA_BATCH_SELF_COMMIT")) == "1");
+    unset("STRATA_ROUTE_WIN"); unset("STRATA_Q8_PACKED");
+    for (const auto& kv : gfx12_parallel_env("gfx1201", 4, false, true)) unset(kv.first.c_str());
+    apply_arch_defaults("gfx1201", false, 1);
+    CHECK(std::getenv("STRATA_QSA_SLOTS") == nullptr);
+    unset("STRATA_ROUTE_WIN"); unset("STRATA_Q8_PACKED");
+#endif
     if (fails == 0) std::printf("gfx12_extra_test: OK\n");
     return fails == 0 ? 0 : 1;
 }
