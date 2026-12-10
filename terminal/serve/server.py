@@ -1180,10 +1180,8 @@ class StrataEngine:
                     pass
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
-                # release_gpu_waits invalidates the verifier, even if the native
-                # process stays alive and prints DONE afterwards.
                 if self.proc is proc:
-                    self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
+                    self.silent_note = "Unrecoverable native engine failure: " + line[4:].strip()
                     self.ended = True
                 try:
                     proc.terminate()

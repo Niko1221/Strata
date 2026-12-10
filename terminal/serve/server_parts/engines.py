@@ -428,12 +428,11 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 
-# The engine's own words for a verifier that cannot go on (its GPU waits were released, or an earlier window never
-# finished, #267; a GPU wait on the host ran out and the window was discarded, #5160 - the Intel engine ends after it):
-# the process may stay alive and even print DONE, but it must not take another request.
+# A lost verifier window or a fatal device launch failure in the drafter leaves the engine unable to serve another request.
+# These native lines can arrive before EOF or even be followed by DONE.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
-                  "ERR verify: the GPU stopped waiting")
+                  "ERR verify: the GPU stopped waiting", "ERR mtp draft step: unspecified launch failure")
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:

@@ -25,6 +25,8 @@ for line in sys.stdin:
    state.write_text('first request was attempted')
    if mode=='invalid':print('ERR prompt exceeds context',flush=True)
    elif mode=='expired':print("ERR verify: the GPU stopped waiting for the CPU experts' rows (flag M) of layer 17 (group 0, window 3 at position 4100, 1 tokens, device 0 layers [0,48)): the CPU took 412 ms, longer than the GPU's wait of 200 reads; the window was discarded",flush=True);print('DONE 0 1 0 1 error',flush=True)
+   elif mode=='mtp-launch':
+    print('ERR mtp draft step: unspecified launch failure',flush=True)
    else:
     kind='verify batch' if mode=='batch' else 'verify'
     print(f'ERR {kind}: timed out at layer 18; its GPU waits were released and the GPU finished (#267)',flush=True)
@@ -115,8 +117,9 @@ class FatalRecovery(unittest.TestCase):
         e=self.engine('expired')
         self.feed(e,["ERR verify: the GPU stopped waiting for the CPU experts' rows (flag M) of layer 17 (group 0, window 3 at position 4100, 1 tokens, device 0 layers [0,48)): the CPU took 412 ms, longer than the GPU's wait of 200 reads; the window was discarded\n",'BDONE 0 1 0 1 error\n'],2)
         self.assertTrue(all(q.get_nowait() is None and q.empty() for q in e.slot_q))
-    def test_wait_expired_http_is_the_503_restart(self):
-        old=self.engine('expired');svc=self.service(old);http=serve(svc,port=0)
+    def check_http_503_and_restart(self, mode, reason):
+        old=self.engine(mode);svc=self.service(old);http=serve(svc,port=0)
+        first_pid = old.proc.pid
         base=f'http://127.0.0.1:{http.server_address[1]}'
         body={'messages':[{'role':'user','content':'hi'}],'max_tokens':8,
               'chat_template_kwargs':{'enable_thinking':False},'stream':False}
@@ -126,11 +129,22 @@ class FatalRecovery(unittest.TestCase):
         try:
             with self.assertRaises(urllib.error.HTTPError) as cm:post()
             self.assertEqual(cm.exception.code,503)
-            self.assertIn('the next request restarts it',cm.exception.read().decode())
+            error = json.load(cm.exception)["error"]
+            self.assertEqual(error["type"], "server_error")
+            self.assertIn(reason, error["message"])
+            self.assertIn("the next request restarts it", error["message"])
             status,reply=post()
             self.assertEqual(status,200);self.assertEqual(reply['usage']['completion_tokens'],1)
+            self.assertNotEqual(svc.engine.proc.pid, first_pid)
         finally:
             http.shutdown();http.server_close();svc.engine.close()
+
+    def test_wait_expired_http_is_the_503_restart(self):
+        self.check_http_503_and_restart("expired", "the GPU stopped waiting")
+
+    def test_mtp_launch_failure_http_is_the_503_restart(self):
+        self.check_http_503_and_restart("mtp-launch", "mtp draft step: unspecified launch failure")
+
     def test_generate_batched_refuses_a_dead_engine(self):
         e=self.engine('fatal');e.close()
         with self.assertRaises(EngineDied):list(e.generate_batched([1],8,{},threading.Event()))
