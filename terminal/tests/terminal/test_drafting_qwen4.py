@@ -356,6 +356,63 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertNotIn("--draft", argv_g_miss)
             self.assertIn("--mtp", argv_g_miss)
 
+    def test_qwen4_mtp_mode_off_keeps_explicit_dflash2_while_mtp_false_disables_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            pack_df2 = _seed_qwen4_selq4_pack(data_dir)
+            q4_exe = _write_fake_q4lite_exe(root, with_dflash2=True)
+            gguf_exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
+
+            m_dir = data_dir / "models" / "qwen4-35b-a3b"
+            m_dir.mkdir(parents=True, exist_ok=True)
+            model_s = m_dir / "Qwen4-35B-A3B-Compact.strata"
+            ple_s = m_dir / "Qwen4-35B-A3B-PLE-Q4.gguf"
+            trunk = m_dir / "trunk40.gguf"
+            shard2 = m_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            prof = m_dir / "expert-profile-40x256.bin"
+            pack_dir = data_dir / "packs" / "qwen4-35b-a3b-ud-q4_k_xl"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            for f in (model_s, ple_s, trunk, shard2, prof):
+                f.write_bytes(b"stub")
+
+            cfg_strata = {
+                "exe": str(q4_exe),
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-compact",
+                "args": ["--model", str(model_s), "--ple-gguf", str(ple_s), "--max-ctx", "131072", "--kv", "int8"],
+                "qwen4_mtp_mode": "off",
+                "drafting": "dflash2",
+            }
+            cfg_gguf = {
+                "exe": str(gguf_exe),
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+                "args": qwen4_family.gguf_engine_args(trunk, shard2, pack=pack_dir, profile=prof, ctx=131072, kv="int8", backend="cuda"),
+                "qwen4_mtp_mode": "off",
+                "drafting": "dflash2",
+            }
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
+                mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
+                mock.patch.object(server, "drafting_vram_mib", return_value=24576.0),
+            ):
+                argv_s = qwen4_kind.strata_engine_args(cfg_strata, str(q4_exe), announce=False)
+                argv_g = server.engine_args(cfg_gguf, str(gguf_exe), announce=False)
+                argv_s_off = qwen4_kind.strata_engine_args({**cfg_strata, "mtp": False}, str(q4_exe), announce=False)
+                argv_g_off = server.engine_args({**cfg_gguf, "mtp": False}, str(gguf_exe), announce=False)
+
+            # qwen4_mtp_mode="off" disables MTP, not an explicit drafting="dflash2"
+            self.assertEqual(argv_s[argv_s.index("--draft") + 1], "dflash2")
+            self.assertEqual(argv_s[argv_s.index("--draft-model") + 1], str(pack_df2))
+            self.assertNotIn("--mtp", argv_s)
+            self.assertEqual(argv_g[argv_g.index("--draft") + 1], "dflash2")
+            self.assertEqual(argv_g[argv_g.index("--draft-model") + 1], str(pack_df2))
+            self.assertNotIn("--mtp", argv_g)
+            # Master "mtp": False still disables all drafting on both engines
+            self.assertNotIn("--draft", argv_s_off)
+            self.assertNotIn("--draft", argv_g_off)
+
 
 if __name__ == "__main__":
     unittest.main()
