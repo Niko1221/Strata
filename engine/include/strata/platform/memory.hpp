@@ -30,6 +30,11 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// Windows: take an UNLOCKED region's pages out of the process working set, so clean file pages count as available RAM
+/// (they stay cached on the standby list).  unlock_resident alone leaves them in the working set.  Elsewhere a no-op:
+/// an unlocked file page already counts as available there.
+void trim_resident(void* p, uint64_t bytes);
+
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
 /// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and

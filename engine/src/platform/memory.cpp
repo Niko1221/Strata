@@ -104,9 +104,21 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 
 void unlock_resident(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
+    // The pieces meet on page boundaries.  A page two pieces share is unlocked by the first one, and VirtualUnlock then
+    // refuses the whole second piece (ERROR_NOT_LOCKED): every other piece of an unaligned region stayed locked.
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
     const uint64_t chunk = 1ull << 30;
-    for (uint64_t off = 0; off < bytes; off += chunk)
-        VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+    const uint64_t head = (uintptr_t) p % info.dwPageSize;   // the first piece starts on p's own page
+    uint8_t* base = (uint8_t*) p - head;
+    const uint64_t total = bytes + head;
+    for (uint64_t off = 0; off < total; off += chunk)
+        VirtualUnlock(base + off, (SIZE_T) (total - off < chunk ? total - off : chunk));
+}
+
+void trim_resident(void* p, uint64_t bytes) {
+    // VirtualUnlock on pages that are not locked removes them from the working set (and reports ERROR_NOT_LOCKED)
+    unlock_resident(p, bytes);
 }
 
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
@@ -186,6 +198,8 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 void unlock_resident(void* p, uint64_t bytes) {
     if (p != nullptr && bytes != 0) munlock(p, bytes);
 }
+
+void trim_resident(void*, uint64_t) {}
 
 bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, std::string& why) {
     budget = usage = 0;
