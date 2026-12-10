@@ -156,6 +156,20 @@ def is_hy4_gguf(s) -> bool:
     return s.model == "Q4_K_M"
 
 
+def replica_words(rep) -> str:
+    """A run config's "replicas" value as words: a count ("2"), or each replica's cards with its engine family when it names one
+    ("cuda:0 | hip:0"). The same words setup.py's settings summary uses (setup.py cannot import this package)."""
+    if not isinstance(rep, list):
+        return str(rep)
+    words = []
+    for e in rep:
+        cards = e.get("gpus") if isinstance(e, dict) else e
+        cards = ",".join(map(str, cards)) if isinstance(cards, list) else str(cards)
+        family = e.get("backend") if isinstance(e, dict) else None
+        words.append(f"{family}:{cards}" if family else cards)
+    return " | ".join(words)
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""

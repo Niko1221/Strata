@@ -398,6 +398,7 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self.replica_family = None          # the engine family the run's first replica names ("cuda:0|hip:0" -> "cuda"): the plan's fit and vendor tables follow it, not the PC's first make
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -474,17 +475,18 @@ class Catalog:
         return None
 
     def engine_vendor(self, hw: dict | None = None) -> str | None:
-        """The make of card the engine drives: the installed engine's; with none installed, the engine setup would fetch (NVIDIA first when the
-        computer has several makes)."""
+        """The make of card the engine drives: the first replica's family when the run's replicas name one; else the installed engine's; with
+        none installed, the engine setup would fetch (NVIDIA first when the computer has several makes)."""
         from strata_control import engine_component as ec, gpu_fit
         hw = hw if hw is not None else self.hardware()
-        chosen = None
-        try:
-            backend, how = ec.detect_backend()
-            if how in ("environment", "saved choice"):          # the person's own choice (--backend, STRATA_ENGINE_BACKEND) beats the installed engine
-                chosen = backend
-        except Exception:                                      # noqa: BLE001
-            pass
+        chosen = self.replica_family                           # a replica spec names each replica's family: the plan fits the cards the first one drives
+        if not chosen:
+            try:
+                backend, how = ec.detect_backend()
+                if how in ("environment", "saved choice"):          # the person's own choice (--backend, STRATA_ENGINE_BACKEND) beats the installed engine
+                    chosen = backend
+            except Exception:                                      # noqa: BLE001
+                pass
         return gpu_fit.pick_vendor(list(hw.get("gpus") or []), chosen or self.installed_backend())
 
     # ---- the tables

@@ -398,11 +398,12 @@ class Ctx:
         s = self.settings
         try:
             from strata_control import tune_knobs
-            from strata_cli.launch.runner import apply_choices, cards_for_launch, derive_config
+            from strata_cli.launch.runner import apply_choices, apply_replicas_to, cards_for_launch, derive_config
             from serve.server import engine_args
             import contextlib
             import io
             d = derive_config(apply_choices(cfg, s), s, bool_flags=tune_knobs.BOOL_FLAGS, gpus=cards_for_launch(s, self.catalog, base=cfg), expert_skip_ok=S.expert_skip_applies(s, self.catalog.computer()))
+            apply_replicas_to(d, s)                          # the replica choice is part of the config the start runs (Runner.build_config): the preview shows the same command
             if s.parallel:
                 d["parallel"] = s.parallel
             with contextlib.redirect_stdout(io.StringIO()):

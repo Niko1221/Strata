@@ -193,12 +193,16 @@ def engine_dir(root: Path | None = None) -> Path:
     return (root or components_dir()) / "engine"
 
 
-def newest_installed_version(root: Path | None = None) -> str | None:
-    """The highest engine version in the component folder, or None. A quick scan; nothing is hashed."""
+def newest_installed_version(root: Path | None = None, *, backend: str | None = None) -> str | None:
+    """The highest engine version in the component folder, or None. A quick scan; nothing is hashed.
+    ``backend``: only the packages of that engine family count (a PC with cards of two makes keeps its two engines apart; the update notice
+    is worked out for the family the offer was made for)."""
     try:
         found, _ = scan(root)
     except Exception:                                   # noqa: BLE001 - informational only
         return None
+    if backend:
+        found = [item for item in found if item.backend == backend]
     return max((item.version for item in found), key=_version_key, default=None)
 
 
@@ -231,7 +235,11 @@ def cached_offers(root: Path | None = None) -> dict:
     if "control" in last and last["control"] != control:
         return none
     engine, app = last.get("engine"), last.get("app")
-    installed = newest_installed_version(base)
+    # the offer belongs to the engine family it was made for: a newer engine of another family (a cuda+hip PC's second card) never
+    # silences it, and the installed version it is compared with is that family's own
+    family = last.get("engine_backend")
+    family = family if isinstance(family, str) and family else None
+    installed = newest_installed_version(base, backend=family)
     if "engine_installed" in last and last["engine_installed"] != installed:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):

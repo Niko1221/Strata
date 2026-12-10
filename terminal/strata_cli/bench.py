@@ -1174,6 +1174,20 @@ def _md_number(value: object, *, digits: int = 3) -> str:
     return str(int(measured)) if measured.is_integer() else f"{measured:.{digits}f}"
 
 
+def _selected_words(selected: object) -> str:
+    """The server-reported selected devices as words: plain indices for an ordinary run, "family:index" for a replica run
+    (a card's number is its engine family's own: cuda:0 and hip:0 are two different cards, docs/REPLICAS.md)."""
+    words = []
+    for item in (selected if isinstance(selected, list) else [])[:16]:
+        if isinstance(item, dict):
+            index = _md_number(item.get("index"))
+            backend = item.get("backend")
+            words.append(f"{backend}:{index}" if isinstance(backend, str) and backend.strip() else index)
+        else:
+            words.append(_md_number(item))
+    return ", ".join(words)
+
+
 def _md_time(value: object) -> str:
     return value if isinstance(value, str) and len(value) <= 40 and re.fullmatch(
         r"[0-9TZ:+.\-]+", value) else "unavailable"
@@ -1230,14 +1244,14 @@ def markdown_report(report: dict) -> str:
     environment = report.get("environment")
     environment = environment if isinstance(environment, dict) else {}
     selected = environment.get("selected_devices")
-    selected = ", ".join(_md_number(item) for item in selected[:16]) if isinstance(selected, list) else "unavailable"
+    selected = _selected_words(selected) if isinstance(selected, list) else "unavailable"
     rows += ["", "## Server-reported environment", "",
              "| Field | Value |", "| --- | --- |",
              f"| Context tokens | {_md_number(environment.get('model_context'))} |",
              f"| Effective slots | {_md_number(environment.get('slots_effective'))} |",
              f"| Pipeline groups | {_md_number(environment.get('groups'))} |",
              f"| Maximum queue | {_md_number(environment.get('max_queue'))} |",
-             f"| Selected device indices | {selected or 'unavailable'} |"]
+             f"| Selected devices | {selected or 'unavailable'} |"]
     devices = environment.get("devices")
     if isinstance(devices, list):
         for device in devices[:16]:

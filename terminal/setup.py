@@ -9191,7 +9191,22 @@ def settings_summary(cfg: dict, port=None) -> str:
         if cfg.get(k) is not None:
             v = cfg[k]
             srv.append(f"{k} {','.join(map(str, v)) if isinstance(v, list) else str(v).lower() if isinstance(v, bool) else v}")
+    if cfg.get("replicas"):
+        srv.append(f"replicas {replica_words(cfg['replicas'])}")
     return " ".join(out) + ("; " if out else "") + "server " + ", ".join(srv)
+
+
+def replica_words(rep) -> str:
+    """The "replicas" config value as words: a count ("2"), or each group's cards with its engine family when it names one ("cuda:0 | hip:0")."""
+    if not isinstance(rep, list):
+        return str(rep)
+    words = []
+    for e in rep:
+        cards = e.get("gpus") if isinstance(e, dict) else e
+        cards = ",".join(map(str, cards)) if isinstance(cards, list) else str(cards)
+        family = e.get("backend") if isinstance(e, dict) else None
+        words.append(f"{family}:{cards}" if family else cards)
+    return " | ".join(words)
 
 
 _SETUP_REPLICAS = None
@@ -9215,12 +9230,70 @@ def source_replica_groups(cfg: dict, gpu=None) -> list[list[int]]:
         groups = rp.gpu_groups(view)
         if groups and cfg.get("split_serve"):
             raise rp.ReplicaConfigError("replicas cannot be combined with split-serving")
-        rp.check_backends(rp.replica_backends(view))
+        backends = rp.replica_backends(view)
+        rp.check_backends(backends)
+        replica_engine_packages(backends, shape=run_config_shape(view), title=view.get("shape_title"))
     except rp.ReplicaConfigError as e:
         fail(f"replicas: {e}", "check your replica groups (docs/REPLICAS.md)")
     if groups and isinstance(view["replicas"], int) and isinstance(gpu, list):
         cfg["gpu"], cfg["gpus_asked"] = gpu, True
     return groups
+
+
+def run_config_shape(cfg: dict) -> str | None:
+    """The model shape whose engine the run config names ("component:strata-q4-lite" -> "q4_lite"), else None (the Strata engine).
+    The config is the truth at a start; SHAPE_ENGINE (this run's engine step) answers for a config that names a path."""
+    from strata_control import shape_engine
+    shape = shape_engine.shape_of_component(engine_component.reference_component(cfg.get("exe")))
+    return shape or SHAPE_ENGINE.get("shape") or None
+
+
+def family_shape(family: str, model: str | None = None) -> tuple[str | None, str | None]:
+    """The model shape whose own engine runs this family, and the title its engine is shown under (None, None: the Strata engine).
+    The same answer the start makes (strata_cli/launch/runner.py Runner.model_shape)."""
+    from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
+    if family in QWEN4_FAMILIES:
+        return qwen4_family.SHAPE, (QWEN4_FAMILIES[family] or {}).get("title")
+    if family in LING32_FAMILIES:
+        return ling32_family.SHAPE, (LING32_FAMILIES[family] or {}).get("title")
+    if family in INKLING_FAMILIES:
+        return inkling_family.SHAPE, (INKLING_FAMILIES[family] or {}).get("title")
+    if family in HY4_FAMILIES:
+        formats = (HY4_FAMILIES[family] or {}).get("models") or {}
+        if model == "Q4_K_M" or (model and (formats.get(model) or {}).get("format") == "gguf"):
+            return None, None                               # the GGUF builds run the Strata engine's Hy4-Flash path (is_hy4_gguf)
+        return hy4_family.SHAPE, (HY4_FAMILIES[family] or {}).get("title")
+    fam = FAMILIES.get(family) or {}
+    shape = fam.get("shape")
+    return (shape, fam.get("title")) if isinstance(shape, str) and shape else (None, None)
+
+
+def replica_engine_packages(backends: list, *, shape: str | None = None, title: str | None = None, building: str | None = None) -> None:
+    """Every engine family the replicas name has its package installed on this PC, before anything is compiled or downloaded: the server refuses
+    a replica whose engine is missing at its very start (after the model is downloaded), and source setup fetches an engine for one family only.
+    The check is the one the start makes: a model of its own shape runs the shape's engine component (strata_control/shape_engine.py), every
+    other model the Strata engine. `building`: the family this run compiles itself (--build), which needs no package here.
+    STRATA_ALLOW_NO_ENGINE=1 (the person said yes to going on without an engine) skips it, as the fetches do."""
+    if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
+        return
+    from strata_control import engine_component as ec, shape_engine
+    root = ec.components_dir()
+    missing = []
+    for i, family in enumerate(backends):
+        if not family or family == building:
+            continue
+        try:
+            if shape:
+                shape_engine.find(shape, root, backend=family, full=False, title=title)
+            elif not ec.status(root, backend=family).get("usable"):
+                raise ec.EngineMissing(f"no {family} engine package is installed for this PC")
+        except ec.EngineMissing:
+            missing.append((i, family))
+    if missing:
+        where = ", ".join(f"replica {i} (the {family} engine)" for i, family in missing)
+        fail(f"{where} cannot start here: its engine package is not installed (or not intact) on this PC",
+             "install the engine of every family the replicas name (`strata update --backend <family>`, or the app's engine step), "
+             "then run this again (docs/REPLICAS.md)")
 
 
 def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_browser=True, yes=False,
@@ -15574,6 +15647,15 @@ def main() -> int:
             say("  " + tier_note(ram, low_ram_vram(gpu)))
         family = allf[int(ask("Which model?", [str(i) for i in range(1, len(allf) + 1)],
                               str(allf.index(rec_fam) + 1), a.yes)) - 1]
+    # A replica spec that names engine families ("cuda:0|hip:0"): every family named here must have its engine package
+    # installed on this PC before anything is compiled or downloaded - the server refuses a replica whose engine is
+    # missing at its very start (docs/REPLICAS.md), and setup fetches an engine for one family only.
+    if isinstance(_SETUP_REPLICAS, list):
+        from serve import replicas as _rp
+        _named = _rp.replica_backends({"replicas": _SETUP_REPLICAS})
+        if any(_named):
+            _shape, _title = family_shape(family, a.model)
+            replica_engine_packages(_named, shape=_shape, title=_title, building=a.backend if a.build else None)
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7

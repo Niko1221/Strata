@@ -721,5 +721,17 @@ class BenchTests(unittest.TestCase):
             bench.load(out)
 
 
+class SelectedDeviceWords(unittest.TestCase):
+    """A replica run's selected devices say their engine family: cuda:0 and hip:0 are two different cards
+    (docs/REPLICAS.md), so a flat deduped index list ("0") never stands for a mixed-make run."""
+
+    def test_the_words_carry_each_devices_family(self):
+        self.assertEqual(bench._selected_words([0, 1]), "0, 1")
+        self.assertEqual(bench._selected_words([{"backend": "cuda", "index": 0}, {"backend": "hip", "index": 0}]), "cuda:0, hip:0")
+        self.assertEqual(bench._selected_words([{"index": 2}, {"backend": "", "index": 3}, {"backend": "cuda"}]), "2, 3, cuda:unavailable")
+        self.assertEqual(bench._selected_words(None), "")
+        self.assertEqual(bench._selected_words([]), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -575,6 +575,28 @@ def _replicas_raw(s: S.LaunchSettings) -> str:
     return "" if raw.lower() in ("off", "none") else raw
 
 
+def apply_replicas_to(cfg: dict, s: S.LaunchSettings) -> None:
+    """Apply a launch's replica choice to a run config: parse --replicas, align the config's engine and cards to the first replica,
+    check the groups. Module-level so every place that derives a run config from a launch (the start, the guided preview in app.py)
+    makes the same config, in one code path."""
+    from serve import replicas as rp
+    raw = _replicas_raw(s)
+    if not raw:
+        if s.replicas is not None:
+            cfg.pop("replicas", None)
+            cfg["replica_profile"] = False
+        return
+    try:
+        cfg["replicas"] = rp.parse_replicas_spec(raw)
+        if isinstance(cfg["replicas"], list):
+            rp.first_replica_engine(cfg)
+        groups = rp.gpu_groups(cfg)
+        if cfg.get("split_serve") and groups:
+            raise rp.ReplicaConfigError("replicas cannot be combined with split-serving")
+    except rp.ReplicaConfigError as e:
+        raise LaunchError(f"--replicas {e}", "Check the replica groups and the selected cards.", 2) from None
+
+
 def cards_for_launch(s: S.LaunchSettings, catalog, ram_gb: float | None = None, base: dict | None = None) -> "list[int] | dict | None":
     """The cards this launch uses: the ones named (--gpu / --gpus, the Cards step), else the cards the installed config was set to (a person's
     earlier choice, "gpu": 1 or [1, 0] - never replaced by the automatic pick, which would put the first of equal cards back), else the
@@ -2795,22 +2817,7 @@ class Runner:
 
     def apply_replicas(self, cfg: dict) -> None:
         """Apply the launch choice to its private run config."""
-        from serve import replicas as rp
-        raw = _replicas_raw(self.s)
-        if not raw:
-            if self.s.replicas is not None:
-                cfg.pop("replicas", None)
-                cfg["replica_profile"] = False
-            return
-        try:
-            cfg["replicas"] = rp.parse_replicas_spec(raw)
-            if isinstance(cfg["replicas"], list):
-                rp.first_replica_engine(cfg)
-            groups = rp.gpu_groups(cfg)
-            if cfg.get("split_serve") and groups:
-                raise rp.ReplicaConfigError("replicas cannot be combined with split-serving")
-        except rp.ReplicaConfigError as e:
-            raise LaunchError(f"--replicas {e}", "Check the replica groups and the selected cards.", 2) from None
+        apply_replicas_to(cfg, self.s)
 
     def apply_split_engine(self, cfg: dict) -> None:
         """The all-cards split engine (docs/SPLIT_ENGINE.md): by itself ("auto", the default) for a Qwen model on this PC's NVIDIA or AMD (gfx1201) cards that passes
@@ -3776,22 +3783,27 @@ class Runner:
         """Plain warnings for `--plan` that the run itself would meet: an engine older than the model needs, an earlier install taking the
         place of a clean one, files that are not the model that was named. Nothing is changed."""
         out: list[str] = list(self.identity_notes)
+        from strata_control import engine_component as ec
+        root = Path(self.components_dir) if self.components_dir else None
         try:
-            from strata_control import engine_component as ec
-            report = ec.status(Path(self.components_dir) if self.components_dir else None)
-            if report.get("usable"):
-                stale = self.stale_engine(report["engine"].get("version"))
-                if stale:
-                    out.append(stale + " Strata will ask before updating it (`strata update` does it now).")
-        except Exception:                                    # noqa: BLE001
-            pass
-        raw = _replicas_raw(self.s)
-        if raw and not raw.isdecimal():
+            families = self.replica_engine_families()       # one entry per engine family the run uses (the PC's own when no replica names one)
+        except LaunchError as e:
+            out.append(str(e))
+            families = [None]
+        for family in families:                             # every family's installed engine is weighed against the model, not the first one only
             try:
-                from strata_control import engine_component as ec, shape_engine
-                root = Path(self.components_dir) if self.components_dir else None
+                report = ec.status(root, backend=family)
+                if report.get("usable"):
+                    stale = self.stale_engine(report["engine"].get("version"))
+                    if stale:
+                        out.append(stale + " Strata will ask before updating it (`strata update` does it now).")
+            except Exception:                                # noqa: BLE001
+                pass
+        if any(families):
+            try:
+                from strata_control import shape_engine
                 shape = self.model_shape()
-                for family in self.replica_engine_families():
+                for family in families:
                     if family and shape:
                         try:
                             shape_engine.find(shape, root, backend=family, full=False, title=self.model_title())
@@ -3799,8 +3811,8 @@ class Runner:
                             out.append(str(e))
                     elif family and not ec.status(root, backend=family).get("usable"):
                         out.append(f"The {ec.MAKE_NAMES.get(family, family)} engine package is missing. Launch would fetch it.")
-            except LaunchError as e:
-                out.append(str(e))
+            except Exception:                                # noqa: BLE001
+                pass
         try:
             out += install_isolation_words(self.catalog, self.s.data_dir)
         except Exception:                                    # noqa: BLE001
