@@ -1,0 +1,60 @@
+=== private-engine-main-up-off-1024
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 1024 rows, matrix-unit register operands (COOP_K4), ready in 110 ms
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 23438 ms (1398.1 tok/s), 1 generated in 10 ms (95.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 23342 ms (1403.8 tok/s), 1 generated in 10 ms (97.1 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== private-engine-main-up-1024
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 1024 rows, matrix-unit register operands (COOP_K4), ready in 12252 ms
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 23235 ms (1410.3 tok/s), 1 generated in 10 ms (97.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 7431 ms (4409.4 tok/s), 1 generated in 10 ms (99.8 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== private-engine-main-up-2048
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 2048 rows, matrix-unit register operands (COOP_K4), ready in 164 ms
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6778 ms (4834.8 tok/s), 1 generated in 10 ms (98.8 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6466 ms (5067.6 tok/s), 1 generated in 10 ms (101.3 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== private-engine-main-up-4096
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 4096 rows, matrix-unit register operands (COOP_K4), ready in 333 ms
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6782 ms (4831.9 tok/s), 1 generated in 11 ms (94.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6188 ms (5295.5 tok/s), 1 generated in 10 ms (100.6 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== private-engine-main-up-4096-r2
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 4096 rows, matrix-unit register operands (COOP_K4), ready in 334 ms
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6805 ms (4815.0 tok/s), 1 generated in 14 ms (73.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 6300 ms (5201.1 tok/s), 1 generated in 10 ms (102.7 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+=== private-engine-main-short-prompts
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 1024 rows, matrix-unit register operands (COOP_K4), ready in 96 ms
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 831 ms (3008.2 tok/s), 64 generated in 519 ms (123.3 tok/s), drafts accepted 27 of 36, 0 checkpoints
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 650 ms (3844.7 tok/s), 64 generated in 450 ms (142.2 tok/s), drafts accepted 28 of 43, 0 checkpoints
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 610 ms (4095.2 tok/s), 64 generated in 470 ms (136.3 tok/s), drafts accepted 25 of 40, 0 checkpoints
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 661 ms (3782.6 tok/s), 64 generated in 431 ms (148.3 tok/s), drafts accepted 29 of 38, 0 checkpoints
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 654 ms (3825.0 tok/s), 64 generated in 472 ms (135.6 tok/s), drafts accepted 25 of 38, 0 checkpoints
+strata serve: prompt 2500 tokens = 0 reused + 2500 read in 640 ms (3904.1 tok/s), 64 generated in 463 ms (138.3 tok/s), drafts accepted 26 of 43, 0 checkpoints
+strata serve: prompt 3000 tokens = 0 reused + 3000 read in 728 ms (4121.9 tok/s), 64 generated in 446 ms (143.5 tok/s), drafts accepted 28 of 45, 0 checkpoints
+strata serve: prompt 3000 tokens = 0 reused + 3000 read in 715 ms (4197.6 tok/s), 64 generated in 394 ms (162.6 tok/s), drafts accepted 33 of 44, 0 checkpoints
+
+=== live-server-0.1.74.1-loop-off
+strata generate: session is up (engine 0.1.74-metal)
+strata serve: prompt 23 tokens = 0 reused + 23 read in 137 ms (167.9 tok/s), 1 generated in 11 ms (87.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 33 tokens = 0 reused + 33 read in 166 ms (198.3 tok/s), 339 generated in 2141 ms (158.4 tok/s), drafts accepted 145 of 194, 1 checkpoints
+strata serve: prompt 33 tokens = 29 reused + 4 read in 15 ms (260.0 tok/s), 238 generated in 1483 ms (160.5 tok/s), drafts accepted 102 of 137, 1 checkpoints
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 4096 rows, matrix-unit register operands (COOP_K4), ready in 11240 ms
+strata serve: prompt 38332 tokens = 0 reused + 38332 read in 46306 ms (827.8 tok/s), 13 generated in 92 ms (142.0 tok/s), drafts accepted 5 of 7, 3 checkpoints
+strata serve: prompt 38293 tokens = 0 reused + 38293 read in 34792 ms (1100.6 tok/s), 15 generated in 103 ms (145.9 tok/s), drafts accepted 6 of 9, 3 checkpoints
+
+=== live-server-0.1.74.1-loop-on
+strata generate: session is up (engine 0.1.74-metal)
+strata metal: loop adapter ~/Strata-data/models/qwen4-35b-a3b/metal/ultra/Qwen4-35B-A3B-Loop.safetensors: T=2 core=[12,28) coda=12 hooks=56 entry rank 0 mixer rank 56 (177.2 MB)
+strata serve: prompt 23 tokens = 0 reused + 23 read in 141 ms (162.7 tok/s), 1 generated in 14 ms (69.8 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 33 tokens = 0 reused + 33 read in 204 ms (161.5 tok/s), 276 generated in 2679 ms (103.0 tok/s), drafts accepted 111 of 164, 1 checkpoints
+strata serve: prompt 33 tokens = 29 reused + 4 read in 23 ms (173.8 tok/s), 237 generated in 2156 ms (109.9 tok/s), drafts accepted 104 of 137, 1 checkpoints
+strata serve: prompt 38310 tokens = 0 reused + 38310 read in 139483 ms (274.7 tok/s), 12 generated in 143 ms (83.8 tok/s), drafts accepted 4 of 7, 3 checkpoints
+strata serve: prompt 38343 tokens = 0 reused + 38343 read in 139090 ms (275.7 tok/s), 16 generated in 172 ms (93.1 tok/s), drafts accepted 6 of 9, 3 checkpoints
+
