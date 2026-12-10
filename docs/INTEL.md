@@ -434,14 +434,13 @@ The engine can keep the entire expert cache resident and use owned prompt buffer
 | `STRATA_SYCL_QWEN4_QSA=0` | Disable resident QSA indexer, selection and attention variants. |
 | `STRATA_SYCL_QWEN4_DENSE_GDN=0` | Disable the resident Dense/GDN kernels. |
 | `STRATA_SYCL_QWEN4_DENSE_PROMPT=1` | Opt in to resident FP16 prompt projections and 512-row numerical panels. This can change the output. For UD-Q4_K_XL, the first prompt adds a 2,680 MiB projection cache when enough VRAM is available. |
+| `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` | Opt in to grouped expert prefill on eligible Battlemage source builds with sycl-tla. This can change the output. |
 
 The Qwen4 resident HC upmix uses the existing `STRATA_HC_UPMIX` setting and requires a source build with sycl-tla. It uses the same Battlemage eligibility on G21 and G31. `STRATA_GDN_XE` retains its upstream default. Batch commit is automatic on qualifying Qwen4 SYCL sessions. `STRATA_COMMIT_BATCH=0` selects per-layer commit.
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
 On qualifying Battlemage GGUF builds, Control's named DFlash 2 launch uses linear verification with a six-row window. Explicit draft models and window sizes are preserved. Auto retains its plain plus lookup policy for Unsloth builds.
-
-`STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` opts in to grouped Qwen4 expert prefill on eligible Battlemage source builds with sycl-tla. Grouping changes FP32 accumulation order.
 
 ## Routed expert prefill on Battlemage
 
