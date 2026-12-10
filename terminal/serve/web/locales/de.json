@@ -108,7 +108,7 @@
   "file.picturesOff": "Bilder sind aus",
   "file.picturesOffText": "Dieses Modell kann keine Bilder lesen. Textdateien lassen sich weiterhin anhängen.",
   "file.remove": "Entfernen",
-  "file.textOnly": "Dieses Modell wurde nur für Text eingerichtet.",
+  "file.videosOffText": "Dieses Modell kann weder Videos noch Bilder lesen. Textdateien lassen sich weiterhin anhängen.",
   "file.videoBig": "Video zu groß",
   "file.videoBigText": "{name} ist größer als 200 MB.",
   "file.videosOff": "Videos sind aus",

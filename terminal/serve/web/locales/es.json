@@ -108,7 +108,7 @@
   "file.picturesOff": "Las imágenes están desactivadas",
   "file.picturesOffText": "Este modelo no puede leer imágenes. Aún puedes adjuntar archivos de texto.",
   "file.remove": "Quitar",
-  "file.textOnly": "Este modelo se instaló solo para texto.",
+  "file.videosOffText": "Este modelo no puede leer vídeos ni imágenes. Aún puedes adjuntar archivos de texto.",
   "file.videoBig": "Vídeo demasiado grande",
   "file.videoBigText": "{name} supera los 200 MB.",
   "file.videosOff": "Vídeos desactivados",

@@ -1674,7 +1674,7 @@ function addFiles(files) {
     }
     if (f.type.startsWith("video/") || VIDEO_EXT.test(f.name)) {
       if (!health.videos) { toast("warn", tr("file.videosOff", "Videos are off"), health.images ? tr("file.videosOffImages", "This server's picture reader cannot read videos.")
-                                                                         : tr("file.textOnly", "This model was set up for text only.")); continue; }
+                                                                         : tr("file.videosOffText", "This model can't read videos or pictures. You can still attach text files.")); continue; }
       if (f.size > MAX_VIDEO) { toast("warn", tr("file.videoBig", "Video too large"), tr("file.videoBigText", "{name} is over 200 MB.", {name: f.name})); continue; }
       const r = new FileReader();
       r.onload = () => { attachments.push({kind: "video", name: f.name || "video", url: r.result}); renderAttachments(); };

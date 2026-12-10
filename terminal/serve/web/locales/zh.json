@@ -108,7 +108,7 @@
   "file.picturesOff": "图片功能已关闭",
   "file.picturesOffText": "此模型无法读取图片。仍可附加文本文件。",
   "file.remove": "移除",
-  "file.textOnly": "此模型仅按文本安装。",
+  "file.videosOffText": "此模型无法读取视频和图片。仍可附加文本文件。",
   "file.videoBig": "视频过大",
   "file.videoBigText": "{name} 超过 200 MB。",
   "file.videosOff": "视频已关闭",

@@ -108,7 +108,7 @@
   "file.picturesOff": "이미지가 꺼져 있습니다",
   "file.picturesOffText": "이 모델은 이미지를 읽을 수 없습니다. 텍스트 파일은 여전히 첨부할 수 있습니다.",
   "file.remove": "제거",
-  "file.textOnly": "이 모델은 텍스트 전용으로 설정되었습니다.",
+  "file.videosOffText": "이 모델은 동영상과 이미지를 읽을 수 없습니다. 텍스트 파일은 여전히 첨부할 수 있습니다.",
   "file.videoBig": "동영상이 너무 큼",
   "file.videoBigText": "{name}이(가) 200MB를 넘습니다.",
   "file.videosOff": "동영상 꺼짐",

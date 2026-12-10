@@ -108,7 +108,7 @@
   "file.picturesOff": "画像はオフです",
   "file.picturesOffText": "このモデルは画像を読めません。テキストファイルは添付できます。",
   "file.remove": "削除",
-  "file.textOnly": "このモデルはテキスト専用として設定されています。",
+  "file.videosOffText": "このモデルは動画も画像も読めません。テキストファイルは添付できます。",
   "file.videoBig": "動画が大きすぎます",
   "file.videoBigText": "{name} は 200 MB を超えています。",
   "file.videosOff": "動画はオフです",
