@@ -405,6 +405,22 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_a_parked_conversation_budget_is_announced_and_left_out(self):
+        from serve.replicas import replica_cfg
+
+        budget = ["--conversation-cache-mib", "16384"]
+        standalone = {**self.CFG, "args": [*self.CFG["args"], *budget]}
+        profile = {**self.CFG, "replicas": [{"args": budget}]}
+        replica = replica_cfg(profile, 0, [0])
+        for cfg in (standalone, replica):
+            with self.subTest(cfg=cfg), mock.patch("builtins.print") as announce:
+                args = server.engine_args(cfg, EXE)
+                self.assertNotIn("--conversation-cache-mib", args)
+                self.assertNotIn("16384", args)
+                notices = [call.args[0] for call in announce.call_args_list if "--conversation-cache-mib" in call.args[0]]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("left out of its start", notices[0])
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
