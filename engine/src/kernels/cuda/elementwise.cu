@@ -98,6 +98,32 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     // ~5.7, which the attention then attended to.  `rope_neox_kernel` has had this guard all along.
     if (row >= rows) return;
     float* r = x + row * cols;
+    // Cache x and hoist w loads above warp reduction for common short rows (cols <= 256)
+    if (cols <= 256) {
+        float xv[8];
+        float wv[8];
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) {
+                const float v = r[c];
+                xv[k] = v;
+                wv[k] = w ? w[c] : 1.0f;
+                acc += v * v;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        float inv = 0.0f;
+        if (lane == 0) inv = rsqrtf(acc / (float) cols + eps);
+        inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) r[c] = (w ? xv[k] * wv[k] : xv[k]) * inv;
+        }
+        return;
+    }
     float acc = 0.0f;
     for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
