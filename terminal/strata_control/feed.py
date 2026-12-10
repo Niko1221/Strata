@@ -729,8 +729,9 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
     return any(str(a).split(":", 1)[0].lower() in have for a in archs)
 
 
-#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
-#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
+#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (0.1.78: bmg-g31; 0.1.79 adds bmg-g21) and
+#: have no SPIR-V fallback, so a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for
+#: SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
 #: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
 #: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
 SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"

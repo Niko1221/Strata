@@ -82,9 +82,18 @@ QWEN_SYCL_WINDOWS_PACKS = {"IQ1_M": True, "IQ2_XS": False, "IQ3_S": False}
 QWEN_SYCL_WINDOWS_FAMILIES = ("qwen", "coder")
 
 
+#: The Intel architectures the Windows Qwen4 (q4_lite) SYCL package is built ahead of time for, and so the cards route_here offers
+#: Windows Intel Qwen4 on.  bmg-g31 (Arc Pro B70 / B65) is the maintainers' tested card since 0.1.78; bmg-g21 (B580 / B570 / B50 / B60)
+#: is community-enabled: same Battlemage device family and the same AOT build flags, but NOT measured on real G21 hardware yet, so the
+#: first G21 package should be treated as unverified until a B580 run is reported.  The feed row must list the same archs
+#: (feed.engine_fit_reasons matches the card against the package's `archs`; a package with a SPIR-V fallback would not need this list).
+QWEN4_SYCL_WINDOWS_ARCHS = ("bmg-g31", "bmg-g21")
+
+
 #: The Intel card's architecture by PCI device id, as the Windows SYCL packages name it (the feed's `archs`: bmg-g31 = Arc Pro B70 / B65, bmg-g21 = B580 / B570 / B50 / B60, acm-g10 / acm-g11 = the A-series; INTEL_ARC of
 #: strata_cli/launch/catalog.py lists the same ids).  Any other Intel display adapter (a processor's graphics, a part this table does not know) is "intel-other".  Control 0.1.78 (the Intel engine update): the Windows
-#: SYCL packages are built ahead of time for bmg-g31 only (no SPIR-V fallback), so Windows Intel Qwen4 and a Windows SYCL package of 0.1.78 or newer need one of these cards (engine_fit_reasons, route_here).
+#: SYCL packages are built ahead of time for the architectures they list (no SPIR-V fallback), so Windows Intel Qwen4 needs a card the package names (engine_fit_reasons matches the card against the row,
+#: route_here gates the offer; QWEN4_SYCL_WINDOWS_ARCHS).
 INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
                      0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
                      0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
@@ -155,7 +164,7 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
     try:
         if kind == "qwen" and model and (str(model) not in QWEN_SYCL_WINDOWS_PACKS or (family and str(family) not in QWEN_SYCL_WINDOWS_FAMILIES)):     # Windows: the packs QFN-B70 gated, no others
             return False
-        if kind == "qwen4" and "bmg-g31" not in windows_intel_archs(adapters):          # Windows Qwen4 runs on the engine built for bmg-g31 (B70 / B65) only: any other Intel card sees what 0.2.29 said
+        if kind == "qwen4" and not any(a in QWEN4_SYCL_WINDOWS_ARCHS for a in windows_intel_archs(adapters)):   # Windows Qwen4 runs on the engine built for QWEN4_SYCL_WINDOWS_ARCHS: any other Intel card sees what 0.2.29 said
             return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),

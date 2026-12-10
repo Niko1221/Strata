@@ -118,7 +118,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")
-    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70); the Windows package has no SPIR-V fallback")
+    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70) or bmg-g31,bmg-g21 (adds the B580 class); the Windows package has no SPIR-V fallback")
     ap.add_argument("--strata-exe", type=Path, default=None, help="package this strata.exe (the q4_lite-shape engine of build_sycl_windows.py, SHAPE=q4_lite) instead of building it")
     ap.add_argument("--port-exe", type=Path, default=None, help="package this strata-q4-lite.exe (the SYCL port) instead of building it")
     ap.add_argument("--build-dir", type=Path, default=None, help="folder for the build trees (b-strata, b-port) of what is built here")
