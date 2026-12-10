@@ -81,7 +81,10 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
 
 kernel void qsa_merge2(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                        device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
-                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int MAXCHUNKS = (QBUDGET + QCH2 - 1) / QCH2;
+    threadgroup float2 ebuf[8][MAXCHUNKS];
     threadgroup float msum[256];
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH2 - 1) / QCH2;
@@ -89,13 +92,21 @@ kernel void qsa_merge2(device const float* part [[buffer(0)]], device const floa
     const int nc = int((width + QCH2 - 1) / QCH2);
     device const float* pp = part + (uint(t) * nchunks * QH + uint(h)) * (QD + 2);
     float M = -INFINITY;
-    for (int k = 0; k < nc; ++k) M = max(M, pp[k * QH * (QD + 2) + QD]);
-    float L = 0.0f, o = 0.0f;
+    for (int k = int(lane); k < nc; k += 32) M = max(M, pp[k * QH * (QD + 2) + QD]);
+    M = simd_max(M);
+    for (int k = int(lane); k < nc; k += 32) {
+        device const float* q = pp + k * QH * (QD + 2);
+        ebuf[sg][k] = float2(exp(q[QD] - M), q[QD + 1]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float L = 0.0f;
+    if (lane == 0)
+        for (int k = 0; k < nc; ++k) L = fma(ebuf[sg][k].y, ebuf[sg][k].x, L);
+    L = simd_shuffle(L, 0);
+    float o = 0.0f;
     for (int k = 0; k < nc; ++k) {
         device const float* q = pp + k * QH * (QD + 2);
-        const float e = exp(q[QD] - M);
-        L = fma(q[QD + 1], e, L);
-        o = fma(q[tid], e, o);
+        o = fma(q[tid], ebuf[sg][k].x, o);
     }
     o = (L > 0.0f) ? o / L : 0.0f;   // an empty row (M stays -INFINITY) makes exp(-inf - -inf) NaN; see qsa.metal
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
@@ -132,6 +143,32 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
     device const float* sc = scores + uint(t) * (a.max_cells / 4 + 2);
     if (n_kv <= QBUDGET) {
         for (uint c = tid; c < n_kv; c += 1024) out[c] = int(c);
+        return;
+    }
+    // At exactly one cell over budget, selection omits the highest-index cell belonging to
+    // the lowest-scoring block. Reduce that block directly instead of running four radix passes.
+    if (n_kv == QBUDGET + 1 && (n_kv & 3u) == 0u) {
+        uint key = tid < n_bid ? okey(sc[tid]) : 0xFFFFFFFFu;
+        key = simd_min(key);
+        if (lane == 0) sgs[sg] = key;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const uint m = simd_min(sgs[lane]);
+            if (lane == 0) sel[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint b = tid < n_bid && okey(sc[tid]) == sel[0] ? uint(tid) : 0u;
+        const uint bm = simd_max(b);
+        if (lane == 0) sgs2[sg] = bm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const uint last = simd_max(sgs2[lane]);
+            if (lane == 0) sel[1] = last;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint drop = 4u * sel[1] + 3u;
+        for (uint c = tid; c < n_kv; c += 1024)
+            if (c != drop) out[c - (c > drop)] = int(c);
         return;
     }
     uint prefix = 0, pmask = 0, need = QBUDGET;

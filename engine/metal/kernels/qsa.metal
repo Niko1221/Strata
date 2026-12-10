@@ -97,7 +97,8 @@ static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushor
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float t = 0.0f;
     for (int i = 0; i < nsg; ++i) t += part[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // norm_rope stores its row and barriers immediately after this helper, which also protects
+    // these partials from being reused by the next reduction.
     return t;
 }
 
@@ -363,10 +364,11 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        device const char* kr = kq + rowi * QD;
-        float kv[8];
+        device const char4* kr = (device const char4*)(kq + rowi * QD + lane * 8);
+        const char4 k0 = kr[0], k1 = kr[1];
         const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
-        for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8 + i]) * scl;
+        const float kv[8] = {float(k0.x) * scl, float(k0.y) * scl, float(k0.z) * scl, float(k0.w) * scl,
+                             float(k1.x) * scl, float(k1.y) * scl, float(k1.z) * scl, float(k1.w) * scl};
         for (int h = 0; h < HPG; ++h) {
             float d = 0.0f;
             for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
@@ -410,21 +412,34 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
 kernel void qsa_merge(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                       device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
                       device const uint* rinfo [[buffer(4), function_constant(qsa_rows)]],
-                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int MAXCHUNKS = (QBUDGET + QCH - 1) / QCH;
+    threadgroup float2 ebuf[8][MAXCHUNKS];
     threadgroup float msum[256];
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
     const int nc = int((width + QCH - 1) / QCH);
     device const float* pp = part + (uint(t) * nchunks * QH + uint(h)) * (QD + 2);
+    // One lane per chunk computes exp(chunk_max - M); the subgroup shares those exact values
+    // between the serial denominator and the per-dimension output accumulation.
     float M = -INFINITY;
-    for (int k = 0; k < nc; ++k) M = max(M, pp[k * QH * (QD + 2) + QD]);
-    float L = 0.0f, o = 0.0f;
+    for (int k = int(lane); k < nc; k += 32) M = max(M, pp[k * QH * (QD + 2) + QD]);
+    M = simd_max(M);
+    for (int k = int(lane); k < nc; k += 32) {
+        device const float* q = pp + k * QH * (QD + 2);
+        ebuf[sg][k] = float2(exp(q[QD] - M), q[QD + 1]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float L = 0.0f;
+    if (lane == 0)
+        for (int k = 0; k < nc; ++k) L = fma(ebuf[sg][k].y, ebuf[sg][k].x, L);
+    L = simd_shuffle(L, 0);
+    float o = 0.0f;
     for (int k = 0; k < nc; ++k) {
         device const float* q = pp + k * QH * (QD + 2);
-        const float e = exp(q[QD] - M);
-        L = fma(q[QD + 1], e, L);
-        o = fma(q[tid], e, o);
+        o = fma(q[tid], ebuf[sg][k].x, o);
     }
     // An empty row leaves M at -INFINITY (the sentinel qsa_attn writes for a chunk with no cells), so every e and L
     // are NaN; a bare divide then writes a canonical qNaN into xp and from there into the residual stream.  Nothing

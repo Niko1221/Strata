@@ -67,7 +67,8 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
     constexpr int S = 128;
     threadgroup float qs[S], ks[S], vs[S];
     constexpr int RPT = S / IB;   // state rows per thread
-    threadgroup float red[IB][S];
+    threadgroup float kv_part[IB][S];
+    threadgroup float out_part[IB][S];
     threadgroup float part[32];
     threadgroup float gb[2];
     threadgroup float ys[S];
@@ -94,6 +95,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         for (int k = 0; k < 4; ++k) cw[k] = conv_w[ch * 4 + k];
     }
     float st[RPT];
+#pragma clang loop unroll_count(4)
     for (int r = 0; r < RPT; ++r) st[r] = state[((i0 + r) * hv + h) * S + j];
 
     const int commit_at = a.commit == 1u ? GDN_NTOK : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
@@ -139,22 +141,21 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         // kv_j
         float kv = 0.0f;
         for (int r = 0; r < RPT; ++r) kv = fma(st[r], ks[i0 + r], kv);
-        red[ib][j] = kv;
+        kv_part[ib][j] = kv;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         kv = 0.0f;
-        for (int k = 0; k < IB; ++k) kv += red[k][j];
+        for (int k = 0; k < IB; ++k) kv += kv_part[k][j];
         const float delta = (vs[j] - g * kv) * be;
         float o = 0.0f;
         for (int r = 0; r < RPT; ++r) {
             st[r] = fma(g, st[r], ks[i0 + r] * delta);
             o = fma(st[r], qs[i0 + r], o);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        red[ib][j] = o;
+        out_part[ib][j] = o;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // the readout and the output norm: column j's o (every i-block thread of the column holds the same value)
         o = 0.0f;
-        for (int k = 0; k < IB; ++k) o += red[k][j];
+        for (int k = 0; k < IB; ++k) o += out_part[k][j];
         o = o * scale;
         const float osq = ib == 0 ? simd_sum(o * o) : 0.0f;
         if (ib == 0 && lane == 0) part[cb] = osq;
@@ -188,7 +189,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             if (ch >= 0 && (tid >= 256 || h < int(a.h_k)))
                 for (int k = 0; k < 3; ++k) hist_out[ch * 3 + k] = hst[k];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         if (a.plane && ib == 0 && (j & 15) == 0) {
             float s0 = 0.0f, s1 = 0.0f;
             for (int k = 0; k < 16; k += 2) { s0 += ys[j + k]; s1 += ys[j + k + 1]; }

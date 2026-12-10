@@ -33,6 +33,99 @@ constant uint GEMV_HY [[function_constant(12)]];
 constant bool gemv_heads = is_function_constant_defined(GEMV_HW) && is_function_constant_defined(GEMV_HX) &&
                            is_function_constant_defined(GEMV_HY);
 
+// IQ4_XS's 32 weights are four codebook values per packed ushort. Stream those values directly into the unit's
+// four FMA chains rather than holding q[32] and xs[32] live together. The order matches unit_combine exactly.
+static inline void gemv_iq4xs_add(device const uchar* row, int u, device const float* xp, int x_stride,
+                                  thread float* acc, threadgroup const uint* tab) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+    const uint sh = *(device const ushort*)(b + 2);
+    const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+    const float scale = rdh(b) * float(ls - 32);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort v = p[j];
+        const half2 a = as_type<half2>(tab[v & 255]), c = as_type<half2>(tab[v >> 8]);
+        const float q0 = float(a.x), q1 = float(c.x), q2 = float(a.y), q3 = float(c.y);
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride + 32 * u;
+            const float2 xl = *((device const float2*)(xt + 2 * j));
+            const float2 xh = *((device const float2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
+}
+
+static inline void gemv_q8_0_add(device const uchar* row, int u, device const float* xp, int x_stride,
+                                 thread float* acc) {
+    device const uchar* b = row + 34 * u;
+    device const ushort* p = (device const ushort*)(b + 2);
+    const float scale = rdh(b);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort lo = p[j], hi = p[j + 8];
+        const float q0 = float(as_type<char>(uchar(lo & 255)));
+        const float q1 = float(as_type<char>(uchar(lo >> 8)));
+        const float q2 = float(as_type<char>(uchar(hi & 255)));
+        const float q3 = float(as_type<char>(uchar(hi >> 8)));
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride + 32 * u;
+            const float2 xl = *((device const float2*)(xt + 2 * j));
+            const float2 xh = *((device const float2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
+}
+
+static inline void gemv_q6k_add(device const uchar* row, int u, device const float* xp, device const float* s16,
+                                int x_stride, int s16_stride, thread float* acc) {
+    device const uchar* b = row + (u >> 3) * 210;
+    const int n = (u >> 2) & 1, m = (u >> 1) & 1, pidx = u & 1;
+    device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * pidx + 16 * m);
+    device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+    device const char* scs = (device const char*)(b + 192);
+    const float d = rdh(b + 208);
+    const float d1 = d * float(scs[8 * n + m + 2 * pidx]);
+    const float d2 = d * float(scs[8 * n + m + 2 * pidx + 4]);
+    const float m1 = 32.0f * d1, m2 = 32.0f * d2;
+    const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort l = ql[j], h = qh[j];
+        const ushort lo = (l & 0x0F0F) | (((h >> (2 * pidx)) & 0x0303) << 4);
+        const ushort hi = ((l >> 4) & 0x0F0F) | (((h >> (2 * pidx + 4)) & 0x0303) << 4);
+        const float q0 = float(lo & 255), q1 = float(lo & 0xFF00);
+        const float q2 = float(hi & 255), q3 = float(hi & 0xFF00);
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride;
+            const float2 xl = *((device const float2*)(xt + p0 + 2 * j));
+            const float2 xh = *((device const float2*)(xt + p0 + 64 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t) {
+        const int sx = t * s16_stride + (p0 >> 4);
+        acc[t] += d1 * (s0[t] + s1[t]) + d2 * (s2[t] + s3[t]) - (m1 * s16[sx] + m2 * s16[sx + 4]);
+    }
+}
+
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                  device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
@@ -74,16 +167,24 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
                     acc[r][t] += unit_combine<UNIT>(q, sc, xs, xsum);
                 }
             }
-    } else
-    for (int u = u0 + li; u < u1; u += LPR) {
-        float q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
-        float xs[UNIT], xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            if (gemv_probe != 1 || t == 0) X<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            if (gemv_probe != 2 || t == 0)
-                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+    } else if (gemv_probe == 0 && KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+        for (int u = u0 + li; u < u1; u += LPR)
+            for (int r = 0; r < NR; ++r) {
+                if (F == T_IQ4_XS) gemv_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);
+                else if (F == T_Q6_K) gemv_q6k_add(rp[r], u, xp, s16, int(a.x_stride), s16n, acc[r]);
+                else gemv_q8_0_add(rp[r], u, xp, int(a.x_stride), acc[r]);
+            }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            float q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
+            float xs[UNIT], xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                if (gemv_probe != 1 || t == 0) X<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                if (gemv_probe != 2 || t == 0)
+                    for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
@@ -182,6 +283,88 @@ GV_SET(T_Q2_0R)
 
 #ifdef STRATA_METAL_F16   // window.cpp compiles it in only under STRATA_METAL_F16=1
 // gemv16: gemv over the window's half plane with the fp16 decode and combine (units.metal Dec16 / X16 / unit_combine16)
+static inline void gemv16_iq4xs_add(device const uchar* row, int u, device const half* xp, int x_stride,
+                                    thread float* acc, threadgroup const uint* tab) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+    const uint sh = *(device const ushort*)(b + 2);
+    const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+    const float scale = rdh(b) * float(ls - 32);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort v = p[j];
+        const half2 a = as_type<half2>(tab[v & 255]), c = as_type<half2>(tab[v >> 8]);
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride + 32 * u;
+            const half2 xl = *((device const half2*)(xt + 2 * j));
+            const half2 xh = *((device const half2*)(xt + 16 + 2 * j));
+            s0[t] = fma(a.x, xl.x, s0[t]); s1[t] = fma(c.x, xl.y, s1[t]);
+            s2[t] = fma(a.y, xh.x, s2[t]); s3[t] = fma(c.y, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * float(s0[t] + s1[t]) + scale * float(s2[t] + s3[t]);
+}
+
+static inline void gemv16_q8_0_add(device const uchar* row, int u, device const half* xp, int x_stride,
+                                   thread float* acc) {
+    device const uchar* b = row + 34 * u;
+    device const ushort* p = (device const ushort*)(b + 2);
+    const float scale = rdh(b);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort lo = p[j], hi = p[j + 8];
+        const half q0 = half(as_type<char>(uchar(lo & 255))), q1 = half(as_type<char>(uchar(lo >> 8)));
+        const half q2 = half(as_type<char>(uchar(hi & 255))), q3 = half(as_type<char>(uchar(hi >> 8)));
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride + 32 * u;
+            const half2 xl = *((device const half2*)(xt + 2 * j));
+            const half2 xh = *((device const half2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]); s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]); s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * float(s0[t] + s1[t]) + scale * float(s2[t] + s3[t]);
+}
+
+static inline void gemv16_q6k_add(device const uchar* row, int u, device const half* xp, device const float* s16,
+                                  int x_stride, int s16_stride, thread float* acc) {
+    device const uchar* b = row + (u >> 3) * 210;
+    const int n = (u >> 2) & 1, m = (u >> 1) & 1, pidx = u & 1;
+    device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * pidx + 16 * m);
+    device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+    device const char* scs = (device const char*)(b + 192);
+    const float d = rdh(b + 208);
+    const float d1 = d * float(scs[8 * n + m + 2 * pidx]);
+    const float d2 = d * float(scs[8 * n + m + 2 * pidx + 4]);
+    const float m1 = 32.0f * d1, m2 = 32.0f * d2;
+    const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort l = ql[j], h = qh[j];
+        const ushort lo = (l & 0x0F0F) | (((h >> (2 * pidx)) & 0x0303) << 4);
+        const ushort hi = ((l >> 4) & 0x0F0F) | (((h >> (2 * pidx + 4)) & 0x0303) << 4);
+        const half q0 = half(lo & 255), q1 = half(lo & 0xFF00);
+        const half q2 = half(hi & 255), q3 = half(hi & 0xFF00);
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride;
+            const half2 xl = *((device const half2*)(xt + p0 + 2 * j));
+            const half2 xh = *((device const half2*)(xt + p0 + 64 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]); s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]); s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t) {
+        const int sx = t * s16_stride + (p0 >> 4);
+        acc[t] += d1 * float(s0[t] + s1[t]) + d2 * float(s2[t] + s3[t]) - (m1 * s16[sx] + m2 * s16[sx + 4]);
+    }
+}
+
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[buffer(1)]],
                    device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
@@ -204,15 +387,24 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    for (int u = u0 + li; u < u1; u += LPR) {
-        half q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
-        half xs[UNIT];
-        float xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+    if (KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+        for (int u = u0 + li; u < u1; u += LPR)
+            for (int r = 0; r < NR; ++r) {
+                if (F == T_IQ4_XS) gemv16_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);
+                else if (F == T_Q6_K) gemv16_q6k_add(rp[r], u, xp, s16, int(a.x_stride), s16n, acc[r]);
+                else gemv16_q8_0_add(rp[r], u, xp, int(a.x_stride), acc[r]);
+            }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
