@@ -224,6 +224,7 @@ double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::
 struct PromptBufs {
     int lib = -1, lgdn = -1, lqsa = -1;
     bool k4 = false;
+    bool merge_half = true;
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     int ms = 1;
@@ -234,6 +235,7 @@ struct PromptBufs {
     bool gwy = false;            // PR 2.4 Q4M_GDN_WY: WY chunked GC=32 simdgroup_matrix GDN prompt scan (gdn_cprep2 + gdn_cstate2)
     bool rot_act = false;        // PR 2.4 Q4S_ROT_ACT: rotate fp16 prompt activations instead of de-rotating dense weights
     int C = 0, maxrows = 0, tm = 16;   // tm: the expert plan's tile height
+    int qsa_rows = 0;
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0, hidden_ms = 0, emb_ms = 0, ple_ms = 0;   // hidden_ms: the host rows computed beside the GPU (pc_host_rows)
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
