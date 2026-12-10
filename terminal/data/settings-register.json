@@ -60250,13 +60250,13 @@
     },
     {
      "file": "engine/sycl/src/core/expert_cache.cpp",
-     "line": 264,
+     "line": 284,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -60264,17 +60264,19 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/EXPERT_RESIDENCY.md:18",
-    "docs/EXPERT_RESIDENCY.md:84"
+    "docs/EXPERT_RESIDENCY.md:29",
+    "docs/EXPERT_RESIDENCY.md:30",
+    "docs/EXPERT_RESIDENCY.md:71",
+    "docs/EXPERT_RESIDENCY.md:86"
    ],
    "first_commit": "",
    "first_date": "",
-   "since": "v0.2.28",
+   "since": "v0.2.29",
    "last_commit": "",
    "last_date": "",
-   "status": "default",
+   "status": "opt-in",
    "owner": "core",
-   "note": "On by default for heterogeneous mixed-quantization MoE models: rank_learned_profile scores experts by heat / layer_bytes[layer] (hits per byte) so --expert-profile-save packs maximum decode hits per MiB of VRAM; uniform-layer models are unaffected; STRATA_PROFILE_KNAPSACK=0 restores size-blind raw heat ordering.",
+   "note": "Opt-in (1 on, 0/unset off) for heterogeneous mixed-quantization MoE models: rank_learned_profile scores experts by heat / layer_bytes[layer] (hits per byte) within the resident and non-resident groups when saving --expert-profile-save; uniform-layer models are unaffected; unset/0 preserves size-blind raw heat ordering.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -82744,6 +82746,5 @@
     "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
    }
   }
- ],
- "count": 1827
+ ]
 }

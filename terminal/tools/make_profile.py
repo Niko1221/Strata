@@ -161,7 +161,7 @@ def read_gguf_layer_bytes(paths, n_layer=None, n_expert=None):
             nb = t.expected_bytes()
             if nb is None:
                 raise SystemExit(
-                    f"read_gguf_layer_bytes: unsupported GGML tensor type {t.ttype} for {t.name!r} in {gp}"
+                    f"read_gguf_layer_bytes: unsupported GGML tensor type {t.type_name} (id={t.type_id}, shape={t.shape}) for {t.name!r} in {gp}"
                 )
             per_layer[int(m.group(1))] += nb
             if meta_ne is None and len(t.shape) >= 3:
@@ -259,6 +259,9 @@ def main():
         kind_suffix = f" ({kind})" if kind else ""
         print(f"{a.audit}: {nl}x{ne} ({n} ranked, slots={slots}) | identity_dummy={dummy}{kind_suffix}")
         return
+
+    if a.gguf and a.layer_bytes:
+        ap.error("cannot pass both --gguf and --layer-bytes")
 
     layer_bytes = None
     inferred_nl, inferred_ne = None, None

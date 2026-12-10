@@ -263,7 +263,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     bool knapsack = false;
     if (layer_bytes.size() == (size_t) n_layers) {
         const char* env_k = std::getenv("STRATA_PROFILE_KNAPSACK");
-        const bool enabled = !(env_k && env_k[0] == '0');
+        const bool enabled = (env_k && env_k[0] == '1');
         if (enabled) {
             uint64_t lo = std::numeric_limits<uint64_t>::max(), hi = 0;
             for (uint64_t b : layer_bytes) { lo = std::min(lo, b); hi = std::max(hi, b); }

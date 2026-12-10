@@ -60,9 +60,9 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
 /// started from: an expert this run never routed keeps its old place), then by index.  A start from it begins
 /// where this one ended; one with more slots adds the hottest of the rest, one with fewer keeps the hottest.
 /// `resident` and `heat`: n_layers x n_expert entries (`heat` may be empty: no counts, the prior decides).
-/// #477 + Knapsack byte-density ranking: when `layer_bytes` carries heterogeneous per-layer expert blob sizes and
-/// `STRATA_PROFILE_KNAPSACK` is not explicitly "0", experts are scored by `heat / layer_bytes[layer]` (hits per byte)
-/// so mixed-quantization MoE models pack maximum routing hits per MiB of VRAM.
+/// #477 + opt-in knapsack byte-density ranking: when `layer_bytes` carries heterogeneous per-layer expert blob sizes
+/// and `STRATA_PROFILE_KNAPSACK=1` is set (off by default so the default path stays byte-identical to raw heat
+/// ordering), experts are scored by `heat / layer_bytes[layer]` (hits per byte) within each residency group.
 std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
                                                               const std::vector<uint8_t>& resident,
                                                               const std::vector<double>& heat,

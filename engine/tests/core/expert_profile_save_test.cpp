@@ -23,6 +23,15 @@ void check(bool ok, const char* what) {
 }
 }  // namespace
 
+static void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
 int main() {
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
@@ -77,8 +86,12 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
-    // Knapsack byte-density ranking: hits/byte, equal-density raw-heat tie-break, uniform parity, NaN safety & env toggle.
+    // Opt-in knapsack byte-density ranking: default-off raw parity, hits/byte, equal-density tie-break, uniform parity & NaN safety.
     {
+        const char* prev_env = std::getenv("STRATA_PROFILE_KNAPSACK");
+        const bool had_env = prev_env != nullptr;
+        const std::string saved_env = had_env ? std::string(prev_env) : std::string();
+
         const std::vector<uint8_t> res_all(12, 0);
         std::vector<double> kh(12, 0.0);
         kh[0 * E + 0] = 100.0;   // layer 0: 2.0 MiB -> density 50.0 / MiB
@@ -86,14 +99,24 @@ int main() {
         kh[2 * E + 1] = 80.0;    // layer 2: 1.0 MiB -> density 80.0 / MiB
         const std::vector<uint64_t> lbytes = {2000000ull, 1000000ull, 1000000ull};
         const std::vector<uint64_t> ubytes = {1000000ull, 1000000ull, 1000000ull};
-        const auto rk = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
-        check(rk[0] == Pair(1, 2) && rk[1] == Pair(2, 1) && rk[2] == Pair(0, 0),
-              "knapsack byte-density ranks higher heat/byte first on heterogeneous layers");
+
+        set_env("STRATA_PROFILE_KNAPSACK", nullptr);
         const auto rraw = strata::core::rank_learned_profile(L, E, res_all, kh, {});
         check(rraw[0] == Pair(0, 0) && rraw[1] == Pair(1, 2) && rraw[2] == Pair(2, 1),
               "empty layer_bytes preserves raw heat order");
+        const auto rdef = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
+        check(rdef == rraw, "unset STRATA_PROFILE_KNAPSACK preserves default raw heat order");
+
+        set_env("STRATA_PROFILE_KNAPSACK", "0");
+        const auto roff = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
+        check(roff == rraw, "STRATA_PROFILE_KNAPSACK=0 preserves raw heat order");
+
+        set_env("STRATA_PROFILE_KNAPSACK", "1");
+        const auto rk = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
+        check(rk[0] == Pair(1, 2) && rk[1] == Pair(2, 1) && rk[2] == Pair(0, 0),
+              "STRATA_PROFILE_KNAPSACK=1 ranks higher heat/byte first on heterogeneous layers");
         const auto runi = strata::core::rank_learned_profile(L, E, res_all, kh, {}, ubytes);
-        check(runi == rraw, "uniform layer_bytes is bit-for-bit identical to raw heat order");
+        check(runi == rraw, "uniform layer_bytes is bit-for-bit identical to raw heat order with STRATA_PROFILE_KNAPSACK=1");
         // Equal byte density (200/2MB == 100/1MB): higher raw heat (L0/E0 = 200) breaks tie deterministically; NaN -> 0.
         std::vector<double> ktie(12, 0.0);
         ktie[0 * E + 0] = 200.0;
@@ -102,12 +125,8 @@ int main() {
         const auto rtie = strata::core::rank_learned_profile(L, E, res_all, ktie, {}, lbytes);
         check(rtie[0] == Pair(0, 0) && rtie[1] == Pair(1, 2),
               "equal byte-density tie breaks by higher raw heat with NaN safety");
-#if !defined(_WIN32)
-        setenv("STRATA_PROFILE_KNAPSACK", "0", 1);
-        const auto roff = strata::core::rank_learned_profile(L, E, res_all, kh, {}, lbytes);
-        unsetenv("STRATA_PROFILE_KNAPSACK");
-        check(roff == rraw, "STRATA_PROFILE_KNAPSACK=0 restores raw heat order");
-#endif
+
+        set_env("STRATA_PROFILE_KNAPSACK", had_env ? saved_env.c_str() : nullptr);
     }
 
     std::filesystem::remove_all(dir);

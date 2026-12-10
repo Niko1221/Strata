@@ -162,5 +162,30 @@ class KnapsackAndAudit(unittest.TestCase):
                                    capture_output=True, text=True)
             self.assertNotEqual(r_bad.returncode, 0)
 
+            r_both = subprocess.run([sys.executable, str(Path(MP.__file__)), "--gguf", str(gp),
+                                     "--layer-bytes", "1000,2000", "--no-base", "--out", str(dp / "o.bin")],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(r_both.returncode, 0)
+            self.assertIn("cannot pass both --gguf and --layer-bytes", r_both.stderr)
+
+    def test_unsupported_ggml_tensor_type_exits_cleanly(self):
+        from unittest import mock
+        import gguf_reader
+
+        fake_tensor = gguf_reader.TensorInfo(
+            name="blk.0.ffn_gate_exps.weight",
+            shape=[32, 32, 4],
+            type_id=999,
+            type_name="UNKNOWN_999",
+            offset=0,
+        )
+        fake_gf = mock.Mock(metadata={"qwen.block_count": 1, "qwen.expert_count": 4}, tensors=[fake_tensor])
+        with mock.patch.object(gguf_reader, "GGUFFile", return_value=fake_gf):
+            with self.assertRaises(SystemExit) as ctx:
+                MP.read_gguf_layer_bytes(["fake.gguf"])
+            self.assertIn("UNKNOWN_999", str(ctx.exception))
+            self.assertIn("id=999", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
