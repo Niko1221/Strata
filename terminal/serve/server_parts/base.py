@@ -147,6 +147,15 @@ HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
 
 
+# Qwen4's template writes only "Reasoning effort is set to <word>." as its system header (serve/qwen4_dialect.py), so
+# the xhigh sentence above is never there and "recover" went on looping; its xhigh or high sentence goes to low.
+QWEN4_EFFORT = "Reasoning effort is set to {}."
+
+
+RECOVERY_EFFORTS = ((HIGH_EFFORT, LOW_EFFORT), (QWEN4_EFFORT.format("xhigh"), QWEN4_EFFORT.format("low")),
+                    (QWEN4_EFFORT.format("high"), QWEN4_EFFORT.format("low")))
+
+
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
@@ -200,10 +209,11 @@ def focused_recovery_prompt(tok, ids, generated):
     head = ids[:ids.index(end[0])]
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    for high, low in RECOVERY_EFFORTS:
+        old, new = tok.encode(high, parse_special=False), tok.encode(low, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] == old:
+                return ids[:i] + new + ids[i + len(old):] + list(generated)
     return None
 
 

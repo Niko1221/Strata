@@ -179,6 +179,36 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
+    def test_qwen4_effort_sentence_is_lowered(self):
+        """Qwen4's template writes only "Reasoning effort is set to <word>." as its system header, so the xhigh
+        sentence above was never found and "recover" went on looping."""
+        for word in ('xhigh', 'high'):
+            ids = self.tok.encode('<|im_start|>system\nReasoning effort is set to ' + word + '.<|im_end|>\n'
+                                  '<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+                                  '<|im_start|>assistant\n<think>\n', parse_special=True)
+            generated = self.tok.encode('partially checked', parse_special=False)
+            prompt = self.tok.decode(focused_recovery_prompt(self.tok, ids, generated))
+            self.assertIn('Reasoning effort is set to low.<|im_end|>', prompt)
+            self.assertNotIn('set to ' + word + '.', prompt)
+            self.assertIn('Solve this unchanged task', prompt)
+            self.assertTrue(prompt.endswith('partially checked'))
+        low = self.tok.encode('<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n', parse_special=True)
+        self.assertIsNone(focused_recovery_prompt(self.tok, low, []))          # nothing lower to go to
+        user = self.tok.encode('<|im_start|>user\nReasoning effort is set to high.<|im_end|>\n', parse_special=True)
+        self.assertIsNone(focused_recovery_prompt(self.tok, user, []))         # a user's text never counts
+
+    def test_qwen4_prompt_recovers(self):
+        ids = self.tok.encode('<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n'
+                              '<|im_start|>user\nSolve this unchanged task<|im_end|>\n<|im_start|>assistant\n<think>\n',
+                              parse_special=True)
+        engine = RecordingEngine(self.tok, [self.loop, 'I have verified the solution.\n</think>\nComplete solution.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = True
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
         service = Service(engine, self.tok, None)
