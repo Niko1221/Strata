@@ -1279,6 +1279,22 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 }
 
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
+void Q4Mtp::drop_graphs() {
+    if (!p_) return;
+    Impl& I = *p_;
+    cudaDeviceSynchronize();
+    for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (int& v : I.gstate_step) v = 0;
+    for (int& v : I.gstate_ref) v = 0;
+    for (int& v : I.gstate_ref_t) v = 0;
+    for (int& v : I.gstate_round) v = 0;
+    for (int& v : I.gstate_round_t) v = 0;
+}
+
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 
 void Q4Mtp::Impl::build_head_q4(int rows) {

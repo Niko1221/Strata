@@ -680,7 +680,12 @@ int main(int argc, char** argv) {
         std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
-        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+        // kv mode: the KV pools take their new chunks from the driver as the context grows, so on a card the experts filled they found none ("the KV cannot
+        // grow to 58368 cells: out of device memory", Compact with the card held to 10 GiB).  The room the KV can still grow by is kept free on top of the reserve.
+        uint64_t kv_room = el_mode == 2 && kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
+        if (el_mode == 2) for (auto& k : kv_els) kv_room += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // --parallel: every slot can grow to the full context
+        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20) + kv_room;   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card), and the KV's growth
+        if (kv_room) std::printf("kv: %.2f GiB of the card kept for the context to grow to %d tokens (reserve %.2f GiB in all)\n", kv_room / 1073741824.0, o.max_ctx, reserve / 1073741824.0);
         ExpertPlan plan;
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
@@ -794,6 +799,22 @@ int main(int argc, char** argv) {
         } else {
             std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
         }
+    }
+    // ---- the packed S8 copies give way to the KV.  They are decided before the drafter, the graphs and the workspace are allocated, and on a
+    // 16 GB RX 7600 XT those took more than the reserve planned: near the full context the KV could not grow ("the KV cannot grow to 132096 cells: out of device memory"
+    // at --max-ctx 147456).  The copies are a speed-up only, so when the card has no chunk left for the KV they are freed (every kernel falls back to the file form) and the
+    // captured graphs are dropped (they point at the copies); the growth is tried again.  Decode is then as without the copies until the engine starts again.
+    if (el_mode == 2 && model.packed_bytes > 0) {
+        auto give_way = [&]() -> bool {
+            if (model.packed_bytes == 0) return false;
+            eng.drop_graphs();
+            if (use_mtp) mtp.drop_graphs();
+            const uint64_t freed = model.drop_packed_s8();
+            std::fprintf(stderr, "q4lite: the KV needs the card: the packed S8 copies (%.2f GiB) are dropped, decode is slower until the engine starts again\n", freed / 1073741824.0);
+            return freed > 0;
+        };
+        kv_el.set_on_short(give_way);
+        for (auto& k : kv_els) k->set_on_short(give_way);
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);

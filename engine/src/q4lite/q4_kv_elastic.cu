@@ -103,7 +103,12 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         }
     } else {
         for (int64_t i = 0; i < total_delta; ++i) {
-            const unsigned long long c = core::vmm_chunk_new();
+            unsigned long long c = core::vmm_chunk_new();
+            if (!c && on_short_) {   // the card is full: the hook may give the room of the packed S8 copies back, once
+                std::function<bool()> f;
+                f.swap(on_short_);
+                if (f()) c = core::vmm_chunk_new();
+            }
             if (!c) { for (auto x : h) core::vmm_chunk_free(x); err = "the KV cannot grow to " + std::to_string(cells) + " cells: out of device memory"; return false; }
             h.push_back(c);
         }
