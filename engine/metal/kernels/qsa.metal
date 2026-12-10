@@ -156,15 +156,16 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                 mt = mtab + rinfo[8 + 4 * t + 3];
             }
             const float x = tid < ID ? ikraw[t * ID + tid] : 0.0f;
-            if (tid < ID) tail_t[(cell & 3) * ID + tid] = x;
+            if (tid < ID) tail_t[(cell & 15) * ID + tid] = x;
             threadgroup_barrier(mem_flags::mem_device);
             if (cell == 0) {
                 const float o = norm_rope(x, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, 0, false, mt);
                 if (tid < ID) dead_t[tid] = o;
             }
             if ((cell & 3) == 3) {
+                const uint b0 = cell & 12u;
                 float m = 0.0f;
-                if (tid < ID) m = (((tail_t[tid] + tail_t[ID + tid]) + tail_t[2 * ID + tid]) + tail_t[3 * ID + tid]) * 0.25f;
+                if (tid < ID) m = (((tail_t[(b0 + 0) * ID + tid] + tail_t[(b0 + 1) * ID + tid]) + tail_t[(b0 + 2) * ID + tid]) + tail_t[(b0 + 3) * ID + tid]) * 0.25f;
                 const uint b = cell >> 2;
                 const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mt);
                 if (tid < ID) pooled_t[b * ID + tid] = o;
