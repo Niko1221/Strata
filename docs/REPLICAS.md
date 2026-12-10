@@ -69,9 +69,10 @@ From the Terminal or the Windows source checkout, quote the groups so the shell 
 
 ```powershell
 strata launch --family qwen4-35b-a3b --model UD-IQ4_XS --replicas "cuda:0|hip:0" --yes --no-tui
-.\START-HERE.bat --replicas "cuda:0|hip:0" --yes
+.\START-HERE.bat --% --replicas "cuda:0|hip:0" --yes
 ```
 
+In PowerShell, `--%` passes the quoted pipe through to the batch file. In Command Prompt, omit `--%` and keep the quotes.
 The batch file uses the model selected in that checkout. The Terminal saves the topology with a named launch preset
 when you pass `--save-preset NAME`. Explicit groups supply the card selection, so leave out `--gpu` and `--gpu-roles`
 (`--gpus` in source setup). Separate groups with `|` and the cards in each group with commas. An entry without a family
