@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_stats, request_timings, serve
+from serve.server import ByteTokenizer, EngineDied, EngineNonFinite, Service, add_carry, carry_leg, prefill_leg_stats, request_stats, request_timings, serve
 from serve.test_server import ThinkingEngine
 
 
@@ -49,6 +49,34 @@ class ClockedThinkingEngine(ThinkingEngine):
                              ram_blobs=1 if first else 3, file_blobs=2 if first else 4,
                              file_mb=1.5 if first else 2.5)
             self.done.append(dict(self.last))
+
+
+class NonFiniteOnceEngine(ThinkingEngine):
+    """#879: the first pass ends on non-finite logits before a token, the engine drops its cache, and the same
+    request is sent again from token 0 — so the retry's segment replaces the first pass's one."""
+
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.attempts = 0
+        self.done = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.attempts += 1
+        if self.attempts == 1:
+            self.last = dict(prompt_tokens=len(ids), generated=0, reused=0, prompt_read=len(ids),
+                             finish="nonfinite", prompt_ms=40.0, decode_ms=0.0,
+                             drafts_offered=0, drafts_accepted=0)
+            self.done.append(dict(self.last))
+            raise EngineNonFinite("#879: the engine's logits became non-finite")
+        generated, stopped = 0, False
+        for token in super().generate(ids, max_new, sampling, cancel, embeddings):
+            generated += 1
+            stopped = token in self.tok.encode("<|im_end|>", parse_special=True)
+            yield token
+        self.last = dict(prompt_tokens=len(ids), generated=generated, reused=0, prompt_read=len(ids),
+                         finish="stop" if stopped else "cancel", prompt_ms=40.0, decode_ms=80.0,
+                         drafts_offered=0, drafts_accepted=0)
+        self.done.append(dict(self.last))
 
 
 class RequestAccounting(unittest.TestCase):
@@ -121,7 +149,9 @@ class RequestAccounting(unittest.TestCase):
         self.assertEqual(len(self.engine.done), 2)
         native_generated = sum(done["generated"] for done in self.engine.done)
         self.assertEqual((timings["cache_n"], timings["prompt_n"]), (5, original - 5))
-        self.assertEqual((timings["prompt_ms"], timings["predicted_ms"]), (47.0, 280.0))
+        # #7430: the wrap-up pass's read is native work, not prompt time: prompt_ms stays the prompt's own read
+        self.assertEqual((timings["prompt_ms"], timings["wrapup_ms"], timings["predicted_ms"]), (40.0, 7.0, 280.0))
+        self.assertEqual(timings["prompt_per_second"], round((original - 5) / 0.040, 1))
         self.assertEqual(timings["predicted_n"], completion_tokens)
         self.assertGreater(completion_tokens, native_generated, "wrap-up tokens count as output, not native decode")
         self.assertEqual(timings["predicted_per_second"], round(native_generated / 0.280, 1))
@@ -135,11 +165,11 @@ class RequestAccounting(unittest.TestCase):
         self.assertEqual((row["prompt_tokens"], row["reused"], row["prompt_read"]), (original, 5, original - 5))
         self.assertEqual(row["engine_generated"], native_generated)
         self.assertEqual(row["decode_tok_s"], timings["predicted_per_second"])
-        self.assertEqual((row["prompt_ms"], row["decode_ms"]), (47.0, 280.0))
+        self.assertEqual((row["prompt_ms"], row["wrapup_ms"], row["decode_ms"]), (40.0, 7.0, 280.0))
         self.assertEqual((row["ram_blobs"], row["file_blobs"], row["file_mb"]), (4, 6, 4.0))
         self.assertAlmostEqual(row["hit_rate"], 16 / 18, places=3)
         self.assertEqual((totals["requests"], totals["prompt_tokens"], totals["reused"]), (1, original, 5))
-        self.assertEqual((totals["prompt_ms"], totals["decode_ms"]), (47.0, 280.0))
+        self.assertEqual((totals["prompt_ms"], totals["wrapup_ms"], totals["decode_ms"]), (40.0, 7.0, 280.0))
         self.assertEqual((totals["drafts_offered"], totals["drafts_accepted"]), (29, 15))
         code, raw = self.request("/v1/status")
         self.assertEqual(code, 200)
@@ -272,6 +302,80 @@ class SlotLegAccounting(unittest.TestCase):
         # the conversation cache's own count still counts when larger
         both = request_timings(1000, 10, {**last, "reused": 900, "prompt_read": 100})
         self.assertEqual((both["prompt_n"], both["cache_n"]), (100, 900))
+
+
+class WrapUpAccounting(unittest.TestCase):
+    """#7430: the thinking budget's wrap-up pass is native work, not prompt time."""
+
+    FIRST = {"pass_n": 1, "reused": 200, "prompt_read": 800, "prompt_ms": 1000.0,
+             "generated": 10, "decode_ms": 500.0, "finish": "cancel"}
+    WRAP = {"pass_n": 2, "reused": 1010, "prompt_read": 20, "prompt_ms": 250.0,
+            "generated": 2, "decode_ms": 100.0, "finish": "stop"}
+
+    def test_wrap_up_read_time_is_not_prompt_time(self):
+        alone = request_timings(1000, 10, request_stats([dict(self.FIRST, finish="stop")]))
+        wrapped = request_timings(1000, 12, request_stats([self.FIRST, self.WRAP]))
+        self.assertEqual((wrapped["prompt_n"], wrapped["prompt_ms"]), (800, 1000.0))
+        self.assertEqual(wrapped["wrapup_ms"], 250.0)
+        self.assertEqual(wrapped["prompt_per_second"], alone["prompt_per_second"])
+        self.assertEqual(wrapped["predicted_ms"], 600.0)          # decode is still summed across the passes
+
+    def test_a_second_wrap_up_keeps_the_same_prompt_rate(self):
+        twice = request_timings(1000, 14, request_stats([self.FIRST, self.WRAP, self.WRAP]))
+        self.assertEqual((twice["prompt_ms"], twice["wrapup_ms"]), (1000.0, 500.0))
+        self.assertEqual(twice["prompt_per_second"], 800.0)
+
+    def test_yielded_prefill_legs_still_sum_their_original_read(self):
+        # the legs of one yielded read are not passes of one prompt: prefill_leg_stats() merges them first
+        earlier = dict(self.FIRST, prompt_read=300, prompt_ms=300.0, generated=0, decode_ms=0.0)
+        last = dict(self.FIRST, prompt_read=500, prompt_ms=700.0, finish="stop")
+        t = request_timings(1000, 10, prefill_leg_stats([earlier], last, 1000))
+        self.assertEqual((t["prompt_n"], t["prompt_ms"], t["prompt_per_second"]), (800, 1000.0, 800.0))
+        self.assertNotIn("wrapup_ms", t)
+
+    def test_segments_without_a_pass_number_keep_the_old_sum(self):
+        # the compatibility side: a caller that does not mark its passes (a test, a slot leg) is summed as before
+        first = {k: v for k, v in self.FIRST.items() if k != "pass_n"}
+        wrap = {k: v for k, v in self.WRAP.items() if k != "pass_n"}
+        t = request_timings(1000, 12, request_stats([first, wrap]))
+        self.assertEqual((t["prompt_ms"], t["prompt_per_second"]), (1250.0, 640.0))
+        self.assertNotIn("wrapup_ms", t)
+
+    def test_a_retry_that_dropped_pass_one_still_splits_its_later_passes(self):
+        # #879: the retry deleted the first pass's segment, so the earliest segment left is pass 2; a wrap-up
+        # after it is still the continuation, not the prompt
+        retry = {**self.FIRST, "pass_n": 2}
+        wrap = {**self.WRAP, "pass_n": 3}
+        t = request_timings(1000, 12, request_stats([retry, wrap]))
+        self.assertEqual((t["prompt_ms"], t["wrapup_ms"], t["prompt_per_second"]), (1000.0, 250.0, 800.0))
+
+
+class NonFiniteRetryAccounting(unittest.TestCase):
+    """#879: the one retry deletes the first pass's segment, so no pass 1 is left; the prompt accounting must
+    still report the read the retry did (it replaced the first pass and read from token 0)."""
+
+    def test_the_retry_keeps_the_prompt_read(self):
+        tok = ByteTokenizer()
+        engine = NonFiniteOnceEngine(tok)
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            body = json.dumps({"model": "m", "max_tokens": 100, "messages": [{"role": "user", "content": "2+2?"}]})
+            req = urllib.request.Request(base + "/v1/chat/completions", data=body.encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                response = json.loads(r.read())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(engine.attempts, 2, "the non-finite first pass was not retried")
+        timings = response.get("timings")
+        self.assertIsNotNone(timings, "#879 retry lost the prompt accounting")
+        self.assertEqual((timings["prompt_n"], timings["prompt_ms"]), (len(engine.prompts[0]), 40.0))
+        self.assertNotIn("wrapup_ms", timings)
+        row = svc.metrics()["requests"][0]
+        self.assertEqual((row["prompt_ms"], row["wrapup_ms"]), (40.0, None))
 
 
 if __name__ == "__main__":

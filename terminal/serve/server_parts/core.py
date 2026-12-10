@@ -420,6 +420,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+            **({"wrapup_ms": round(float(last["wrapup_ms"]), 1)} if last.get("wrapup_ms") else {}),
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
@@ -429,7 +430,12 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 
 
 def request_stats(segments: list[dict]) -> dict:
-    """Keep input/cache accounting at the original API boundary and total native work across continuations."""
+    """Keep input/cache accounting at the original API boundary and total native work across continuations.
+    #7430: prompt_ms is the time the client's prompt took to read, so only the first pass counts it.  A later
+    pass (the thinking budget's wrap-up, a reply written again) reads what the model wrote, not the prompt: its
+    read time is kept in wrapup_ms, so prompt_per_second stays the prompt's own rate.  A segment that does not
+    say which pass it is (tests, a slot leg) keeps the old sum, and so do yielded-prefill legs, which
+    prefill_leg_stats() merges before they reach here."""
     if not segments:
         return {}
     result = dict(segments[-1])
@@ -438,12 +444,28 @@ def request_stats(segments: list[dict]) -> dict:
             result[key] = segments[0][key]
         else:
             result.pop(key, None)
-    for key in ("prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    first = [segment for segment in segments if segment.get("pass_n", 1) == 1]
+    if first:
+        later = [segment for segment in segments if segment.get("pass_n", 1) != 1]
+    else:
+        # #879: the one retry deletes the first pass's segment and sends the prompt again, so the earliest
+        # segment left is the pass that read it from token 0: it takes the prompt's own read
+        first, later = segments[:1], segments[1:]
+    result["prompt_ms"] = sum(segment.get("prompt_ms") or 0 for segment in first) \
+        if any(segment.get("prompt_ms") is not None for segment in first) else None
+    if later:
+        # the continuation's own read, so the total native read time is still summed - just not as prompt time
+        result["wrapup_ms"] = sum(segment.get("prompt_ms") or 0 for segment in later) \
+            if any(segment.get("prompt_ms") is not None for segment in later) else None
+    else:
+        result.pop("wrapup_ms", None)
+    for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
             result[key] = sum(segment.get(key) or 0 for segment in segments)
+    result.pop("pass_n", None)         # #7430: an internal mark, not part of the accounting other callers serialise
     return result
 
 
