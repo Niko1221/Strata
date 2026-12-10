@@ -713,7 +713,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return _with_parallel(_with_vision_reserve(_with_windows_ram_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce), cfg, build, announce=announce)
+    out = _with_hip_vision_reader(_with_vision_reserve(_with_windows_ram_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce), cfg, announce=announce)
+    return _with_parallel(out, cfg, build, announce=announce)
 
 
 def _with_windows_ram_reserve(out: list, cfg: dict, build=None, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> list:
@@ -760,6 +761,30 @@ def _with_vision_reserve(out: list, cfg: dict, build, *, announce: bool = True) 
     if announce:
         print("[strata] Qwen4-35B-A3B: this card cannot hold the model and the picture reader together, so nothing is kept free for the reader (--vision-reserve-mib 0): it goes to the card at the first picture if it fits, else the CPU reads it", flush=True)
     return out + [qwen4_family.VISION_RESERVE_FLAG, "0"]
+
+
+HIP_CPU_READER_NOTE = ("Qwen4-35B-A3B: pictures are read on the processor (--vision-device cpu), so the card keeps its memory for the model "
+                       "(a few seconds a picture); --vision-device gpu in this model's options reads them on the card")
+
+
+def _with_hip_vision_reader(out: list, cfg: dict, *, announce: bool = True) -> list:
+    """AMD (HIP): `--vision-device cpu` where the owner rule of strata_control/vision_reader.py puts the picture reader on the processor: a card under
+    GPU_MIN_VRAM_GB (23.5 GiB), or a card whose memory cannot be read (Windows, several cards, a card that does not answer: the safe side).  From 23.5 GiB
+    the engine's own default stays (the reader on the card, about 1.1 GiB kept free for it at the start).
+
+    Why not `--vision-reserve-mib 0` as on CUDA (_with_vision_reserve): MEASURED 2026-12-10, Radeon AI PRO R9700 32 GB, strata-q4-lite 0.1.76 (hip-rx9070),
+    Ultra at 128K: with it the model starts, but the first picture fails with "forward: gdn_run(conv): out of memory".  Without any flag the engine keeps
+    the reader's memory free at the start, which cost an RX 7900 XT 20 GB most of its speed (70.3 -> 22.9 tok/s, the reason HIP had pictures off in 0.2.28 and 0.2.29).
+    `--vision-device cpu` keeps nothing back on the card.  A `--vision-device` of the person's own stays as written."""
+    from strata_control import drafting, vision_reader
+    if str(cfg.get("backend") or "").lower() != "hip" or "--vision" not in out or "--vision-device" in out:
+        return out
+    mib = drafting.card_vram_mib(cfg, "hip")
+    if mib and vision_reader.default_mode(mib / 1024.0, "amd") == "gpu":
+        return out
+    if announce:
+        print(f"[strata] {HIP_CPU_READER_NOTE}", flush=True)
+    return out + ["--vision-device", "cpu"]
 
 
 def _requested_parallel(out: list, cfg: dict):
