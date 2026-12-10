@@ -11,7 +11,7 @@ BASH = shutil.which("bash")   # the full path: on Windows a bare "bash" is found
 SCRIPT = ROOT.parent / "app" / "desktop" / "scripts" / "make-tester-readme.sh"
 TEMPLATES = ROOT.parent / "app" / "desktop" / "tester"
 # the README names the app version, which make-tester-readme.sh reads from Cargo.toml
-APP_VERSION = next(line.split('"')[1] for line in (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.toml").read_text().splitlines() if line.startswith("version = "))
+APP_VERSION = next(line.split('"')[1] for line in (ROOT.parent / "app" / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8").splitlines() if line.startswith("version = "))
 NOTICE = "Strata opened in your browser because the app window couldn't start on this computer."
 
 
@@ -25,7 +25,7 @@ def arg(value):
 
 
 def run(*args, check=True):
-    return subprocess.run([BASH, arg(SCRIPT), *map(arg, args)], capture_output=True, text=True, check=check)
+    return subprocess.run([BASH, arg(SCRIPT), *map(arg, args)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=check)
 
 
 @unittest.skipIf(BASH is None or shutil.which("sha256sum") is None, "needs bash and sha256sum")
@@ -44,7 +44,7 @@ class TesterReadmeTests(unittest.TestCase):
     def test_every_hash_and_size_in_the_readme_comes_from_the_file(self):
         app = self.put("Strata-tester-linux.AppImage", b"app image bytes " * 1000)
         run(TEMPLATES / "README-linux.txt.in", self.out, "--appimage", app.name, "--files-dir", self.files)
-        text = self.out.read_text()
+        text = self.out.read_text(encoding="utf-8")
         self.assertIn(sha(app), text)
         self.assertNotIn("@APPIMAGE@", text)
         for needle in ("libfuse2t64", "Ubuntu 26.04", "--browser", "--quit", "--save-logs", f"Strata {APP_VERSION}", NOTICE):
@@ -56,7 +56,7 @@ class TesterReadmeTests(unittest.TestCase):
             app, zipname = f"Strata-tester-linux-amd-{variant}.AppImage", f"Strata-Terminal-Linux-tester-amd-{variant}.zip"
             a, z = self.put(app, b"a" * 5000), self.put(zipname, b"z" * 3000)
             run(TEMPLATES / f"README-amd-{variant}.txt.in", self.out, "--appimage", app, "--files-dir", self.files)
-            text = self.out.read_text()
+            text = self.out.read_text(encoding="utf-8")
             self.assertIn(sha(a), text)
             self.assertIn(sha(z), text)
             self.assertIn(f"./{app} --browser", text)
