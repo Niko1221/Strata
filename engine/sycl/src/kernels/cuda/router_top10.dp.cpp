@@ -945,4 +945,92 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// ---------------------------------------------------------------- STRATA_ROUTE_PRIOR
+// Cache-conditioned routing (arXiv 2412.00099): a resident expert's selection score is raised by
+// `lambda`, while the mixture weights stay the unbiased softmax renormalised over the picked k.
+// One work-group of 32 lanes per token; each lane holds n_expert/32 logits (8 for 256 experts,
+// 16 for 512), so the top-k is k sub-group max-reduces with no sort and no global scratch.
+template <int PER> class route_prior_topk_sycl_t;
+
+template <int PER>
+static void route_prior_topk_impl(sycl::queue& q, const float* logits, const int32_t* res_layer, float lambda,
+                                  int n_expert, int k, int32_t* ids, float* weights, int n_tokens) {
+    q.parallel_for<route_prior_topk_sycl_t<PER>>(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_tokens * 32), sycl::range<1>(32)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+            const int tok = (int) item.get_group(0);
+            const int lane = (int) item.get_local_id(0);
+            auto sg = item.get_sub_group();
+            const float* lg = logits + (size_t) tok * (size_t) n_expert;
+            int32_t* id = ids + (size_t) tok * (size_t) k;
+            float* w = weights + (size_t) tok * (size_t) k;
+            float p[PER], s[PER];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < PER; ++i) {
+                const int e = lane + 32 * i;
+                if (e < n_expert) {
+                    p[i] = lg[e];
+                    mx = sycl::fmax(mx, p[i]);
+                } else {
+                    p[i] = -INFINITY;
+                }
+            }
+            mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+#pragma unroll
+            for (int i = 0; i < PER; ++i) {
+                const int e = lane + 32 * i;
+                if (e < n_expert) {
+                    s[i] = p[i] + (res_layer[e] >= 0 ? lambda : 0.0f);
+                    p[i] = sycl::exp(p[i] - mx);
+                } else {
+                    s[i] = -INFINITY;
+                    p[i] = 0.0f;
+                }
+            }
+            float sel_p = 0.0f, sel_sum = 0.0f;
+            int sel_id = -1, sel_n = 0;
+            for (int rank = 0; rank < k; ++rank) {
+                float best = -INFINITY, bp = 0.0f;
+                int be = 1 << 30;
+#pragma unroll
+                for (int i = 0; i < PER; ++i) {
+                    const int e = lane + 32 * i;
+                    if (e < n_expert && s[i] > best) { best = s[i]; be = e; bp = p[i]; }
+                }
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1) {
+                    const float ob = sycl::permute_group_by_xor(sg, best, m);
+                    const int oe = sycl::permute_group_by_xor(sg, be, m);
+                    const float op = sycl::permute_group_by_xor(sg, bp, m);
+                    if (ob > best || (ob == best && oe < be)) { best = ob; be = oe; bp = op; }
+                }
+                if (be < n_expert && (be & 31) == lane) s[be >> 5] = -INFINITY;
+                if (lane == rank) { sel_id = be; sel_p = bp; }
+                sel_sum += bp;
+                sel_n += (be < n_expert);
+            }
+            if (lane < k && sel_n == k && sycl::isfinite(sel_sum) && sel_sum > 0.0f) {
+                id[lane] = sel_id;
+                w[lane] = sel_p / sel_sum;
+            }
+        });
+}
+
+void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int n_expert, int k,
+                      int32_t* ids, float* weights, int n_tokens, void* stream) try {
+    if (n_tokens <= 0 || n_expert <= 0 || n_expert > 512 || k <= 0 || k > 32 || lambda <= 0.0f) return;
+    auto& q = *strata::q_of(stream);
+    if (n_expert <= 256)
+        route_prior_topk_impl<8>(q, logits, res_layer, lambda, n_expert, k, ids, weights, n_tokens);
+    else
+        route_prior_topk_impl<16>(q, logits, res_layer, lambda, n_expert, k, ids, weights, n_tokens);
+    if (stream == nullptr) q.wait_and_throw();
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
 }  // namespace strata::kernels
