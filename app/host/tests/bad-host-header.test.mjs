@@ -100,6 +100,22 @@ test('App Host: an empty, missing, malformed or IPv6 Host never ends the process
   assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/health`)).status, 200, 'and still answers');
 });
 
+test('a native load without args.model returns a field error before submitting a job', async t => {
+  const h = await startHost();
+  t.after(h.done);
+  for (const fields of [{}, { model: 'example' }, { args: null }, { args: {} }, { args: { model: '  ' } }, { args: { model: 12 } }]) {
+    const response = await fetch(`http://127.0.0.1:${h.port}/api/native/operations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-strata-client': 'ui' },
+      body: JSON.stringify({ kind: 'load', ...fields }),
+    });
+    assert.equal(response.status, 400);
+    const reply = await response.json();
+    assert.match(reply.error, /args\.model/);
+    assert.equal(reply.id, undefined);
+  }
+});
+
 test('The share listener also survives a request target that is not a path', async t => {
   const h = await startHost();
   t.after(h.done);
