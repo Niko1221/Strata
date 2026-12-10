@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr'];
 
 test('the packaged host starts its first read of the PC when it listens, not when the first page asks', () => {
   const index = read('../server/index.mjs');
@@ -26,7 +26,7 @@ test('the line says it is still working after 12 seconds, and goes back when the
   assert.match(page, /\{readingSlow \? tr\("Still checking\. On the first start this can take up to a minute\."\) : tr\("This takes a few seconds\."\)\}/);
 });
 
-test('the new line is in the catalog in all ten languages', () => {
+test('the new line is in the catalog in all eleven languages', () => {
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(read(`../src/locales/fixa-${l}.json`))]));
   const text = 'Still checking. On the first start this can take up to a minute.';
   const key = Object.keys(cat.en).find(k => cat.en[k] === text);

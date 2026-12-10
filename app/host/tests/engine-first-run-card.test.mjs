@@ -16,12 +16,12 @@ test('the card: offline keeps its card, an unreadable list has its own words and
   assert.ok(card.includes('const withoutEngine = <button type="button" className="onboard-continue-anyway" onClick={onDone}>{tr("Continue without an engine")}</button>;'));
 });
 
-test('the new line exists in all ten languages', () => {
+test('the new line exists in all eleven languages', () => {
   const LINE = 'Strata couldn’t read its download list, so it can’t pick an engine yet. Press Try again, or choose another way below.';
   const en = JSON.parse(readFileSync(new URL('../src/locales/guic-en.json', import.meta.url), 'utf8'));
   const key = Object.keys(en).find(k => en[k] === LINE);
   assert.ok(key, 'the English key');
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr']) {
     const text = JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))[key];
     assert.ok(text && text !== LINE, l);
   }
