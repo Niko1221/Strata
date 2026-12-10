@@ -6,6 +6,7 @@
 //   per head: m = max, p = exp(s - m), l = sum p (fp32, through threadgroup memory), P -> fp16
 //   acc[12 x 256] = P[12 x 64] . V[64 x 256]  four 64-dim matmuls, V decoded into the right input
 // The operands are fp16 (q rounded from fp32; k, v = int8 * scale rounded): to rounding of qsa_attn's fp32.
+#include <metal_simdgroup_matrix>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 #ifndef STRATA_COOP_K4
@@ -146,6 +147,147 @@ kernel void qsa_attn_mm(device const half* qh [[buffer(0)]], device const char* 
     }
     if (lane < HPG) { pp[lane * (QD + 2) + QD] = mh; pp[lane * (QD + 2) + QD + 1] = lh; }
 }
+
+// qsa_attn_sg: M1-M4 (!COOP_K4) matrix-unit QSA attention using simdgroup_half8x8 (HPG == 8 exact fit, 100% M=8 utilization).
+// 4 simdgroups (128 threads), per-simdgroup threadgroup K/V staging (only 3 threadgroup barriers total), coalesced char4 loads.
+// grid (chunks, QKV, n_tok), 128 threads.
+#if (QH / QKV) == 8
+kernel void qsa_attn_sg(device const half* qh [[buffer(0)]], device const char* kq [[buffer(1)]],
+                        device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
+                        device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
+                        device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = QH / QKV, NCH = (QBUDGET + QCH - 1) / QCH;
+    constexpr int KSTR = 36, PSTR = QCH + 4, QSTR = QD + 4;   // +4 half padding avoids 32-bank threadgroup conflicts
+    threadgroup half kv_tg[4 * 32 * KSTR];                    // 9 KB: Phase 1 uses [4][16][36] + tq[8][260]; Phase 3 uses [4][32][36]
+    threadgroup float s[HPG * PSTR];                          // 2.1 KB
+    threadgroup half p[HPG * PSTR];                           // 1.1 KB
+    threadgroup int cid[QCH];
+    threadgroup half ks[QCH][4];
+    threadgroup half vs[QCH][4];
+    const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
+    const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
+    const int c0 = chunk * QCH;
+    device float* pp = part + ((uint(t) * NCH + chunk) * QH + g * HPG) * (QD + 2);
+    if (uint(c0) >= width) {
+        if (tid < HPG) { pp[tid * (QD + 2) + QD] = -INFINITY; pp[tid * (QD + 2) + QD + 1] = 0.0f; }
+        return;
+    }
+    const int nc = min(QCH, int(width) - c0);
+    // Stage Q[8][256] into upper half of kv_tg (offset 4*16*36 = 2304, needs 2080 halves -> 4384 <= 4608)
+    threadgroup half* tq = kv_tg + 4 * 16 * KSTR;
+    device const half* qptr = qh + (uint(t) * QH + uint(g * HPG)) * QD;
+    for (int it = tid; it < HPG * (QD / 4); it += 128) {
+        const int h = it >> 6, d4 = (it & 63) << 2;
+        *(threadgroup half4*)(tq + h * QSTR + d4) = *(device const half4*)(qptr + h * QD + d4);
+    }
+    for (int i = tid; i < QCH * 4; i += 128) {
+        const int c = i >> 2, sb = i & 3;
+        const int id = c < nc ? ids[t * QBUDGET + c0 + c] : -1;
+        if (sb == 0) cid[c] = id;
+        if (id >= 0) {
+            const uint row = uint(id) * QKV + uint(g);
+            ks[c][sb] = ksc[row * 4 + sb];
+            vs[c][sb] = vsc[row * 4 + sb];
+        } else {
+            ks[c][sb] = half(0.0h);
+            vs[c][sb] = half(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Phase 1: S[8][64] = Q[8][256] * K[64][256]^T; each simdgroup handles 16 cells (no cross-SG barriers)
+    threadgroup half* tk = kv_tg + int(sg) * 16 * KSTR;
+    const int c_sg = int(sg) * 16;
+    if (c_sg < nc) {
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int k0 = 0; k0 < QD; k0 += 32) {
+            const int sb = k0 >> 6;
+            for (int it = lane; it < 16 * 8; it += 32) {
+                const int cc = it >> 3, d4 = (it & 7) << 2, c = c_sg + cc, id = cid[c];
+                half4 w = half4(0.0h);
+                if (id >= 0) {
+                    const uint row = uint(id) * QKV + uint(g);
+                    const char4 q4 = *(device const char4*)(kq + row * QD + k0 + d4);
+                    w = half4(q4) * ks[c][sb];
+                }
+                *(threadgroup half4*)(tk + cc * KSTR + d4) = w;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kk = 0; kk < 32; kk += 8) {
+                simdgroup_half8x8 qa, kb0, kb1;
+                simdgroup_load(qa, tq + k0 + kk, ulong(QSTR));
+                simdgroup_load(kb0, tk + kk, ulong(KSTR), ulong2(0, 0), true);
+                simdgroup_load(kb1, tk + 8 * KSTR + kk, ulong(KSTR), ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, qa, kb0, acc0);
+                simdgroup_multiply_accumulate(acc1, qa, kb1, acc1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(acc0, s + c_sg, ulong(PSTR));
+        simdgroup_store(acc1, s + c_sg + 8, ulong(PSTR));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Phase 2: Softmax across 4 simdgroups (2 heads per SG, 2 cells per lane)
+    for (int h = sg; h < HPG; h += 4) {
+        const float s0 = int(lane) < nc ? s[h * PSTR + lane] * 0.0625f : -INFINITY;
+        const float s1 = int(lane) + 32 < nc ? s[h * PSTR + lane + 32] * 0.0625f : -INFINITY;
+        const float m = simd_max(max(s0, s1));
+        const float e0 = int(lane) < nc ? exp(s0 - m) : 0.0f;
+        const float e1 = int(lane) + 32 < nc ? exp(s1 - m) : 0.0f;
+        p[h * PSTR + lane] = half(e0);
+        p[h * PSTR + lane + 32] = half(e1);
+        const float l = simd_sum(e0 + e1);
+        if (lane == 0) {
+            pp[h * (QD + 2) + QD] = m;
+            pp[h * (QD + 2) + QD + 1] = l;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Phase 3: O[8][256] = P[8][64] * V[64][256]; each simdgroup owns 64 output dims (subblock sb = sg) in 2 passes of 32 dims
+    threadgroup half* tv = kv_tg + int(sg) * 32 * KSTR;
+    const int sb = int(sg);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int d0 = int(sg) * 64 + pass * 32;
+        simdgroup_float8x8 o0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 o1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 o2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 o3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int cs = 0; cs < nc; cs += 32) {
+            for (int it = lane; it < 32 * 8; it += 32) {
+                const int cc = it >> 3, d4 = (it & 7) << 2, c = cs + cc, id = cid[c];
+                half4 w = half4(0.0h);
+                if (id >= 0) {
+                    const uint row = uint(id) * QKV + uint(g);
+                    const char4 q4 = *(device const char4*)(vq + row * QD + d0 + d4);
+                    w = half4(q4) * vs[c][sb];
+                }
+                *(threadgroup half4*)(tv + cc * KSTR + d4) = w;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const int c_lim = min(32, nc - cs);
+            for (int cc = 0; cc < c_lim; cc += 8) {
+                simdgroup_half8x8 pa, vb0, vb1, vb2, vb3;
+                simdgroup_load(pa, p + cs + cc, ulong(PSTR));
+                simdgroup_load(vb0, tv + cc * KSTR + 0,  ulong(KSTR));
+                simdgroup_load(vb1, tv + cc * KSTR + 8,  ulong(KSTR));
+                simdgroup_load(vb2, tv + cc * KSTR + 16, ulong(KSTR));
+                simdgroup_load(vb3, tv + cc * KSTR + 24, ulong(KSTR));
+                simdgroup_multiply_accumulate(o0, pa, vb0, o0);
+                simdgroup_multiply_accumulate(o1, pa, vb1, o1);
+                simdgroup_multiply_accumulate(o2, pa, vb2, o2);
+                simdgroup_multiply_accumulate(o3, pa, vb3, o3);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(o0, pp + d0 + 0,  ulong(QD + 2));
+        simdgroup_store(o1, pp + d0 + 8,  ulong(QD + 2));
+        simdgroup_store(o2, pp + d0 + 16, ulong(QD + 2));
+        simdgroup_store(o3, pp + d0 + 24, ulong(QD + 2));
+    }
+}
+#endif
 
 // qcur (fp32) -> fp16 for qsa_attn_mm
 kernel void qsa_q_f16(device const float* q [[buffer(0)]], device half* qh [[buffer(1)]], constant uint& n [[buffer(2)]],

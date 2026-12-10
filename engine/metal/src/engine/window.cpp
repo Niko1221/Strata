@@ -89,25 +89,33 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     }();
     if (!forced.empty()) return forced.c_str();
     if (device == "Apple M4") return "gdn_scanr_4_8";
+    if (device == "Apple M1 Ultra") return "gdn_scanr_4_8";
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
 }
 
-// The M5 family's dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output; measured on
-// an M5 Max, T = 2048 / 4096): the GDN out projection (N 2560, K 6144) 64 x 128 (1.17 -> 0.99 ms), the wide input projections
-// (N >= 6144) 128 x 64.  Other chips keep 64 x 64 (M4: no gain).  STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
-static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn) {
+// The M5 / M1 Ultra dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output).
+// STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
+static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn, int& sg) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GEMM_TILES"); return e && std::string(e) == "0"; }();
-    if (off || device.rfind("Apple M5", 0) != 0) return;
-    if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; }
-    else if (Nn >= 6144) { tm = 128; tn = 64; }
+    if (off) return;
+    if (device.rfind("Apple M5", 0) == 0) {
+        if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; sg = 4; }
+        else if (Nn >= 6144) { tm = 128; tn = 64; sg = 4; }
+    } else if (device == "Apple M1 Ultra") {
+        // mm_bench on M1 Ultra: 64_32_2 hits 14.38 TFLOP/s (vs 64_64_4 13.97) and doubles grid occupancy for narrow N (hc_down N=260, K=8192)
+        if (Nn >= 128 && Nn <= 512 && K >= 2048) { tm = 64; tn = 32; sg = 2; }
+        else if (Nn >= 2048) { tm = 64; tn = 32; sg = 2; }
+    }
 }
 // The four GDN input projections (qkv, z, alpha, beta) as ONE GEMM with a 16480 float output row (M5 family: 3.09 -> 2.87 ms a layer at
 // T = 2048; gdn_pre / gdn_post read the pieces at that stride, function constant 7).  Bit-identical to the separate GEMMs.
-// STRATA_METAL_GDN_FUSE=0 keeps the separate ones.
+// STRATA_METAL_GDN_FUSE=0 keeps the separate ones, =1 forces on.
 static bool gdn_fused_inputs(const std::string& device) {
-    static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GDN_FUSE"); return e && std::string(e) == "0"; }();
-    return !off && device.rfind("Apple M5", 0) == 0;
+    static const char* e = std::getenv("STRATA_METAL_GDN_FUSE");
+    if (e && std::string(e) == "0") return false;
+    if (e && std::string(e) == "1") return true;
+    return device.rfind("Apple M5", 0) == 0 || device == "Apple M1 Ultra";
 }
 
 namespace {
@@ -226,6 +234,7 @@ struct PromptBufs {
     bool k4 = false;
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
+    bool v6tg = false;           // ragged expert tiles for M1-M4 (!k4): threadgroup-staged weights shared across ms 16-row subtiles
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
@@ -586,6 +595,7 @@ private:
     };
     std::map<int, Cached> wcache_;
     bool f16_enc_ = false;   // STRATA_METAL_F16: a decode window is being encoded (the MTP layer stays fp32)
+    bool raw_x16_only_ = false;   // all tensors read raw float or raw half (no scaled planes / s16 needed in gr_up)
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
@@ -977,6 +987,18 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     };
     XA_ = act(N); XF_ = act(N); XY_ = act(G_ZV); XQ_ = act(G_QOUT); XH_ = act(NFF); XE_ = act(N);
     if (metal_f16()) h16_ = A(2 * (size_t) MAXT * TOPK * NFF);
+    if (metal_f16() && !stream_) {
+        bool ok = true;
+        for (const auto& [nm, t] : f_.tensors) {
+            if (t.shape.size() < 2) continue;
+            if (nm.find("exps.weight") != std::string::npos) {
+                if (t.type != ref::Q6_K && xkind(t.type) != 0) { ok = false; break; }
+            } else if (xkind(t.type) != 0) {
+                ok = false; break;
+            }
+        }
+        raw_x16_only_ = ok;
+    }
     {   // Gyro (native_experts.txt v5 + hadamard.txt): the rotation's signs and the rotated gate/up input
         const auto& hs = strata::kernels::cpu::hadamard_spec();
         had_on_ = hs.any();
@@ -1175,6 +1197,9 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     int L = 16, Rr = 1, S = 4, K = 1;
     if (n_in >= 6144) { L = 32; Rr = 1; S = 8; K = 2; }
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
+    else if (n_out == 1 && n_in >= 1024 && !f16_enc_) { L = 32; Rr = 1; S = 4; K = 4; }
+    else if (n_out == 1 && n_in >= 1024 && ty == ref::F32) { L = 32; Rr = 1; S = 4; K = 4; }
+    else if (n_out <= 64 && n_in >= 2048 && ty == ref::Q8_0) { L = 16; Rr = 1; S = 8; K = 4; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
     static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
     if (gyro_dense_ && gyro_tiles && ntok >= 2) {
@@ -1266,18 +1291,40 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool q8 = is_q8(tdn), q8u = is_q8(tup);
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
-    static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
-    const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
-                        : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
-    d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
-    d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
-               mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
-    d2.tg[0] = 256;
+    static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";
+    static const bool hc16_off = std::getenv("STRATA_METAL_HC16") && std::string(std::getenv("STRATA_METAL_HC16")) == "0";
+    static const bool grd16_on = std::getenv("STRATA_METAL_GRD16") != nullptr && std::string(std::getenv("STRATA_METAL_GRD16")) != "0";
+    if (f16_enc_ && q8 && !hc16_off && grd16_on) {
+        static int gsg = 4, gks = 2;
+        static const bool g_init = [] {
+            if (const char* e = std::getenv("STRATA_METAL_GRD16")) std::sscanf(e, "%d_%d", &gsg, &gks);
+            return true;
+        }();
+        (void) g_init;
+        const std::string dn = std::string(injf ? "gr_down16_q8f_" : "gr_down16_q8_") + std::to_string(gsg) + "_" + std::to_string(gks);
+        d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), dn + "#" + std::to_string(ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
+                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+        const int rs = gsg / gks;
+        d2.grid[0] = (LR + HC + rs - 1) / rs;
+        d2.tg[0] = gsg * 32;
+    } else {
+        const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
+                            : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
+        d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
+                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
+        d2.grid[0] = LR + HC;
+        d2.tg[0] = 256;
+    }
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
-    d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok)), x16k(std::string(up) + "#" + std::to_string(ntok)));
+    const bool use_up16 = f16_enc_ && q8u && !hc16_off;
+    const char* up = use_up16 ? "gr_up16_q8" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
+    mtl::Constants upc = x16c(mtl::Constants().i(1, ntok));
+    std::string upk = x16k(std::string(up) + "#" + std::to_string(ntok));
+    if (use_up16 && raw_x16_only_) { upc.b(26, true); upk += "#r"; }
+    d3.p = P(lib_, up, upc, upk);
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
     d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
@@ -1630,8 +1677,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
         // 24-36 GB/s, mac-kern 513fc615)
         const bool m4 = !m5_layout();
+        if (m4 && tg_.type == ref::Q6_K) { gl = 16; gr = 1; gs = 4; }
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
-            dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
+            dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0 || td.type == ref::Q6_K)) ? 1 : 2;
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
                 const char* e = std::getenv(name);
@@ -1642,7 +1690,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
-        const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        const bool mq6 = f16_enc_ && !stream_ && tg_.type == ref::Q6_K && td.type == ref::Q6_K && !had_gu(l) && !had_dn(l);
+        const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6;
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
         mtl::Dispatch r;
@@ -1677,8 +1726,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // x from the half plane x * 4^-(i % 4), h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) 2 * MAXT * N);
+        if (m16) {   // Q2_0: half plane x * 4^-(i % 4); Q6_K: raw half plane 0; h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (mq6 ? 0 : (size_t) 2 * MAXT * N));
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
