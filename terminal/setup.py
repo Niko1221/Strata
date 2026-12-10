@@ -11860,7 +11860,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
         if alt is not None:
             dst, base = alt, alt.name
-    if qwen4_gguf_have(a, dst, size):
+    if qwen4_gguf_have(a if own else None, dst, size):
         ok(f"{base} already downloaded")
         if role == "shard1" and build in qwen4_family.GSQ_BUILDS and not own and sha:
             if not patch:                                           # the draft layer is OFF: nothing is fetched for it; the earlier published file is as good as the new one until it is turned on
@@ -11878,6 +11878,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     else:
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
+        acquisition.require(base)                         # before Automatic probes either download source
         urls = qwen4_gguf_urls(role, build)
         urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size)
         if not mirrors and any("modelscope" in u for u in urls):
@@ -12344,6 +12345,60 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
+def qwen4_gguf_local_picture(a, folder: Path, model: str) -> Path | None:
+    """Find a user's reader without creating or changing any files."""
+    return qwen4_family.gguf_local_reader(folder, model, own_file_map(a).get("mmproj"), lambda p, size: _reader_digest(p, size, True))[0]
+
+
+def qwen4_gguf_picture_file(a, folder: Path, own: bool, data: Path, model: str, vision: bool = True) -> Path | None:
+    """Use a local reader or download the pinned one outside the user's model folder."""
+    if own and not vision:
+        return None
+    local, parent = qwen4_family.gguf_local_reader(folder, model, own_file_map(a).get("mmproj"), lambda p, size: _reader_digest(p, size, True)) if own else (None, False)
+    if parent:
+        return local
+    if own and local is None:
+        name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+        reader_folder = qwen4_family.gguf_reader_folder(data, folder, Path(name).name)
+        if reader_folder is None:
+            raise OSError("no picture reader cache outside the model folder")
+        cached = reader_folder / Path(name).name
+        if cached.is_file() and cached.stat().st_size != size:
+            acquisition.require(cached.name)
+            cached.with_name(cached.name + ".done").unlink(missing_ok=True)
+        reader_folder.mkdir(parents=True, exist_ok=True)
+        return qwen4_gguf_fetch(a, "mmproj", reader_folder, False, model)
+    return qwen4_gguf_fetch(a, "mmproj", folder, own, model)
+
+
+def qwen4_reader_space(a, folder: Path, data: Path, prep: Path, model: str, own: bool, vision: bool):
+    """Remaining reader bytes, destination and whether it shares the preparation volume; no writes."""
+    if not own or not vision or qwen4_gguf_local_picture(a, folder, model) is not None:
+        return 0.0, None, False
+    name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+    reader_folder = qwen4_family.gguf_reader_folder(data, folder, Path(name).name)
+    if reader_folder is None:
+        return 0.0, None, False
+    reader_file = reader_folder / name.rsplit("/", 1)[-1]
+    if reader_file.is_file() and reader_file.stat().st_size == size and not reader_file.with_name(reader_file.name + ".part").exists():
+        return 0.0, reader_folder, False
+    part = reader_file.with_name(reader_file.name + ".part")
+    need = max(0, size - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    reader_parent = next((p for p in (reader_folder, *reader_folder.parents) if p.exists()), None)
+    prep_parent = next((p for p in (prep, *prep.parents) if p.exists()), None)
+    shared = reader_parent is not None and prep_parent is not None and reader_parent.stat().st_dev == prep_parent.stat().st_dev
+    return need, reader_folder, shared
+
+
+def qwen4_reader_fits(need: float, folder: Path | None, shared: bool, prep_need: float) -> bool:
+    """Reserve room for preparation too when it shares the reader's volume."""
+    if not need or folder is None:
+        return True
+    parent = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    free = free_gb(parent) if parent is not None else None
+    return free is None or free >= need + (prep_need if shared else 0)
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -12362,7 +12417,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
-    roles = ["shard1", "shard2", "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says
+    roles = ["shard1", "shard2"] + ([] if own else ["mmproj"])                    # own model's optional reader is stored and checked on the data volume
     files = qwen4_family.gguf_files(model)
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
     for r in ("shard1", "shard2"):
@@ -12393,6 +12448,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
         prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
         say(f"  The install also writes about {extra_gb:.0f} GB of prepared files to {prep}" + (" (not in your folder)." if prep != folder else " beside the download."))
+    reader_need, reader_folder, shared_volume = qwen4_reader_space(a, folder, data0, prep, model, own, vision)
+    reader_space_ok = qwen4_reader_fits(reader_need, reader_folder, shared_volume, prep_need)
+    if not reader_space_ok:
+        warn(f"not enough free disk space for the picture reader in {reader_folder}; pictures are off. Free space or use --data-dir on a bigger drive")
+    elif shared_volume:
+        prep_need += reader_need
     if prep != folder and prep_need:
         nearest = next((p for p in (prep, *prep.parents) if p.exists()), None)      # the first folder of that path that is there: the same drive
         pfree = free_gb(nearest) if nearest is not None else None
@@ -12428,8 +12489,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     shard2 = qwen4_gguf_fetch(a, "shard2", folder, own, model)
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
-        mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
-    except SystemExit:
+        mmproj = qwen4_gguf_picture_file(a, folder, own, data0, model, vision and reader_space_ok)
+    except OSError as e:
+        warn(f"the picture reader could not be fetched ({e}): pictures are off; choose another --data-dir or put the reader beside the model files")
+    except (SystemExit, acquisition.AcquisitionRefused):
         warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     if not vision:
         mmproj = None                                                     # fetched for later; not used while the person has pictures off

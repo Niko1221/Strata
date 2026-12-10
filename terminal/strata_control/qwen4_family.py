@@ -20,6 +20,34 @@ import os
 import sys
 from pathlib import Path
 
+
+def gguf_reader_folder(data: Path, own_folder: Path, filename: str) -> Path | None:
+    """The reader cache, never inside the folder holding the person's model files."""
+    own = own_folder.resolve()
+    for candidate in (data / "models" / FAMILY, data / "picture-readers" / FAMILY):
+        if not candidate.resolve().is_relative_to(own) and not (candidate / filename).resolve().is_relative_to(own):
+            return candidate
+    return None
+
+
+def gguf_local_reader(folder: Path, model: str, mapped: Path | None = None, verify=None) -> tuple[Path | None, bool]:
+    """Find the user's reader or a size-matched parent; verify the latter when starting."""
+    name, size, sha = gguf_files(model)["mmproj"]
+    local = mapped if mapped and mapped.is_file() else folder / Path(name).name
+    if not local.is_file() or local.with_name(local.name + ".part").exists():
+        candidates = sorted(p for p in folder.glob("mmproj-*.gguf") if p.is_file())
+        local = candidates[0] if candidates else local
+    if local.is_file() and not local.with_name(local.name + ".part").exists():
+        return local, False
+    parent = folder.parent / Path(name).name
+    try:
+        if parent.is_file() and not parent.with_name(parent.name + ".part").exists() and parent.stat().st_size == size:
+            if verify is None or verify(parent, size) == sha:
+                return parent, True
+    except OSError:
+        pass
+    return None, False
+
 from strata_control import qwen4_fit
 
 FAMILY = "qwen4-35b-a3b"
