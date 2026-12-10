@@ -135,3 +135,28 @@ check the engine log for `#879` first.
 - `engine/src/kernels/cuda/q4_photon_post_l2.cu` - `.hfp` loader, chunker, coarse conv/gates, skip-KV kernels.
 - `engine/src/prefill/prefill.cpp` - `Prefill::photon_prefill` (the window layout) and the coarse substitutions in `run_impl`.
 - `engine/src/program/generate.cpp` - `--photon` parsing and arming.
+
+## References
+
+This branch ports the nefon post-L2 prefill path into Strata. The work that made it
+possible:
+
+- **[0] catonooka/nefon** - <https://github.com/catonooka/nefon>. The source engine.
+  PHOTON's `.hfp` adapter format, the C=8 post-L2 context chunker, the coarse GDN
+  jump-step gates and the QSA skip-KV MLPs described above all come from here; the
+  front-anchor / exact-tail prefix layout mirrors nefon's `photon_prefix_layout.hpp`.
+- **[1] Strata PR #8511** - <https://github.com/Niko1221/Strata/pull/8511>.
+  *[Engine] opt-in PHOTON-Hopfield Zero-Drop QSA residual for q4_lite (Qwen4)*
+  (@akhtyamovpavel). The overlapping Strata-side PHOTON line: a Modern-Hopfield
+  zero-drop QSA residual for the same q4_lite model, gated behind `STRATA_PHOTON`
+  and `--qsa-photon`. It is a decode-side attention residual, not the prefill
+  compression in this guide, but it established the `STRATA_PHOTON` opt-in gate and
+  the q4_lite PHOTON groundwork this branch builds alongside.
+- **[2] Strata PR #8510** - <https://github.com/Niko1221/Strata/pull/8510>.
+  *[Engine] opt-in GQA-shared PHOTON-Hopfield KV and host offload for strata-q36*
+  (@akhtyamovpavel). The sibling Hopfield PR for Qwen3.6: GQA-shared Hopfield KV with
+  pinned-host offload, same `STRATA_PHOTON` gate and `--photon-*` flag family.
+
+The three share the PHOTON name and the strictly-opt-in, zero-default-path-impact
+design, but split into two mechanisms: **[0]** is the post-L2 *prefill* compression
+(this guide); **[1]** and **[2]** are *decode-side* Hopfield KV/QSA residuals.
