@@ -62,7 +62,10 @@ namespace strata::kernels {
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q4_0_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
+                   const void* w2v, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
@@ -152,19 +155,37 @@ static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Bl
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false));
+    x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false));
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
     }
     return x;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false)));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false)));
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
     }
     return x;
+#endif
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -2698,9 +2719,6 @@ bool q8_sm60_on() {
 #endif
 }
 bool q8_inplace_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_Q8_INPLACE");
         const bool yes = v && v[0] == '1' && v[1] == '\0';
@@ -2708,7 +2726,6 @@ bool q8_inplace_on() {
         return yes;
     }();
     return on;
-#endif
 }
 int q8_inplace_min_out() {
     static const int v = [] {
@@ -2737,29 +2754,50 @@ int q8_inplace_min_out() {
 // was +2-4% standalone but -3% in the engine, and rows < 2048 lose: neither is packed.
 #if defined(__HIPCC__)
 #define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
+typedef int q8p_i32x2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ int2 q8p_load2(const int* p) {
+    const q8p_i32x2 v = __builtin_nontemporal_load(reinterpret_cast<const q8p_i32x2*>(p));
+    return make_int2(v.x, v.y);
+}
 #else
 #define STRATA_Q8P_LOAD(p) __ldcs(p)
 #endif
-constexpr int Q8P_PERSIST_GRID = 640;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+// 48 WGPs x 12 = 576 blocks: measured optimal latency-hiding grid on RX 7900 XTX across T=1/4/8.
+inline int q8p_persist_grid(int) {
+    static const int env_grid = [] {
+        const char* v = std::getenv("STRATA_Q8P_GRID");
+        return (v && std::atoi(v) > 0) ? std::atoi(v) : 0;
+    }();
+    return env_grid > 0 ? env_grid : 576;
+}
+#else
+inline int q8p_persist_grid(int) { return 640; }
+#endif
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
 
-template<int NCOLS, bool TS = false>
-__launch_bounds__(WARPS * WARP, 1)
+template<int NCOLS, bool TS = false, int NW = WARPS>
+__launch_bounds__(NW * WARP, 1)
 __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                           const Q81Block* __restrict__ x, float* __restrict__ y,
                                           int n_in, int n_out, int row_step) {
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int nb = n_in / 32;
     const int kqs = 2 * (tid % 4);
-    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    __shared__ float partial[2][NW - 1][NCOLS][WARP];
     int buf = 0;
     for (int row = int(blockIdx.x); row < n_out; row += row_step, buf ^= 1) {
         float tmp[NCOLS] = {};
-        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
+        for (int kbx = tid / 4; kbx < nb; kbx += 2 * NW * WARP / 8) {
             const std::size_t block = std::size_t(row) * nb + kbx;
             const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+#if defined(__HIPCC__)
+            const int2 vv = q8p_load2(p);
+            const int v0 = vv.x, v1 = vv.y;
+#else
             const int v0 = STRATA_Q8P_LOAD(p);
             const int v1 = STRATA_Q8P_LOAD(p + 1);
+#endif
             const float d0 = dpl[block];
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -2778,6 +2816,118 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
         }
         __syncthreads();
         if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
+            constexpr int P = s26ts::pow2_ceil(NCOLS);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < NW - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                v[j] = tmp[j];
+            }
+#pragma unroll
+            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+        } else if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < NW - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                tmp[j] = warp_sum(tmp[j]);
+                if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+            }
+        }
+    }
+}
+
+struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
+std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
+    static std::unordered_map<const void*, Q8Packed> registry;
+    return registry;
+}
+
+template<int NCOLS>
+void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+    const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (w.n_in <= 512) {
+        // n_in <= 512 (nb <= 16): 2 warps (64 threads) cover all 16 blocks with 100% active lanes and half the LDS sync!
+        const int grid = persist ? (std::min)(w.n_out, q8p_persist_grid(2)) : w.n_out;
+        if (s26_tsum_on())
+            native_q8_0_packed_kernel<NCOLS, true, 2><<<unsigned(grid), dim3(WARP, 2), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
+                                                                                              persist ? grid : w.n_out);
+        else
+            native_q8_0_packed_kernel<NCOLS, false, 2><<<unsigned(grid), dim3(WARP, 2), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
+                                                                                               persist ? grid : w.n_out);
+        return;
+    }
+#endif
+    const int grid = persist ? (std::min)(w.n_out, q8p_persist_grid(WARPS)) : w.n_out;
+    if (s26_tsum_on())
+        native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
+                                                                                          persist ? grid : w.n_out);
+    else
+        native_q8_0_packed_kernel<NCOLS><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
+                                                                                    persist ? grid : w.n_out);
+}
+
+bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_kernel was measured on
+#if defined(__HIPCC__)
+    return n_in >= 512 && n_in % 32 == 0 && n_in <= Q8P_PERSIST_MAX_IN && n_out >= 512;
+#else
+    return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
+           n_out >= 2048;
+#endif
+}
+
+template<int NCOLS, bool TS = false>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q8_0_packed_pair_kernel(const int8_t* __restrict__ qs1, const half* __restrict__ dpl1,
+                                               const int8_t* __restrict__ qs2, const half* __restrict__ dpl2,
+                                               const Q81Block* __restrict__ x, float* __restrict__ y1,
+                                               float* __restrict__ y2, int n_in, int n_out, int row_step) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    const int total_rows = 2 * n_out;
+    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    int buf = 0;
+    for (int g_row = int(blockIdx.x); g_row < total_rows; g_row += row_step, buf ^= 1) {
+        const bool second = g_row >= n_out;
+        const int row = second ? (g_row - n_out) : g_row;
+        const int8_t* qs = second ? qs2 : qs1;
+        const half* dpl = second ? dpl2 : dpl1;
+        float* y = second ? y2 : y1;
+        float tmp[NCOLS] = {};
+        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
+            const std::size_t block = std::size_t(row) * nb + kbx;
+            const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+#if defined(__HIPCC__)
+            const int2 vv = q8p_load2(p);
+            const int v0 = vv.x, v1 = vv.y;
+#else
+            const int v0 = STRATA_Q8P_LOAD(p);
+            const int v1 = STRATA_Q8P_LOAD(p + 1);
+#endif
+            const float d0 = dpl[block];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * nb + kbx;
+                const int* u = reinterpret_cast<const int*>(xb->qs);
+                int sumi = 0;
+                sumi = STRATA_DP4A(v0, u[kqs], sumi);
+                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+                const float d1 = __low2float(xb->ds);
+                tmp[j] += d0 * d1 * float(sumi);
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+        __syncthreads();
+        if (TS && threadIdx.y == 0) {
             constexpr int P = s26ts::pow2_ceil(NCOLS);
             float v[P];
 #pragma unroll
@@ -2803,27 +2953,103 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
     }
 }
 
-struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
-std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
-    static std::unordered_map<const void*, Q8Packed> registry;
-    return registry;
+template<int NCOLS, bool TS = false>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_q8_0_packed_triple_kernel(const int8_t* __restrict__ qs1, const half* __restrict__ dpl1, int n_out1, float* __restrict__ y1,
+                                                 const int8_t* __restrict__ qs2, const half* __restrict__ dpl2, int n_out2, float* __restrict__ y2,
+                                                 const int8_t* __restrict__ qs3, const half* __restrict__ dpl3, int n_out3, float* __restrict__ y3,
+                                                 const Q81Block* __restrict__ x, int n_in, int row_step) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    const int n12 = n_out1 + n_out2;
+    const int total_rows = n12 + n_out3;
+    __shared__ float partial[2][WARPS - 1][NCOLS][WARP];
+    int buf = 0;
+    for (int g_row = int(blockIdx.x); g_row < total_rows; g_row += row_step, buf ^= 1) {
+        const int which = g_row < n_out1 ? 0 : (g_row < n12 ? 1 : 2);
+        const int row = which == 0 ? g_row : (which == 1 ? g_row - n_out1 : g_row - n12);
+        const int n_out = which == 0 ? n_out1 : (which == 1 ? n_out2 : n_out3);
+        const int8_t* qs = which == 0 ? qs1 : (which == 1 ? qs2 : qs3);
+        const half* dpl = which == 0 ? dpl1 : (which == 1 ? dpl2 : dpl3);
+        float* y = which == 0 ? y1 : (which == 1 ? y2 : y3);
+        float tmp[NCOLS] = {};
+        for (int kbx = tid / 4; kbx < nb; kbx += 2 * WARPS * WARP / 8) {
+            const std::size_t block = std::size_t(row) * nb + kbx;
+            const int* p = reinterpret_cast<const int*>(qs + block * 32) + kqs;
+#if defined(__HIPCC__)
+            const int2 vv = q8p_load2(p);
+            const int v0 = vv.x, v1 = vv.y;
+#else
+            const int v0 = STRATA_Q8P_LOAD(p);
+            const int v1 = STRATA_Q8P_LOAD(p + 1);
+#endif
+            const float d0 = dpl[block];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xb = x + std::size_t(j) * nb + kbx;
+                const int* u = reinterpret_cast<const int*>(xb->qs);
+                int sumi = 0;
+                sumi = STRATA_DP4A(v0, u[kqs], sumi);
+                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+                const float d1 = __low2float(xb->ds);
+                tmp[j] += d0 * d1 * float(sumi);
+            }
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+        __syncthreads();
+        if (TS && threadIdx.y == 0) {
+            constexpr int P = s26ts::pow2_ceil(NCOLS);
+            float v[P];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                v[j] = tmp[j];
+            }
+#pragma unroll
+            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+        } else if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                tmp[j] = warp_sum(tmp[j]);
+                if (threadIdx.x == 0) y[std::size_t(j) * n_out + row] = tmp[j];
+            }
+        }
+    }
 }
 
 template<int NCOLS>
-void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
-    const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
-    const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
+void q8_packed_triple_launch(const Q8Packed& w1, float* y1, const Q8Packed& w2, float* y2, const Q8Packed& w3, float* y3,
+                             const Q81Block* x, cudaStream_t s) {
+    const int total = w1.n_out + w2.n_out + w3.n_out;
+    const int grid = (std::min)(total, q8p_persist_grid(WARPS));
     if (s26_tsum_on())
-        native_q8_0_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
-                                                                                          persist ? grid : w.n_out);
+        native_q8_0_packed_triple_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w1.n_out, y1, w2.qs, w2.d, w2.n_out, y2, w3.qs, w3.d, w3.n_out, y3, x, w1.n_in, grid);
     else
-        native_q8_0_packed_kernel<NCOLS><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.qs, w.d, x, y, w.n_in, w.n_out,
-                                                                                    persist ? grid : w.n_out);
+        native_q8_0_packed_triple_kernel<NCOLS, false><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w1.n_out, y1, w2.qs, w2.d, w2.n_out, y2, w3.qs, w3.d, w3.n_out, y3, x, w1.n_in, grid);
 }
 
-bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_kernel was measured on
-    return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
-           n_out >= 2048;
+template<int NCOLS>
+void q8_packed_pair_launch(const Q8Packed& w1, const Q8Packed& w2, const Q81Block* x, float* y1, float* y2, cudaStream_t s) {
+    const int total = 2 * w1.n_out;
+    const int grid = (std::min)(total, q8p_persist_grid(WARPS));
+    if (s26_tsum_on())
+        native_q8_0_packed_pair_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w2.qs, w2.d, x, y1, y2, w1.n_in, w1.n_out, grid);
+    else
+        native_q8_0_packed_pair_kernel<NCOLS, false><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+            w1.qs, w1.d, w2.qs, w2.d, x, y1, y2, w1.n_in, w1.n_out, grid);
 }
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -2858,9 +3084,12 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
 #endif
-    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
+    if (registry.empty()) return false;
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
+#if !defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906)
+    if (ncols > 1 && !g_multi_exact && static_cast<const void*>(found->second.qs) != weights) return false;
+#endif
     validate_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -2909,7 +3138,11 @@ int q6p_grid() {
     static const int grid = [] {
         const char* v = std::getenv("STRATA_Q6P_GRID");
         const int g = v ? std::atoi(v) : 0;
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+        return g > 0 ? g : 576;
+#else
         return g > 0 ? g : 640;
+#endif
     }();
     return grid;
 }
@@ -3057,17 +3290,12 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 }
 
 bool native_q8_0_inplace_enabled() {
-#if defined(__HIPCC__)
-    return false;
-#else
     return q8_inplace_on();
-#endif
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 #if defined(__HIPCC__)
-    (void) n_in; (void) n_out;
-    return false;
+    return q8_packed_shape(n_in, n_out);
 #else
     return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
            q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();
@@ -3706,6 +3934,7 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    if (rdna_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -3738,17 +3967,34 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
-    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
-        n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
+    if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+        !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
-    const auto& reg = q8_packed_registry();
-    if (reg.count(w1) || reg.count(w2)) return false;
-    const auto* a = static_cast<const Q80Block*>(w1);
-    const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const auto& reg = q8_packed_registry();
+    const auto f1 = reg.find(w1), f2 = reg.find(w2);
+    if (f1 != reg.end() && f2 != reg.end() &&
+        f1->second.n_in == n_in && f1->second.n_out == n_out &&
+        f2->second.n_in == n_in && f2->second.n_out == n_out) {
+        switch (ncols) {
+            case 1: q8_packed_pair_launch<1>(f1->second, f2->second, x, y1, y2, s); break;
+            case 2: q8_packed_pair_launch<2>(f1->second, f2->second, x, y1, y2, s); break;
+            case 3: q8_packed_pair_launch<3>(f1->second, f2->second, x, y1, y2, s); break;
+            case 4: q8_packed_pair_launch<4>(f1->second, f2->second, x, y1, y2, s); break;
+            case 5: q8_packed_pair_launch<5>(f1->second, f2->second, x, y1, y2, s); break;
+            case 6: q8_packed_pair_launch<6>(f1->second, f2->second, x, y1, y2, s); break;
+            case 7: q8_packed_pair_launch<7>(f1->second, f2->second, x, y1, y2, s); break;
+            default: q8_packed_pair_launch<8>(f1->second, f2->second, x, y1, y2, s); break;
+        }
+        launch_check();
+        return true;
+    }
+    if (f1 != reg.end() || f2 != reg.end() || n_in / F::DIV < F::BPI) return false;
+    const auto* a = static_cast<const Q80Block*>(w1);
+    const auto* b = static_cast<const Q80Block*>(w2);
     switch (ncols) {
+        case 1: q8_0_pair_launch<1>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s); break;
@@ -3759,6 +4005,49 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     }
     launch_check();
     return true;
+}
+
+bool native_mmvq_triple(int ggml_type,
+                        const void* w1, int n_out1, float* y1,
+                        const void* w2, int n_out2, float* y2,
+                        const void* w3, int n_out3, float* y3,
+                        const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (ggml_type != 8 || !g_multi_exact || ncols < 1 || ncols > 8 || n_in <= 0 || (n_in & 31) != 0 ||
+        n_out1 <= 0 || n_out2 <= 0 || n_out3 <= 0 || !w1 || !w2 || !w3 || !y1 || !y2 || !y3 || !x_q8_1 || !stream)
+        return false;
+    const auto& reg = q8_packed_registry();
+    const auto f1 = reg.find(w1), f2 = reg.find(w2), f3 = reg.find(w3);
+    if (f1 == reg.end() || f2 == reg.end() || f3 == reg.end() ||
+        f1->second.n_in != n_in || f1->second.n_out != n_out1 ||
+        f2->second.n_in != n_in || f2->second.n_out != n_out2 ||
+        f3->second.n_in != n_in || f3->second.n_out != n_out3)
+        return false;
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 1: q8_packed_triple_launch<1>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 2: q8_packed_triple_launch<2>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 3: q8_packed_triple_launch<3>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 4: q8_packed_triple_launch<4>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 5: q8_packed_triple_launch<5>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 6: q8_packed_triple_launch<6>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        case 7: q8_packed_triple_launch<7>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+        default: q8_packed_triple_launch<8>(f1->second, y1, f2->second, y2, f3->second, y3, x, s); break;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_mmvq_pair_diff(int ggml_type, const void* w1, int n_out1, const void* w2, int n_out2,
+                           const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream) {
+    if (!w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream || n_out1 <= 0 || n_out2 <= 0) return false;
+    if (ggml_type == 12 || ggml_type == 13 || ggml_type == 21 || ggml_type == 23) {
+        if (rdna_kq_mmvq2(ggml_type, w1, x_q8_1, y1, n_in, n_out1, ncols, stream, w2, y2, n_out2)) {
+            launch_check();
+            return true;
+        }
+    }
+    return false;
 }
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
