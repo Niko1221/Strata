@@ -227,6 +227,22 @@ add("6285-arguments-envelope-list", '<tool_call><function=run_commands><paramete
 add("6285-arguments-envelope-unsettled-kept", '<tool_call><function=run_commands><parameter=arguments>{"foo": "x"}'
     "</parameter></function></tool_call>", [("run_commands", {"arguments": {"foo": "x"}})], tools=[RUN_COMMANDS],
     source="#6285 review, PR #6315: an envelope nothing settles stays as written")
+add("6285-arguments-envelope-json-text", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"commands": ["id"]})) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["id"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2 (erycsonero): the envelope holds JSON text — read as that JSON, never as a command's text")
+add("6285-arguments-envelope-json-text-slip", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"command": "ls"})) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2: the JSON text carries the singular slip, read through the same rules")
+add("6285-arguments-envelope-json-text-array", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps(["ls"])) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 2: the JSON text carries the array itself")
+add("6285-arguments-envelope-json-text-unsettled-kept", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps({"foo": "x"})) + "</parameter></function></tool_call>",
+    [("run_commands", {"arguments": json.dumps({"foo": "x"})})], tools=[RUN_COMMANDS],
+    source="#6315 review round 2: JSON text nothing settles stays as written (the plain-text control above must not change)")
 add("6285-array-of-objects-one-string", '<tool_call><function=run_commands><parameter=commands>[{"cmd":"ls",'
     '"is_background":false}]</parameter></function></tool_call>', [("run_commands", {"commands": ["ls"]})],
     tools=[RUN_COMMANDS], notes=1, source="#6285 row 3: an array of strings written as an array of objects")

@@ -1751,14 +1751,24 @@ def repair_arguments(args, schema=None, notes=None):
       * an array of strings written as an array of objects (string_items).
     The envelope itself can carry the slips: the parameters inside an undeclared `arguments` object are read with the
     same rules (the envelope unwraps only when the schema then settles every key), and an envelope that holds a plain
-    string or list is the content of the one declared array-of-strings parameter. Anything the schema does not settle
-    stays as written; each repair is noted in `notes` (the server's repaired-line, #4427)."""
+    string or list is the content of the one declared array-of-strings parameter. A string in the envelope that itself
+    parses as JSON is read as that JSON first (an object or list then settles by the same rules, so the JSON text never
+    becomes a command's own text). Anything the schema does not settle stays as written; each repair is noted in `notes`
+    (the server's repaired-line, #4427)."""
     props, required = _tool_params(schema)
     if not props or not isinstance(args, dict) or not args:
         return args
     out = dict(args)
     inner = out.get("arguments")
     if inner is not None and "arguments" not in props:
+        held_json = False
+        if isinstance(inner, str):
+            try:
+                parsed = json.loads(inner)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                inner, held_json = parsed, True    # the envelope held JSON text: read it as that JSON
         if isinstance(inner, dict) and inner and all(k in props for k in inner):
             del out["arguments"]
             for k, v in inner.items():
@@ -1806,6 +1816,8 @@ def repair_arguments(args, schema=None, notes=None):
                 out = {required[0]: v}
                 if notes is not None:
                     notes.append("the `arguments` envelope carried the declared array's own content")
+        if held_json and out != args and notes is not None:
+            notes.insert(0, "the JSON text in the `arguments` envelope was read as that JSON")
     borrowed = False
     for k in [k for k in out if k not in props]:
         name = borrowed_parameter(k, props, required)
