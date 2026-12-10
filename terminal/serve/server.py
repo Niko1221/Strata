@@ -4597,6 +4597,7 @@ class Service:
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
+        self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
@@ -5014,7 +5015,11 @@ class Service:
         """#6621: reject mismatched Strata catalog model IDs (e.g. requesting `inkling-2-mini-sq-10` while Qwen is
         loaded) and, when strict_model is enabled (--strict-model / strict_model: true / STRATA_STRICT_MODEL=1), any
         unrecognized model ID.  Generic client placeholders ('gpt-4', 'x', etc.) and the loaded model's family base
-        alias (e.g. 'hy4-flash' when serving 'hy4-flash-sq-64') stay accepted by default (#297)."""
+        alias (e.g. 'hy4-flash' when serving 'hy4-flash-sq-64') stay accepted by default (#297).
+        any_model (--any-model / any_model: true / STRATA_ANY_MODEL=1) skips the check: every name gets the loaded
+        model, as llama-server does and as Strata did before #6621."""
+        if self.any_model:
+            return None
         asked = req.get("model") if isinstance(req, dict) else None
         if not isinstance(asked, str) or not asked.strip():
             return None
@@ -9955,6 +9960,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--strict-model", action="store_true",
                     help="reject requests whose 'model' is not the loaded model or an alias "
                          "(also \"strict_model\": true in the config or $STRATA_STRICT_MODEL=1)")
+    ap.add_argument("--any-model", action="store_true",
+                    help="answer every request with the loaded model whatever its 'model' says, even another Strata "
+                         "model's id (also \"any_model\": true in the config or $STRATA_ANY_MODEL=1)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
@@ -10353,6 +10361,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     if a.strict_model or cfg.get("strict_model") is True:
         svc.strict_model = True
+    if a.any_model or cfg.get("any_model") is True:
+        svc.any_model = True
+    if svc.any_model and svc.strict_model:
+        raise SystemExit("[strata] strict_model and any_model are opposites: turn one of them off")
     svc.api_key = preflight_api_key
     # #5004 (the config's "api_keys"): keys with their own admission limits.  They are keys the server accepts,
     # so they join the accepted set before the telemetry-key clash check below sees it.  The reservations are
