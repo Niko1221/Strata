@@ -139,7 +139,9 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
 def gsq_hidden(build, backend=None, components=None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
     NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
-    is not judged (the install fetches the current one)."""
+    is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
+    if build == "UD-Q4_K_M" and app_too_old("ud_q4_k_m"):
+        return f"UD-Q4_K_M needs Strata app {APP_FEATURE_MIN['ud_q4_k_m']} or newer"
     if build not in GSQ_BUILDS:
         return None
     be = str(backend or "cuda").lower()
@@ -364,7 +366,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.30"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -946,6 +948,7 @@ BUILD_ABOUT = {
     "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q4_K_M": "Unsloth's UD-Q4_K_M GGUF of the model (community-supported): a little smaller than UD-Q4_K_XL; prepared for the engine at install",
     "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
@@ -960,10 +963,10 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs: GSQ_BUILDS; the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs: GSQ_BUILDS; the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the four GSQ-RCO builds, appended after the six
+GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the four GSQ-RCO builds, appended after the seven
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -987,6 +990,11 @@ GGUF_QUANTS = {
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
+    # UD-Q4_K_M (#7902): the same revision; shard 2 is the IQ4_NL table of the Q2-Q4 quants (the same LFS oid as UD-Q4_K_XL's).  Experts: gate/up Q4_K 24, Q5_K 9, IQ4_XS 8 layers, down Q5_K 33, Q6_K 8
+    # (tools/qwen4_intake.py: shape q4_lite, cuda / hip / sycl / metal ok).  trunk_view and pack are the sizes the install wrote (RTX 4070 12 GB, Control 0.1.78, 2026-12-08); extra_gb = trunk view + pack + about 2 GB for the drafter
+    # runtime; vram_min_gib scales UD-Q4_K_XL's by the trunk size (not measured: the card is 12 GB); top1 / kl not run.
+    "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 21.0, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
+                  "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
     #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
