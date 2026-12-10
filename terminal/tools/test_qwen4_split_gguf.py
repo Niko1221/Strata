@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 import qwen4_split_gguf as SPLIT  # noqa: E402
+import gguf_reader as GR  # noqa: E402
 import strata_quants as SQ  # noqa: E402
 
 # The synthetic geometry: state 2 x group 2 -> 4 qk values, value 8 -> qkv 16, gate 8; hc 2, low rank 4.
@@ -245,6 +246,84 @@ class TrunkViewIq1s(unittest.TestCase):
                     np.testing.assert_array_equal(np.asarray(k[name].data), arr)
             del t, k
             gc.collect()
+
+
+class PleOut(unittest.TestCase):
+    def _run(self, *args: str) -> tuple[int, str]:
+        argv = sys.argv
+        sys.argv = ["qwen4_split_gguf.py", *args]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = SPLIT.main()
+        finally:
+            sys.argv = argv
+        return rc, buf.getvalue()
+
+    def test_ple_out_extracts_single_tensor_gguf(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model.gguf"
+            out = Path(td) / "trunk.gguf"
+            ple = Path(td) / "ple.gguf"
+            vals = write_fixture(src)
+            rc, log = self._run("--gguf", str(src), "--out", str(out), "--ple-out", str(ple))
+            self.assertEqual(rc, 0, log)
+            self.assertIn("per_layer_token_embd.weight", log)
+
+            gf = GR.GGUFFile(ple)
+            self.assertEqual(gf.version, 3)
+            self.assertEqual(gf.metadata.get("general.architecture"), "qwen4exp")
+            self.assertEqual(len(gf.tensors), 1)
+            ot = gf.tensors[0]
+            self.assertEqual(ot.name, "per_layer_token_embd.weight")
+            self.assertEqual(ot.offset, 0)
+            self.assertEqual(ple.stat().st_size - gf.data_start, ot.expected_bytes())
+
+            r = gguf.GGUFReader(str(ple))
+            self.assertEqual(len(r.tensors), 1)
+            np.testing.assert_array_equal(np.asarray(r.tensors[0].data), vals["per_layer_token_embd.weight"])
+            del r
+            gc.collect()
+
+    def test_ple_out_preserves_ple_scale_metadata(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model.gguf"
+            out = Path(td) / "trunk.gguf"
+            ple = Path(td) / "ple.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            for key, val in dict(META, **{"qwen4exp.block_count": 1, "qwen4exp.nextn_predict_layers": 0}).items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            w.add_key_value("strata.ple.format", "f8_e4m3", gguf.GGUFValueType.STRING)
+            w.add_key_value("strata.ple.scale", 0.25, gguf.GGUFValueType.FLOAT32)
+            arr = np.arange(8, dtype=np.int8).reshape(2, 4)
+            w.add_tensor("per_layer_token_embd.weight", arr, raw_dtype=gguf.GGMLQuantizationType.I8)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            rc, log = self._run("--gguf", str(src), "--out", str(out), "--ple-out", str(ple))
+            self.assertEqual(rc, 0, log)
+            gf = GR.GGUFFile(ple)
+            self.assertEqual(gf.metadata.get("strata.ple.format"), "f8_e4m3")
+            self.assertAlmostEqual(float(gf.metadata.get("strata.ple.scale")), 0.25, places=6)
+            self.assertEqual(ple.stat().st_size - gf.data_start, gf.tensors[0].expected_bytes())
+            r = gguf.GGUFReader(str(ple))
+            np.testing.assert_array_equal(np.asarray(r.tensors[0].data), arr)
+            del r
+            gc.collect()
+
+    def test_ple_out_missing_tensor_returns_error(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model.gguf"
+            out = Path(td) / "trunk.gguf"
+            ple = Path(td) / "ple.gguf"
+            write_iq1s_fixture(src, np.random.default_rng(3))
+            rc, log = self._run("--gguf", str(src), "--out", str(out), "--ple-out", str(ple))
+            self.assertNotEqual(rc, 0)
+            self.assertIn("per_layer_token_embd.weight", log)
+            self.assertFalse(ple.exists())
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":
