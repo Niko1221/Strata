@@ -835,7 +835,33 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     cfg["host"] = acc.host_for(s.access, s.listen)
     cfg["port"] = int(s.port)
     if s.api_key:
-        cfg["api_key"] = s.api_key
+        # The key rides the environment to the server, never the run config JSON: a config
+        # copy, a bug report or a shared profile must not carry a credential.  The server's
+        # --api-key default already reads STRATA_API_KEY, the runtime host that owns the
+        # server inherits this process's environment, and a copy lands in <launch>.env next
+        # to the launch settings for the tools (and the person) that need the key later.
+        os.environ["STRATA_API_KEY"] = s.api_key
+        env_file = launch_dir() / f"{launch_name_of(s)}.env"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".launch-env-", suffix=".tmp", dir=env_file.parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(f"STRATA_API_KEY={s.api_key}\n".encode("utf-8"))
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            _atomic_mod.replace(tmp, env_file)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        if WINDOWS:
+            try:
+                from strata_control import private_files
+                private_files.restrict_to_current_user(env_file, directory=False)
+            except Exception:                                # noqa: BLE001
+                pass
+        cfg.pop("api_key", None)
     elif s.no_key and s.access != "local":
         cfg["api_key"] = "none"                              # served without a key on purpose (the server warns once at start)
     else:
