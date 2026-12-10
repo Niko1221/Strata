@@ -8337,6 +8337,8 @@ def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, ex
         carry_user_args({}, cfg, explicit)              # a first install: only what this run's command line sets (nothing to report as kept)
     if after_carry is not None:                        # a check of the finished argument list (the person's own options are in it now)
         after_carry(cfg)
+    if _SETUP_REPLICAS is not None:
+        source_replica_groups(cfg)
     state_epoch.stamp(cfg)                             # which generation of defaults these options were planned with (strata_control/state_epoch.py)
     user_args.stamp(cfg)                               # args_written: what setup wrote, for the next hand-edit check
     if "images" in cfg and cfg["images"] is None:      # --images no (or not downloaded): no image section
@@ -9192,6 +9194,35 @@ def settings_summary(cfg: dict, port=None) -> str:
     return " ".join(out) + ("; " if out else "") + "server " + ", ".join(srv)
 
 
+_SETUP_REPLICAS = None
+
+
+def source_replica_groups(cfg: dict, gpu=None) -> list[list[int]]:
+    """Persist the selected topology and validate its effective card groups."""
+    from serve import replicas as rp
+    if _SETUP_REPLICAS is not None:
+        if isinstance(_SETUP_REPLICAS, int) and _SETUP_REPLICAS <= 1:
+            cfg.pop("replicas", None)
+            cfg["replica_profile"] = False
+        else:
+            cfg["replicas"] = _SETUP_REPLICAS
+    view = dict(cfg)
+    try:
+        if isinstance(view.get("replicas"), list) and engine_component.is_reference(view.get("exe")):
+            rp.first_replica_engine(view)
+        elif gpu is not None:
+            view["gpu"] = gpu
+        groups = rp.gpu_groups(view)
+        if groups and cfg.get("split_serve"):
+            raise rp.ReplicaConfigError("replicas cannot be combined with split-serving")
+        rp.check_backends(rp.replica_backends(view))
+    except rp.ReplicaConfigError as e:
+        fail(f"replicas: {e}", "check your replica groups (docs/REPLICAS.md)")
+    if groups and isinstance(view["replicas"], int) and isinstance(gpu, list):
+        cfg["gpu"], cfg["gpus_asked"] = gpu, True
+    return groups
+
+
 def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_browser=True, yes=False,
           layer_split=None, keep=None) -> int:
     """Start the model.  Nothing is installed, downloaded or compiled while it starts (strata_control/acquisition.py):
@@ -9219,6 +9250,13 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     missing = [p for p in files if not Path(seen(p)).exists()]
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
+    if _SETUP_REPLICAS is not None or cfg.get("replicas"):
+        saved = dict(cfg)
+        groups = source_replica_groups(cfg, gpu)
+        if cfg != saved:
+            write_config(cfg_path, cfg)
+    else:
+        groups = []
     keep = {k: v for k, v in (keep or {}).items() if v is not None}
     reserve = keep.pop("vram_reserve_mib", None)       # #493: an engine argument, kept in the config's args
     if reserve is not None:
@@ -9245,73 +9283,74 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         refresh_dflash2_vocab(drafting.data_dir_of(cfg["args"]), cfg.get("draft_vocab", "cjk"))
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
            "--port", str(port or cfg.get("port", 8080))]
-    if cfg.get("backend") == "hip":                    # AMD, numbered as HIP numbers them (setup's KFD order)
-        if WIN and not component:
-            hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461: also fixes a 0.1.34 install
-        amd = amd_gpus()
-        if isinstance(gpu, list):                      # --gpus: saved, this model runs on these cards from now on
-            cards = amd_parse_gpus(",".join(str(i) for i in gpu), amd)
-            built = [] if component else (engine_archs_hip() or [])
-            miss = [x for x in cards if built and x["arch"] not in built]
-            if miss:
-                fail("the installed engine has no code for " + ", ".join(f"{x['name']} ({x['arch']})" for x in miss),
-                     "set it up for these cards: ./setup.sh --setup --backend hip --gpus " + ",".join(map(str, gpu)))
-            cfg["gpu"], cfg["gpus_asked"], cfg["gpus_by"] = gpu, True, "person"
+    if not groups:
+        if cfg.get("backend") == "hip":                    # AMD, numbered as HIP numbers them (setup's KFD order)
+            if WIN and not component:
+                hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461: also fixes a 0.1.34 install
+            amd = amd_gpus()
+            if isinstance(gpu, list):                      # --gpus: saved, this model runs on these cards from now on
+                cards = amd_parse_gpus(",".join(str(i) for i in gpu), amd)
+                built = [] if component else (engine_archs_hip() or [])
+                miss = [x for x in cards if built and x["arch"] not in built]
+                if miss:
+                    fail("the installed engine has no code for " + ", ".join(f"{x['name']} ({x['arch']})" for x in miss),
+                         "set it up for these cards: ./setup.sh --setup --backend hip --gpus " + ",".join(map(str, gpu)))
+                cfg["gpu"], cfg["gpus_asked"], cfg["gpus_by"] = gpu, True, "person"
+                cfg["layer_split"] = layer_split or cfg.get("layer_split") or "auto"
+                split_budget(cfg, yes, True)               # #498: before it is saved (asks when the RAM is short, #737)
+                write_config(cfg_path, cfg)
+                gpu = None
+            elif gpu is not None:
+                cmd += ["--gpu", str(gpu)]
+            found = []
+            use = gpu if gpu is not None else cfg.get("gpu")
+            if isinstance(use, list):
+                byid = {x["index"]: x for x in amd}
+                ok("GPUs: " + " + ".join(gpu_name(byid[i]) if i in byid else f"GPU {i} (not found)" for i in use)
+                   + f" together, AMD (layers split {cfg.get('layer_split') or 'auto'})")
+            else:
+                g = next((x for x in amd if x["index"] == (use if use is not None else x["index"])
+                          and amd_problem(x) is None), None)
+                if g is not None:
+                    ok(f"GPU: {g['name']} ({g['vram_gb']:.0f} GB, AMD)")
+        else:
+            found = gpus()
+            global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
+            OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
+                                                   cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
+                                                   12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32", qwen4=cfg.get("arch") == qwen4_family.ARCH)
+        if cfg.get("backend") == "hip":
+            pass
+        elif isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
+            check_gpus(gpu, found, yes=yes, named=True)
+            cfg["gpu"], cfg["gpus_asked"] = gpu, True
             cfg["layer_split"] = layer_split or cfg.get("layer_split") or "auto"
-            split_budget(cfg, yes, True)               # #498: before it is saved (asks when the RAM is short, #737)
+            split_budget(cfg, yes, True)                   # #498: before it is saved (asks when the RAM is short, #737)
+            recommend_remote_expert_opt(cfg)
             write_config(cfg_path, cfg)
             gpu = None
-        elif gpu is not None:
+        elif gpu is not None:                              # --gpu N: this start only, on that card
+            check_gpus([gpu], found)
             cmd += ["--gpu", str(gpu)]
-        found = []
-        use = gpu if gpu is not None else cfg.get("gpu")
-        if isinstance(use, list):
-            byid = {x["index"]: x for x in amd}
-            ok("GPUs: " + " + ".join(gpu_name(byid[i]) if i in byid else f"GPU {i} (not found)" for i in use)
-               + f" together, AMD (layers split {cfg.get('layer_split') or 'auto'})")
         else:
-            g = next((x for x in amd if x["index"] == (use if use is not None else x["index"])
-                      and amd_problem(x) is None), None)
+            cfg = offer_together(cfg_path, cfg, yes)
+        use = gpu if gpu is not None else cfg.get("gpu")
+        # #364 #384: a resident low-RAM config on several GPUs; #498: a UD-Q4_K_XL config with its RAM budget (by hand)
+        if isinstance(use, list) and (split_mmap(cfg) | split_budget(cfg)):
+            write_config(cfg_path, cfg)
+        if cfg.get("backend") == "hip":
+            pass
+        elif isinstance(use, list):
+            check_gpus(use, found, "(chosen for this model) ", yes=True, named=True)
+            byid = {g["index"]: g for g in found}
+            cfg = ensure_engine_for([byid[i] for i in use], cfg_path, cfg, yes)
+            ok("GPUs: " + " + ".join(gpu_name(byid[i]) for i in use) + f" together (layers split {cfg.get('layer_split') or 'auto'})")
+        elif found:
+            g = next((x for x in found if x["index"] == use), None) if use is not None else max(
+                found, key=lambda x: (round(x["vram_gb"]), -x["index"]))
             if g is not None:
-                ok(f"GPU: {g['name']} ({g['vram_gb']:.0f} GB, AMD)")
-    else:
-        found = gpus()
-        global OLD_GPUS                                # Pascal / Volta: named on this start, or this model's CUDA 12 engine
-        OLD_GPUS = OLD_GPUS or old_gpus_opt_in(found, gpu if isinstance(gpu, list) else [gpu] if gpu is not None else
-                                               cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [cfg.get("gpu")],
-                                               12 if config_toolkit(cfg) == 12 else None, ling=cfg.get("arch") == "ling32", qwen4=cfg.get("arch") == qwen4_family.ARCH)
-    if cfg.get("backend") == "hip":
-        pass
-    elif isinstance(gpu, list):                        # --gpus: saved, this model runs on these cards from now on
-        check_gpus(gpu, found, yes=yes, named=True)
-        cfg["gpu"], cfg["gpus_asked"] = gpu, True
-        cfg["layer_split"] = layer_split or cfg.get("layer_split") or "auto"
-        split_budget(cfg, yes, True)                   # #498: before it is saved (asks when the RAM is short, #737)
-        recommend_remote_expert_opt(cfg)
-        write_config(cfg_path, cfg)
-        gpu = None
-    elif gpu is not None:                              # --gpu N: this start only, on that card
-        check_gpus([gpu], found)
-        cmd += ["--gpu", str(gpu)]
-    else:
-        cfg = offer_together(cfg_path, cfg, yes)
-    use = gpu if gpu is not None else cfg.get("gpu")
-    # #364 #384: a resident low-RAM config on several GPUs; #498: a UD-Q4_K_XL config with its RAM budget (by hand)
-    if isinstance(use, list) and (split_mmap(cfg) | split_budget(cfg)):
-        write_config(cfg_path, cfg)
-    if cfg.get("backend") == "hip":
-        pass
-    elif isinstance(use, list):
-        check_gpus(use, found, "(chosen for this model) ", yes=True, named=True)
-        byid = {g["index"]: g for g in found}
-        cfg = ensure_engine_for([byid[i] for i in use], cfg_path, cfg, yes)
-        ok("GPUs: " + " + ".join(gpu_name(byid[i]) for i in use) + f" together (layers split {cfg.get('layer_split') or 'auto'})")
-    elif found:
-        g = next((x for x in found if x["index"] == use), None) if use is not None else max(
-            found, key=lambda x: (round(x["vram_gb"]), -x["index"]))
-        if g is not None:
-            cfg = ensure_engine_for([g], cfg_path, cfg, yes)
-            ok("GPU: " + gpu_name(g))
+                cfg = ensure_engine_for([g], cfg_path, cfg, yes)
+                ok("GPU: " + gpu_name(g))
     browser = open_browser and cfg.get("open_browser") is not False   # #609: "open_browser": false, --no-browser
     if browser:
         cmd.append("--open")
@@ -14914,6 +14953,9 @@ def main() -> int:
                                    "and the last card is the Main one. Saved, also when starting (see docs/MULTI_GPU.md)")
     ap.add_argument("--gpu-roles", metavar="LIST", help="a role for each GPU: main, helper or off, e.g. 1=main,0=helper (cards you do not "
                                                         "name are off). Main does the last steps of every answer. Saved (docs/MULTI_GPU.md)")
+    ap.add_argument("--replicas", metavar="N|SPEC",
+                    help="independent engines behind one address: N equal groups of the chosen GPUs, or explicit groups "
+                         "such as cuda:0|hip:0. Use off to clear the saved choice. See docs/REPLICAS.md.")
     ap.add_argument("--layer-split", help="with --gpus: where each later GPU's layers start (\"18\", \"16,32\"), one "
                                           "rising number per GPU after the first - not layers per card; default "
                                           "auto, placed from each GPU's free VRAM")
@@ -15040,10 +15082,6 @@ def main() -> int:
     ap.add_argument("--parallel", type=int, metavar="N",
                     help="up to N requests decode together (batch slots, opt-in; default: one at a time, the others "
                          "wait). Each slot takes VRAM from the expert cache; setup says what it recommends")
-    ap.add_argument("--replicas", type=int, metavar="N",
-                    help="several GPUs: run N independent engines, each on its own equal group of the chosen cards (2 "
-                         "replicas on 4 cards = two 2-card engines), requests spread over them (opt-in; more total "
-                         "throughput for a model that fits fewer cards; each replica holds its own copy of the model)")
     ap.add_argument("--replica-profile", action="store_true", default=False,
                     help="two or more GPUs, Qwen3.8 IQ3_S/IQ3_XXS/Q2_0: one engine per card behind the server instead of one "
                          "layer split, the experts shared in RAM, the batch switches on (opt-in; about 1.8 times the "
@@ -15058,6 +15096,25 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    global _SETUP_REPLICAS
+    _SETUP_REPLICAS = None
+    if a.replicas is not None:
+        from serve import replicas as rp
+        try:
+            a.replicas = 0 if a.replicas.strip().lower() == "off" else rp.parse_replicas_spec(a.replicas)
+            if isinstance(a.replicas, list):
+                if a.gpu is not None or a.gpus or a.gpu_roles or a.layer_split not in (None, "auto"):
+                    ap.error("Explicit replica groups supply the card selection. Omit --gpu, --gpus, --gpu-roles and custom --layer-split.")
+                primary = rp.first_replica_engine({"replicas": a.replicas, "backend": a.backend})
+                rp.check_backends(rp.replica_backends(primary))
+                a.backend = primary.get("backend")
+                if isinstance(primary["gpu"], list):
+                    a.gpus = ",".join(map(str, primary["gpu"]))
+                else:
+                    a.gpu = str(primary["gpu"])
+        except rp.ReplicaConfigError as e:
+            ap.error(f"--replicas {e}")
+        _SETUP_REPLICAS = a.replicas
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)

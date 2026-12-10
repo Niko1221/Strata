@@ -9549,11 +9549,12 @@ def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_bas
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     own = entry.get("exe")
     ref = own if isinstance(own, str) and own.strip() else None
-    if ref is None and entry.get("backend") and isinstance(exe_ref, str) and engine_component.is_reference(exe_ref):
+    if ref is None and entry.get("backend"):
         from serve import replicas as _rp
-        # the entry names an engine family: resolve the config's engine reference for that family, unless the config's
-        # own choice already is it - then the engine the server resolved is this family's, and every replica shares it
-        if _rp._family_or_none(entry["backend"]) != _rp._family_or_none(cfg.get("backend")):
+        family = _rp._family(entry["backend"])
+        if family != _rp._family_or_none(cfg.get("backend")):
+            if not engine_component.is_reference(exe_ref):
+                raise _rp.ReplicaConfigError(f"the {family} replica needs a component engine or its own executable")
             ref = exe_ref
     if ref is None:
         return exe, rc
@@ -10202,6 +10203,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        from serve import replicas as rp
+        try:
+            spec = cfg.get("replicas")
+            if (isinstance(spec, list) and any(isinstance(entry, dict) and entry.get("backend") for entry in spec)
+                    and engine_component.is_reference(cfg.get("exe"))):
+                rp.first_replica_engine(cfg)
+            groups = rp.gpu_groups(cfg)
+            backends = rp.replica_backends(cfg)
+            if groups:
+                rp.check_backends(backends)               # every family the replicas name is committed here, and this PC has its cards
+        except rp.ReplicaConfigError as e:
+            raise SystemExit(f"[strata] config {e}")
         exe_ref = cfg.get("exe")                          # the engine reference the replicas resolve per family (a plain path stays as it is)
         lib_dirs_base = [str(d) for d in (cfg.get("lib_dirs") or [])]    # the library path from before the primary package's own folders
         cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
@@ -10245,14 +10258,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        from serve import replicas as rp
-        try:
-            groups = rp.gpu_groups(cfg)
-            backends = rp.replica_backends(cfg)
-            if groups:
-                rp.check_backends(backends)               # every family the replicas name is committed here, and this PC has its cards
-        except rp.ReplicaConfigError as e:
-            raise SystemExit(f"[strata] config {e}")
         if cfg.get("arch") == "hy4-flash" and groups:
             devices = [card for group in groups for card in group]
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):

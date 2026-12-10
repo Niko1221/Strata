@@ -156,11 +156,13 @@ def check_backends(backends: list, *, makes=None, platform: str | None = None, s
     from strata_control import engine_component as ec
     from strata_control import targets
     platform = platform or targets.host_platform()
-    here = ec.gpu_makes_present() if makes is None else makes
     first: dict[str, int] = {}
     for k, family in enumerate(backends):
         if family and family not in first:
             first[family] = k
+    if not first:
+        return
+    here = ec.gpu_makes_present() if makes is None else makes
     for family, k in first.items():
         ok, why = targets.backend_supported(family, platform)
         if not ok:
@@ -209,6 +211,33 @@ def parse_replicas_spec(value) -> int | list:
     if len(entries) < 2:
         raise ReplicaConfigError('--replicas needs two or more replicas: a number, or "cuda:0|hip:0" (docs/REPLICAS.md)')
     return entries
+
+
+def first_replica_engine(cfg: dict) -> dict:
+    """Align the config's own engine to the first replica, in place: "backend" becomes the family the first entry names
+    (when it names one), "gpu" becomes the first replica's cards (a scalar when it has one), and the role keys are
+    dropped (a role belongs to a layer split; each family numbers its own cards).  The caller validates the spec first
+    (`gpu_groups` / `replica_backends`); launch and setup use this so the server's own engine resolution sees the same
+    config the person meant."""
+    spec = cfg.get("replicas")
+    entry = spec[0] if isinstance(spec, list) and spec and isinstance(spec[0], dict) else {}
+    if not entry:
+        return cfg
+    if entry.get("backend"):
+        cfg["backend"] = _family(entry["backend"])
+    elif not cfg.get("backend") and any(isinstance(e, dict) and e.get("backend") for e in spec):
+        from strata_control import engine_component as ec
+        if ec.is_reference(cfg.get("exe")):
+            try:
+                cfg["backend"] = ec.detect_backend()[0] or "cpu"
+            except ec.ComponentProblem as e:
+                raise ReplicaConfigError(f"cannot determine the first replica's engine: {e}") from e
+    cards = _cards(entry.get("gpus"))
+    if cards:
+        cfg["gpu"] = cards[0] if len(cards) == 1 else cards
+    for k in ("gpu_roles", "gpu_cards", "gpu_none", "gpu_order"):
+        cfg.pop(k, None)
+    return cfg
 
 
 ARENA_PREFIX = "strata-replicas-"

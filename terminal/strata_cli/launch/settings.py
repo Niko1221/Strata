@@ -175,6 +175,7 @@ class LaunchSettings:
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
     gpus: list[int] | None = None              # None = the engine's choice (all usable cards)
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
+    replicas: str | None = None                # data-parallel replicas, the raw --replicas value: a number (the chosen cards cut into equal groups) or a spec naming each replica's cards and engine family ("cuda:0|hip:0", docs/REPLICAS.md); None = off
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
@@ -214,6 +215,8 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.replicas is None:
+            d.pop("replicas")
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -778,6 +781,9 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append("--gpu-roles " + ",".join(f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: int(kv[0]))))
         elif s.gpus:
             parts.append("--gpu " + ",".join(str(g) for g in s.gpus))
+        if s.replicas:
+            value = f'"{s.replicas}"' if "|" in s.replicas else s.replicas
+            parts.append(f"--replicas {value}")
     for k, v in sorted(s.extra.items()):
         if k == "STRATA_INK_TAIL_SKIP" and v in ("turbo", "turbo-max"):
             parts.append("--" + v)                      # the copyable line says --turbo / --turbo-max, as typed

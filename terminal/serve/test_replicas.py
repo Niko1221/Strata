@@ -651,6 +651,8 @@ def fake_package(root: Path, backend: str, *, version="0.1.45") -> Path:
     for name, data in payload.items():
         (folder / name).write_bytes(data)
         files.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+    if os.name != "nt":
+        (folder / exe).chmod(0o755)
     manifest = {"schema_version": 1, "id": "strata-engine", "version": version, "platform": pc,
                 "backend": backend, "entrypoint": exe, "files": files}
     (folder / ec.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")

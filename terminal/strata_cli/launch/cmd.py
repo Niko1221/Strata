@@ -193,6 +193,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
+    g.add_argument("--replicas", metavar="N|SPEC", help="data-parallel replicas (opt-in): N cuts the chosen cards into N equal groups, each running the whole model; "
+                   "a SPEC names each replica's cards and engine family, e.g. cuda:0|hip:0 - an NVIDIA card and an AMD card on one PC, each with its own engine. "
+                   "Entries are separated by |, the family is optional (0|1) and one entry's cards are comma-separated (cuda:0,1). "
+                   "Use off to clear the replica choice. See docs/REPLICAS.md for engine packages.")
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
     g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
     g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)               # DeepSeek (no longer run): accepted, answered in plain words
@@ -413,6 +417,22 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         except ValueError as e:
             raise ValueError(f"--gpu-roles: {e}") from None
         s.gpus = None
+    if getattr(a, "replicas", None):
+        from serve import replicas as rp
+        word = str(a.replicas).strip().lower()
+        if word in ("off", "none"):
+            s.replicas = "off"
+        else:
+            try:
+                parsed = rp.parse_replicas_spec(a.replicas)
+            except rp.ReplicaConfigError as e:
+                raise ValueError(f"--replicas: {e}") from None
+            if isinstance(parsed, list) and (getattr(a, "gpu", None) or getattr(a, "gpu_roles", None)):
+                raise ValueError("Use --replicas (each replica's cards and engine family) instead of --gpu or --gpu-roles, not with them.")
+            s.replicas = str(a.replicas).strip()
+            if isinstance(parsed, list) and (s.gpus or s.gpu_roles):
+                notices.append(S.Notice("warn", "A saved card choice is ignored: --replicas names each replica's cards.", ""))
+                s.gpus = s.gpu_roles = None
     if a.tune:
         s.tune = a.tune
     if a.tune_allow_small:

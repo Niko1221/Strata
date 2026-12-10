@@ -44,8 +44,9 @@ Named groups work too, and an entry may add its own `"env"` and `"args"`:
 Or on the command line: `python terminal/serve/server.py --config strata-example.json --replicas 2`. The startup line
 names the cards each replica got. Each replica writes its own engine log (the config's log with `.r0`, `.r1` ... added).
 
-`strata launch` and the desktop app have no replica picker yet: edit the run config, or start the server with
-`--replicas`. Two models, one per card, is a different feature ([MULTI_GPU.md](MULTI_GPU.md), "Two models on two cards").
+In the Terminal, add `--gpu 0,1 --replicas 2` to a launch that uses two cards from the same engine family. From a
+source checkout, `START-HERE.bat --gpus 0,1 --replicas 2` saves the choice for the selected model. Use `--replicas off`
+to clear the choice. Two models, one per card, are covered in [MULTI_GPU.md](MULTI_GPU.md).
 Split-serving and replicas are different features and cannot be combined in one config ([SPLIT_SERVE.md](SPLIT_SERVE.md)).
 
 ## NVIDIA with AMD on one PC
@@ -64,22 +65,29 @@ an RTX 4070 Ti and an RX 7900 XTX can answer as two replicas:
 }
 ```
 
-or `--replicas cuda:0|hip:0` (entries separated by `|`, the family optional - `0|1` - the cards of one entry
-comma-separated). The startup line says which family runs on which cards.
+From the Terminal or the Windows source checkout, quote the groups so the shell passes the pipe as part of the value.
+
+```powershell
+strata launch --family qwen4-35b-a3b --model UD-IQ4_XS --replicas "cuda:0|hip:0" --yes --no-tui
+.\START-HERE.bat --replicas "cuda:0|hip:0" --yes
+```
+
+The batch file uses the model selected in that checkout. The Terminal saves the topology with a named launch preset
+when you pass `--save-preset NAME`. Explicit groups supply the card selection, so leave out `--gpu` and `--gpu-roles`
+(`--gpus` in source setup). Separate groups with `|` and the cards in each group with commas. An entry without a family
+uses the primary engine.
 
 **Each family numbers its own cards.** A CUDA entry's card `0` is the first NVIDIA card, numbered as `nvidia-smi`
 numbers them; a HIP entry's card `0` is the first AMD card, numbered as the HIP runtime numbers them. The same number
 can name a different physical card in two entries. A card cannot be in two replicas of its own family; the server
 refuses at start and says which.
 
-**Both engine packages must be installed.** `strata update --backend amd` adds the AMD package beside the NVIDIA one
-(and `--backend nvidia` the other way round). A replica whose family's package is missing is a refusal that names the
-replica and the family, before any engine starts - so a good replica never loads a model for a start that cannot
-finish. Nothing is downloaded at serve time.
-
-This combination is new and has not been measured on real hardware at the time of writing (0.2.29); the start, the
-card numbering and the refusals are covered by tests with stand-in engines. The routing below already prices replicas
-of different speeds, so an unequal pair needs no extra setting.
+**Both engine packages must be installed.** Terminal launch can fetch missing standard packages, and
+`strata update --backend amd` or `strata update --backend nvidia` can install them ahead of time. For a model with
+its own engine component, such as Qwen4-35B-A3B, install that model's engine package for each family first.
+Source startup uses installed packages. For a run config with a fixed local engine executable, give each replica that
+uses a different backend its own executable in the JSON config. The startup lines name the engine family and cards
+assigned to each replica.
 
 ## How requests are routed
 
@@ -108,7 +116,7 @@ CPU cores: on Linux the replicas get disjoint physical cores, so the engines' ho
 
 ## Limits
 
-- No `strata launch` or app picker yet: the run config and `--replicas` are the way in.
+- The desktop app has no replica picker.
 - The Monitor samples the per-card graphs with the primary engine family's tool. On a mixed pair the AMD card's graph
   stays empty, because its card number belongs to the HIP runtime's numbering. The per-replica rows the server reports
   are correct.

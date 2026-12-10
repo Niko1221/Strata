@@ -569,10 +569,19 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     return max(1, min(table, rec or 1))
 
 
+def _replicas_raw(s: S.LaunchSettings) -> str:
+    """The launch's --replicas value, stripped ("" when off: none given, or "off"/"none")."""
+    raw = str(getattr(s, "replicas", "") or "").strip()
+    return "" if raw.lower() in ("off", "none") else raw
+
+
 def cards_for_launch(s: S.LaunchSettings, catalog, ram_gb: float | None = None, base: dict | None = None) -> "list[int] | dict | None":
     """The cards this launch uses: the ones named (--gpu / --gpus, the Cards step), else the cards the installed config was set to (a person's
     earlier choice, "gpu": 1 or [1, 0] - never replaced by the automatic pick, which would put the first of equal cards back), else the
     recommended ones by the shared fit rule (strata_control/gpu_fit.py) when the computer has more than one card that counts, else None."""
+    raw = _replicas_raw(s)
+    if raw and not raw.isdigit():
+        return None            # a spec names each replica's cards; the config's own come from the first replica (Runner.apply_replicas)
     if s.gpu_roles:
         try:
             from strata_control import gpu_roles
@@ -1306,7 +1315,7 @@ class Runner:
                 self.notices.append(note)
 
     # ---- 1. the engine
-    def ensure_engine(self) -> None:
+    def ensure_engine(self, backend: str | None = None) -> None:
         if S.is_hy4_gguf(self.s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(self.s, self.catalog.src)
@@ -1315,12 +1324,16 @@ class Runner:
         self.warn_wsl_amd()
         shape = self.model_shape()
         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
-            self.ensure_shape_engine(shape)
+            if backend:
+                self.ensure_shape_engine(shape, backend)
+            else:
+                self.ensure_shape_engine(shape)
             return
         self.emit("engine", "Checking the engine for this computer…")
         from strata_control import engine_component as ec
         root = Path(self.components_dir) if self.components_dir else None
-        report = ec.status(root)
+        scope = {"backend": backend} if backend else {}
+        report = ec.status(root, **scope)
         stale = None
         if report.get("usable"):
             eng = report["engine"]
@@ -1341,6 +1354,8 @@ class Runner:
         # --want-engine: this launch needs the Strata engine (the one that runs a Qwen model), also on a PC whose only engine is a model shape's (an Inkling-only
         # PC): a plain `strata update` leaves it out there (rc1 0.2.25 fix #8), the launch asks for it.
         argv = self._cli("update", "--no-control", "--want-engine", "--output", "jsonl")
+        if backend:
+            argv += ["--backend", backend]
         if feed:
             argv += ["--feed", feed]
         if self.components_dir:
@@ -1374,7 +1389,7 @@ class Runner:
         if stale:
             # an engine is there and was too old: warn, never refuse (round 8, M: 0.1.45.3 was reused although 0.1.47 existed, and Gyro-S failed
             # on kernels only the newer engine has). Whatever the update did, say where it stands.
-            after = ec.status(root)
+            after = ec.status(root, **scope)
             now = (after.get("engine") or {}).get("version") if after.get("usable") else None
             still = self.stale_engine(now) if now else stale
             if still:
@@ -1387,7 +1402,7 @@ class Runner:
         if code == 0:
             # `strata update` exits 0 when the feed simply has no engine for this PC (or only one for another card family). That is not an
             # engine: refuse here, before the model (tens of GB) is touched.
-            after = ec.status(root)
+            after = ec.status(root, **scope)
             if not after.get("usable"):
                 self.no_engine(self._no_engine_words(last, after))
                 return
@@ -1485,7 +1500,7 @@ class Runner:
         except Exception:                                    # noqa: BLE001
             return None
 
-    def ensure_shape_engine(self, shape: str) -> None:
+    def ensure_shape_engine(self, shape: str, backend: str | None = None) -> None:
         """Step 1 for a model of its own shape: the engine of that shape is installed (and the feed's newer one fetched), next to the Strata engine, which is not touched."""
         import argparse
         from strata_cli import update_cmd
@@ -1495,6 +1510,13 @@ class Runner:
         name = shape_engine.shown(shape, title)
         self.emit("engine", shape_engine.WORDS["checking"].format(model=name))
         source = update_cmd._feed_source(argparse.Namespace(feed=self.feed or os.environ.get("STRATA_UPDATE_FEED")), root or ec.components_dir())
+        if backend:
+            try:
+                found = shape_engine.find(shape, root, backend=backend, full=False, title=title)
+            except ec.EngineMissing as e:
+                raise LaunchError(str(e), f"Install the {backend} engine for {name}, then run this launch again.", 6) from None
+            self.emit("engine", shape_engine.WORDS["ready"].format(model=name, version=found.version, backend=found.backend), 100)
+            return
         said: list[str] = []
         exe = shape_engine.ensure(shape, source, components=root, emit=lambda m: (said.append(m), self.emit("engine", m, 0)), title=title,
                                   progress=lambda pct: self.emit("engine", f"Downloading the engine for {name}… {pct}%", float(pct)),     # the bar moves with the download (it stayed at 0%)
@@ -1509,6 +1531,22 @@ class Runner:
             # (a Mac runs the .strata tiers on `strata` through the converted file: no second program, so no line there)
             if qwen4_family.uses_standalone_host(self.s.model, self.loop_backend() or ("metal" if sys.platform == "darwin" else None)) and qwen4_family.engine_has_program(root) is False:
                 self.emit("engine", shape_engine.needs_newer_words(shape, title), 100, level="warn")
+
+    def replica_engine_families(self) -> list[str | None]:
+        """Resolve the package choices before model setup or stopping a server."""
+        from serve import replicas as rp
+        raw = _replicas_raw(self.s)
+        if not raw or raw.isdecimal():
+            return [None]
+        try:
+            cfg = {"replicas": rp.parse_replicas_spec(raw), "exe": "component:strata-engine"}
+            rp.first_replica_engine(cfg)
+            backends = rp.replica_backends(cfg)
+            rp.check_backends(backends, say=lambda line: self.emit("engine", line, level="warn"))
+        except rp.ReplicaConfigError as e:
+            raise LaunchError(f"The replicas cannot run here: {e}", "Use cards and engine families this PC has.", 2) from None
+        primary = cfg.get("backend")
+        return list(dict.fromkeys(backend or primary for backend in backends))
 
     def needed_engine(self) -> tuple[int, ...] | None:
         """The oldest engine this model runs on, from setup.py's own tables (MIN_ENGINE for everything, GYRO_ENGINE for Gyro), or None."""
@@ -1704,7 +1742,21 @@ class Runner:
             args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
             args += ["--feed", str(self.feed)]
-        if s.gpu_roles:
+        raw = _replicas_raw(s)
+        if raw and not raw.isdecimal():
+            from serve import replicas as rp
+            primary = rp.first_replica_engine({"replicas": rp.parse_replicas_spec(raw)})
+            if primary.get("backend"):
+                if "--backend" in args:
+                    index = args.index("--backend")
+                    del args[index:index + 2]
+                args += ["--backend", primary["backend"]]
+            cards = primary["gpu"]
+            if isinstance(cards, list):
+                args += ["--gpus", ",".join(map(str, cards))]
+            else:
+                args += ["--gpu", str(cards)]
+        elif s.gpu_roles:
             args += ["--gpu-roles", ",".join(f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: int(kv[0])))]
         elif s.gpus:
             args += ["--gpus", ",".join(str(g) for g in s.gpus)] if len(s.gpus) > 1 else ["--gpu", str(s.gpus[0])]
@@ -2714,6 +2766,7 @@ class Runner:
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
                             prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
+        self.apply_replicas(cfg)
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
@@ -2726,7 +2779,8 @@ class Runner:
         if base.get("arch") == "hy4-flash":
             hy4_flash.apply_runtime_defaults(cfg, self.s, self.catalog.computer())
         self.say_remembered_cards(base)
-        self.apply_four_card(cfg)
+        if not cfg.get("replicas"):
+            self.apply_four_card(cfg)
         self.apply_split_engine(cfg)
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
@@ -2739,11 +2793,32 @@ class Runner:
         self.config_path = out
         return out
 
+    def apply_replicas(self, cfg: dict) -> None:
+        """Apply the launch choice to its private run config."""
+        from serve import replicas as rp
+        raw = _replicas_raw(self.s)
+        if not raw:
+            if self.s.replicas is not None:
+                cfg.pop("replicas", None)
+                cfg["replica_profile"] = False
+            return
+        try:
+            cfg["replicas"] = rp.parse_replicas_spec(raw)
+            if isinstance(cfg["replicas"], list):
+                rp.first_replica_engine(cfg)
+            groups = rp.gpu_groups(cfg)
+            if cfg.get("split_serve") and groups:
+                raise rp.ReplicaConfigError("replicas cannot be combined with split-serving")
+        except rp.ReplicaConfigError as e:
+            raise LaunchError(f"--replicas {e}", "Check the replica groups and the selected cards.", 2) from None
+
     def apply_split_engine(self, cfg: dict) -> None:
         """The all-cards split engine (docs/SPLIT_ENGINE.md): by itself ("auto", the default) for a Qwen model on this PC's NVIDIA or AMD (gfx1201) cards that passes
         strata_control/split_engine.py's rule, never when the run config says "split_engine": "off" (`--split-engine off`, STRATA_SPLIT_ENGINE=0).
         In auto a "no" is silent and the config stays as it is; with "on" it gets one plain line. It never stops a launch."""
         from strata_control import split_engine as SE
+        if cfg.get("replicas"):
+            return                                          # replicas are their own topology: the all-cards split engine is for one layer split
         if SE.mode(cfg) == "off" or self.is_native_strata_family():
             return
         exe_for = SE.exe_finder(cfg)                         # strata-split-N beside the run config's engine (shared with the app's start)
@@ -2787,6 +2862,9 @@ class Runner:
         s = self.s
         if s.gpus or s.gpu_roles:
             return
+        raw = _replicas_raw(s)
+        if raw and not raw.isdigit():
+            return                                          # a spec names each replica's cards; there is no "stays on card X" to say
         try:
             usable = [int(g.get("index", 0)) for g in self.catalog.computer().usable_gpus]
             kept = installed_cards(base, self.catalog.computer().usable_gpus)
@@ -3707,6 +3785,22 @@ class Runner:
                     out.append(stale + " Strata will ask before updating it (`strata update` does it now).")
         except Exception:                                    # noqa: BLE001
             pass
+        raw = _replicas_raw(self.s)
+        if raw and not raw.isdecimal():
+            try:
+                from strata_control import engine_component as ec, shape_engine
+                root = Path(self.components_dir) if self.components_dir else None
+                shape = self.model_shape()
+                for family in self.replica_engine_families():
+                    if family and shape:
+                        try:
+                            shape_engine.find(shape, root, backend=family, full=False, title=self.model_title())
+                        except ec.EngineMissing as e:
+                            out.append(str(e))
+                    elif family and not ec.status(root, backend=family).get("usable"):
+                        out.append(f"The {ec.MAKE_NAMES.get(family, family)} engine package is missing. Launch would fetch it.")
+            except LaunchError as e:
+                out.append(str(e))
         try:
             out += install_isolation_words(self.catalog, self.s.data_dir)
         except Exception:                                    # noqa: BLE001
@@ -3968,7 +4062,11 @@ class Runner:
                 if reused is not None:
                     return reused
                 self.say_last_run()                          # 0217 item 7: what happened to the last run is on the screen, not only in the server log
-            self.ensure_engine()
+            for backend in self.replica_engine_families():
+                if backend:
+                    self.ensure_engine(backend)
+                else:
+                    self.ensure_engine()
             self.check_cancel()
             if start:
                 self.stop_before_setup()
