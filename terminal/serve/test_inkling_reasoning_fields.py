@@ -38,8 +38,11 @@ def effort_line(h, n):
 
 
 class ReasoningFields(unittest.TestCase):
+    # the mock engine's recorded_* file keeps a kernel handle after close: plain TemporaryDirectory teardown loses
+    # WinError 32 on unlink (suite 2026-11-29 at the wave tip, deterministic); house precedent (on-branch, post-rebase)
+    # the same-branch cleanup-tolerance commits - cleanup tolerance only, no assertion touched.
     def run_with(self, fn, replies=1):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             with _MockServerHarness(Path(td), [SCRIPT] * replies, parallel=1) as h:
                 return fn(h, f"http://127.0.0.1:{h.port}")
 
