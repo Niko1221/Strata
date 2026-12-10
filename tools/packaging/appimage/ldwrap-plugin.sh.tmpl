@@ -1,0 +1,6 @@
+#!/s
+#XXXXXXXXXXXXXXXXXXXX tauri's bundler writes zeros over bytes 8-10 of this file (it removes the AppImage magic); the line above stays valid because /s is a short symlink to bash
+# the appimage output plugin looks for appimagetool in PATH (its own AppRun would add the bundled one): add it, with the bundled mksquashfs first
+export PATH=/opt/ld2/appimagetool-prefix/usr/bin:$PATH
+args=(); for a in "$@"; do [ "$a" = --appimage-extract-and-run ] || args+=("$a"); done
+exec /opt/ld2/AppRun "${args[@]}"

@@ -27,6 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", required=True)
     parser.add_argument("--runtime", type=pathlib.Path, required=True)
+    parser.add_argument("--runtime-core", type=pathlib.Path, help="mtl_rt_core (the runtime face moved there from mtl_rt)")
     parser.add_argument("--build-dir", type=pathlib.Path, required=True)
     parser.add_argument("--source-ref", help="source revision for a negative control")
     parser.add_argument("--drain-allocation-pools", action="store_true")
@@ -74,6 +75,7 @@ def main():
 #include "ref_quant.h"
 #include "engine/msl_libs.h"
 #include "strata/kernels/ngram.hpp"   // NG_HIST, in the geometry block
+#include "strata/core/q4_arch_switch.hpp"   // q4_arch_flag, read by pc_setup (Q4M_PF_SG)
 #include <mach/mach.h>
 #include <array>
 #include <chrono>
@@ -102,6 +104,10 @@ struct Window {
     int nexp_ = 512;
     bool mtp_on_ = false;
     bool mtp_ovl_ = false;
+    bool sx_on_ = false;   // the .strata expert chain (q4m_mm.metal): off in this fixture
+    bool rot_ = false;     // qwen4exp.dense_rot: no rotated dense weights in this fixture
+    int lmm_ = -1;
+    int lsx_ = -1;
     gguf::Tensor gate;
     gguf::File f_;   // no tensors: kq_down_prelude gives the default prelude
     // Metadata-only fixtures; no M5 kernels or Gyro model are executed.
@@ -230,7 +236,8 @@ int main() {
         "@DRAIN@": "true" if args.drain_allocation_pools else "false",
         "@OPTIONAL_MIXR@": " ".join(
             f"if ({cond}buffer == &w.pb_.{name}) continue;"
-            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""))
+            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""),
+                              ("gwy_U", ""), ("gwy_W", ""), ("gwy_lg", ""), ("gwy_M", ""))   # GU: only with the .strata matmul2d experts (sxmm); gwy_*: only with Q4M_GDN_WY=1 (WY chunked GDN scan), not set in this fixture
             if name in names),
         "@LAYOUT_CHECK@": layout_check,
     }
@@ -243,7 +250,7 @@ int main() {
         source.write_text(harness, encoding="utf-8")
         subprocess.run([
             args.cxx, "-std=c++20", "-O1", "-fobjc-arc",
-            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve()),
+            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve())] + ([str(args.runtime_core.resolve())] if args.runtime_core else []) + [
             "-framework", "Metal", "-framework", "Foundation", "-o", str(binary),
         ], check=True)
         return subprocess.run([str(binary)]).returncode

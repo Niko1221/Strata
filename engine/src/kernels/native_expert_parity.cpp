@@ -848,7 +848,11 @@ int check_load(const char* pack, const char* gguf) {
     int failures = 0;
     std::string err;
     auto fail = [&](const std::string& m) { std::printf("  FAIL %s\n", m.c_str()); ++failures; };
-    if (!cpu::expert_layout_load(pack, 48, 512, err)) { fail("expert_layout_load: " + err); return failures; }
+    // the compiled shape's layers and experts (Flash-Next 48 / 512, q4_lite 40 / 256), as the engine's own start passes them
+    if (!cpu::expert_layout_load(pack, strata::core::kCompiledGeometry.n_layers, strata::core::kCompiledGeometry.n_expert, err)) {
+        fail("expert_layout_load: " + err);
+        return failures;
+    }
     const auto& lay = cpu::expert_layout();
     const auto& hs = cpu::hadamard_spec();
     int folded = 0;
@@ -962,10 +966,10 @@ int main(int argc, char** argv) {
             std::string err;
             // The synthetic check quantizes the blob with ggml and compares against ggml's to_float.  An upstream
             // ggml (the MMQ overlay) has no traits for the trellis types (they sit above GGML_TYPE_COUNT), so the
-            // check needs a ggml that carries them (a build with -DSTRATA_GGML_DIR=<the agention llama.cpp>): skip it
+            // check needs a ggml that carries them (a build with -DSTRATA_ORACLE_GGML_DIR=<the agention llama.cpp>): skip it
             // here with a message instead of reading past the type table.
             if (gu >= (int) GGML_TYPE_COUNT || dn >= (int) GGML_TYPE_COUNT) {   // (ggml_type_name of an id past the table is not a null pointer: it reads past it)
-                std::printf("%s: skipped (this ggml has no trellis type traits: the check needs STRATA_GGML_DIR=<a "
+                std::printf("%s: skipped (this ggml has no trellis type traits: the check needs STRATA_ORACLE_GGML_DIR=<a "
                             "llama.cpp with the trellis types>)\n", arg.c_str());
                 continue;
             }

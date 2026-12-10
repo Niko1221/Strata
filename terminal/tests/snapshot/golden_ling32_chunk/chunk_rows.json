@@ -1,0 +1,314 @@
+{
+ "nv_12gb_linux_tier_b_128gb": {
+  "card_gib": 11.95,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "linux",
+  "ram_gib": 128.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "B"
+  },
+  "what": "12 GB card, Linux, 128 GB RAM"
+ },
+ "nv_12gb_linux_tier_c_64gb": {
+  "card_gib": 11.95,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "linux",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "12 GB card, Linux, 64 GB RAM"
+ },
+ "nv_12gb_win_tier_b_192gb": {
+  "card_gib": 11.95,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "windows",
+  "ram_gib": 192.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "B"
+  },
+  "what": "12 GB card, Windows, 192 GB RAM"
+ },
+ "nv_12gb_win_tier_c_64gb": {
+  "card_gib": 11.95,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "windows",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "RTX 5070 / 3060 12 GB, Windows, 64 GB RAM (the owner's PC)"
+ },
+ "nv_16gb_linux_tier_c_64gb": {
+  "card_gib": 15.9,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "linux",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "16 GB card, Linux, 64 GB RAM"
+ },
+ "nv_16gb_win_tier_c_64gb": {
+  "card_gib": 15.9,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "windows",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "RTX 5070 Ti / A4000 16 GB, Windows, 64 GB RAM"
+ },
+ "nv_8gb_linux_tier_c_64gb": {
+  "card_gib": 7.8,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "linux",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "2048",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 2048,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "RTX 3060 Ti 8 GB, Linux, 64 GB RAM"
+ },
+ "nv_8gb_win_tier_c_64gb": {
+  "card_gib": 7.8,
+  "launch": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "256",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ]
+  },
+  "platform": "windows",
+  "ram_gib": 64.0,
+  "setup": {
+   "args": [
+    "--ctx",
+    "32768",
+    "--chunk",
+    "256",
+    "--tc",
+    "16",
+    "--tc-moe",
+    "128",
+    "--graph",
+    "--mla-kernel",
+    "simt"
+   ],
+   "chunk": 256,
+   "regrow_off": false,
+   "tier": "C"
+  },
+  "what": "RTX 3060 Ti 8 GB, Windows, 64 GB RAM"
+ }
+}

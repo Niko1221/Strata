@@ -162,6 +162,39 @@ class Dockerfiles(unittest.TestCase):
         self.assertIn("COPY --from=engine-build /shapes/ /opt/strata/components/shapes/", text)
         self.assertIn("ldd", text)
 
+    def test_the_verify_stage_copies_every_module_package_engine_imports(self):
+        """The 0.2.26 image build stopped in the verify stage: package_engine.py imports lib_notices (and elf_check) and the Dockerfile copied only
+        package_engine.py and binary_deps.py.  Every sibling module the two scripts import, transitively, has to be in the COPY list, and the licence
+        texts lib_notices reads (notices/) beside them."""
+        text = (DOCKER / "Dockerfile").read_text(encoding="utf-8")
+        packaging = ROOT.parent / "tools" / "packaging"
+        need: set[str] = set()
+        todo = ["package_engine.py", "binary_deps.py"]
+        while todo:
+            name = todo.pop()
+            if name in need:
+                continue
+            need.add(name)
+            for node in ast.walk(ast.parse((packaging / name).read_text(encoding="utf-8"))):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) and not node.level else []
+                for m in mods:
+                    top = m.split(".")[0]
+                    if top and (packaging / (top + ".py")).is_file():
+                        todo.append(top + ".py")
+        copied = set(re.findall(r"terminal-src/tools/packaging/([A-Za-z0-9_]+\.py)", text))
+        self.assertEqual(sorted(need - copied), [], "the verify stage of the Dockerfile does not copy a module package_engine.py imports")
+        self.assertIn("lib_notices.py", need)                          # the check has teeth: the module that was missing in 0.2.26
+        self.assertIn("terminal-src/tools/packaging/notices/ /opt/strata/terminal/packaging/notices/", text)
+        self.assertTrue((packaging / "notices").is_dir())
+
+    def test_publish_passes_every_shape_engine_the_fetch_script_prints(self):
+        text = (DOCKER / "publish.sh").read_text(encoding="utf-8")
+        for shape in ("hy4", "inkling2", "ling32", "q4_lite"):
+            self.assertIn(f'--shape-engine "{shape}:', text, shape)
+        fetch = (DOCKER / "fetch-engines.py").read_text(encoding="utf-8")
+        for shape in ("hy4", "inkling2", "ling32", "q4_lite"):
+            self.assertIn(f'pick_shape(feed, "{shape}"', fetch, shape)
+
     def test_binary_deps_and_package_engine_exist_where_the_dockerfile_copies_them(self):
         for name in ("package_engine.py", "binary_deps.py", "package_terminal.py"):
             self.assertTrue((ROOT.parent / "tools" / "packaging" / name).is_file(), name)

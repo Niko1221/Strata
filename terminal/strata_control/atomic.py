@@ -20,9 +20,12 @@ PATIENCE_S = 5.0
 STEP_S = 0.02
 
 
-def replace(src: PathLike, dst: PathLike, *, patience: float = PATIENCE_S, sleep=time.sleep, clock=time.monotonic) -> None:
+def replace(src: PathLike, dst: PathLike, *, patience: float = PATIENCE_S, sleep=time.sleep, clock=time.monotonic, on_wait=None) -> None:
+    """`on_wait`: called once, when the file turns out to be held by another program and the wait begins (a download says so: a virus scanner
+    that reads 30 GB first would otherwise look like a hang at 100%)."""
     deadline = clock() + patience
     step = STEP_S
+    told = False
     while True:
         try:
             os.replace(src, dst)
@@ -30,6 +33,12 @@ def replace(src: PathLike, dst: PathLike, *, patience: float = PATIENCE_S, sleep
         except PermissionError:
             if os.name != "nt" or clock() >= deadline:
                 raise
+            if on_wait is not None and not told:
+                told = True
+                try:
+                    on_wait()
+                except Exception:                                # noqa: BLE001 - a message that cannot be shown never stops the rename
+                    pass
             sleep(step)
             step = min(step * 1.5, 0.25)
 

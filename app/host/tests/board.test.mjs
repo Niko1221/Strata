@@ -247,3 +247,12 @@ test('"Continue in a new chat" on a chat starts from what was asked, what went w
   assert.match(loopText, /watch the deploy/);
   assert.match(loopText, /3 runs in a row did not work/);
 });
+
+test('createTaskService.remove deletes a saved task cleanly unless it is currently running', () => {
+  const { svc, db } = service(async () => ({ text: 'ok' }));
+  const created = svc.put(draft);
+  assert.equal(svc.list().length, 1);
+  assert.deepEqual(svc.remove(created.id), { removed: created.id });
+  assert.equal(svc.list().length, 0);
+  assert.equal(db().length, 0);
+});

@@ -41,6 +41,9 @@ class FeedEngine(unittest.TestCase):
         patch = mock.patch.object(setup.acquisition, "require", lambda what: None)
         patch.start()
         self.addCleanup(patch.stop)
+        patch = mock.patch.object(setup, "is_arm64", lambda: False)      # the cases are about x86 cards (sm_89, sm_60); an Arm machine has its own route in get_prebuilt
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def run_update(self, code=0):
         return mock.patch.object(setup.subprocess, "run", return_value=types.SimpleNamespace(returncode=code, stdout="", stderr="no feed"))

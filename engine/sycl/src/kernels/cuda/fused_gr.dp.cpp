@@ -19,6 +19,8 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/fused_gr_q8.hpp"
+#include "strata/kernels/fused_gr_fused.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -1201,39 +1203,48 @@ void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
 // latency-bound on Xe2 (B70: 23.7 us for 6.55 MB of BF16, 46% of the bandwidth). STRATA_GR_UP_COLS=8 / 4 run 320 /
 // 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
 inline int gr_up_cols() {
-    static const int v = [] { const char* e = std::getenv("STRATA_GR_UP_COLS"); const int c = e ? std::atoi(e) : UPM_COLS;
-                              return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS; }();
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_COLS");
+        const int c = e ? std::atoi(e) : UPM_COLS;
+        return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS;
+    }();
     return v;
 }
 inline bool gr_up_ilp() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_GR_UP_ILP"); return e && e[0] == '1'; }();
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_ILP");
+        return e && e[0] == '1';
+    }();
     return v;
 }
 template <int C>
 void launch_gr_up_cols(dpct::queue_ptr st, const GrMulti& m, bool grf) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     const sycl::nd_range<3> r(sycl::range(1, 1, N / C) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-    if constexpr (C == UPM_COLS) {
-        if (m.cached_norm || m.cached_lo) {
-            st->parallel_for<dpct_kernel_name<class gr_up_multi_reuse>>(r, exp_props,
+    if (m.cached_norm || m.cached_lo) {
+        if (gr_up_ilp()) {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_ilp, dpct_kernel_scalar<C>>>(r,
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    gr_up_multi_kernel<C, true, false, true>(m);
+                });
+        } else {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_cols, dpct_kernel_scalar<C>>>(r,
                 [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
                     gr_up_multi_kernel<C, false, false, true>(m);
                 });
-            return;
         }
+        return;
     }
     if (grf) {   // Arc A-series: large-GRF mode (256 regs/thread); at 128 this kernel spills ~3.4 KB/thread on the A770
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_grf256, dpct_kernel_scalar<C>>>(r,
-            sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
-                                                        sycl::ext::intel::experimental::grf_size<256>},
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
         return;
     }
     if (gr_up_ilp())
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C, true>(m); });
     else
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
 }
 inline void launch_gr_up_multi(dpct::queue_ptr st, const GrMulti& m, bool grf = false) {
@@ -2514,20 +2525,30 @@ void launch_b60_gr_q8_up32_t1(dpct::queue_ptr st,GrMulti m){
  st->parallel_for<B60GrQ8Up32T1>(r,props,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {b60_gr_q8_up32_t1_kernel(m);});
 }
 
-inline bool gr_up_rows16_enabled(){static const bool on=[] {const char*p=std::getenv("STRATA_PRIVATE_GR_UP_ROWS16");return p&&p[0]=='1';}();return on&&b60_layout_requested()&&b60_main_actor();}
+inline bool gr_up_rows16_enabled(){
+    static const bool on=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_UP_ROWS16");
+        if(p)return p[0]=='1';
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
+    return on&&(strata::core::kCompiledGeometry.n_embd!=2560||(b60_layout_requested()&&b60_main_actor()));
+}
 void gf_dispatch_up(dpct::queue_ptr,GrMulti);
 class GrUpFromLo;
 class GrReduceSilu;
 void launch_gr_up_from_lo(dpct::queue_ptr st,const GrMulti& m) {
-    if(gr_up_rows16_enabled() && m.T==4){gf_dispatch_up(st,m);return;}
+    if(gr_up_rows16_enabled() && (m.T==4 || (strata::core::kCompiledGeometry.n_embd!=2560 && m.T>=1 && m.T<=4))){gf_dispatch_up(st,m);return;}
     if(gr_lo_vec4_enabled() && m.T>=2 && m.T<=4) {launch_gr_up_lo_vec4(st,m);return;}
     const sycl::nd_range<3> r(sycl::range<3>(1,1,UPM_BLOCKS*THREADS),sycl::range<3>(1,1,THREADS));
-    const auto p=sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
-    st->parallel_for<GrUpFromLo>(r,p,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {gr_up_from_lo_kernel(m);});
+    st->parallel_for<GrUpFromLo>(r,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {gr_up_from_lo_kernel(m);});
 }
 
 inline bool gr_combo_silu_enabled() {
-    static const bool enabled=[] {const char* p=std::getenv("STRATA_PRIVATE_GR_SILU_FROM_LO");return p&&std::atoi(p)!=0;}();
+    static const bool enabled=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_SILU_FROM_LO");
+        if(p)return std::atoi(p)!=0;
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
     return enabled;
 }
 
@@ -2550,17 +2571,18 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,32> gf_xor(gf::simd<float,32> v)
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
 #pragma clang fp contract(off)
+    constexpr int LR_TAIL = LR > 256 ? (LR - 256) : 64;
     gf::simd<float,LR> lo[E];
 #pragma unroll
     for(int e=0;e<E;++e) {
         lo[e].template select<128,1>(0)=gf::block_load<float,128>(m.a[e].lo);
         lo[e].template select<128,1>(128)=gf::block_load<float,128>(m.a[e].lo+128);
-        lo[e].template select<64,1>(256)=gf::block_load<float,64>(m.a[e].lo+256);
+        if constexpr (LR > 256)
+            lo[e].template select<LR_TAIL,1>(256)=gf::block_load<float,LR_TAIL>(m.a[e].lo+256);
     }
     for(int c=0;c<HC;++c) {
         const auto* p=reinterpret_cast<const uint32_t*>(m.a[0].w_up+(size_t)(c*N+d)*LR);
         auto wa=gf::block_load<uint32_t,128>(p);
-        auto wb=gf::block_load<uint32_t,32>(p+128);
 #pragma unroll
         for(int e=0;e<E;++e) {
             gf::simd<float,32> a=0.f;
@@ -2573,17 +2595,20 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
                 a=gfm::fma(w0,x0,a);
                 a=gfm::fma(w1,x1,a);
             }
-            gf::simd<float,8> b=0.f;
+            if constexpr (LR > 256) {
+                auto wb=gf::block_load<uint32_t,LR_TAIL/2>(p+128);
+                gf::simd<float,8> b=0.f;
 #pragma unroll
-            for(int j=0;j<4;++j) {
-                gf::simd<uint32_t,8> bits=wb.template select<8,4>(j);
-                gf::simd<uint32_t,8> low=bits<<16,high=bits&0xffff0000u;
-                gf::simd<float,8> w0=low.template bit_cast_view<float>(),w1=high.template bit_cast_view<float>();
-                gf::simd<float,8> x0=lo[e].template select<8,8>(256+2*j),x1=lo[e].template select<8,8>(257+2*j);
-                b=gfm::fma(w0,x0,b);
-                b=gfm::fma(w1,x1,b);
+                for(int j=0;j<4;++j) {
+                    gf::simd<uint32_t,8> bits=wb.template select<8,4>(j);
+                    gf::simd<uint32_t,8> low=bits<<16,high=bits&0xffff0000u;
+                    gf::simd<float,8> w0=low.template bit_cast_view<float>(),w1=high.template bit_cast_view<float>();
+                    gf::simd<float,8> x0=lo[e].template select<8,8>(256+2*j),x1=lo[e].template select<8,8>(257+2*j);
+                    b=gfm::fma(w0,x0,b);
+                    b=gfm::fma(w1,x1,b);
+                }
+                a.template select<8,1>(0)=a.template select<8,1>(0)+b;
             }
-            a.template select<8,1>(0)=a.template select<8,1>(0)+b;
             a=gf_xor<16>(a);a=gf_xor<8>(a);a=gf_xor<4>(a);a=gf_xor<2>(a);a=gf_xor<1>(a);
             // xn is no longer read by down. Postop restores every scratch value.
             m.xn[(size_t)e*D+c*N+d]=a[e];
@@ -2594,11 +2619,12 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down(GrMulti m,int sl,int tile) {
 #pragma clang fp contract(off)
-    if(tile>=21 || (tile==20 && !m.a[0].w_inject))return;
+    constexpr int INJ_TILE = LR / 16;
+    if(tile>INJ_TILE || (tile==INJ_TILE && !m.a[0].w_inject))return;
     gf::simd<uint32_t,16> rows(tile*16,1);
     auto valid=rows<uint32_t(GRS_ROWS);
-    const auto* base=reinterpret_cast<const uint32_t*>(tile==20?m.a[0].w_inject:m.a[0].w_down);
-    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==20?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
+    const auto* base=reinterpret_cast<const uint32_t*>(tile==INJ_TILE?m.a[0].w_inject:m.a[0].w_down);
+    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==INJ_TILE?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
     gf::simd<float,128> x[E];
     gf::simd<float,16> acc[E][4];
 #pragma unroll
@@ -2683,7 +2709,11 @@ __dpct_inline__ void gf_postop(GrMulti m) {
 }
 
 bool gf_enabled(dpct::queue_ptr st,const GrMulti& m) {
-    static const bool enabled=[] {const char* s=std::getenv("STRATA_PRIVATE_GR_F32_REG");return s&&std::atoi(s)!=0;}();
+    static const bool enabled=[] {
+        const char* s=std::getenv("STRATA_PRIVATE_GR_F32_REG");
+        if(s)return std::atoi(s)!=0;
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
     return enabled && m.T>=1 && m.T<=4 && gr_down_sliced() && !gr_more_groups(st) && !gr_large_grf(st) &&
         gr_norm_split() && gr_up_cols()==16 && !gr_up_ilp() && strata::intel_gpu_gen(st->get_device())==strata::IntelGpuGen::Battlemage;
 }
@@ -2716,7 +2746,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*16> gp_leaf(GrMulti m,int row)
 #pragma unroll
   for(int e=0;e<E;++e){dot[e]=gfm::fma(a,gf::simd<float,16>(x[e][2*j]),dot[e]);dot[e]=gfm::fma(b,gf::simd<float,16>(x[e][2*j+1]),dot[e]);}
  }
- if constexpr(Lane<8){
+ if constexpr(LR>256 && Lane<(LR-256)/8){
   auto wb=gf::load_2d<uint32_t,4,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Lane*4,row);
   gf::simd<float,16> extra[E];
 #pragma unroll
@@ -2761,15 +2791,23 @@ template<int E>void gp_launch_compute(dpct::queue_ptr st,GrMulti m){
 }
 
 
-inline bool gr_2d_pair_enabled(){static const bool enabled=[] {const char*p=std::getenv("STRATA_PRIVATE_GR_2D_PAIR");return p&&p[0]=='1';}();return enabled&&b60_main_actor();}
+inline bool gr_2d_pair_enabled(){
+    static const bool enabled=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_2D_PAIR");
+        if(p)return p[0]=='1';
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
+    return enabled&&(strata::core::kCompiledGeometry.n_embd!=2560||b60_main_actor());
+}
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down_2d(GrMulti m,int sl,int tile) {
 #pragma clang fp contract(off)
-    if(tile>=21 || (tile==20 && !m.a[0].w_inject))return;
+    constexpr int INJ_TILE = LR / 16;
+    if(tile>INJ_TILE || (tile==INJ_TILE && !m.a[0].w_inject))return;
     gf::simd<uint32_t,16> rows(tile*16,1);
     auto valid=rows<uint32_t(GRS_ROWS);
-    const auto* base=reinterpret_cast<const uint32_t*>(tile==20?m.a[0].w_inject:m.a[0].w_down);
-    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==20?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
+    const auto* base=reinterpret_cast<const uint32_t*>(tile==INJ_TILE?m.a[0].w_inject:m.a[0].w_down);
+    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==INJ_TILE?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
     gf::simd<float,128> x[E];
     gf::simd<float,16> acc[E][4];
 #pragma unroll
@@ -2780,8 +2818,8 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down_2d(GrMulti m,int sl,int tile) {
     }
 #pragma unroll
     for(int cc=0;cc<4;++cc) {
-        const int height=(tile==20?HC:LR);
-        const int row0=tile==20?0:tile*16;
+        const int height=(tile==INJ_TILE?HC:LR);
+        const int row0=tile==INJ_TILE?0:tile*16;
         const int col0=sl*(GRS_COLS/2)+cc*16;
         auto first=gf::load_2d<uint32_t,8,16,1,true,false>(base,D*2-1,height-1,D*2-1,col0,row0);
         auto last=gf::load_2d<uint32_t,8,16,1,true,false>(base,D*2-1,height-1,D*2-1,col0+8,row0);
@@ -2821,7 +2859,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*32> gp_leaf_pair(GrMulti m,int
  const auto*w=reinterpret_cast<const uint32_t*>(m.a[0].w_up);
  auto wa=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,Even*4,row);
  gf::simd<uint32_t,128> wb;
- if constexpr(Even<8)wb=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Even*4,row);
+ if constexpr(LR>256 && Even<(LR-256)/8)wb=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Even*4,row);
  gf::simd<float,E*32> result;
 #pragma unroll
  for(int parity=0;parity<2;++parity){
@@ -2835,7 +2873,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*32> gp_leaf_pair(GrMulti m,int
 #pragma unroll
   for(int e=0;e<E;++e){dot[e]=gfm::fma(a,gf::simd<float,16>(x[e][2*j]),dot[e]);dot[e]=gfm::fma(b,gf::simd<float,16>(x[e][2*j+1]),dot[e]);}
  }
- if constexpr(Even<8){
+ if constexpr(LR>256 && Even<(LR-256)/8){
   gf::simd<float,16> extra[E];
 #pragma unroll
   for(int e=0;e<E;++e){x[e]=gf::block_load<float,8>(m.a[e].lo+256+(Even+parity)*8);extra[e]=0.f;}
@@ -3101,7 +3139,7 @@ template<int E>void gf_launch_down_soa(dpct::queue_ptr st,GrMulti m){
 }
 
 template<int E> void gf_launch_up(dpct::queue_ptr st,GrMulti m) {
-    if(gr_up_rows16_enabled() && m.T==4){if(gr_soa_enabled())gp_launch_compute_soa<E>(st,m);else if(gr_2d_pair_enabled())gp_launch_compute_pair<E>(st,m);else gp_launch_compute<E>(st,m);}
+    if(gr_up_rows16_enabled() && (m.T==4 || (strata::core::kCompiledGeometry.n_embd!=2560 && m.T>=1 && m.T<=4))){if(gr_soa_enabled())gp_launch_compute_soa<E>(st,m);else if(gr_2d_pair_enabled())gp_launch_compute_pair<E>(st,m);else gp_launch_compute<E>(st,m);}
     else
     st->parallel_for<GfUp<E>>(sycl::nd_range<1>(N,8),[=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {gf_up<E>(m,int(it.get_global_id(0)));});
     st->parallel_for<GfPostop<E>>(sycl::nd_range<3>(sycl::range<3>(1,1,((m.T*N+127)/128)*128),sycl::range<3>(1,1,128)),
@@ -3111,15 +3149,677 @@ void gf_dispatch_down(dpct::queue_ptr st,GrMulti m) {
     if(gr_soa_enabled()){
         switch(m.T){case 1:gf_launch_down_soa<1>(st,m);return;case 2:gf_launch_down_soa<2>(st,m);return;case 4:gf_launch_down_soa<4>(st,m);return;}
     }
-    if(gr_2d_pair_enabled() && m.T==4){switch(m.T){case 1:gf_launch_down_2d<1>(st,m);break;case 2:gf_launch_down_2d<2>(st,m);break;case 4:gf_launch_down_2d<4>(st,m);break;}return;}
+    if(gr_2d_pair_enabled() && (m.T==4 || strata::core::kCompiledGeometry.n_embd!=2560)){switch(m.T){case 1:gf_launch_down_2d<1>(st,m);break;case 2:gf_launch_down_2d<2>(st,m);break;case 3:gf_launch_down_2d<3>(st,m);break;case 4:gf_launch_down_2d<4>(st,m);break;}return;}
     switch(m.T) {case 1:gf_launch_down<1>(st,m);break;case 2:gf_launch_down<2>(st,m);break;case 3:gf_launch_down<3>(st,m);break;case 4:gf_launch_down<4>(st,m);break;}
 }
 void gf_dispatch_up(dpct::queue_ptr st,GrMulti m) {
     switch(m.T) {case 1:gf_launch_up<1>(st,m);break;case 2:gf_launch_up<2>(st,m);break;case 3:gf_launch_up<3>(st,m);break;case 4:gf_launch_up<4>(st,m);break;}
 }
 
+// ================================ STRATA_HC_Q8=1: the read with the Q8_0 projections (SYCL) ========================
+namespace gr_q8 {
+constexpr int SG = 16, DTH = 256, DSG = DTH / SG;   // 16-lane sub-groups, 16 per 256-thread work-group
+constexpr int TM = kFusedGrMaxT;
+constexpr int NRG_MAX = (PR + SG - 1) / SG;         // row groups at one row per lane (the most any shape needs)
+constexpr int NSLAB_MAX = D / (DSG * 32);           // slabs of 512 columns (the narrowest slab)
+
+struct Args {
+    const float* R; float* R_out; const float* bo; const float* ip; const float* wn;
+    const uint16_t* wd; const uint16_t* wu; const uint16_t* wi; const uint8_t* qd; const uint8_t* qu;
+    float* lo; float* rs; float* inj; float* mixed; float eps; int apply;
+};
+inline bool args_of(const GrMulti& m, Args& o) {
+    const FusedGrArgs& a = m.a[0];
+    o = Args{a.R, a.R_out, a.bo_prev, a.inj_prev, a.w_norm, a.w_down, a.w_up, a.w_inject, a.q8_down, a.q8_up,
+             a.lo, a.rs, a.inject_out, a.mixed, a.eps, a.apply ? 1 : 0};
+    if (a.R_out != a.R) return false;
+    for (int t = 1; t < m.T; ++t) {
+        const FusedGrArgs& b = m.a[t];
+        if (b.R != a.R + (size_t) t * D || b.R_out != b.R || b.apply != a.apply || b.eps != a.eps ||
+            b.lo != a.lo + (size_t) t * LR || b.rs != a.rs + (size_t) t * HC || b.mixed != a.mixed + (size_t) t * N ||
+            b.q8_down != a.q8_down || b.q8_up != a.q8_up || b.w_down != a.w_down || b.w_up != a.w_up ||
+            b.w_inject != a.w_inject || b.w_norm != a.w_norm)
+            return false;
+        if (a.apply && (b.bo_prev != a.bo_prev + (size_t) t * N || b.inj_prev != a.inj_prev + (size_t) t * HC)) return false;
+        if (a.w_inject && b.inject_out != a.inject_out + (size_t) t * HC) return false;
+    }
+    return true;
+}
+
+struct Scratch {
+    float* part = nullptr;     // [TM][NSLAB_MAX][PR] the slabs' partial dots
+    float* ssg = nullptr;      // [NRG_MAX][NSLAB_MAX][TM] the slabs' sums of squares
+    unsigned* cnt = nullptr;   // [NRG_MAX] arrivals per row group
+};
+Scratch scratch_of(sycl::queue* q) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::queue*, Scratch> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = bufs.find(q);
+    if (it != bufs.end()) return it->second;
+    Scratch s;
+    const size_t np = (size_t) TM * NSLAB_MAX * PR, nss = (size_t) NRG_MAX * NSLAB_MAX * TM;
+    s.part = sycl::malloc_device<float>(np + nss, *q);
+    s.ssg = s.part + np;
+    s.cnt = sycl::malloc_device<unsigned>(NRG_MAX, *q);
+    sycl::queue z(q->get_context(), q->get_device());
+    z.memset(s.cnt, 0, NRG_MAX * sizeof(unsigned)).wait();
+    bufs[q] = s;
+    return s;
+}
+
+__dpct_inline__ float bfx(uint32_t w, bool hi) { return sycl::bit_cast<float>(hi ? (w & 0xffff0000u) : (w << 16)); }
+__dpct_inline__ void q8x8(const sycl::uint4 q, int half, float d, float* wf) {
+    const uint32_t a = half ? q.z() : q.x(), b = half ? q.w() : q.y();
+    wf[0] = d * (float) (int8_t) (a & 255u); wf[1] = d * (float) (int8_t) ((a >> 8) & 255u);
+    wf[2] = d * (float) (int8_t) ((a >> 16) & 255u); wf[3] = d * (float) (int8_t) (a >> 24);
+    wf[4] = d * (float) (int8_t) (b & 255u); wf[5] = d * (float) (int8_t) ((b >> 8) & 255u);
+    wf[6] = d * (float) (int8_t) ((b >> 16) & 255u); wf[7] = d * (float) (int8_t) (b >> 24);
+}
+
+template <int T, int RPL, int KS>
+__dpct_inline__ void gr_q8_down_kernel(Args m, Scratch sc, float* xs, float* red, int* flag) {
+    constexpr int SLAB = DSG * KS, NSLAB = D / SLAB, SPS = N / SLAB, RPG = SG * RPL;
+    constexpr int NB = KS / 32, NJ = KS / 8, NQ = KS / 16;
+    static_assert(KS % 32 == 0 && N % SLAB == 0 && NSLAB <= NSLAB_MAX, "slabs never straddle streams");
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto sgp = item.get_sub_group();
+    const int t = (int) item.get_local_id(2), lane = t & (SG - 1), sg = t / SG;
+    const int g = (int) item.get_group(2), rg = g / NSLAB, slab = g - rg * NSLAB, c = slab / SPS;
+    const int col0 = slab * SLAB + sg * KS;
+    const uint8_t* qbase = m.qd;
+    const sycl::half* dbase = reinterpret_cast<const sycl::half*>(m.qd + (size_t) LR * D);
+    sycl::uint4 qv[RPL][NQ];
+    float dv[RPL][NB];
+    sycl::uint4 wi4[NJ];
+    const int row0 = rg * RPG + lane;
+    const bool inj0 = row0 >= LR && row0 < PR && m.wi != nullptr;
+#pragma unroll
+    for (int p = 0; p < RPL; ++p) {
+        const int row = rg * RPG + p * SG + lane;
+        if (row < LR) {
+            const sycl::uint4* q4 = reinterpret_cast<const sycl::uint4*>(qbase + (size_t) row * D + col0);
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) qv[p][j] = q4[j];
+#pragma unroll
+            for (int b = 0; b < NB; ++b) dv[p][b] = (float) dbase[(size_t) row * (D / 32) + col0 / 32 + b];
+        } else {
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) qv[p][j] = sycl::uint4(0, 0, 0, 0);
+#pragma unroll
+            for (int b = 0; b < NB; ++b) dv[p][b] = 0.0f;
+        }
+    }
+    if (inj0) {
+        const sycl::uint4* w4 = reinterpret_cast<const sycl::uint4*>(m.wi + (size_t) (row0 - LR) * D + col0);
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) wi4[j] = w4[j];
+    } else {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) wi4[j] = sycl::uint4(0, 0, 0, 0);
+    }
+    float ssp[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        ssp[k] = 0.0f;
+        const float gw = m.apply ? 2.0f * sigmoidf_(m.ip[k * HC + c] / (float) HC) : 0.0f;
+        for (int i = t; i < SLAB / 4; i += DTH) {
+            const int col = slab * SLAB + 4 * i;
+            sycl::float4 r = *reinterpret_cast<const sycl::float4*>(m.R + (size_t) k * D + col);
+            if (m.apply) {
+                const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(m.bo + (size_t) k * N + (col - c * N));
+                r.x() = sycl::fma(b.x(), gw, r.x()); r.y() = sycl::fma(b.y(), gw, r.y());
+                r.z() = sycl::fma(b.z(), gw, r.z()); r.w() = sycl::fma(b.w(), gw, r.w());
+            }
+            const sycl::float4 gn = *reinterpret_cast<const sycl::float4*>(m.wn + col);
+            ssp[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+            *reinterpret_cast<sycl::float4*>(xs + k * SLAB + 4 * i) =
+                sycl::float4(r.x() * gn.x(), r.y() * gn.y(), r.z() * gn.z(), r.w() * gn.w());
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float v = ssp[k];
+        v += sycl::permute_group_by_xor(sgp, v, 8); v += sycl::permute_group_by_xor(sgp, v, 4);
+        v += sycl::permute_group_by_xor(sgp, v, 2); v += sycl::permute_group_by_xor(sgp, v, 1);
+        if (lane == 0) red[sg * TM + k] = v;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    if (t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < DSG; ++ww) s += red[ww * TM + t];
+        sc.ssg[((size_t) rg * NSLAB + slab) * TM + t] = s;
+    }
+    float acc[RPL][T];
+#pragma unroll
+    for (int p = 0; p < RPL; ++p)
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[p][k] = 0.0f;
+    const float* xsg = xs + sg * KS;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        float wf[RPL][8];
+#pragma unroll
+        for (int p = 0; p < RPL; ++p) q8x8(qv[p][j / 2], j & 1, dv[p][j / 4], wf[p]);
+        if (inj0) {
+            wf[0][0] = bfx(wi4[j].x(), false); wf[0][1] = bfx(wi4[j].x(), true);
+            wf[0][2] = bfx(wi4[j].y(), false); wf[0][3] = bfx(wi4[j].y(), true);
+            wf[0][4] = bfx(wi4[j].z(), false); wf[0][5] = bfx(wi4[j].z(), true);
+            wf[0][6] = bfx(wi4[j].w(), false); wf[0][7] = bfx(wi4[j].w(), true);
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xsg + k * SLAB + 8 * j);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xsg + k * SLAB + 8 * j + 4);
+#pragma unroll
+            for (int p = 0; p < RPL; ++p) {
+                float a = acc[p][k];
+                a = sycl::fma(wf[p][0], x0.x(), a); a = sycl::fma(wf[p][1], x0.y(), a);
+                a = sycl::fma(wf[p][2], x0.z(), a); a = sycl::fma(wf[p][3], x0.w(), a);
+                a = sycl::fma(wf[p][4], x1.x(), a); a = sycl::fma(wf[p][5], x1.y(), a);
+                a = sycl::fma(wf[p][6], x1.z(), a); a = sycl::fma(wf[p][7], x1.w(), a);
+                acc[p][k] = a;
+            }
+        }
+    }
+    float* pr = xs;
+    item.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int p = 0; p < RPL; ++p)
+#pragma unroll
+        for (int k = 0; k < T; ++k) pr[(sg * T + k) * RPG + p * SG + lane] = acc[p][k];
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * RPG; x += DTH) {
+        const int k = x / RPG, l = x - k * RPG, r = rg * RPG + l;
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < DSG; ++ww) s += pr[(ww * T + k) * RPG + l];
+        if (r < PR) sc.part[((size_t) k * NSLAB + slab) * PR + r] = s;
+    }
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+    item.barrier(sycl::access::fence_space::global_and_local);
+    if (t == 0) {
+        sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space> cnt(sc.cnt[rg]);
+        *flag = cnt.fetch_add(1u) == (unsigned) (NSLAB - 1) ? 1 : 0;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    if (*flag == 0) return;
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+    float* rsS = red;
+    if (t < T * HC) {
+        const int k = t / HC, cc = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < SPS; ++j) ss += sc.ssg[((size_t) rg * NSLAB + cc * SPS + j) * TM + k];
+        const float r = sycl::rsqrt(ss / (float) N + m.eps);
+        rsS[k * HC + cc] = r;
+        if (rg == 0) m.rs[k * HC + cc] = r;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * RPG; x += DTH) {
+        const int k = x / RPG, l = x - k * RPG, r = rg * RPG + l;
+        if (r < LR || (r < PR && m.wi != nullptr)) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < SPS; ++j) p += sc.part[((size_t) k * NSLAB + cc * SPS + j) * PR + r];
+                sum = sycl::fma(rsS[k * HC + cc], p, sum);
+            }
+            if (r >= LR) {
+                m.inj[k * HC + r - LR] = sum;
+            } else {
+                const float xx = sum / (float) HC;
+                m.lo[k * LR + r] = xx / (1.0f + sycl::native::exp(-xx));
+            }
+        }
+    }
+    if (t == 0) sc.cnt[rg] = 0u;
+}
+
+constexpr int UP_COLS_Q8 = 16;
+constexpr int UKQ = 64, UQ = LR / UKQ, USG = 4 * UQ, UTH = USG * SG;
+template <int T>
+__dpct_inline__ void gr_q8_up_kernel(Args m, float* lo /*[T][LR]*/, float* pr /*[UQ][T][64]*/, float* gs /*[T][HC][16]*/) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = (int) item.get_local_id(2), lane = t & (SG - 1), sg = t / SG;
+    const int cg = sg % 4, q = sg / 4;
+    const int d0 = (int) item.get_group(2) * UP_COLS_Q8;
+    const int c = lane / 4, d = d0 + cg * 4 + (lane & 3), i = c * N + d;
+    constexpr int NQ = UKQ / 16, NB = UKQ / 32, NJ = UKQ / 8;
+    const sycl::half* dbase = reinterpret_cast<const sycl::half*>(m.qu + (size_t) D * LR);
+    sycl::uint4 qv[NQ];
+    float dv[NB];
+    const sycl::uint4* q4 = reinterpret_cast<const sycl::uint4*>(m.qu + (size_t) i * LR + q * UKQ);
+#pragma unroll
+    for (int j = 0; j < NQ; ++j) qv[j] = q4[j];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) dv[b] = (float) dbase[(size_t) i * (LR / 32) + q * NB + b];
+    for (int x = t; x < T * LR; x += UTH) lo[x] = m.lo[x];
+    item.barrier(sycl::access::fence_space::local_space);
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+    const float* lq = lo + q * UKQ;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        float wf[8];
+        q8x8(qv[j / 2], j & 1, dv[j / 4], wf);
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(lq + k * LR + 8 * j);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(lq + k * LR + 8 * j + 4);
+            float a = acc[k];
+            a = sycl::fma(wf[0], x0.x(), a); a = sycl::fma(wf[1], x0.y(), a);
+            a = sycl::fma(wf[2], x0.z(), a); a = sycl::fma(wf[3], x0.w(), a);
+            a = sycl::fma(wf[4], x1.x(), a); a = sycl::fma(wf[5], x1.y(), a);
+            a = sycl::fma(wf[6], x1.z(), a); a = sycl::fma(wf[7], x1.w(), a);
+            acc[k] = a;
+        }
+    }
+    const int rw = cg * SG + lane;
+#pragma unroll
+    for (int k = 0; k < T; ++k) pr[(q * T + k) * 64 + rw] = acc[k];
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * 64; x += UTH) {
+        const int k = x / 64, s = x - k * 64, cgs = s / SG, l = s - cgs * SG;
+        const int cs = l / 4, ds = d0 + cgs * 4 + (l & 3), is = cs * N + ds;
+        float u = 0.0f;
+#pragma unroll
+        for (int qq = 0; qq < UQ; ++qq) u += pr[(qq * T + k) * 64 + s];
+        float rv = m.R[(size_t) k * D + is];
+        if (m.apply) {
+            rv = sycl::fma(m.bo[(size_t) k * N + ds], 2.0f * sigmoidf_(m.ip[k * HC + cs] / (float) HC), rv);
+            m.R_out[(size_t) k * D + is] = rv;
+        }
+        const float xx = rv * m.wn[is] * m.rs[k * HC + cs];
+        gs[(k * HC + cs) * UP_COLS_Q8 + (ds - d0)] = xx * sigmoidf_(u);
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * UP_COLS_Q8; x += UTH) {
+        const int k = x / UP_COLS_Q8, col = x - k * UP_COLS_Q8;
+        float s2 = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s2 += gs[(k * HC + cc) * UP_COLS_Q8 + col];
+        m.mixed[(size_t) k * N + d0 + col] = s2 / (float) HC;
+    }
+}
+
+constexpr int DOWN_RPL_Q8 = 4, DOWN_KS_Q8 = 32;
+template <int T>
+void launch_down(sycl::queue* st, const Args& m, Scratch sc) {
+    constexpr int RPL = DOWN_RPL_Q8, KS = DOWN_KS_Q8;
+    constexpr int SLAB = DSG * KS, NSLAB = D / SLAB, RPG = SG * RPL, NRG = (PR + RPG - 1) / RPG;
+    static_assert(NRG <= NRG_MAX, "the scratch holds every row group");
+    constexpr size_t XS = (size_t) T * SLAB > (size_t) DSG * T * RPG ? (size_t) T * SLAB : (size_t) DSG * T * RPG;
+    st->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> xs(sycl::range<1>(XS), cgh);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) DSG * TM), cgh);
+        sycl::local_accessor<int, 1> flag(sycl::range<1>(1), cgh);
+        cgh.parallel_for<dpct_kernel_name<class gr_q8_down_sycl, dpct_kernel_scalar<T>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, NRG * NSLAB * DTH), sycl::range(1, 1, DTH)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                gr_q8_down_kernel<T, RPL, KS>(m, sc, xs.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                              red.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                              flag.get_multi_ptr<sycl::access::decorated::no>().get());
+            });
+    });
+}
+template <int T>
+void launch_up(sycl::queue* st, const Args& m) {
+    st->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> lo(sycl::range<1>((size_t) T * LR), cgh);
+        sycl::local_accessor<float, 1> pr(sycl::range<1>((size_t) UQ * T * 64), cgh);
+        sycl::local_accessor<float, 1> gs(sycl::range<1>((size_t) T * HC * UP_COLS_Q8), cgh);
+        cgh.parallel_for<dpct_kernel_name<class gr_q8_up_sycl, dpct_kernel_scalar<T>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, (N / UP_COLS_Q8) * UTH), sycl::range(1, 1, UTH)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                gr_q8_up_kernel<T>(m, lo.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                   pr.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                   gs.get_multi_ptr<sycl::access::decorated::no>().get());
+            });
+    });
+}
+template <int T>
+void read_t(sycl::queue* st, const Args& m, Scratch sc) {
+    launch_down<T>(st, m, sc);
+    launch_up<T>(st, m);
+}
+
+bool read(const GrMulti& m, sycl::queue* st) {
+    Args args;
+    if (!args_of(m, args)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(stderr, "strata: STRATA_HC_Q8: a hyper-connection read whose rows are not at the fixed strides "
+                                 "takes the BF16 projections\n");
+        return false;
+    }
+    const Scratch sc = scratch_of(st);
+    switch (m.T) {
+        case 1: read_t<1>(st, args, sc); break;
+        case 2: read_t<2>(st, args, sc); break;
+        case 3: read_t<3>(st, args, sc); break;
+        case 4: read_t<4>(st, args, sc); break;
+        case 5: read_t<5>(st, args, sc); break;
+        case 6: read_t<6>(st, args, sc); break;
+        case 7: read_t<7>(st, args, sc); break;
+        default: read_t<8>(st, args, sc); break;
+    }
+    return true;
+}
+}  // namespace gr_q8
+
+// ================================ STRATA_GR_FUSED=1: the two-kernel BF16 read (SYCL, opt-in) =======================
+namespace gr_fused {
+using gr_q8::SG; using gr_q8::DTH; using gr_q8::DSG; using gr_q8::TM; using gr_q8::NRG_MAX; using gr_q8::NSLAB_MAX;
+using gr_q8::Args; using gr_q8::Scratch; using gr_q8::bfx;
+
+std::atomic<int> g_override{-1};
+bool on() {
+    const int o = g_override.load();
+    if (o >= 0) return o != 0;
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_GR_FUSED");
+        const bool f = e != nullptr && e[0] != '\0' && e[0] != '0';
+        if (f) std::fprintf(stderr, "strata: STRATA_GR_FUSED=1: the two-kernel hyper-connection read (another summation order)\n");
+        return f;
+    }();
+    return v;
+}
+
+template <int T, int RPL, int KS>
+__dpct_inline__ void gr_fused_down_kernel(Args m, Scratch sc, float* xs, float* red, int* flag) {
+    constexpr int SLAB = DSG * KS, NSLAB = D / SLAB, SPS = N / SLAB, RPG = SG * RPL, NJ = KS / 8;
+    static_assert(KS % 8 == 0 && N % SLAB == 0 && NSLAB <= NSLAB_MAX, "slabs never straddle streams");
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto sgp = item.get_sub_group();
+    const int t = (int) item.get_local_id(2), lane = t & (SG - 1), sg = t / SG;
+    const int g = (int) item.get_group(2), rg = g / NSLAB, slab = g - rg * NSLAB, c = slab / SPS;
+    const int col0 = slab * SLAB + sg * KS;
+    sycl::uint4 w[RPL][NJ];
+#pragma unroll
+    for (int p = 0; p < RPL; ++p) {
+        const int row = rg * RPG + p * SG + lane;
+        const bool active = row < LR || (row < PR && m.wi != nullptr);
+        if (active) {
+            const sycl::uint4* w4 = reinterpret_cast<const sycl::uint4*>(
+                (row < LR ? m.wd + (size_t) row * D : m.wi + (size_t) (row - LR) * D) + col0);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) w[p][j] = w4[j];
+        } else {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) w[p][j] = sycl::uint4(0, 0, 0, 0);
+        }
+    }
+    float ssp[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        ssp[k] = 0.0f;
+        const float gw = m.apply ? 2.0f * sigmoidf_(m.ip[k * HC + c] / (float) HC) : 0.0f;
+        for (int i = t; i < SLAB / 4; i += DTH) {
+            const int col = slab * SLAB + 4 * i;
+            sycl::float4 r = *reinterpret_cast<const sycl::float4*>(m.R + (size_t) k * D + col);
+            if (m.apply) {
+                const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(m.bo + (size_t) k * N + (col - c * N));
+                r.x() = sycl::fma(b.x(), gw, r.x()); r.y() = sycl::fma(b.y(), gw, r.y());
+                r.z() = sycl::fma(b.z(), gw, r.z()); r.w() = sycl::fma(b.w(), gw, r.w());
+            }
+            const sycl::float4 gn = *reinterpret_cast<const sycl::float4*>(m.wn + col);
+            ssp[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+            *reinterpret_cast<sycl::float4*>(xs + k * SLAB + 4 * i) =
+                sycl::float4(r.x() * gn.x(), r.y() * gn.y(), r.z() * gn.z(), r.w() * gn.w());
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < T; ++k) {
+        float v = ssp[k];
+        v += sycl::permute_group_by_xor(sgp, v, 8); v += sycl::permute_group_by_xor(sgp, v, 4);
+        v += sycl::permute_group_by_xor(sgp, v, 2); v += sycl::permute_group_by_xor(sgp, v, 1);
+        if (lane == 0) red[sg * TM + k] = v;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    if (t < T) {
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < DSG; ++ww) s += red[ww * TM + t];
+        sc.ssg[((size_t) rg * NSLAB + slab) * TM + t] = s;
+    }
+    float acc[RPL][T];
+#pragma unroll
+    for (int p = 0; p < RPL; ++p)
+#pragma unroll
+        for (int k = 0; k < T; ++k) acc[p][k] = 0.0f;
+    const float* xsg = xs + sg * KS;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        float wf[RPL][8];
+#pragma unroll
+        for (int p = 0; p < RPL; ++p) {
+            wf[p][0] = bfx(w[p][j].x(), false); wf[p][1] = bfx(w[p][j].x(), true);
+            wf[p][2] = bfx(w[p][j].y(), false); wf[p][3] = bfx(w[p][j].y(), true);
+            wf[p][4] = bfx(w[p][j].z(), false); wf[p][5] = bfx(w[p][j].z(), true);
+            wf[p][6] = bfx(w[p][j].w(), false); wf[p][7] = bfx(w[p][j].w(), true);
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xsg + k * SLAB + 8 * j);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xsg + k * SLAB + 8 * j + 4);
+#pragma unroll
+            for (int p = 0; p < RPL; ++p) {
+                float a = acc[p][k];
+                a = sycl::fma(wf[p][0], x0.x(), a); a = sycl::fma(wf[p][1], x0.y(), a);
+                a = sycl::fma(wf[p][2], x0.z(), a); a = sycl::fma(wf[p][3], x0.w(), a);
+                a = sycl::fma(wf[p][4], x1.x(), a); a = sycl::fma(wf[p][5], x1.y(), a);
+                a = sycl::fma(wf[p][6], x1.z(), a); a = sycl::fma(wf[p][7], x1.w(), a);
+                acc[p][k] = a;
+            }
+        }
+    }
+    float* pr = xs;
+    item.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+    for (int p = 0; p < RPL; ++p)
+#pragma unroll
+        for (int k = 0; k < T; ++k) pr[(sg * T + k) * RPG + p * SG + lane] = acc[p][k];
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * RPG; x += DTH) {
+        const int k = x / RPG, l = x - k * RPG, r = rg * RPG + l;
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < DSG; ++ww) s += pr[(ww * T + k) * RPG + l];
+        if (r < PR) sc.part[((size_t) k * NSLAB + slab) * PR + r] = s;
+    }
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+    item.barrier(sycl::access::fence_space::global_and_local);
+    if (t == 0) {
+        sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                         sycl::access::address_space::global_space> cnt(sc.cnt[rg]);
+        *flag = cnt.fetch_add(1u) == (unsigned) (NSLAB - 1) ? 1 : 0;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    if (*flag == 0) return;
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+    float* rsS = red;
+    if (t < T * HC) {
+        const int k = t / HC, cc = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < SPS; ++j) ss += sc.ssg[((size_t) rg * NSLAB + cc * SPS + j) * TM + k];
+        const float r = sycl::rsqrt(ss / (float) N + m.eps);
+        rsS[k * HC + cc] = r;
+        if (rg == 0) m.rs[k * HC + cc] = r;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * RPG; x += DTH) {
+        const int k = x / RPG, l = x - k * RPG, r = rg * RPG + l;
+        if (r < LR || (r < PR && m.wi != nullptr)) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < SPS; ++j) p += sc.part[((size_t) k * NSLAB + cc * SPS + j) * PR + r];
+                sum = sycl::fma(rsS[k * HC + cc], p, sum);
+            }
+            if (r >= LR) {
+                m.inj[k * HC + r - LR] = sum;
+            } else {
+                const float xx = sum / (float) HC;
+                m.lo[k * LR + r] = xx / (1.0f + sycl::native::exp(-xx));
+            }
+        }
+    }
+    if (t == 0) sc.cnt[rg] = 0u;
+}
+
+constexpr int UP_COLS_F = 16, UQF = 4, UKQF = LR / UQF;
+template <int T>
+__dpct_inline__ void gr_fused_up_kernel(Args m, float* lo /*[T][LR]*/, float* pr /*[UQF][T][64]*/, float* gs /*[T][HC][16]*/) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = (int) item.get_local_id(2), lane = t & (SG - 1), sg = t / SG;
+    const int cg = sg % 4, q = sg / 4;
+    const int d0 = (int) item.get_group(2) * UP_COLS_F;
+    const int c = lane / 4, d = d0 + cg * 4 + (lane & 3), i = c * N + d;
+    constexpr int NJ = UKQF / 8;
+    sycl::uint4 w[NJ];
+    const sycl::uint4* w4 = reinterpret_cast<const sycl::uint4*>(m.wu + (size_t) i * LR + q * UKQF);
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) w[j] = w4[j];
+    for (int x = t; x < T * LR; x += DTH) lo[x] = m.lo[x];
+    item.barrier(sycl::access::fence_space::local_space);
+    float acc[T];
+#pragma unroll
+    for (int k = 0; k < T; ++k) acc[k] = 0.0f;
+    const float* lq = lo + q * UKQF;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const float wf[8] = {bfx(w[j].x(), false), bfx(w[j].x(), true), bfx(w[j].y(), false), bfx(w[j].y(), true),
+                             bfx(w[j].z(), false), bfx(w[j].z(), true), bfx(w[j].w(), false), bfx(w[j].w(), true)};
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(lq + k * LR + 8 * j);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(lq + k * LR + 8 * j + 4);
+            float a = acc[k];
+            a = sycl::fma(wf[0], x0.x(), a); a = sycl::fma(wf[1], x0.y(), a);
+            a = sycl::fma(wf[2], x0.z(), a); a = sycl::fma(wf[3], x0.w(), a);
+            a = sycl::fma(wf[4], x1.x(), a); a = sycl::fma(wf[5], x1.y(), a);
+            a = sycl::fma(wf[6], x1.z(), a); a = sycl::fma(wf[7], x1.w(), a);
+            acc[k] = a;
+        }
+    }
+    const int rw = cg * SG + lane;
+#pragma unroll
+    for (int k = 0; k < T; ++k) pr[(q * T + k) * 64 + rw] = acc[k];
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * 64; x += DTH) {
+        const int k = x / 64, s = x - k * 64, cgs = s / SG, l = s - cgs * SG;
+        const int cs = l / 4, ds = d0 + cgs * 4 + (l & 3), is = cs * N + ds;
+        float u = 0.0f;
+#pragma unroll
+        for (int qq = 0; qq < UQF; ++qq) u += pr[(qq * T + k) * 64 + s];
+        float rv = m.R[(size_t) k * D + is];
+        if (m.apply) {
+            rv = sycl::fma(m.bo[(size_t) k * N + ds], 2.0f * sigmoidf_(m.ip[k * HC + cs] / (float) HC), rv);
+            m.R_out[(size_t) k * D + is] = rv;
+        }
+        const float xx = rv * m.wn[is] * m.rs[k * HC + cs];
+        gs[(k * HC + cs) * UP_COLS_F + (ds - d0)] = xx * sigmoidf_(u);
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int x = t; x < T * UP_COLS_F; x += DTH) {
+        const int k = x / UP_COLS_F, col = x - k * UP_COLS_F;
+        float s2 = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) s2 += gs[(k * HC + cc) * UP_COLS_F + col];
+        m.mixed[(size_t) k * N + d0 + col] = s2 / (float) HC;
+    }
+}
+
+// 2 rows per lane x 80 columns per sub-group on 2560-wide geometry (32 columns when N is not a multiple of 1280)
+constexpr int DOWN_RPL_F = 2, DOWN_KS_F = (N % (DSG * 80) == 0) ? 80 : 32;
+template <int T>
+void launch_fused_down(sycl::queue* st, const Args& m, Scratch sc) {
+    constexpr int RPL = DOWN_RPL_F, KS = DOWN_KS_F;
+    constexpr int SLAB = DSG * KS, NSLAB = D / SLAB, RPG = SG * RPL, NRG = (PR + RPG - 1) / RPG;
+    static_assert(NRG <= NRG_MAX, "the scratch holds every row group");
+    constexpr size_t XS = (size_t) T * SLAB > (size_t) DSG * T * RPG ? (size_t) T * SLAB : (size_t) DSG * T * RPG;
+    st->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> xs(sycl::range<1>(XS), cgh);
+        sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) DSG * TM), cgh);
+        sycl::local_accessor<int, 1> flag(sycl::range<1>(1), cgh);
+        cgh.parallel_for<dpct_kernel_name<class gr_fused_down_sycl, dpct_kernel_scalar<T>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, NRG * NSLAB * DTH), sycl::range(1, 1, DTH)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                gr_fused_down_kernel<T, RPL, KS>(m, sc, xs.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                                 red.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                                 flag.get_multi_ptr<sycl::access::decorated::no>().get());
+            });
+    });
+}
+template <int T>
+void launch_fused_up(sycl::queue* st, const Args& m) {
+    st->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> lo(sycl::range<1>((size_t) T * LR), cgh);
+        sycl::local_accessor<float, 1> pr(sycl::range<1>((size_t) UQF * T * 64), cgh);
+        sycl::local_accessor<float, 1> gs(sycl::range<1>((size_t) T * HC * UP_COLS_F), cgh);
+        cgh.parallel_for<dpct_kernel_name<class gr_fused_up_sycl, dpct_kernel_scalar<T>>>(
+            sycl::nd_range<3>(sycl::range(1, 1, (N / UP_COLS_F) * DTH), sycl::range(1, 1, DTH)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                gr_fused_up_kernel<T>(m, lo.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                      pr.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                      gs.get_multi_ptr<sycl::access::decorated::no>().get());
+            });
+    });
+}
+template <int T>
+void read_fused_t(sycl::queue* st, const Args& m, Scratch sc) {
+    launch_fused_down<T>(st, m, sc);
+    launch_fused_up<T>(st, m);
+}
+
+bool read(const GrMulti& m, sycl::queue* st) {
+    Args args;
+    if (!gr_q8::args_of(m, args)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(stderr, "strata: STRATA_GR_FUSED: a hyper-connection read whose rows are not at the fixed strides "
+                                 "takes the default read\n");
+        return false;
+    }
+    const Scratch sc = gr_q8::scratch_of(st);
+    switch (m.T) {
+        case 1: read_fused_t<1>(st, args, sc); break;
+        case 2: read_fused_t<2>(st, args, sc); break;
+        case 3: read_fused_t<3>(st, args, sc); break;
+        case 4: read_fused_t<4>(st, args, sc); break;
+        case 5: read_fused_t<5>(st, args, sc); break;
+        case 6: read_fused_t<6>(st, args, sc); break;
+        case 7: read_fused_t<7>(st, args, sc); break;
+        default: read_fused_t<8>(st, args, sc); break;
+    }
+    return true;
+}
+}  // namespace gr_fused
 
 }  // namespace
+
+void fused_gr_q8_0_split_host(const uint8_t* blocks, uint8_t* out, int64_t rows, int64_t K) {
+    const int64_t nb = K / 32;
+    uint8_t* qs = out;
+    uint8_t* ds = out + (size_t) rows * K;
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* src = blocks + (size_t) (r * nb + b) * 34;
+            std::memcpy(ds + (size_t) (r * nb + b) * 2, src, 2);
+            std::memcpy(qs + (size_t) r * K + b * 32, src + 2, 32);
+        }
+}
+
+void fused_gr_set_fused(int on) { gr_fused::g_override.store(on < 0 ? -1 : (on != 0 ? 1 : 0)); }
 
 // one partials buffer per queue (the verifier's and the drafter's launches never share a queue; within a queue the
 // launches are ordered, and a graph capture records the pointer)
@@ -3157,6 +3857,10 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     m.xn = xn_scratch;
     m.T = n_tok;
     dpct::queue_ptr st = strata::q_of(stream);
+    // STRATA_HC_Q8=1: the Q8_0 projections native_dense loaded (null otherwise: the BF16 read below, as before)
+    if (a[0].q8_down != nullptr && a[0].q8_up != nullptr && gr_q8::read(m, st)) return false;
+    // STRATA_GR_FUSED=1: the two-kernel BF16 read above (another summation order - opt-in; unset: the reads below)
+    if (gr_fused::on() && gr_fused::read(m, st)) return false;
     if(gr_soa_enabled() && (n_tok==1||n_tok==2||n_tok==4)){
         if(!gf_enabled(st,m)||!gf_phase("down")||gf_phase("up")||!gr_combo_silu_enabled()||!gr_up_rows16_enabled())
             throw std::logic_error("B60 GR cache requires the measured GR control combination");
@@ -3298,10 +4002,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const bool cached_norm=!gf_enabled(st,m)&&g_gr_cached_norm_mode>0&&g_gr_norm_direct_bounds&&gr_norm_split()&&
         gr_down_sliced()&&gr_cached_norm_safe(a,n_tok,xn_scratch);
     m.part = down_partials(st);
-    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(), false);
+    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(),
+                                                         strata::core::kCompiledGeometry.n_embd != 2560);
     static const bool reuse_lo = strata::bm_default_on("STRATA_GR_LO_REUSE", st->get_device());
     if ((reuse_norm || reuse_lo) && !cached_norm && !gf_enabled(st, m) && gr_norm_split() && gr_down_sliced() &&
-        !gr_more_groups(st) && !gr_large_grf(st) && !gr_up_ilp() && gr_up_cols() == UPM_COLS &&
+        !gr_more_groups(st) && !gr_large_grf(st) &&
+        (strata::core::kCompiledGeometry.n_embd != 2560 || (!gr_up_ilp() && gr_up_cols() == UPM_COLS)) &&
         strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Battlemage &&
         gr_reuse_safe(a, n_tok, xn_scratch)) {
         m.cached_norm = reuse_norm;
@@ -3314,9 +4020,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         (void) note;
     }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         if(cached_norm)
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_norm_cached_write>>(
                 sycl::nd_range<3>(sycl::range(1,1,n_tok*HC)*sycl::range(1,1,THREADS),sycl::range(1,1,THREADS)),
@@ -3334,7 +4037,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::nd_range<3>(sycl::range(1, 1, n_tok) *
                                   sycl::range(1, 1, THREADS),
                               sycl::range(1, 1, THREADS)),
-            exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
                 gr_norm_multi_kernel(m);
             });

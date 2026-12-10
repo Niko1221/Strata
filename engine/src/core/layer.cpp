@@ -23,6 +23,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -420,7 +421,14 @@ project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, 
 if (native_router_enabled() && g.n_expert == 512 && k == 10) {
     try { native_router_top10(b.logits, b.ids, b.weights, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-} else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+}
+#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router takes the native kernel too
+else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) {
+    try { native_router_topk_logits(b.logits, b.ids, b.weights, 1, stream); }
+    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+}
+#endif
+else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
 //      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
@@ -444,6 +452,9 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace strata::kernels;
     const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
+#ifdef STRATA_Q4_OPT
+                         !(native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) &&
+#endif
                          !std::getenv("STRATA_ROUTE_PER_TOKEN");
     if (!batched || n == 1) {
         for (int t = 0; t < n; ++t) {
@@ -654,6 +665,37 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
+#if defined(STRATA_USE_HIP)
+    // HIP: every array's new chunks are mapped BEFORE the first of them is written.  Zeroing an array's chunks before the next
+    // array is mapped faulted on an R9700 (gfx1201, ROCm 7.10, about one start in two of the Compact main route): the fill of
+    // the INT8 K/V's K-scale chunk, then the map of the V-scale chunk right next to it, and the first write there hit an
+    // unmapped page (amdgpu page fault, shader write) although hipMemMap and hipMemSetAccess had returned success - in 18 of
+    // 18 traced failures exactly that chunk.  A synchronize between the map and the fill did not help (4 of 10 starts still
+    // failed), mapping the whole pool first did (20 of 20).  The surfacing error is the next pool's hipMemAddressReserve
+    // ("an illegal memory access") or session_init's zeroing.
+    std::vector<int64_t> fresh;
+    bool mapped_all = true;
+    for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
+        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
+        const size_t had = fresh.size();
+        for (int64_t c = c0; c < c1; ++c)
+            if (!p.range.mapped(c)) fresh.push_back(c);
+        if (fresh.size() == had) continue;
+        if (!p.range.map_range(c0, c1, take)) {
+            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
+                         fresh.size() - had);
+            mapped_all = false;
+        }
+    }
+    // what the chunks held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is - also the
+    // ones a failed map left mapped, which a later grow no longer counts as new
+    for (const int64_t c : fresh)
+        if (p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+            std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+    return mapped_all;
+#else
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
@@ -674,6 +716,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
             }
     }
     return true;
+#endif
 }
 }  // namespace
 

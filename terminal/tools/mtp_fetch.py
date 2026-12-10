@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -129,6 +130,76 @@ SHA256 = {
 }
 
 
+# Qwen/Qwen4-35B-A3B at QWEN4_REVISION: sha256 of every `mtp.*` tensor's bytes (31 tensors, 1,717,249,536 bytes).  Qwen replaced the draft layer
+# on 2026-12-07 (revision e45bb952, "Update MTP weights (1207)"; only model-00031/32/33-of-00033.safetensors changed, so all 31 hashes are new;
+# the first set, from revision 849378c8 of 2026-12-04, is gone).  Read from Hugging Face at that revision, then checked tensor by tensor against
+# ModelScope's copy (which already served the new files, so the old pins refused them there).  The Qwen4 GGUF build's draft layer is built
+# from these; ModelScope's copy and any HF_ENDPOINT mirror are checked against them too (#7909).
+SHA256_QWEN4 = {
+    "mtp.fc_embedding.weight":
+        "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
+    "mtp.fc_hidden.weight":
+        "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e",
+    "mtp.hyper_connection_mixer.hc_norm.weight":
+        "7fe76e763722551197a07994ae8552c912034550d07b01b9b8edbc259bb797cc",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
+        "898077b1da50ec6ce16d54395767b3768beaa807c55d206b02883c242aca9612",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
+        "9ba21fb29d27f4aacc5dc3f442968f4c6672d7088a9d606319ff9568ffc230b2",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
+        "a0f3d461ed630bec495e6c6c899c3cd78ace97d3a6d1264a2abd8fcf2b4890d7",
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
+        "336fba48c08dda383938bb3a878a288bd5d0f8b138b8273a8c223ef168d2a3ab",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
+        "0fdb944192c862a9ab56e62ebddb6ad12da795322b6e27b68ff2b98bc47f9c43",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
+        "9b9f446f00d2c16dfe80e4919f8b2d4c8968c3ef6eebdbfe0c7a539ce9c98fe2",
+    "mtp.layers.0.mlp.experts.down_proj":
+        "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2",
+    "mtp.layers.0.mlp.experts.gate_up_proj":
+        "8ccb949cc60ecac36b928e4ea4efd20d6fe5fd19e1ca2cfc01c14af2ef522ae7",
+    "mtp.layers.0.mlp.gate.weight":
+        "c9365d750b39777d11926b113d34ce68d758189814a0a9537df9cd62158b12cd",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight":
+        "41e071e14f7464d1c4a19948722f8cd31456ef41c3f1f5457bcead5b8fac5e1e",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
+        "43b5d46de6d04c37b94e62b8a327cf7cdeea69ed7104837ece24c55e04e7621a",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight":
+        "ca785076d6ba11d0f4f1e2df0058dad53349a99d8f5bcca2c4dfbda9987512e2",
+    "mtp.layers.0.mlp.shared_expert_gate.weight":
+        "bc5a6ad5344a6e14be3446949ee8d7e2dc02faedb819f5c013660d0fd0a80f73",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
+        "83312096d21b8755327833969d150310de9a85c22c49a338d1253c2a80debd6a",
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
+        "4752d33e05fa5f8a183510636851fff1b06af81de4a235e24f3434bd6edbfd53",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
+        "6780d4fc86fb626d1a17ee0f05a6a7af65bad397c7600e5a858acf22dcaa44ee",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
+        "a013bc35e1cb5f465073b7c66e579a808b612186d6e0152a6653225180dbb076",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
+        "f097baf304d8b70eaa45770a04665a719dfef8047cab88bf843360f2ecb6c867",
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
+        "588c363f1acef0bd14e377b5d6b8867b3d499532b3977de3ddd05b2693067e51",
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
+        "d487a011f3ade242d923f35826f8b71b82b59181cfdee7149f6398b1964c5b86",
+    "mtp.layers.0.self_attn.k_norm.weight":
+        "789aff916950077da61a3dc0f25cb61473026870a4f8d8537aeb813b07b2bd9b",
+    "mtp.layers.0.self_attn.k_proj.weight":
+        "1793e0a7fe34afeee576e3368cdf575ebdaf2c8dae6e39a1625d9183ce1daa35",
+    "mtp.layers.0.self_attn.o_proj.weight":
+        "5a875408308e90a3321c7be1cbb63bf05d3ca2df6f36de2cd67233e1dfa27de6",
+    "mtp.layers.0.self_attn.q_norm.weight":
+        "b635fe5bfdd3d16d0000888aaece244c85c022591632c75b1dd1f6b04dfe5499",
+    "mtp.layers.0.self_attn.q_proj.weight":
+        "a889bfdf0209aecc1822ddbe85c4f1279f188cd2c67937ac2c48f90e9fb6b473",
+    "mtp.layers.0.self_attn.v_proj.weight":
+        "e080919f317ad8bc419035854effdb687d758ec95253600d4f8346db5f1c24d1",
+    "mtp.pre_fc_norm_embedding.weight":
+        "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5",
+    "mtp.pre_fc_norm_hidden.weight":
+        "8c5018a0100ac3be3ed17fdc85597df9532d1e363aec845171fcd8bc8127f3e7",
+}
+
 # Hugging Face answers a /resolve/ address with a redirect to a signed CDN address (valid for about an hour).  Every range of a
 # tensor used to go through that redirect and a fresh connection to it; the CDN address of the first answer is reused now
 # (and forgotten after any error, so the next try asks again).
@@ -155,6 +226,7 @@ def get(url, start=None, end=None, retries=6):
     a server that never answered in this run, or a computer that is offline, stops the fetch at once (NetFailure, with the plain sentence);
     after that a failed range is tried `retries` times."""
     for attempt in range(retries):
+        counted = 0                                     # bytes of this try already shown in the progress line (taken back when the try fails)
         try:
             used = _final(url)
             req = urllib.request.Request(used, headers={"User-Agent": "strata-mtp-fetch"})
@@ -165,7 +237,20 @@ def get(url, start=None, end=None, retries=6):
             with answer as r:
                 if start is not None:
                     check_range(r.status, r.headers.get("Content-Range"), start, end)
-                data = r.read()
+                if _PROGRESS[0] is None or start is None:
+                    data = r.read()
+                else:
+                    # the progress line counts bytes as they ARRIVE, not when a whole range is done: a 16 MiB range at 40 KB/s takes 7 minutes, and a
+                    # line that moves only then looked like a hang (#7918)
+                    buf = bytearray()
+                    while True:
+                        block = r.read(256 << 10)
+                        if not block:
+                            break
+                        buf += block
+                        counted += len(block)
+                        _PROGRESS[0].add(len(block))
+                    data = bytes(buf)
                 landed = getattr(r, "geturl", lambda: url)()
             if start is not None and len(data) != end - start + 1:
                 raise IOError("short range read: %d of %d" % (len(data), end - start + 1))
@@ -175,6 +260,8 @@ def get(url, start=None, end=None, retries=6):
             _ANY_BYTES[0] = True
             return data
         except Exception as e:  # network errors are retried, then surfaced
+            if counted and _PROGRESS[0] is not None:
+                _PROGRESS[0].add(-counted)
             with _cdn_lock:
                 _cdn.pop(url, None)
             if isinstance(e, netpolicy.NetFailure) and (e.kind == "offline" or not _ANY_BYTES[0]):
@@ -185,20 +272,48 @@ def get(url, start=None, end=None, retries=6):
             print("retry %s: %s" % (url, e), file=sys.stderr)
 
 
+_PROGRESS = [None]          # the Progress of this fetch: get() counts the bytes of a range as they arrive
+
+
 class Progress:
     """One line a couple of seconds, `MTP draft layer: 1.23 / 5.04 GB (24%)`: the form of setup's own download line, so the app's
-    progress parser (tools/strata_mcp.py install_progress) shows it.  `done` counts what an earlier run already has."""
+    progress parser (tools/strata_mcp.py install_progress) shows it.  `done` counts what an earlier run already has.  Bytes are added as
+    they arrive (get()), so the line moves while a slow range is still coming; `last_byte` and `samples` are what the Watchdog reads."""
     LABEL = "MTP draft layer"
 
-    def __init__(self, total, done=0, every=2.0, out=None):
+    def __init__(self, total, done=0, every=2.0, out=None, clock=time.monotonic):
         self.total, self.done, self.every, self.out = total, done, every, out or sys.stderr
+        self.clock = clock
         self.last = 0.0
         self.lock = threading.Lock()
+        self.started = clock()
+        self.last_byte = self.started
+        self.run_bytes = 0                              # bytes that arrived in this run (not what an earlier run left)
+        self.samples = [(self.started, 0)]              # (time, run_bytes) every second or so: the pace over the last minutes
 
     def add(self, n):
         with self.lock:
             self.done += n
+            self.run_bytes += n
+            now = self.clock()
+            if n > 0:
+                self.last_byte = now
+            if now - self.samples[-1][0] >= 1.0:
+                self.samples.append((now, self.run_bytes))
+                del self.samples[:-600]
             self.show()
+
+    def pace(self, window: float):
+        """(bytes per second over the last `window` seconds, seconds covered) of what has arrived in this run."""
+        with self.lock:
+            now, cur = self.clock(), self.run_bytes
+            old = self.samples[0]
+            for s in self.samples:
+                if now - s[0] <= window:
+                    break
+                old = s
+        span = max(now - old[0], 1e-6)
+        return (cur - old[1]) / span, span
 
     def show(self, force=False):
         now = time.monotonic()
@@ -207,8 +322,73 @@ class Progress:
         self.last = now
         if self.total > 0:
             done = max(0, min(self.done, self.total))
-            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, done / 1e9, self.total / 1e9, 100 * done // self.total),
-                  file=self.out, flush=True)
+            pct = 100 if done >= self.total else min(99, 100 * done // self.total)
+            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, done / 1e9, self.total / 1e9, pct), file=self.out, flush=True)
+
+
+SLOW = 6                    # exit code: the download is too slow or stalled for good; the draft layer is optional, so setup goes on without it
+STALL_SAY_S = 30.0          # no byte for this long: the line says so (once a minute)
+GIVE_UP_IDLE_S = 300.0      # no byte for this long: given up
+WINDOW_S = 180.0            # the pace is judged over this long (and not before it has passed)
+MAX_MINUTES = 30.0          # given up when the rest would take longer than this at the pace of the last WINDOW_S seconds (STRATA_MTP_MAX_MIN, 0 = never)
+
+
+def max_minutes() -> float:
+    try:
+        return float((os.environ.get("STRATA_MTP_MAX_MIN") or "").strip() or MAX_MINUTES)
+    except ValueError:
+        return MAX_MINUTES
+
+
+def verdict(p, source: str, max_min: float, idle_s=None, now=None):
+    """What the watchdog says about a fetch in progress: None (go on), ("stall", words) or ("giveup", words).  Pure: tests drive it with a clock."""
+    now = p.clock() if now is None else now
+    idle = now - p.last_byte if idle_s is None else idle_s
+    rest = max(p.total - p.done, 0)
+    if max_min > 0 and idle >= GIVE_UP_IDLE_S:
+        return "giveup", ("no data for %d minutes from %s at %d%% of the draft layer" % (idle // 60, source, 100 * p.done // max(p.total, 1)))
+    if max_min > 0 and now - p.started >= WINDOW_S:
+        rate, span = p.pace(WINDOW_S)
+        if span >= WINDOW_S * 0.9 and rest / max(rate, 1.0) > max_min * 60:
+            return "giveup", ("%s gives %.2f MB/s: the %.2f GB still to come would take %s"
+                              % (source, rate / 1e6, rest / 1e9, ("%d hours" % round(rest / max(rate, 1.0) / 3600)) if rest / max(rate, 1.0) >= 7200
+                                 else "%d minutes" % round(rest / max(rate, 1.0) / 60)))
+    if idle >= STALL_SAY_S:
+        return "stall", "no data for %d s from %s: the connection is stalled; it keeps trying" % (idle, source)
+    return None
+
+
+class Watchdog(threading.Thread):
+    """Says so when the fetch stalls, and ends it (exit SLOW) when it would take longer than max_minutes() or nothing comes for 5 minutes: the
+    draft layer is optional, so a download that crawls (Hugging Face throttled a Linux box to 40 KB/s: hours of silence, #7918) must not hold
+    the install.  What came is kept; the next run resumes it."""
+
+    def __init__(self, progress, source: str, every: float = 5.0, exit_fn=None, out=None):
+        super().__init__(daemon=True, name="mtp-watchdog")
+        self.p, self.source, self.every, self.out = progress, source, every, out or sys.stderr
+        self.exit_fn = exit_fn or os._exit
+        self.stop = threading.Event()
+        self.said = -1e9
+
+    def check(self):
+        v = verdict(self.p, self.source, max_minutes())
+        if v is None:
+            return None
+        kind, words = v
+        now = self.p.clock()
+        if kind == "stall":
+            if now - self.said >= 60:
+                self.said = now
+                print("  [!]  %s" % words, file=self.out, flush=True)
+            return v
+        print("  [!]  The draft layer (MTP) is skipped for now: %s. The model works without it (a little slower); run setup again later, or use "
+              "--source modelscope, to get it. What was downloaded is kept." % words, file=self.out, flush=True)
+        self.exit_fn(SLOW)
+        return v
+
+    def run(self):
+        while not self.stop.wait(self.every):
+            self.check()
 
 
 def lock_folder(out, wait=900.0):
@@ -331,9 +511,34 @@ def check_range(status, content_range, start, end):
         raise IOError("range request answered with Content-Range %r, not %s..." % (content_range, want))
 
 
+QWEN4_REPO = "Qwen/Qwen4-35B-A3B"
+QWEN4_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"       # = strata_control/qwen4_family.HF_REVISION (a test keeps the two equal)
+
+
+def pins() -> dict:
+    """The pinned SHA256 of every tensor this run reads (name -> hex), {} when it reads something that is not pinned.  Flash-Next: the pinned
+    revision (SHA256 above).  Qwen4-35B-A3B (the GGUF build's draft layer, #7909): its pinned revision on Hugging Face (or a mirror of it,
+    HF_ENDPOINT) or ModelScope's copy, which serves the repository's current files - every tensor is checked either way."""
+    if "/%s/" % QWEN4_REPO in REPO:
+        if "/resolve/%s/" % QWEN4_REVISION in REPO or "modelscope" in REPO.split("/")[2]:
+            return SHA256_QWEN4
+        return {}
+    return SHA256 if REPO == PINNED else {}
+
+
 def pinned():
     """The tensors' hashes are the pinned revision's: they apply when this run reads that revision."""
-    return REPO == PINNED
+    return bool(pins())
+
+
+def pick_chunk(nbytes: int, workers: int) -> int:
+    """The size of one range request.  Many small ranges cost a request each (seconds before the first byte on Hugging Face's Xet CDN, and
+    a TCP slow start); the tensor is cut so that each connection gets about one range: 64 MiB for a 1 GiB tensor over 16 connections, at
+    most 256 MiB, at least 16 MiB.  One connection: 64 MiB as before."""
+    if workers <= 1:
+        return 64 << 20
+    per = -(-nbytes // workers)
+    return max(16 << 20, min(256 << 20, -(-per // (1 << 20)) * (1 << 20)))
 
 
 def sha256_of(path):
@@ -421,7 +626,6 @@ def fetch(out, only):
     os.makedirs(tdir, exist_ok=True)
     manifest = []
     workers = connections()
-    chunk = (16 if workers > 1 else 64) << 20
     todo = [r for r in rows if not only or only in r["name"]]
     have_all = 0
     for r in todo:
@@ -429,10 +633,22 @@ def fetch(out, only):
         if os.path.exists(tp):
             have_all += min(os.path.getsize(tp), r["bytes"])
     progress = Progress(sum(r["bytes"] for r in todo), have_all)
+    _PROGRESS[0] = progress
     progress.show(force=True)
+    source = urllib.parse.urlsplit(REPO).netloc or REPO
+    print("  The draft layer's tensors: %d (%.2f GB), read from %s" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source),
+          file=sys.stderr, flush=True)
+    Watchdog(progress, source).start()
+    table = pins()
+    if not table:
+        print("  [!]  %s: this revision has no pinned SHA-256 for its tensors, so they are used as downloaded and not checked" % source,
+              file=sys.stderr, flush=True)
     for r in todo:
         path = os.path.join(tdir, r["name"] + ".bin")
-        want = SHA256.get(r["name"]) if pinned() else None
+        chunk = pick_chunk(r["bytes"], workers)
+        want = table.get(r["name"])
+        if table and want is None:
+            sys.exit("%s is not one of the tensors this revision's draft layer is pinned to: the checkpoint is not the one Strata expects" % r["name"])
         if os.path.exists(path) and not same and (
                 want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
             os.remove(path)
@@ -447,8 +663,7 @@ def fetch(out, only):
                     pos = r["start"] + have
                     for data in ranged(REPO + r["shard"], pos, r["end"], chunk, workers):
                         f.write(data)
-                        pos += len(data)
-                        progress.add(len(data))
+                        pos += len(data)                # (the progress line was fed by get(), as the bytes arrived)
             except (OSError, urllib.error.URLError) as e:
                 # #3214: a timeout or a dropped connection mid-tensor ends only this try: what was written stays, the next try
                 # continues after it with fewer connections (a link that drops 16 at once often holds 4)
@@ -493,7 +708,7 @@ def verify(out):
     except (OSError, ValueError):
         stamps = {}
     bad, good = [], {}
-    for name, want in sorted(SHA256.items()):
+    for name, want in sorted(pins().items()):
         path = os.path.join(tdir, name + ".bin")
         if not os.path.exists(path):
             bad.append(name)

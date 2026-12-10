@@ -5,14 +5,14 @@
 #         [-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native] [-DSTRATA_PORTABLE=OFF]
 #         [-DSTRATA_VISION_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx (oneAPI sourced; Linux)]
 #         [-DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS="gfx1200;gfx1201" + the HIP compiler the engine build uses]
-#         [-DSTRATA_VISION_ORACLES=ON: also the test oracles that need llama.cpp's mtmd (strata-vision-prep-oracle, strata-vision-gguf-test), from
-#          LLAMA_DIR = the vendored third_party/strata-llama; nothing of it reaches strata-vision]
+#         [-DSTRATA_VISION_ORACLES=ON -DLLAMA_DIR=<a llama.cpp checkout at the pin, outside this repository>: also the test oracle that needs llama.cpp's
+#          mtmd (strata-vision-prep-oracle); nothing of it reaches strata-vision]
 #   cmake --build build-vision --target strata-vision
 #
 # Portable (AVX2 baseline) is the default, so a reader built without extra flags runs on any AVX2 PC: the 0.1.32 release's encoder was built native on an
 # AVX-512 machine and stopped with an illegal instruction elsewhere (#411 #412 #419).  setup.py, which builds for the PC it runs on, passes
 # -DSTRATA_PORTABLE=OFF.  The CPU tower picks its kernel tier at run time (tools/vision/own/cpu_caps.h), so the flag only decides the generic code's floor.
-# -DLLAMA_DIR is read only with STRATA_VISION_ORACLES=ON (the package scripts and setup pass it no longer).
+# -DLLAMA_DIR is read only with STRATA_VISION_ORACLES=ON (the package scripts and setup never pass it).
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "the oldest macOS the binaries run on")
 project(strata_vision C CXX)
@@ -22,7 +22,7 @@ if(DEFINED CACHE{GGML_CCACHE})
   option(GGML_CCACHE "ggml: use ccache if available" ON)
 endif()
 
-set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../engine/third_party/strata-llama" CACHE PATH "llama.cpp tree for the test oracles only (STRATA_VISION_ORACLES)")
+set(LLAMA_DIR "" CACHE PATH "a llama.cpp checkout at the pin (engine/third_party/ggml/VERSION.txt), outside this repository: for the test oracle only (STRATA_VISION_ORACLES)")
 option(STRATA_VISION_CUDA "run the vision encoder on an NVIDIA GPU (our tower with cuBLAS)" OFF)
 option(STRATA_VISION_HIP "run the vision encoder on an AMD GPU (our tower with hipBLAS); the program is named strata-vision-hip" OFF)
 option(STRATA_VISION_SYCL "run the vision encoder on an Intel GPU (our tower with oneMKL, needs the oneAPI icx/icpx compilers); the program is named strata-vision-sycl" OFF)
@@ -123,8 +123,11 @@ target_compile_features(strata-vision-arch-test PRIVATE cxx_std_17)
 set_target_properties(strata-vision-arch-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 if(STRATA_VISION_ORACLES)
-  # Test oracles only: llama.cpp's mtmd at the vendored pin, CPU only, for the picture-preparation check (own/oracle_prep.cpp, the class mtmd_tokenize uses) and
-  # the vocabulary-only GGUF open (gguf_meta_test.cpp).  No package carries them, and strata-vision never links them.
+  # Test oracle only: llama.cpp's mtmd from an EXTERNAL checkout (-DLLAMA_DIR; the tree is not part of this repository), CPU only, for the
+  # picture-preparation check (own/oracle_prep.cpp, the class mtmd_tokenize uses).  No package carries it, and strata-vision never links it.
+  if(NOT EXISTS "${LLAMA_DIR}/tools/mtmd/mtmd.h")
+    message(FATAL_ERROR "STRATA_VISION_ORACLES needs -DLLAMA_DIR=<a llama.cpp checkout at the pin>: it is not vendored")
+  endif()
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   foreach(_o LLAMA_BUILD_COMMON LLAMA_BUILD_TOOLS LLAMA_BUILD_TESTS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_OPENSSL LLAMA_CURL
              GGML_BACKEND_DL GGML_CUDA GGML_HIP GGML_SYCL GGML_METAL GGML_OPENMP)
@@ -137,9 +140,4 @@ if(STRATA_VISION_ORACLES)
   target_include_directories(strata-vision-prep-oracle PRIVATE ${LLAMA_DIR}/tools/mtmd ${LLAMA_DIR}/ggml/include ${LLAMA_DIR}/include)
   target_compile_features(strata-vision-prep-oracle PRIVATE cxx_std_17)
   set_target_properties(strata-vision-prep-oracle PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-  # opens a GGUF that has tensor types llama.cpp does not know (a Gyro quantization's TQK6 / TQK7) for its vocabulary only
-  add_executable(strata-vision-gguf-test EXCLUDE_FROM_ALL gguf_meta_test.cpp)
-  target_link_libraries(strata-vision-gguf-test PRIVATE llama)
-  target_compile_features(strata-vision-gguf-test PRIVATE cxx_std_17)
-  set_target_properties(strata-vision-gguf-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()

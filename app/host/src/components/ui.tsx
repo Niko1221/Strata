@@ -15,9 +15,9 @@ import { dismissActionError, dismissToast, holdToast, releaseToast, useStore } f
 import { isTopSurface, useSurfaceFocus } from '../lib/focus';
 import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /* -------------------------------------------------------------------- icon */
-export type IconName = 'pause' | 'play' | 'activity' | 'plus' | 'shield' | 'computer'
+export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
 // Authored for the shell: see docs/design-system-notes.md.
- | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
+ | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
 export function Icon({ name, size, className, style, }: {
     name: IconName;
     size?: number;
@@ -25,7 +25,7 @@ export function Icon({ name, size, className, style, }: {
     style?: CSSProperties;
 }) {
     return (<svg className={cx('st-icon', className)} style={{ width: size, height: size, ...style }} aria-hidden="true" focusable="false">
-      <use href={`/icons/sprite.svg#i-${name}`}/>
+      <use href={`/icons/sprite.svg?v=2#i-${name}`}/>
     </svg>);
 }
 /* ------------------------------------------------------------------ button */
@@ -478,15 +478,15 @@ export function Toasts() {
     return (<div className="st-toasts" aria-live="polite">
       {tr(toasts.map((t) => (<div key={t.id} className="st-toast st-toast--toned" data-tone={t.tone} data-leaving={t.leaving || undefined} onMouseEnter={() => holdToast(t.id)} onMouseLeave={() => releaseToast(t.id)} onFocusCapture={() => holdToast(t.id)} onBlurCapture={() => releaseToast(t.id)}>
           <span className="st-toast__icon">
-            <Icon name={iconFor[t.tone]} size={20}/>
+            <Icon name={iconFor[t.tone]} size={15}/>
           </span>
-          <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="st-toast__main">
             <div className="st-toast__title">{tr(t.title)}</div>
-            {tr(t.body ? <div className="st-toast__body">{tr(t.body)}</div> : null)}
-            {tr(t.action ? <button type="button" className="st-btn st-btn--sm" style={{ marginTop: 8 }} onClick={t.action.run}>{tr(t.action.label)}</button> : null)}
+            {tr(t.body ? <div className="st-toast__body" title={typeof t.body === 'string' ? tr(t.body) : undefined}>{tr(t.body)}</div> : null)}
+            {tr(t.action ? <button type="button" className="st-btn st-btn--sm st-toast__act" onClick={t.action.run}>{tr(t.action.label)}</button> : null)}
           </div>
-          <button type="button" className="st-btn st-btn--icon st-btn--sm" onClick={() => dismissToast(t.id)} aria-label={tr("Dismiss")}>
-            <Icon name="chevron" size={15} style={{ transform: 'rotate(90deg)' }}/>
+          <button type="button" className="st-btn st-btn--icon st-btn--sm st-toast__close" onClick={() => dismissToast(t.id)} aria-label={tr("Dismiss")}>
+            <Icon name="x" size={12}/>
           </button>
         </div>)))}
     </div>);
@@ -533,7 +533,7 @@ export function MetricGrid({ children, min = 200 }: {
     </div>);
 }
 /** Shared, announced error with a cause and a concrete recovery action. */
-export function ErrorNotice({ message, next, action, onRetry, detail, secondary }: {
+export function ErrorNotice({ message, next, action, onRetry, detail, secondary, onDismiss }: {
     message: string;
     next?: string;
     action?: string;
@@ -541,15 +541,19 @@ export function ErrorNotice({ message, next, action, onRetry, detail, secondary 
     detail?: string;
     /** A second way out, beside the first (a context error offers two). */
     secondary?: { label: string; onClick: () => void };
+    onDismiss?: () => void;
 }) {
+    const [copied, setCopied] = useState(false);
     // A known failure is shown as a sentence and a next step; the original text stays under Details for experts.
     const plain = plainFailure(message);
     const known = plain.kind !== 'plain';
     const nextStep = known ? (plain.next ? tr(plain.next) : next) : next;
     const raw = detail ?? (known ? plain.detail : undefined);
+    const copyWord = tr('copy');
+    const copyLabel = copyWord ? copyWord[0].toUpperCase() + copyWord.slice(1) : 'Copy';
     // An unrecognised failure still goes through plainFailure: it peels an
     // `{"error":"…"}` body down to the sentence, where userError only capitalised
     // the JSON and showed an object to the person.
-    return <div className="error-notice" role="alert"><Icon name="error" size={18}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}</div>;
+    return <div className="error-notice" role="alert"><Icon name="error" size={15}/><div><strong>{tr(plain.message)}</strong>{tr(nextStep ? <p>{tr(nextStep)}</p> : null)}{tr(raw ? <details className="error-detail"><summary className="small">{tr("Details")}</summary><div className="error-detail__head"><button type="button" className="error-detail__copy" onClick={() => { void navigator.clipboard?.writeText(raw).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }, () => {}); }}>{copied ? tr("Copied") : copyLabel}</button></div><pre className="small muted">{raw}</pre></details> : null)}</div>{tr(onRetry ? (secondary ? <div className="row"><Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn><Btn size="sm" variant="ghost" onClick={secondary.onClick}>{tr(secondary.label)}</Btn></div> : <Btn size="sm" onClick={onRetry}>{tr(action ?? 'Try again')}</Btn>) : null)}{onDismiss ? <span className="error-notice__dismiss"><IconBtn name="x" size={13} title={tr("Dismiss")} onClick={onDismiss}/></span> : null}</div>;
 }
 export function PreviewBadge() { const demo = useStore(s => s.library?.mode === 'simulated'); return demo ? <span className="preview-badge">{tr("Preview build")}</span> : null; }

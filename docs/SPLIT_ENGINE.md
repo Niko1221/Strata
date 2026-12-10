@@ -98,3 +98,9 @@ For one CUDA device per host, the experimental [MPI/NCCL build](DISTRIBUTED_TP.m
 uses the same engine through a separate, opt-in launcher. It requires its own
 runtime, network and hardware checks; the automatic selection above does not
 start a cluster.
+
+## Intel Arc Pro, two cards (experimental, SYCL)
+
+`engine/src/split/sycl` builds the same engine for two Intel Arc Pro cards with oneAPI DPC++ (`strata-split-sycl-2`; its own CMake project, off by default, not started by Auto, not in the app).
+It carries Intel's prompt-ring options `FNX_PF_RING_Q8` (INT8 ring sums) and `FNX_PF_RING_P3` (device-to-device copies between the cards), both off unless set. Its README says how to
+build and run it with one or two cards and what has and has not been checked; the model has not been run on it by Strata.

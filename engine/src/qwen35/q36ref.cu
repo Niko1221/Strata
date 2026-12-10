@@ -434,7 +434,7 @@ void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, i
     case T_Q5_K: gemv_t<T_Q5_K>(w, eb, ids, n_sel, x, x_stride, y); break;
     case T_Q6_K: gemv_t<T_Q6_K>(w, eb, ids, n_sel, x, x_stride, y); break;
     default:
-        std::fprintf(stderr, "q36ref: no kernel for ggml type %d (%s)\n", w.type, strata::ggml_type_name((uint32_t) w.type));
+        std::fprintf(stderr, "q36ref: no kernel for ggml type %d (%s)\n", w.type, strata::gguf_type_name((uint32_t) w.type));
         std::exit(1);
     }
     CK(cudaGetLastError());

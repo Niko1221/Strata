@@ -40,7 +40,9 @@ import { createHash } from 'node:crypto';
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
 
-export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false } = {}) {
+export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false, echoChars = 120 } = {}) {
+  // `echoChars`: how much of a tool result the answer "Tool finished. Result: ..." repeats (whitespace collapsed). The read tool's result starts with the file's
+  // absolute path, so a test that needs something from further in the result must raise this above the longest temp path it may run under.
   // `window` + `charsPerToken` make it behave like the engine: every request's prompt is counted (its size over charsPerToken), the usage it
   // reports is that count, and a prompt that leaves no room to answer is refused with the engine's own 400 ("requests are never truncated").
   // `serial` stands in for an engine with one request slot: the next request waits until the one before it has finished.
@@ -245,7 +247,7 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
       return say([String(cfg.say ?? 'Done.')]);
     }
     if (last.role === 'tool') {
-      const result = text(last).replace(/\s+/g, ' ').slice(0, 120);
+      const result = text(last).replace(/\s+/g, ' ').slice(0, echoChars);
       return say(['Tool finished. ', `Result: ${result}`]);
     }
     const [name, args] = [directive?.[1], (directive?.[2] ?? '').trim()];
@@ -271,7 +273,7 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     if (name === 'read') return toolCall('read', { file_path: args });
     if (name === 'call') {
       // This prompt's one call already ran (the Harness may add a context message after its result): answer, never call twice.
-      if (toolMessages.length) return say(['Tool finished. ', `Result: ${text(toolMessages[toolMessages.length - 1]).replace(/\s+/g, ' ').slice(0, 120)}`]);
+      if (toolMessages.length) return say(['Tool finished. ', `Result: ${text(toolMessages[toolMessages.length - 1]).replace(/\s+/g, ' ').slice(0, echoChars)}`]);
       const at = args.indexOf(' ');
       let callArgs = {};
       try { callArgs = JSON.parse(at < 0 ? '{}' : args.slice(at + 1).replace(/\s+#\d+.*$/, '')); } catch { /* an unparsable script argument is a test bug; send no arguments */ }
