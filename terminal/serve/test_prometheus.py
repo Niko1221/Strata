@@ -76,6 +76,13 @@ class Units(unittest.TestCase):
         self.assertEqual(got[("vllm:spec_decode_num_accepted_tokens_total", lab)], 30)
         self.assertEqual(got[("vllm:time_to_first_token_seconds_count", lab)], 0)
 
+    def test_decoding_slots_count_as_generating(self):
+        slots = [{"state": state} for state in ("idle", "reading", "decoding", "generating")]
+        got = parse(render({"engine": {"model": "m"}, "live": {"slots": slots}}, Latencies().snapshot()))
+        counts = {labels: count for (name, labels), count in got.items() if name == "strata:live_slots"}
+        self.assertEqual(counts, {'model_name="m",state="idle"': 1, 'model_name="m",state="reading"': 1,
+                                  'model_name="m",state="generating"': 2})
+
     def test_strata_names_follow_the_json(self):
         m = {"engine": {"model": "m", "max_context": 1000},
              "live": {"state": "reading", "queued": 0, "prompt_read": 300, "prefill_tok_s_mean": 2500.0},
