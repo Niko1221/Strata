@@ -116,6 +116,16 @@ inline bool stats_enabled() {
     return on;
 }
 
+// Verify windows (linear win_req and tree_req, N = 2..16) execute SpecMoEOff++ host-coupled hybrid MoE eagerly when host experts exist
+// (whereas N == 1 decode graphs use the mapped-host DoorbellBlock, and full-VRAM experts_host == 0 keeps static verify graphs).
+#define Q4_SPECMOEOFF_HAS_WIN_GRAPH_GUARD 1
+inline constexpr bool hybrid_verify_window_active(bool spec_on, bool hybrid_ready, int experts_host, bool has_stager, int N) {
+    return spec_on && hybrid_ready && experts_host > 0 && !has_stager && N >= 2 && N <= 16;
+}
+inline constexpr bool verify_window_graphs_allowed(bool graphs_on, bool profile_on, bool hybrid_win_active) {
+    return graphs_on && !profile_on && !hybrid_win_active;
+}
+
 // ---- GPU Compact IQ4_NL PLE Dequant (72 B/row for head_dim=128 in q4_lite, 90 B/row for head_dim=160) ----
 // 0-ULP bit-identical to strata::kernels::iq4nl_dequant_row.
 void ple_iq4nl_dequant_gpu(const uint8_t* d_raw, int64_t total_rows, int head_dim, int row_bytes, float* d_out, cudaStream_t s);
