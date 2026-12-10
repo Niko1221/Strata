@@ -136,6 +136,11 @@ and their limits. Report what you actually measured and label estimates separate
   profile, so not standard results): sanity 8-11 of 12, every failure a correct value inside a JSON fence. With MTP from
   the files' own draft layer (`qwen4_mtp_rt.py --experts native`, `--spec 3`): IQ2_S 128.9 short-chat / 134.2 agent decode
   tok/s (85.9 / 85.7 without), IQ3_XXS 120.5 / 124.6, at +0.7 GB of VRAM; same text at temperature 0 with MTP on and off.
+- [2026-12-09: RTX 5060 Ti 16 GB (sm_120, PCIe gen4 x8), Core i5-12400F, 63.8 GiB RAM, Windows 11](bench-results/2026-12-09-community-rtx-5060-ti-qwen4-35b-a3b/README.md):
+  Strata v0.2.29 release (q4_lite engine 0.1.77, Control 0.1.78), Unsloth UD-Q4_K_M Qwen4-35B-A3B with the PLE shard and the
+  2026-12-07 MTP drafter; 4,392 of 10,240 expert pairs fit in VRAM. At 131,072 tokens: decode 107.5 tok/s, first token 0.27 s, prefill
+  2,702.3/3,682.4/3,727.6 tok/s at 4K/16K/32K, agent decode 153.7 tok/s with a 70.7% cache hit; a second run at 262,144 tokens
+  is close (110.3 tok/s decode, 3,686.4 tok/s at 32K, agent 176.2 tok/s). Speed only — no correctness checks were run.
 
 ## Run the standard benchmark
 
