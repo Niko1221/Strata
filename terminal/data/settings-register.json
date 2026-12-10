@@ -42012,6 +42012,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MASK_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23955,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "diagnostic",
+   "owner": "",
+   "note": "Print per-request token-mask MQ exchange, MKN adoption, and round-trip latency stats to stderr.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MEGAKERNEL",
    "backends": [
     "cuda-hip"

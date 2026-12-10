@@ -370,6 +370,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve import constrain  # noqa: E402   (constrained decoding: token masks via llguidance)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -553,6 +554,10 @@ class MockEngine:
             else:
                 self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
             self.turns += 1
+        c = (sampling or {}).get(constrain.KEY) if getattr(self, "supports_mask", False) and not constrain.disabled_by_env() else None
+        if c is not None:
+            yield from c.mock_replay(self.script, max_new, cancel, self.delay)
+            return
         for t in self.script[:max_new]:
             if cancel.is_set():
                 return
@@ -1503,6 +1508,29 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    @property
+    def supports_mask(self) -> bool:
+        """True when engine advertises token_mask=1|2, is not multi-replica DeepSeek, and not disabled by env."""
+        return (str((getattr(self, "info", None) or {}).get("token_mask", 0)) in ("1", "2")
+                and not getattr(self, "multi", 0)
+                and not constrain.disabled_by_env())
+
+    @staticmethod
+    def _mask_keys(c) -> str:
+        if c is None:
+            return ""
+        return " mask=1 nospec=1" if constrain.disable_spec_by_env() else " mask=1"
+
+    def _mask_reply(self, c, line, born):
+        reply = "MA"
+        if c is not None:
+            try:
+                drafts = [int(word) for word in line.split()[1:]]
+                reply = c.reply(drafts=drafts)
+            except Exception as exc:
+                c.fail(f"could not compute a token mask ({type(exc).__name__})")
+        self._send_for(born, reply)
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -1755,7 +1783,7 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, mask_answer=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1795,6 +1823,9 @@ class StrataEngine:
                 raise self._engine_died()
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if mask_answer is not None and isinstance(line, str) and line.startswith("MQ"):
+                mask_answer(line)
+                continue
             if line.startswith("T "):
                 t = int(line[2:])
                 if want_lp:
@@ -1864,7 +1895,8 @@ class StrataEngine:
         f = (getattr(self, "_last_done", None) or "").split()
         return f[5] if len(f) > 5 else None
 
-    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None):
+    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None,
+                       mask_answer=None):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
         request does not read this one's leftovers.  Returns that line (None: the engine ended or never answered).
         `born`: the engine process (self.gen) the request started on; once that one is gone there is nothing to
@@ -1886,6 +1918,9 @@ class StrataEngine:
             if line is None:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
+            if mask_answer is not None and isinstance(line, str) and line.startswith("MQ"):
+                mask_answer(line)
+                continue
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
@@ -2315,6 +2350,9 @@ class StrataEngine:
                                    ling32=getattr(self, "ling32_engine", False),
                                    split=getattr(self, "split_engine", False),
                                    q4s=getattr(self, "q4s_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        c = (sampling or {}).get(constrain.KEY)
+        if c is not None and not self.supports_mask:
+            raise StructuredOutputError("native token masks became unavailable before generation")
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2353,7 +2391,9 @@ class StrataEngine:
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         pre = getattr(cancel, "_strata_preslot", None)
-        if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
+        if pre is not None and c is not None:
+            self._release_preslot(cancel)
+        elif pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
@@ -2370,14 +2410,16 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
+                    slots_idle = not any(self.slot_busy)
+                    alone = slots_idle and self.waiting == 0
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
                     solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                solo = (slots_idle and c is not None) or (solo and c is None)
                 if solo:
-                    if getattr(self, "inkling_engine", False) and self.batch:
+                    if getattr(self, "inkling_engine", False) and self.batch and c is None:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
                             self._side_note_said = True     # once per server run
@@ -2389,7 +2431,8 @@ class StrataEngine:
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    mk = self._mask_keys(c)
+                    head = f"GENI {left}{leg_keys()}{pf}{mk} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}{mk}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -2404,11 +2447,15 @@ class StrataEngine:
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
+                        if c is not None:
+                            return False
                         with self.slot_cv:
                             return self.waiting > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
+                        if c is not None:
+                            return
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
@@ -2418,8 +2465,13 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q):
+                    def on_tok(t):
+                        if c is not None:
+                            c.feed(t)
+                        arrived(t)
+                    for x in self._control(cancel, arrived if c is None else on_tok, stop_when=others,
+                                           on_quiet=give_way, want_lp=want_lp, lines_q=lines_q,
+                                           mask_answer=(lambda ln: self._mask_reply(c, ln, born)) if c is not None else None):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2448,11 +2500,25 @@ class StrataEngine:
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
+                        if c is not None:
+                            return
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                if c is not None:
+                    if holding:
+                        self.ctl.release()
+                        holding = False
+                    deadline = getattr(cancel, "_strata_queue_deadline", None)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    if cancel.is_set():
+                        return
+                    with self.slot_cv:
+                        self.slot_cv.wait(timeout=1.0)
+                    continue
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -2692,7 +2758,12 @@ class StrataEngine:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send_for(born, "STOP")
-                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                    if c is not None:
+                        drained = self._drain_control("DONE", born=born, lines_q=lines_q,
+                                                      mask_answer=lambda ln: self._mask_reply(None, ln, born))
+                    else:
+                        drained = self._drain_control("DONE", born=born, lines_q=lines_q)
+                    if drained is None and self.gen == born and self.alive():
                         undrained = "DONE"
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
@@ -2934,8 +3005,17 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}"
+        c = (sampling or {}).get(constrain.KEY)
+        if c is not None and not self.supports_mask:
+            raise StructuredOutputError("native token masks became unavailable before generation")
+        born = self.gen
+        mk = self._mask_keys(c)
+        skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False),
+                                   inkling=getattr(self, 'inkling_engine', False),
+                                   ling32=getattr(self, 'ling32_engine', False),
+                                   split=getattr(self, 'split_engine', False),
+                                   q4s=getattr(self, 'q4s_engine', False))
+        head = f"GENI {int(max_new)}{skeys}{mk} {embeddings}" if embeddings else f"GEN {int(max_new)}{skeys}{mk}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -2996,11 +3076,16 @@ class StrataEngine:
                 beat = heard
                 if stall_state:
                     stall_state.clear()
+                if line.startswith("MQ"):
+                    self._mask_reply(c, line, born)
+                    continue
                 if line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
                         return
                     t = int(line[2:])
+                    if c is not None:
+                        c.feed(t)
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
@@ -3074,6 +3159,9 @@ class StrataEngine:
                     except queue.Empty:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
+                    if line is not None and line.startswith("MQ") and self.gen == born:
+                        self._mask_reply(None, line, born)
+                        continue
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("STAT "):
@@ -4747,6 +4835,62 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
 
+    def _get_llg_vocab(self):
+        lock = self.__dict__.setdefault("_llg_lock", threading.Lock())
+        with lock:
+            vocab = self.__dict__.get("_llg_vocab")
+            if vocab is None:
+                vocab = constrain.Vocab(self.tok, self.stop_ids)
+                self.__dict__["_llg_vocab"] = vocab
+            return vocab
+
+    def _mask_unavailable(self) -> str | None:
+        if constrain.disabled_by_env():
+            return "disabled by STRATA_DISABLE_TOKEN_MASK"
+        if not getattr(self.engine, "supports_mask", False):
+            return "engine does not support the native token mask protocol"
+        if not constrain.available():
+            return "llguidance is unavailable"
+        return None
+
+    def _mask_active(self) -> bool:
+        return self._mask_unavailable() is None
+
+    def _constraint_format(self, sampling):
+        fmt = constrain.format_of(sampling)
+        if fmt is None or constrain.disabled_by_env():
+            return None
+        reason = self._mask_unavailable()
+        if reason is not None:
+            if constrain.required_by_env():
+                raise StructuredOutputError(f"native token masking unavailable: {reason}")
+            if not constrain.available() and getattr(self.engine, "supports_mask", False):
+                constrain.note_once(
+                    "response_format constrained decoding: install llguidance for native token masking "
+                    "(falling back to prompt_and_validate)"
+                )
+            return None
+        return fmt
+
+    def validate_constraint(self, sampling, with_tools: bool = False) -> None:
+        """Eagerly compile and validate JSON schema before streaming headers; raises ValueError (HTTP 400) if unsupported."""
+        fmt = self._constraint_format(sampling)
+        if fmt is None:
+            return
+        vocab = self._get_llg_vocab()
+        constrain.validate_grammar(vocab, fmt, bool(with_tools))
+
+    def _with_constraint(self, sampling, tools, thinking):
+        """Attach a fresh request-scoped Constraint when engine and llguidance support token masks."""
+        fmt = self._constraint_format(sampling)
+        if fmt is None:
+            return sampling
+        vocab = self._get_llg_vocab()
+        gtext = constrain.validate_grammar(vocab, fmt, bool(tools))
+        c = constrain.Constraint(vocab, gtext, armed=not thinking)
+        constrain.note_once("constrained decoding on: JSON answers are masked token by token (llguidance)")
+        return {**sampling, constrain.KEY: c}
+
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
@@ -5907,8 +6051,11 @@ class Service:
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
-            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+            "structured_output": {"formats": ["json_object", "json_schema"],
+                                  "method": "token_mask" if self._mask_active() else "prompt_and_validate",
+                                  "constrained_decoding": self._mask_active(),
+                                  "native_unavailable_reason": self._mask_unavailable(),
+                                  "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -6702,6 +6849,8 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    sampling = self._with_constraint(sampling, tools, thinking)
+                    constraint = (sampling or {}).get(constrain.KEY)
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
@@ -6843,6 +6992,13 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if constraint is not None and not cancel.is_set():
+                            mask_error = (segment_done is not None and segment_done is not segment_before
+                                          and segment_done.get("finish") == "mask_error")
+                            if constraint.failed is not None or mask_error:
+                                finish = "error"
+                                reason = constraint.failed or "engine rejected the token mask"
+                                raise StructuredOutputError(f"native token masking failed: {reason}")
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -6906,6 +7062,8 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if (sampling or {}).get(constrain.KEY) is not None:
+                                    sampling[constrain.KEY].observe(extra)
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -6928,6 +7086,8 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if (sampling or {}).get(constrain.KEY) is not None:
+                                    sampling[constrain.KEY].observe(extra)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7039,6 +7199,8 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        if (sampling or {}).get(constrain.KEY) is not None:
+                            sampling[constrain.KEY].observe(extra)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -7538,6 +7700,11 @@ def structured_chunks(chunks, validator):
             return
         result = openai_collect(buffered)
         choice = result["choices"][0]
+        if choice["finish_reason"] == "tool_calls":
+            for chunk in buffered:
+                if chunk is not None:
+                    yield chunk
+            return
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
@@ -8890,6 +9057,8 @@ def make_handler(svc: Service):
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
+            if validator is not None:
+                svc.validate_constraint(req, with_tools=bool(tools))
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -9174,6 +9343,11 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            if validator is not None:
+                try:
+                    svc.validate_constraint(req, with_tools=bool(tools))
+                except ValueError as e:
+                    raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             try:
                 svc.validate_loop_request(req)
             except ValueError as e:
