@@ -204,9 +204,24 @@ void test_live() { std::printf("aux_cpus_test: live placement is Linux only\n");
 
 }  // namespace
 
+void test_valid_stager_cpus() {
+    const auto a = smt(4, 8);
+    // host on core 0 (CPUs 0, 4); workers on CPUs 1, 2, 3
+    CHECK(valid_stager_cpus(V{5, 6, 7}, a, 0, V{1, 2, 3}));
+    CHECK(!valid_stager_cpus(V{}, a, 0, V{1, 2, 3}));
+    CHECK(!valid_stager_cpus(V{0, 5}, a, 0, V{1, 2, 3}));   // includes host CPU
+    CHECK(!valid_stager_cpus(V{4, 5}, a, 0, V{1, 2, 3}));   // shares physical core with host
+    CHECK(!valid_stager_cpus(V{1, 5}, a, 0, V{1, 2, 3}));   // includes worker CPU
+    CHECK(!valid_stager_cpus(V{5, 99}, a, 0, V{1, 2, 3}));  // outside allowed set
+    const auto unknown = cpus({{0, 0, 0}, {1, 0, 1}, {2, -1, -1}});
+    CHECK(!valid_stager_cpus(V{2}, unknown, 0, V{1}));      // unknown core rejected
+    CHECK(!valid_stager_cpus(V{1}, unknown, 99, V{}));      // unknown host rejected
+}
+
 int main() {
     test_parse();
     test_derive();
+    test_valid_stager_cpus();
     test_live();
     if (failures) {
         std::fprintf(stderr, "aux_cpus_test: %d check(s) failed\n", failures);

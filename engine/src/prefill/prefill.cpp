@@ -1252,14 +1252,45 @@ struct Stager {
             if (cudaEventCreateWithFlags(&dma_done[i], stager_sleep() ? (cudaEventDisableTiming | cudaEventBlockingSync)
                                                                       : cudaEventDisableTiming) != cudaSuccess) return false;
         }
+#if defined(__linux__)
+        // Opt-in dedicated CPU set for expert staging threads only; host, worker pool, and CUDA helper threads stay untouched.
+        std::vector<int> stager_cpus;
+        if (const char* value = std::getenv("STRATA_STAGER_CPUS"); value && *value) {
+            if (!strata::aux_cpus::parse_cpu_list(value, stager_cpus) ||
+                !strata::aux_cpus::valid_stager_cpus(stager_cpus)) {
+                std::fprintf(stderr, "strata prefill: STRATA_STAGER_CPUS=%s is unavailable; using default placement\n", value);
+                stager_cpus.clear();
+            }
+        }
+#endif
         cudaGetDevice(&device);
         for (int t = 0; t < nthreads; ++t)
-            threads.emplace_back([this] {
+            threads.emplace_back([this
+#if defined(__linux__)
+                                  , stager_cpus, t
+#endif
+                                 ] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
                 strata::platform::name_this_thread("strata-stage");
                 static const bool keep = [] { const char* v = std::getenv("STRATA_AUX_STAGER"); return v != nullptr && std::atoi(v) == 0; }();
-                if (keep) strata::aux_cpus::note_owned_thread();
+                bool placed = false;
+#if defined(__linux__)
+                if (!stager_cpus.empty()) {
+                    cpu_set_t mask;
+                    CPU_ZERO(&mask);
+                    for (int cpu : stager_cpus) CPU_SET(cpu, &mask);
+                    placed = sched_setaffinity(0, sizeof mask, &mask) == 0;
+                    if (placed && t == 0) {
+                        std::string cpus;
+                        for (int cpu : stager_cpus) cpus += (cpus.empty() ? "" : ",") + std::to_string(cpu);
+                        std::fprintf(stderr, "strata prefill: expert staging threads on CPUs %s\n", cpus.c_str());
+                    } else if (!placed) {
+                        std::fprintf(stderr, "strata prefill: cannot set expert staging CPU affinity; using default placement\n");
+                    }
+                }
+#endif
+                if (placed || keep) strata::aux_cpus::note_owned_thread();
                 else strata::aux_cpus::pin_current_thread();
                 work();
             });
