@@ -121,7 +121,7 @@ test('the host: a Load or a settings save with the choice writes it; a Load with
 
 test('the screens: a row next to the Draft layer, Off / Medium, only on a Ling card with an engine, and the plain explanation', () => {
   const panel = src('src/components/NativeModels.tsx'), settings = src('src/components/NativeSettings.tsx');
-  assert.match(panel, /\[lingSkip, setLingSkip\] = useState\('off'\)/, 'default Off');
+  assert.match(panel, /\[lingSkip, setLingSkip\] = useKept\('models\.lingSkip', 'off'\)/, 'default Off (kept while the page is closed, #8350)');
   assert.match(panel, /setLingSkip\(installed\.lingSkip \?\? 'off'\)/);
   assert.ok(!/tr\("Expert skip"\)/.test(panel), '0.2.26.1: the Models page shows only context, drafting and computer use; Expert skip stays in the settings');
   assert.match(panel, /ling_skip: lingSkip/, 'a Load carries the choice only when it changed');

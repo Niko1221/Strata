@@ -46,8 +46,8 @@ static bool in(const std::vector<std::string>& v, const char* k) {
 int main() {
     using namespace strata::core;
     const uint64_t GiB = 1ull << 30;
-    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
-    unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH"); unset("STRATA_Q4_OPT");
+    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
+    unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH"); unset("STRATA_Q4_OPT"); unset("STRATA_Q4_ARCH");
 
     // the card rule: compute capability 12.x, 0 < memory <= 16 GiB
     CHECK(kAdaptFetchMaxVramBytes == 16 * GiB);
@@ -117,6 +117,14 @@ int main() {
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(nv_default_env(10, 0, false, 16 * GiB).empty());
+    {
+        put("STRATA_Q4_ARCH", "1");
+        CHECK(lacks(nv_default_env(8, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(lacks(nv_default_env(9, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(lacks(nv_default_env(10, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+        CHECK(has(nv_default_env(10, 0, false, 32 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1"));
+        unset("STRATA_Q4_ARCH");
+    }
 
     // apply_nv_defaults: sets the environment where the user has not
     {

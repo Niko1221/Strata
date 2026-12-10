@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -262,6 +263,7 @@ class State:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
             _atomic_mod.replace(temp, self.path)
+            _ENGINE_MEMO.clear()          # the pin or the bookkeeping may have changed: the engine a start picks is answered again (#7614)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -353,6 +355,12 @@ def detect_hardware(environ=None) -> dict:
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 
@@ -627,12 +635,48 @@ def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
 
 
-def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
-    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden."""
+#: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
+#: by far the largest cost of an update run, and one `strata update` asked the same question three times (one decision per pass) plus
+#: once for the prune check. One answer is remembered per (folder, backend, runtime, what the disk holds): a changed package or state
+#: file gives another key, and `State.save()` drops the whole memo, so nothing that changed the pin or the packages inside this process
+#: is ever answered from before the change. A few small reads instead of hashing the engine bytes again.
+_ENGINE_MEMO: dict = {}
+_ENGINE_MEMO_MAX = 8                    # roots, not answers: one per components folder this process looked at (tests make many)
+
+
+def _engine_world(root: Path) -> tuple:
+    """A cheap fingerprint of everything `ec.resolve` reads besides backend and runtime: every package's manifest content and the
+    update state file's stat (the pin a start honours lives in it). Small reads only, no engine bytes (#7614)."""
+    packages = []
     try:
-        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
-    except ec.EngineMissing as exc:
-        return None, str(exc)
+        for folder in sorted(ec.engine_dir(root).iterdir(), key=lambda item: item.name):
+            try:
+                packages.append((folder.name, hashlib.sha256((folder / ec.MANIFEST).read_bytes()).hexdigest()))
+            except OSError:
+                packages.append((folder.name, None))
+    except OSError:
+        pass
+    try:
+        info = (root / ec.UPDATE_STATE).stat()
+        state_file = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        state_file = None
+    return tuple(packages), state_file
+
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden.
+    The full resolve is remembered per disk state (#7614); `State.save()` and a changed folder or state file invalidate it."""
+    key = (str(root), hardware.get("backend"), hardware.get("runtime"), _engine_world(Path(root)))
+    if key not in _ENGINE_MEMO:
+        if len(_ENGINE_MEMO) >= _ENGINE_MEMO_MAX:
+            _ENGINE_MEMO.clear()
+        try:
+            answer = (ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None)
+        except ec.EngineMissing as exc:
+            answer = (None, str(exc))
+        _ENGINE_MEMO[key] = answer
+    return _ENGINE_MEMO[key]
 
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:
@@ -1626,10 +1670,10 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         with _patched_environ(env):
             os.environ.pop("STRATA_API_KEY", None)
             profiles.create(name, str(config_path))
-            started = None
             try:
+                # The isolated owner also stops its server if the updater exits before it can finish cleanup.
                 started = runtime.start(name, wait=min(ctx.test_timeout, 600), shutdown_timeout=20,
-                                        on_status=_test_progress(ctx, component))
+                                        die_with_pid=os.getpid(), on_status=_test_progress(ctx, component))
                 if started.get("ok") and started.get("state") == "ready" and started.get("generation_ready") is not True:
                     # a server that loads its model on the first request is "ready" without having generated anything:
                     # force the load and the one-token probe, because that is what the new engine has to be able to do
@@ -1637,11 +1681,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                     started = {**started, **runtime.verify(name, timeout=min(ctx.test_timeout, 600), load=True)}
                 if not started.get("ok") or started.get("state") != "ready" or started.get("generation_ready") is not True:
                     _keep_log(sandbox, component, ctx)
-                    _keep_records(sandbox, component, ctx)
                     raise _test_start_failure(component, started, ctx, _log_tail(sandbox, component))
-                _keep_log(sandbox, component, ctx)
-                return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
-                        "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
             except TestStartFailed:
                 _keep_log(sandbox, component, ctx)
                 _keep_records(sandbox, component, ctx)
@@ -1652,9 +1692,20 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
                 raise TestStartFailed(component.version, f"{type(exc).__name__}: {exc}") from None
             finally:
                 try:
-                    runtime.stop(name, timeout=60)
-                except Exception:                       # noqa: BLE001 - stopping a sandbox is best effort
-                    pass
+                    stopped = runtime.stop(name, timeout=60)
+                    stop_error = (None if stopped.get("ok") and stopped.get("state") == "stopped"
+                                  else stopped.get("error") or stopped.get("state") or "no stop confirmation")
+                except Exception as exc:               # noqa: BLE001 - keep the original error if the probe already failed
+                    stop_error = f"{type(exc).__name__}: {exc}"
+            _keep_log(sandbox, component, ctx)
+            if stop_error is not None:
+                _keep_records(sandbox, component, ctx)
+                logs = updates_dir(ctx.components) / "logs" / f"test-start-{component.version}-failed"
+                raise UpdateError(f"The updater could not confirm that the test server stopped ({stop_error}). "
+                                  "Your current engine is unchanged. Run `strata update` again. "
+                                  f"If it fails again, report it with the logs in {logs}.")
+            return {"mode": "full", "model": cfg.get("model_name") or source.stem, "state": started["state"],
+                    "generation_ready": True, "detail": "started, answered a one-token probe, stopped"}
     finally:
         shutil.rmtree(longpath.long_path(sandbox), ignore_errors=True)
 
@@ -2302,7 +2353,13 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     terminal at it (``components/control/active.json``). The running Control is never modified."""
     decision = decide_control(feed, ctx, state)
     result = {"component": "control", "status": decision["status"], "changed": False, "installed_before": decision["installed"]}
+    from strata_control import run_shortcuts
+    controls = control_dir(ctx.components)
     if decision["status"] != "available":
+        active = active_control(ctx.components)
+        if active and active.get("folder"):
+            for note in run_shortcuts.repair(controls, controls / active["folder"], ctx.environ):
+                ctx.say("repair", note, component="control")
         return result
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
@@ -2342,6 +2399,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)
                 shutil.rmtree(longpath.long_path(entry_dir), ignore_errors=True)
+        for note in run_shortcuts.repair(controls, final, ctx.environ):
+            ctx.say("repair", note, component="control")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-control",
                        "from": decision["installed"], "to": pkg.version, "ok": True})
         archive.unlink(missing_ok=True)

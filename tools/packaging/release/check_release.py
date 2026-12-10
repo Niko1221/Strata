@@ -140,6 +140,10 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
             bad.append("%s: signed by %s, not the release key %s" % (fname, f.key_id, plan["release_key_id"]))
         live_f = json.loads((live_dir / fname).read_text(encoding="utf-8"))
         live_by_name = {p["url"].rsplit("/", 1)[-1]: p for p in (*live_f["engine"]["packages"], *live_f.get("shape_engines", {}).get("packages", []))}
+        for e in (*f.engine, *f.shape_engines):          # INT-0178 Linux follow-up: a row the plan says must carry a min_runtime (a package built ahead of time that only a newer Control may install)
+            want_mr = (plan.get("row_min_runtime") or {}).get(e.url.rsplit("/", 1)[-1])
+            if want_mr is not None and e.min_runtime != want_mr:
+                bad.append("%s: %s has min_runtime %s, the plan says %s" % (fname, e.url.rsplit("/", 1)[-1], e.min_runtime, want_mr))
         for e in (*f.engine, *f.shape_engines):
             if e.url.startswith("https://"):
                 nm = e.url.rsplit("/", 1)[-1]
@@ -177,13 +181,18 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
                 if lv is None or (lv["sha256"], lv["size"], lv["manifest_sha256"], lv["url"]) != (e.sha256, e.size, e.manifest_sha256, e.url):
                     bad.append("%s: held %s differs from the live feed entry of %s" % (fname, e.url, plan["previous"]["tag"]))
                 carried_n += 1
-            elif e.version != ev:
+            elif e.version != ev and e.version != (plan.get("row_versions") or {}).get(e.url):           # INT-0178: a row that has its own version in this release (the Mac Metal engine 0.1.77 beside the Intel 0.1.78)
                 bad.append("%s: %s has version %s, the plan says %s" % (fname, e.url, e.version, ev))
         for c in f.control:
             p = up / c.url
             entry_sha[c.url] = c.sha256
             uploaded.add(c.url)
-            if not p.is_file() or p.stat().st_size != c.size or cache.setdefault(c.url, rp.sha256_file(p)) != c.sha256 or c.version != cv:
+            held_feed = c.platform in set(plan.get("held_feed_controls") or [])      # INT-0178: a platform whose Control stays at the live version inside a feed this release does not re-issue (linux-aarch64)
+            if held_feed:
+                lc = {x["url"]: x for x in live_f.get("control", {}).get("packages", [])}.get(c.url)
+                if lc is None or (lc["sha256"], lc["size"]) != (c.sha256, c.size) or not p.is_file() or p.stat().st_size != c.size or cache.setdefault(c.url, rp.sha256_file(p)) != c.sha256:
+                    bad.append("%s: held Control %s differs from the live feed entry of %s" % (fname, c.url, plan["previous"]["tag"]))
+            elif not p.is_file() or p.stat().st_size != c.size or cache.setdefault(c.url, rp.sha256_file(p)) != c.sha256 or c.version != cv:
                 bad.append("%s: Control %s differs from its entry (version %s, plan %s)" % (fname, c.url, c.version, cv))
             elif c.url not in switch_checked:
                 switch_checked.add(c.url)
@@ -263,7 +272,8 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
     lines = [ln.strip() for ln in (up / "install-manifest.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
     # held lines (plan held_install_lines): a platform whose Control is not in this release (0.1.76: no Mac update) keeps the one-line installer of the
     # live release; the line must be the live install-manifest's, word for word, and its archive a retained asset with that sha256 and size
-    held = set(plan.get("held_install_lines") or [])
+    added = set(plan.get("added_install_lines") or [])           # INT-0178: a NEW line for a platform whose Control is not in the feeds (the Mac Control 0.1.77: one Control version per feed); file and sha256 are checked, no live line
+    held = set(plan.get("held_install_lines") or []) | added
     live_man = live_dir / "install-manifest.txt"
     live_lines = {ln.strip() for ln in live_man.read_text(encoding="utf-8").splitlines() if ln.strip()} if live_man.is_file() else set()
     ctl_plats = {c.platform for f in parsed.values() for c in f.control}
@@ -271,19 +281,19 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
         plat, _ver, url, h, size = ln.split()
         if ln not in lines:
             bad.append("install-manifest.txt lacks the held line of %s" % plat)
-        if ln not in live_lines:
+        if ln not in live_lines and ln not in added:
             bad.append("held install line of %s is not a line of the live install-manifest.txt of %s" % (plat, plan["previous"]["tag"]))
         if url not in set(plan.get("retained_assets") or []):
             bad.append("held install line of %s: %s is not in the plan's retained_assets" % (plat, url))
         if not (up / url).is_file() or (up / url).stat().st_size != int(size) or (cache.get(url) or rp.sha256_file(up / url)) != h:
             bad.append("held install line of %s: %s is missing or differs from the line (size, sha256)" % (plat, url))
-        if plat in ctl_plats:
+        if plat in ctl_plats and plat not in set(plan.get("held_feed_controls") or []):
             bad.append("held install line of %s: the feeds also have a Control for %s" % (plat, plat))
     man = [ln.split() for ln in lines if ln not in held]
     ctl = {}
     for fname, f in parsed.items():
         for c in f.control:
-            if c.format == ("zip" if c.platform.startswith("windows") else "tar.gz"):
+            if c.format == ("zip" if c.platform.startswith("windows") else "tar.gz") and c.platform not in set(plan.get("held_feed_controls") or []):
                 ctl[c.url] = c
     if len(man) != len(ctl):
         bad.append("install-manifest.txt has %d lines besides the held ones, the feeds have %d installable Control packages" % (len(man), len(ctl)))

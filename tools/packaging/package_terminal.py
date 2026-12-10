@@ -131,7 +131,7 @@ INSTALLER_TOOLS = ("strata_mcp", "iq_pack", "strata_pack", "pack_index", "mtp_fe
 #: tools run BY PATH (`python tools/.../x.py`) by setup.py, strata_cli or strata_control: no import names them, so setup_tool_imports() cannot find
 #: them.  setup.py's by-path tools (nvfp4_local_pack, strata_bench, strata_inspect) were missing from the bundle once.
 #: tests/terminal/test_bundle_tools_paths.py reads the by-path references out of the source and fails when one is missing from the bundle.
-INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "qwen4_split_gguf", "mtp_qwen4_rt", "qwen4_mtp_rt", "qwen4_strata_to_gguf", "qwen4_mtp_strata_to_gguf", "qwen4_strata_pack_fix", "qwen4_vision_strata_to_gguf")      # the last two: Qwen4-35B-A3B's UD-Q4_K_XL preparation (strata_control/qwen4_family.py runs them by path)
+INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "qwen4_split_gguf", "mtp_qwen4_rt", "qwen4_mtp_rt", "gsq_mtp_patch", "qwen4_strata_to_gguf", "qwen4_mtp_strata_to_gguf", "qwen4_strata_pack_fix", "qwen4_vision_strata_to_gguf", "qwen4_mtp_strata_rt")      # the Qwen4-35B-A3B preparation tools strata_control/qwen4_family.py runs by path (UD-Q4_K_XL, the Metal .strata route, and the main-engine .strata route's drafter runtime)
 INSTALLER_DATA = "data"           # draft vocabularies, expert profiles: 2 MB
 #: gguf-py and llama.cpp's HF converter at the llama.cpp pin (third_party/strata-gguf-py, 1.8 MB, MIT): the preparation tools import them, so
 #: no llama.cpp download is needed to prepare a model (before 0.2.15 the installed Terminal fetched the 170 MB zip for this)
