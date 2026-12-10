@@ -109,6 +109,21 @@ bool Window::pc_setup(int C) {
             if (!std::getenv("STRATA_PROMPT_GU")) { b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4; }   // measured (moe_mm_parity, T 2048): the accumulators of MS subtiles x gate/up need the narrow tile
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
+    } else if (!sx_on_ && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
+        // M1-M4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse)
+        auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
+        bool ok = true;
+        for (int l = 0; l < G_NL && ok; ++l) {
+            const std::string bl = "blk." + std::to_string(l) + ".";
+            ok = kq_ok(T(bl + "ffn_gate_exps.weight").type) && kq_ok(T(bl + "ffn_up_exps.weight").type) && kq_ok(T(bl + "ffn_down_exps.weight").type);
+        }
+        if (ok) {
+            b.v6 = true; b.v6tg = true; b.ms = 4; b.tm = 16;
+            b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 128; b.gu3[3] = 4;
+            b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 128; b.dn3[3] = 4;
+            if (const char* e = std::getenv("STRATA_PROMPT_GU_TG")) std::sscanf(e, "%d,%d,%d", &b.gu3[1], &b.gu3[2], &b.gu3[3]);
+            if (const char* e = std::getenv("STRATA_PROMPT_DN_TG")) std::sscanf(e, "%d,%d,%d", &b.dn3[1], &b.dn3[2], &b.dn3[3]);
+        }
     }
     // the .strata experts on the matrix units (q4m_mm.metal): the ragged-tile plan of v6, tiles gate/up 16,32,4 and down 32,32,4 (Q4M_PF_MM=0: the pair kernels;
     // Q4M_PF_MS = the group size 2..4; Q4M_PF_GU / Q4M_PF_DN = TN,TK,SG)
@@ -251,7 +266,8 @@ void Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0
         e.second += 1;
     }
     const double g0 = now_ms();
-    const double gg = cx_->run(ds);
+    static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
+    const double gg = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
     const char* path = std::getenv("STRATA_PROMPT_KPROF");
     FILE* f = path != nullptr && path[0] == '/' ? std::fopen(path, "w") : stderr;
     if (f == nullptr) f = stderr;
@@ -336,27 +352,28 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     auto P_ = [&](int l, const std::string& fn, const mtl::Constants& c = {}, const std::string& key = "") {
         return P(l, fn, c, "pc:" + (key.empty() ? fn : key));
     };
-    auto D = [&](const mtl::Pipeline* p, std::vector<mtl::Arg> a, uint32_t gx, uint32_t gy, uint32_t tg, uint32_t gz = 1) {
+    auto D = [&](const mtl::Pipeline* p, std::vector<mtl::Arg> a, uint32_t gx, uint32_t gy, uint32_t tg, uint32_t gz = 1, bool barrier = true) {
         mtl::Dispatch d;
         d.p = p;
         d.args = std::move(a);
         d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz;
         d.tg[0] = tg;
+        d.barrier = barrier;
         mtl::require_fit(d, "prompt-chain dispatch");
         ds.push_back(std::move(d));
     };
-    auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K) {
-        int tm = 64, tn = Nn <= 64 ? 32 : 64;
-        gemm_tile(cx_->device_name(), Nn, K, tm, tn);
-        const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_4";
+    auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K, bool barrier = true) {
+        int tm = 64, tn = Nn <= 64 ? 32 : 64, sg = 4;
+        gemm_tile(cx_->device_name(), Nn, K, tm, tn, sg);
+        const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_" + std::to_string(sg);
         PcGemmArgs g{M, Nn, K, 0};
-        D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, 128);
+        D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, (uint32_t) (32 * sg), 1, barrier);
     };
-    auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0) {
+    auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0, bool barrier = true) {
         const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
         PcDqArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(t.type, n_in), perm};
         D(P_(b.lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W_, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
-          (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64);
+          (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64, 1, barrier);
         if (rot_ && !b.rot_act && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
             const uint32_t nk = (uint32_t) n_in;
             D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)}, (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
@@ -375,13 +392,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     auto hc_read = [&](const std::string& pre, bool apply) {
         const gguf::Tensor &tn = T(pre + "_norm.weight"), &tdn = T(pre + "_down.weight"), &tin = T(pre + "_inject.weight"),
                            &tup = T(pre + "_up.weight");
-        dq(tdn, b.WD);
-        dq(tin, b.WD, (size_t) 2 * LR * HC * N);
+        dq(tdn, b.WD, 0, 0, true);
+        dq(tin, b.WD, (size_t) 2 * LR * HC * N, 0, false);
         GrArgs a{N, HC, LR, (uint32_t) nT, apply ? 1u : 0u, eps_};
         PcEpiArgs ea{(uint32_t) nT, N, HC, LR};
-        dq(tup, b.WU, 0, HC);
+        dq(tup, b.WU, 0, HC, false);
         D(P_(b.lib, "gr_norm_h"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]), mtl::Arg::B(W_, tn.offset),
-                                  mtl::Arg::B(b.xnh), mtl::Arg::V(a)}, HC, nT, 256);
+                                  mtl::Arg::B(b.xnh), mtl::Arg::V(a)}, HC, nT, 256, 1, false);
         gemm(b.xnh, b.WD, b.V, nT, LR + HC, HC * N);
         D(P_(b.lib, "gr_epi_down"), {mtl::Arg::B(b.V), mtl::Arg::B(b.loh), mtl::Arg::B(b.inj[1 - cur_inj]), mtl::Arg::V(ea)},
           (nT * (LR + HC) + 255) / 256, 1, 256);
@@ -399,13 +416,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
         if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, b.mixed, N, tap_pro_buf(b.C + MAXT), nT);   // DFlash2 block-input
         if (l % G_QI != G_QI - 1) {
-            dq(T(bl + "ssm_out.weight"), b.Wout);
+            dq(T(bl + "ssm_out.weight"), b.Wout, 0, 0, true);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
             if (b.fused) {
-                dq(T(bl + "attn_qkv.weight"), b.Wcat, 0);
-                dq(T(bl + "attn_gate.weight"), b.Wcat, (size_t) 2 * G_CONV * N);
-                dq(T(bl + "ssm_alpha.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
-                dq(T(bl + "ssm_beta.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
+                dq(T(bl + "attn_qkv.weight"), b.Wcat, 0, 0, false);
+                dq(T(bl + "attn_gate.weight"), b.Wcat, (size_t) 2 * G_CONV * N, 0, false);
+                dq(T(bl + "ssm_alpha.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N, 0, false);
+                dq(T(bl + "ssm_beta.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N, 0, false);
                 gemm(b.mixh, b.Wcat, b.yf, nT, G_GDNF, N);
                 D(P_(b.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
                   {mtl::Arg::B(b.yf), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
@@ -415,14 +432,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             } else {
-                dq(T(bl + "attn_qkv.weight"), b.Wqkv);
-                dq(T(bl + "attn_gate.weight"), b.Wz);
-                dq(T(bl + "ssm_alpha.weight"), b.Wal);
-                dq(T(bl + "ssm_beta.weight"), b.Wbe);
-                gemm(b.mixh, b.Wqkv, b.qkv, nT, G_CONV, N);
-                gemm(b.mixh, b.Wz, b.z, nT, G_ZV, N);
-                gemm(b.mixh, b.Wal, b.al, nT, G_HV, N);
-                gemm(b.mixh, b.Wbe, b.be, nT, G_HV, N);
+                dq(T(bl + "attn_qkv.weight"), b.Wqkv, 0, 0, false);
+                dq(T(bl + "attn_gate.weight"), b.Wz, 0, 0, false);
+                dq(T(bl + "ssm_alpha.weight"), b.Wal, 0, 0, false);
+                dq(T(bl + "ssm_beta.weight"), b.Wbe, 0, 0, false);
+                gemm(b.mixh, b.Wqkv, b.qkv, nT, G_CONV, N, true);
+                gemm(b.mixh, b.Wz, b.z, nT, G_ZV, N, false);
+                gemm(b.mixh, b.Wal, b.al, nT, G_HV, N, false);
+                gemm(b.mixh, b.Wbe, b.be, nT, G_HV, N, false);
                 D(P_(b.lgdn, "gdn_pre"),
                   {mtl::Arg::B(b.qkv), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(b.al), mtl::Arg::B(b.be), mtl::Arg::B(W_, T(bl + "ssm_dt.bias").offset),
@@ -442,10 +459,12 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.go), mtl::Arg::V(ga)},
                   G_HV * 4, 1, 128);
             } else {
-                D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
+                const char* gsn = gdn_scan_name(cx_->device_name(), nT);
+                const uint32_t gtg = std::string(gsn).rfind("gdn_scanr_8", 0) == 0 ? 256u : 128u;
+                D(P_(b.lgdn, gsn, mtl::Constants().i(6, 0)),
                   {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                    mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-                  G_HV * 4, 1, 32 * 4);
+                  G_HV * 4, 1, gtg);
             }
             if (b.fused)
                 D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
@@ -460,17 +479,17 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
             ++gi;
         } else {
-            dq(T(bl + "attn_q.weight"), b.Wq);
-            dq(T(bl + "attn_k.weight"), b.Wk);
-            dq(T(bl + "attn_v.weight"), b.Wv);
-            dq(T(bl + "indexer.q_proj.weight"), b.Wiq);
-            dq(T(bl + "indexer.k_proj.weight"), b.Wik);
-            dq(T(bl + "attn_output.weight"), b.Wout);
-            gemm(b.mixh, b.Wq, b.qfull, nT, G_QFULL, N);
-            gemm(b.mixh, b.Wk, b.kcur, nT, G_KV, N);
-            gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N);
-            gemm(b.mixh, b.Wiq, b.iqr, nT, G_IQR, N);
-            gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
+            dq(T(bl + "attn_q.weight"), b.Wq, 0, 0, true);
+            dq(T(bl + "attn_k.weight"), b.Wk, 0, 0, false);
+            dq(T(bl + "attn_v.weight"), b.Wv, 0, 0, false);
+            dq(T(bl + "indexer.q_proj.weight"), b.Wiq, 0, 0, false);
+            dq(T(bl + "indexer.k_proj.weight"), b.Wik, 0, 0, false);
+            dq(T(bl + "attn_output.weight"), b.Wout, 0, 0, false);
+            gemm(b.mixh, b.Wq, b.qfull, nT, G_QFULL, N, true);
+            gemm(b.mixh, b.Wk, b.kcur, nT, G_KV, N, false);
+            gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N, false);
+            gemm(b.mixh, b.Wiq, b.iqr, nT, G_IQR, N, false);
+            gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N, false);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) nT, eps_};
             D(P_(b.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(b.qfull), mtl::Arg::B(b.kcur), mtl::Arg::B(b.vcur), mtl::Arg::B(b.iqr), mtl::Arg::B(b.ikr),
@@ -481,14 +500,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               G_QPREP, nT, 256);
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
-                if (b.k4)
-                    D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                                 mtl::Arg::B(b.scores), mtl::Arg::V(a)},
-                      (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);
-                else
-                    D(P_(b.lqsa, "qsa_score"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
-                                              mtl::Arg::B(b.scores), mtl::Arg::V(a)},
-                      (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
+                // qsa_score_mm uses plain device-memory fp32 matmul2d (no COOP_K4 dependency; 7.6x faster on M1 Ultra too)
+                D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
+                                             mtl::Arg::B(b.scores), mtl::Arg::V(a)},
+                  (uint32_t) (((pos0 + nT) / 4 + 1 + 63) / 64), (nT + 15) / 16, 128);
             }
             D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
             if (b.k4) {
@@ -498,6 +513,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                   {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
                    mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, G_QKV, 32, nT);
+            } else if ((G_QH / G_QKV) == 8 && !(std::getenv("STRATA_PROMPT_QSA_SG") && std::string(std::getenv("STRATA_PROMPT_QSA_SG")) == "0")) {
+                const uint32_t nq = (uint32_t) nT * G_QOUT;
+                D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256, 1, false);
+                D(P_(b.lqsa, "qsa_attn_sg"),
+                  {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
+                   mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids), mtl::Arg::B(b.part), mtl::Arg::V(a)},
+                  PC_QCHUNKS, G_QKV, 128, nT);
             } else {
                 D(P_(b.lqsa, "qsa_attn"), {mtl::Arg::B(b.qcur), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                                           mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(b.qids),
@@ -518,14 +540,20 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         // ---- MoE
         hc_read(bl + "hc_ffn", true);
         const gguf::Tensor &eg = T(bl + "ffn_gate_exps.weight"), &eu = T(bl + "ffn_up_exps.weight"), &ed = T(bl + "ffn_down_exps.weight");
-        dq(T(bl + "ffn_gate_inp.weight"), b.Wr);
-        dq(T(bl + "ffn_gate_inp_shexp.weight"), b.Wsg);
-        dq(T(bl + "ffn_gate_shexp.weight"), b.Wshg);
-        dq(T(bl + "ffn_up_shexp.weight"), b.Wshu);
-        dq(T(bl + "ffn_down_shexp.weight"), b.Wshd);
-        gemm(b.mixh, b.Wr, b.logits, nT, nexp_, N);
+        dq(T(bl + "ffn_gate_inp.weight"), b.Wr, 0, 0, true);
+        dq(T(bl + "ffn_gate_inp_shexp.weight"), b.Wsg, 0, 0, false);
+        dq(T(bl + "ffn_gate_shexp.weight"), b.Wshg, 0, 0, false);
+        dq(T(bl + "ffn_up_shexp.weight"), b.Wshu, 0, 0, false);
+        dq(T(bl + "ffn_down_shexp.weight"), b.Wshd, 0, 0, false);
+        gemm(b.mixh, b.Wr, b.logits, nT, nexp_, N, true);
+        gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N, false);
+        gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N, false);
+        gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N, false);
         const uint32_t nt = (uint32_t) nT;
-        D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256);
+        D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256, 1, true);
+        const uint32_t nh = (uint32_t) nT * NFF;
+        D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256, 1, false);
+        rot16(b.hh, NFF);
         if (sx_on_) {
             // Qwen4 .strata routed experts for the chunk: pair kernels (q4m_moe.metal) on the router's ids / weights, the weighted sum into yr;
             // the shared expert and moe_out below are the GGUF path's
@@ -656,11 +684,12 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);
         PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (b.v6 ? b.ms : b.tm), (uint32_t) nblk,
-                        (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, gu2.tn)),
-                        (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, dn2.tn))};
+                        (uint32_t) (b.v3e ? moe_grid_x(NFF, b.gu3[1], b.gu3[3]) : moe_grid_x(NFF, b.v6tg ? b.gu3[1] : gu2.tn)),
+                        (uint32_t) (b.v3e ? moe_grid_x(N, b.dn3[1], b.dn3[3]) : moe_grid_x(N, b.v6tg ? b.dn3[1] : dn2.tn))};
         const uint32_t nclr = (uint32_t) b.maxrows;
-        D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
-        D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
+        D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256, 1, true);
+        D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024, 1, false);
+        gemm(b.hh, b.Wshd, b.ys, nT, N, NFF, false);
         D(P_(b.lib, b.v6 ? "mm_scan6" : "mm_scan"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta),
                                 mtl::Arg::V(pa)}, 1, 1, nexp_);
         D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok),
@@ -687,12 +716,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3])
                                         : "mm_gu3_" + std::to_string(eg.type) + "_" + tl3(b.gu3);
             gu.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_gu6_tg_" + std::to_string(eg.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.gu3[1]) + "_" +
+                                   std::to_string(b.gu3[2]) + "_" + std::to_string(b.gu3[3]);
+            gu.p = P_(b.lib, fn);
         } else {
             const std::string fn = "mm_gu2_" + std::to_string(eg.type) + gu2.name;
             gu.p = P_(b.lib, fn, mtl::Constants().i(5, 0), fn + "#p0");
         }
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 64;
+        gu.tg[0] = (b.v3e || b.v6tg) ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
         gu.ind_off = 2 * 4;
         ds.push_back(gu);
@@ -703,11 +736,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3])
                                         : "mm_down3_" + std::to_string(ed.type) + "_" + tl3(b.dn3);
             dn.p = P_(b.lib, fn, mtl::Constants().b(7, true), fn + "#k4");
+        } else if (b.v6tg) {
+            const std::string fn = "mm_down6_tg_" + std::to_string(ed.type) + "_" + std::to_string(b.ms) + "_" + std::to_string(b.dn3[1]) + "_" +
+                                   std::to_string(b.dn3[2]) + "_" + std::to_string(b.dn3[3]);
+            dn.p = P_(b.lib, fn);
         } else {
             dn.p = P_(b.lib, "mm_down2_" + std::to_string(ed.type) + dn2.name);
         }
         dn.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
-        dn.tg[0] = b.v3e ? 32 * b.dn3[3] : 64;
+        dn.tg[0] = (b.v3e || b.v6tg) ? 32 * b.dn3[3] : 64;
         dn.indirect = &b.meta;
         dn.ind_off = 5 * 4;
         ds.push_back(dn);
@@ -715,13 +752,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
           (nT * N + 255) / 256, 1, 256);
         }
-        gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N);
-        gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
-        const uint32_t nh = (uint32_t) nT * NFF;
-        D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
-        rot16(b.hh, NFF);
-        gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
-        gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N);
+        if (sx_on_) gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
@@ -772,7 +803,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             return h;
         });
     }
-    const double g = cx_->run(ds);
+    static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
+    const double g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
     // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
