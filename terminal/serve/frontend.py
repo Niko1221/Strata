@@ -687,6 +687,43 @@ def require_messages(messages: list) -> None:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
 
+_CALL_ORDERS: "OrderedDict[str, tuple]" = OrderedDict()   # #8394: a call this server generated (its id) -> its argument names in the model's order
+_CALL_ORDERS_LOCK = threading.Lock()
+_CALL_ORDERS_MAX = 4096
+
+
+def remember_call_order(call) -> None:
+    """#8394: keep the order the model wrote a tool call's arguments in, by the call's id.  A streamed call sends its non-string
+    arguments when the call closes (#5493: a parameter written twice is sent once, with the later value), so a client that echoes
+    the streamed JSON back has them after the strings.  The history then renders the call in another order than the engine
+    generated and holds, and the next turn reads its whole prompt again (strata-q4-lite reuses only a whole prefix).  A call
+    with fewer than two arguments has one order: not kept."""
+    keys = tuple(call.arguments) if isinstance(call.arguments, dict) else ()
+    if len(keys) < 2 or not call.id:
+        return
+    with _CALL_ORDERS_LOCK:
+        _CALL_ORDERS[call.id] = keys
+        _CALL_ORDERS.move_to_end(call.id)
+        while len(_CALL_ORDERS) > _CALL_ORDERS_MAX:
+            _CALL_ORDERS.popitem(last=False)
+
+
+def generated_order(call: dict, call_id) -> None:
+    """#8394: an echoed call this server generated (its id), with the same argument names, gets its arguments back in the
+    order the model wrote them.  Only the order changes, never a name or a value; an unknown id, or a call whose names differ
+    from the generated ones, is left as sent."""
+    fn = call.get("function")
+    args = fn.get("arguments") if isinstance(fn, dict) else None
+    if not isinstance(call_id, str) or not isinstance(args, dict) or len(args) < 2:
+        return
+    with _CALL_ORDERS_LOCK:
+        order = _CALL_ORDERS.get(call_id)
+        if order is not None:
+            _CALL_ORDERS.move_to_end(call_id)
+    if order is not None and tuple(args) != order and len(order) == len(args) and set(order) == set(args):
+        fn["arguments"] = {k: args[k] for k in order}
+
+
 def _name_tool_results(messages: list[dict]) -> None:
     """Give each tool result the name of the function whose call it answers (#7051), while the call ids are still here.
 
@@ -736,7 +773,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     for message in messages:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
-            call.pop("_call_id", None)
+            generated_order(call, call.pop("_call_id", None))     # #8394: while the ids are still here
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
