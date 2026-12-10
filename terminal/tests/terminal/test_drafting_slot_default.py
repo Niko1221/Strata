@@ -289,10 +289,51 @@ class TheStart(unittest.TestCase):
         self.assertEqual(self.lines(self.cfg(parallel=4, args=[*self.args, *flag, "--batch-groups", "1"], gpu=gpus)), old, "one group: the serial windows draft")
         self.assertEqual(self.lines(self.cfg(parallel=4, args=[*self.args, *flag])), old, "one card")
 
-    def plan_by_command(self, parallel, args=None, gpus=None, **env) -> str:
+    def test_pipelined_mtp_note_reads_the_config_override(self):
+        from serve.server import child_env
+
+        args = [*self.args, "--batch-mtp"]
+        gpus = [0, 1, 2, 3]
+        for configured, inherited, expected in (("1", "0", ""), ("0", "1", drafting.NONE_IN_SLOTS), ("00", "1", drafting.NONE_IN_SLOTS)):
+            with self.subTest(configured=configured), mock.patch.dict(os.environ, {"STRATA_PIPED_MTP": inherited}):
+                env = {"STRATA_PIPED_MTP": configured, "STRATA_BATCH_MTP_SERIAL": "0"}
+                cfg = self.cfg(drafting="mtp", args=list(args), env=env)
+                result = self.apply(cfg, slots=4, stages=len(gpus))
+                self.assertEqual((result.drafter, result.note, cfg["args"]), ("mtp", expected, args))
+                for plan in (self.plan_by_command, self.plan_by_launch):
+                    self.assertEqual(plan(4, args=args, gpus=gpus, config_env=env, mode="mtp"),
+                                     drafting.summary_line(result))
+                start = self.cfg(drafting="mtp", parallel=4, args=list(args), gpu=gpus, env=env)
+                self.assertEqual(child_env(start)["STRATA_PIPED_MTP"], configured)
+                self.assertEqual(self.lines(start), [f"[strata] {drafting.line('mtp', expected)}"] if expected else [])
+                self.assertEqual(os.environ["STRATA_PIPED_MTP"], inherited)
+
+    def test_batch_mtp_and_serial_slot_notes_read_the_config(self):
+        with mock.patch.dict(os.environ, {"STRATA_BATCH_MTP": "1", "STRATA_BATCH_MTP_SERIAL": "0", "STRATA_PIPED_MTP": "0"}):
+            self.assertFalse(drafting.slots_draft_nothing([], 4, config_env={}))
+            for value in ("", 0, "00"):
+                with self.subTest(value=value):
+                    self.assertTrue(drafting.slots_draft_nothing([], 4, config_env={"STRATA_BATCH_MTP": value}))
+            self.assertTrue(drafting.batch_mtp_dropped([], 4, 2, config_env={}))
+            self.assertFalse(drafting.batch_mtp_dropped([], 4, 2, config_env={"STRATA_BATCH_MTP_SERIAL": 1}))
+
+    def test_slot_draft_log_reads_the_config_override(self):
+        self.pack()
+        with mock.patch.dict(os.environ, {"STRATA_BATCH_DF2": "1"}):
+            for value in ("0", "00"):
+                with self.subTest(value=value):
+                    lines = self.lines(self.cfg(drafting="dflash2", parallel=3, env={"STRATA_BATCH_DF2": value}))
+                    self.assertNotIn(f"[strata] {drafting.SLOT_DRAFTS_LINE}", lines)
+                    self.assertTrue(any(line.startswith("[strata] drafting: DFlash2 alone") for line in lines))
+
+    def plan_by_command(self, parallel, args=None, gpus=None, *, config_env=None, mode=None, **env) -> str:
         """The plan line `strata drafting plan` shows for this config (strata_cli/drafting_cmd.py: _inputs, then decide)."""
         from strata_cli import drafting_cmd
         cfg = {**self.cfg(), **({} if parallel is None else {"parallel": parallel}), **({"gpu": gpus} if gpus else {}), "args": list(args if args is not None else self.args)}
+        if config_env is not None:
+            cfg["env"] = config_env
+        if mode is not None:
+            cfg["drafting"] = mode
         path = self.data / "plan.json"
         path.write_text(__import__("json").dumps(cfg), encoding="utf-8")
         a = SimpleNamespace(config=str(path), data_dir=str(self.data), mode=None, family="qwen", model=None, no_split=True, engines_unloading=False, drafting_command="plan")
@@ -302,12 +343,16 @@ class TheStart(unittest.TestCase):
             sig = drafting_cmd._signals(a, want)
             return drafting.summary_line(drafting.decide(**want, **sig))
 
-    def plan_by_launch(self, parallel, args=None, gpus=None, **env) -> str:
+    def plan_by_launch(self, parallel, args=None, gpus=None, *, config_env=None, mode=None, **env) -> str:
         """The plan line the Terminal's `strata launch --plan` shows (runner.drafting_plan_line) for an installed config like this one."""
         from strata_cli.launch import settings as S
         from strata_cli.launch.runner import Runner
         from tests.terminal.launch_support import HW_12, Home, catalog
         cfg = {**self.cfg(), "args": list(args if args is not None else self.args)}
+        if config_env is not None:
+            cfg["env"] = config_env
+        if mode is not None:
+            cfg["drafting"] = mode
         with Home():
             runner = Runner(S.LaunchSettings(family="qwen", model="IQ3_S", context=32768, vision="off", parallel=parallel, **({"gpus": gpus} if gpus else {})), catalog=catalog(HW_12))
             runner._split_expected = False
