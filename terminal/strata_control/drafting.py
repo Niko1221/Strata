@@ -159,7 +159,11 @@ def sycl_archs_present() -> list[str]:
     if os.name == "nt":
         for adapter in engine_component.windows_display_adapters():
             if str(adapter.get("vendor", "")).lower() == "8086":
-                found.append(sycl_arch_of_name(adapter.get("name", "")))
+                arch = sycl_arch_of_name(adapter.get("name", ""))
+                device = adapter.get("device")
+                if arch == "arc_b" and isinstance(device, int):
+                    arch = sycl_arch_of_pci("xe", hex(device))
+                found.append(arch)
     else:
         for card in intel_spec.sysfs_cards():
             found.append(sycl_arch_of_pci(card.get("driver", ""), card.get("devid", "")))
@@ -2397,6 +2401,22 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
         form = engine_form(engine)
+        cards = [archs] if isinstance(archs, str) else archs or ()
+        q4_bmg_gguf = (backend == "sycl" and {str(card).strip().lower() for card in cards} == {"arc_b"}
+                       and str(_flag_value(args, "--native") or "").lower().endswith(".gguf"))
+        if q4_bmg_gguf and form not in (FORM_NONE, FORM_DIR) and not blocked_by(
+                args, split=split, slots=slots, named=True, backend=backend):
+            pack = _flag_value(args, "--draft-model")
+            vocab = _flag_value(args, "--mtp-draft-vocab") or vocab_path(args, data_dir)
+            if pack and vocab:
+                tap = custom_tap(cfg) or _flag_value(args, "--draft-tap") or QWEN4_TAP
+                flags = list(engine_flags(pack, vocab, form, tap=tap))
+                flags[flags.index("--spec") + 1] = str(QWEN4_GGUF_WINDOW)
+                base = _without_flag(strip_mtp_flags(args), "--draft")
+                if _flag_value(mine, "--spec") is None:
+                    base = _without_flag(base, "--spec")
+                cfg["args"] = user_args.merge(flags, base)
+                return Decision("dflash2", "dflash2", flags=tuple(flags))
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
             return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)

@@ -13,6 +13,9 @@
 #include "b60_mtp_q8_cache.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <string_view>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -549,7 +552,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
         }
         // All checks and allocations finish before publishing any reference.
         dense_slab_trim(pending);
-        weights_.reserve(pending.size());
+        weights_.reserve(weights_.size()+2*pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
         for (auto& item : pending) {

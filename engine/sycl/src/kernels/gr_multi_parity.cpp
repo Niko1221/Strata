@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/gr.hpp"
 #include "strata/core/geometry.hpp"
+#include "qwen4_hc_q6_parity.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -67,7 +68,9 @@ uint16_t bf16_of(float f) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--qwen4-hc-q6") == 0) return qwen4_hc_q6_parity(argv[2]);
+    if (argc == 4 && std::strcmp(argv[1], "--qwen4-hc-q8-down") == 0) return qwen4_hc_q6_parity(argv[2], argv[3]);
     const long long n_embd = strata::core::kCompiledGeometry.n_embd, hc = strata::core::kCompiledGeometry.hc, hc_lr = strata::core::kCompiledGeometry.hc_lr, hc_dim = hc * n_embd;   // the compiled shape (Q4-SYCL)
     const float eps = 1e-6f;
     std::mt19937 rng(783);
