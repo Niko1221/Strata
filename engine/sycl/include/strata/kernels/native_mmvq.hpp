@@ -43,9 +43,20 @@ bool native_mmvq_multi_exact();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// The second half of each QSA query head gates its attention output before Q8_1 packing.
+void native_qsa_gate_quantize_q8_1(const float* attn, const float* query_gate, void* image,
+                                   int heads, int head_dim, int tokens, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
+// Prepare the shared input of the two Qwen4 GDN Q5_K projections in caller scratch.
+// A successful prepare is valid until that scratch is reused on the same stream.
+bool native_qwen4_prepare_gdn_q5(const void* x_q8_1, void* scratch, std::size_t scratch_bytes,
+                                 int n_in, int qkv_rows, int gate_rows, int ncols, void* stream);
+void native_qwen4_gdn_q5_mmvq(const void* weights, const void* prepared, float* y, int n_out, int ncols, void* stream);
+void native_qwen4_gdn_q5_pair(const void* qkv_weights, const void* gate_weights, const void* prepared,
+                             float* qkv, float* gate, int ncols, void* stream);
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
@@ -107,6 +118,7 @@ bool native_q8_0_packed_eligible(int n_in, int n_out);
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
 void native_q8_0_packed_unregister(const void* gguf_weights);
+bool native_q8_0_packed_registered(const void* gguf_weights);
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
@@ -145,6 +157,16 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+/// Quantize the shared SwiGLU output and compute its scalar gate, then project and scale the output.
+bool native_qwen4_shared_down(const void* weights, const float* x, const uint16_t* gate_weights,
+                              const float* gate, const float* up, void* hidden_q8, float* gate_logits,
+                              float* output, int width, int hidden, int columns, void* stream);
+// Project Qwen4 GDN's distinct QKV and gate widths from the same activation.
+bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* xq,
+                              float* qkv, float* gate, int ncols, void* stream);
+/// Two registered Qwen4 Q8_0 projections share a launch for 1..8 verifier rows.
+bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
+                             int n_in, int n_out, int ncols, void* stream);
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
