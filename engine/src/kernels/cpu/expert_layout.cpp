@@ -47,6 +47,7 @@ bool cpu_avx1_ok() { return false; }
 bool cpu_sse42_ok() { return false; }
 bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }
+bool cpu_zen5_desktop() { return false; }
 bool cpu_avxvnni_ok() { return false; }
 bool cpu_vnni_ok() { return false; }
 std::string cpu_name() {
@@ -356,6 +357,21 @@ bool cpu_gather_fast_here() {
         here = type == 0x40 || (type == 0 && !hybrid) ? 1 : 0;
     }
     return here == 1;
+}
+
+bool cpu_zen5_desktop() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3) return false;   // STRATA_FORCE_ISA: as on a CPU that stops at AVX2
+        // =1 takes the Zen 5 paths on another AVX-512 CPU (to test them there), =0 keeps the previous code on a Zen 5
+        if (const char* v = std::getenv("STRATA_CPU_ZEN5"); v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        unsigned r[4];
+        cpuid_regs(0, 0, r);
+        if (!(r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u)) return false;   // "AuthenticAMD"
+        cpuid_regs(1, 0, r);
+        const unsigned family = ((r[0] >> 8) & 0xf) + ((r[0] >> 20) & 0xff), model = ((r[0] >> 4) & 0xf) | (((r[0] >> 16) & 0xf) << 4);
+        return family == 0x1A && model >= 0x40 && model <= 0x4F;   // a Ryzen 9 9950X is 1Ah / 44h
+    }();
+    return ok;
 }
 
 bool cpu_avxvnni_ok() {
