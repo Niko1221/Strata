@@ -27,6 +27,25 @@ export const COMMANDS_SERVER = 'strata-commands';
 const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'tool';
 const clean = (value, max) => String(value ?? '').replace(/\0/g, '').slice(0, max);
 
+/** Environment variable names of a tool server: letters, numbers and underscores, starting with a letter or underscore. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_ENV = 32;
+const MAX_ENV_VALUE = 4000;
+/** Keep the name -> value pairs that are usable as environment variables (values become strings). */
+const envOf = value => {
+  const e = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return Object.fromEntries(Object.entries(e).filter(([k, v]) => ENV_NAME.test(k) && (typeof v === 'string' || typeof v === 'number')).slice(0, MAX_ENV).map(([k, v]) => [clean(k, 200), clean(v, MAX_ENV_VALUE)]));
+};
+/** What the form sends: an object or a list of {name, value} rows. Throws on a name that cannot be an environment variable. */
+function envFrom(body) {
+  const raw = Array.isArray(body?.env) ? Object.fromEntries(body.env.filter(e => e && typeof e === 'object').map(e => [String(e.name ?? '').trim(), e.value])) : body?.env;
+  if (raw === undefined || raw === null) return undefined;
+  for (const name of Object.keys(typeof raw === 'object' ? raw : {})) {
+    if (!ENV_NAME.test(name)) throw new Error('An environment variable name has letters, numbers and underscores only, and starts with a letter or an underscore.');
+  }
+  return envOf(raw);
+}
+
 function normalize(raw, platform = process.platform) {
   const r = raw && typeof raw === 'object' ? raw : {};
   const search = r.search && typeof r.search === 'object' ? r.search : {};
@@ -46,6 +65,8 @@ function normalize(raw, platform = process.platform) {
       args: (Array.isArray(t.args) ? t.args : []).slice(0, 50).map(a => clean(a, 1000)),
       // a command tool's folder, shell and time allowed (custom-command-run.mjs); '' / 'auto' / 120 when not set
       cwd: clean(t.cwd, 1000).trim(), shell: SHELLS.includes(t.shell) ? t.shell : 'auto', timeoutSec: clampTimeoutSec(t.timeoutSec),
+      // environment variables of a tool server (name -> value); they reach the started program through the agent process
+      env: envOf(t.env),
     })),
   };
 }
@@ -83,6 +104,8 @@ function validateCustom(body, existing) {
     }
     out.args = (Array.isArray(body.args) ? body.args : []).slice(0, 50).map(a => clean(a, 1000)).filter(Boolean);
     const before = existing.find(t => t.id === body.id && t.kind === 'server');
+    // Environment variables (name -> value) of a tool server. The form sends them; an edit that does not send them keeps what the tool had.
+    out.env = body?.env !== undefined ? envFrom(body) ?? {} : envOf(before?.env);
     if (body.timeoutSec !== undefined && !(Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= 3600)) throw new Error('Give the time allowed in seconds, from 1 to 3600.');
     out.timeoutSec = body.timeoutSec !== undefined ? clampTimeoutSec(body.timeoutSec) : before?.timeoutSec ?? clampTimeoutSec(undefined);
   }
@@ -138,6 +161,8 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         instructions: t.instructions, command: t.command, address: t.address, args: t.args,
         ...(t.kind === 'command' || t.kind === 'server' ? { timeoutSec: t.timeoutSec } : {}),
         ...(t.kind === 'command' ? { cwd: t.cwd, shell: t.shell } : {}),
+        // The tool server's own edit form shows its environment variables; the values stay on this computer.
+        ...(t.kind === 'server' && Object.keys(t.env).length ? { env: t.env } : {}),
       })),
     };
   }
@@ -155,6 +180,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
         servers[name] = {
           ...(/^https?:\/\//i.test(t.address) ? { url: t.address } : { command: t.address, args: t.args }),
           timeoutSec: t.timeoutSec,
+          ...(Object.keys(t.env).length ? { env: t.env } : {}),
         };
       }
       return {
