@@ -61,6 +61,8 @@ def main(argv=None) -> int:
     r.add_argument("--start", action="store_true", help="start the server with its 'start' command first")
     r.add_argument("--stop-after", action="store_true", help="stop the server with its 'stop' command at the end")
     r.add_argument("--model", help="model id to request (default: the first the server lists)")
+    r.add_argument("--model-file", help="a model from the library (see: rigbench models); copied to the server if "
+                                        "needed and passed to the start command as {model}")
     r.add_argument("--quick", action="store_true", help="a short run (a few minutes) to try the setup")
     r.add_argument("--lengths", help="speed: prompt lengths, e.g. 512,2k,8k,32k")
     r.add_argument("--repeats", type=int, help="speed: runs per length (default 3)")
@@ -81,6 +83,10 @@ def main(argv=None) -> int:
     p.add_argument("folders", type=Path, nargs="+")
     p.add_argument("-o", "--output", type=Path)
     sub.add_parser("list", help="list saved runs")
+    p = sub.add_parser("models", help="the model library: list, scan folders, copy a model to the server")
+    p.add_argument("action", choices=["list", "scan", "copy"])
+    p.add_argument("model_id", nargs="?")
+    p.add_argument("--profile", "-p")
     p = sub.add_parser("ui", help="open the app in the browser")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
@@ -103,7 +109,8 @@ def main(argv=None) -> int:
         bad = [x for x in wanted if x not in runner.ALL_SUITES]
         if bad:
             ap.error(f"unknown suite(s): {', '.join(bad)}")
-        out = runner.run(cfg, a.profile, a.server, wanted, build_settings(a), a.label, a.start, a.stop_after, a.model)
+        out = runner.run(cfg, a.profile, a.server, wanted, build_settings(a), a.label, a.start, a.stop_after, a.model,
+                         model_id=a.model_file)
         if a.open:
             webbrowser.open((out / "report.html").as_uri())
         run = json.loads((out / "run.json").read_text(encoding="utf-8"))
@@ -121,6 +128,24 @@ def main(argv=None) -> int:
             if (d / "run.json").exists():
                 h = report.headline(json.loads((d / "run.json").read_text(encoding="utf-8")))
                 print(f"{d.name:<50} decode {h.get('decode_short')}  capability {h.get('capability')}")
+        return 0
+    if a.cmd == "models":
+        from . import models
+        _, prof = config.profile(cfg, a.profile)
+        if a.action == "scan":
+            for src in prof.get("model_sources") or []:
+                res = models.scan(cfg, prof, src)
+                print(f"{src['name']}: {len(res['models'])} models" + (f" ({res['error']})" if res["error"] else ""))
+        elif a.action == "copy":
+            if not a.model_id:
+                ap.error("give a model id from: rigbench models list")
+            print(runner.prepare_model(cfg, prof, a.model_id)[1])
+        else:
+            lib = models.library(prof)
+            there = models.on_server(cfg, prof, lib) if lib else {}
+            for m in lib:
+                print(f"{m['id']}  {m['name']:<48} {m['format']:<12} {m['size'] / 2**30:7.1f} GiB  "
+                      f"{'on server' if m['id'] in there else m['source']}")
         return 0
     if a.cmd == "ui":
         from . import ui

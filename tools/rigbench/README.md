@@ -55,16 +55,50 @@ Every prompt starts with a unique line, so no prefix or conversation cache can m
    python3 -m rigbench ui
    ```
 
-4. **Edit the settings** in the app (or in `~/RigBench/config.json`): set `ssh.host` and `ssh.user`, and the
-   `start` and `stop` commands of each server you want to test. A host alias from `~/.ssh/config` works too.
+4. **Machines page**: fill in the server's address and your user name, the folder on the server where copied
+   models go (put it on the fast M.2 drive, for example `~/models`), and the start and stop command of each
+   server program. In a start command, `{model}` becomes the model's path on the server and `{port}` the port:
 
-5. Press **Test connection**. It shows each GPU, its PCIe link, and whether a server answers.
+   ```text
+   vllm serve {model} --tensor-parallel-size 2 --port {port} --max-model-len 32768
+   llama-server -m {model} --port {port} -ngl 999 --split-mode layer
+   strata launch --model-path {model} --gpu 0,1 --port {port} --yes --no-tui
+   ```
+
+   The settings live in `~/RigBench/config.json`, and the page can edit that file directly too.
+
+5. Press **Test connection** on the **Test a model** page. The sidebar shows each GPU live: memory, load,
+   temperature, power and the PCIe link.
+
+## Models
+
+The **Models** page links the folders that hold models. A folder can be:
+
+- **on the server**: models there are used where they are. Nothing is copied.
+- **on this computer**, including a network share you have mounted (in Finder: Go, Connect to Server, then
+  `smb://nas/models`; it appears under `/Volumes`).
+- **on another machine** you reach over SSH (macOS or Linux), added under *Other machines on your network* on the
+  Machines page.
+
+**Add a folder** opens a folder browser for the chosen place, so you can find the folder without typing its path.
+RigBench searches it up to five levels deep for GGUF files (split files are joined, a vision projector `mmproj` file
+is kept with its model), `.strata` files and Hugging Face folders (`config.json` with `.safetensors`).
+
+When you test a model that is not on the server, RigBench first copies it into the server's model storage, into
+a folder named after the model. The copy goes over SSH, shows its progress, checks the free space first, and is
+written under a temporary name that is renamed only when it is complete, so a stopped copy never looks finished.
+The next test finds the copy and does not copy again. A model on another machine passes through this computer on
+its way to the server. **Copy to server** on the Models page copies a model without testing it.
+
+From a terminal: `python3 -m rigbench models scan`, `models list`, `models copy ID`, and
+`run --model-file ID --start`.
 
 ## Run tests
 
-In the app: pick the machine and server, tick the tests, give the run a label, press **Start run**. Tick
-**start server first** to have RigBench start the server, wait until the model has loaded and then test it. Tick
-**stop server after** to free the GPUs at the end.
+In the app, on **Test a model**: pick a model, a server program and the tests, name the run and press **Start test**.
+RigBench copies the model if it has to, stops what the server program was serving, starts it with the model, waits until
+the model has loaded and runs the tests. A bar shows each step. Turn on **Stop the server afterwards** to free the GPUs
+at the end. To test a server you started yourself, pick **What the server is serving now**.
 
 From a terminal:
 
@@ -73,7 +107,7 @@ python3 -m rigbench check
 ```
 
 ```bash
-python3 -m rigbench run --server vllm-tp2 --start --stop-after --label "vllm tp2" --open
+python3 -m rigbench run --server vllm-tp2 --model-file ID --start --stop-after --label "vllm tp2" --open
 ```
 
 ```bash

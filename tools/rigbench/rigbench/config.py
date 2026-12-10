@@ -11,25 +11,35 @@ CONFIG = HOME / "config.json"
 EXAMPLE = {
     "default_profile": "gpu-server",
     "runs_dir": str(HOME / "runs"),
+    "machines": {},
     "profiles": {
         "gpu-server": {
             "description": "Ubuntu Server, 2x RTX 5070 Ti 16 GB (x8/x8), Ryzen 5 9600X, 64 GB DDR5-6000",
             "ssh": {"host": "gpu-server", "user": None, "port": 22, "identity": None, "options": []},
             "api_key_env": None,
+            "model_store": "~/models",
+            "model_sources": [{"name": "Server models", "where": "server", "path": "~/models"}],
             "servers": {
                 "strata": {
                     "engine": "strata",
                     "port": 8080,
-                    "start": "strata launch --family qwen --model q2_0 --gpu 0,1 --yes --no-tui",
+                    "start": "strata launch --model-path {model} --gpu 0,1 --port {port} --yes --no-tui",
                     "stop": "strata launch --stop",
                     "ready_timeout": 1800,
                 },
                 "vllm-tp2": {
                     "engine": "vllm",
                     "port": 8000,
-                    "start": "vllm serve MODEL_ID --tensor-parallel-size 2 --port 8000 --max-model-len 32768",
-                    "stop": "pkill -f 'vllm serve'",
+                    "start": "vllm serve {model} --tensor-parallel-size 2 --port {port} --max-model-len 32768",
+                    "stop": "pkill -f '[v]llm serve'",
                     "ready_timeout": 1800,
+                },
+                "llama-cpp": {
+                    "engine": "llama.cpp",
+                    "port": 8081,
+                    "start": "llama-server -m {model} --port {port} -ngl 999 --split-mode layer -c 32768",
+                    "stop": "pkill -f '[l]lama-server'",
+                    "ready_timeout": 900,
                 },
                 "running": {"engine": "other", "port": 8080, "start": None, "stop": None},
             },
@@ -37,6 +47,8 @@ EXAMPLE = {
         "this-computer": {
             "description": "A server on this computer (no SSH)",
             "ssh": None,
+            "model_store": "~/models",
+            "model_sources": [],
             "servers": {"local": {"engine": "other", "port": 8080, "start": None, "stop": None}},
         },
     },
@@ -46,8 +58,21 @@ EXAMPLE = {
 def load(path: Path | None = None) -> dict:
     p = Path(path or CONFIG)
     if not p.exists():
-        return json.loads(json.dumps(EXAMPLE))
-    return json.loads(p.read_text(encoding="utf-8"))
+        return normalize(json.loads(json.dumps(EXAMPLE)))
+    return normalize(json.loads(p.read_text(encoding="utf-8")))
+
+
+def normalize(cfg: dict) -> dict:
+    """Fill in keys that settings files from older versions do not have."""
+    cfg.setdefault("machines", {})
+    cfg.setdefault("profiles", {})
+    for prof in cfg["profiles"].values():
+        prof.setdefault("model_store", "~/models")
+        if "model_sources" not in prof:
+            prof["model_sources"] = ([{"name": "Server models", "where": "server", "path": prof["model_store"]}]
+                                     if prof.get("ssh") else [])
+        prof.setdefault("servers", {})
+    return cfg
 
 
 def save(cfg: dict, path: Path | None = None) -> Path:
