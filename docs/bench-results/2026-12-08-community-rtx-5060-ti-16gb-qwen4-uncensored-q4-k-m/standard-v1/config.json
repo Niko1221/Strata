@@ -1,0 +1,38 @@
+{
+  "engine_options": {
+    "--pack": "pack",
+    "--native": "Qwen4-35B-A3B-Uncensored-Q4_K_M-trunk40.gguf",
+    "--native-dense-gguf": "Qwen4-35B-A3B-Uncensored-Q4_K_M-trunk40.gguf",
+    "--ple-gguf": "ple-iq4nl.gguf",
+    "--ple-io": "ram",
+    "--expert-profile": "expert-profile-neutral.bin",
+    "--expert-cache": "auto",
+    "--prefill": "4096",
+    "--vram-reserve-mib": "512",
+    "--kv": "int8",
+    "--mtp": "mtp-rt-blk40",
+    "--spec": "3",
+    "--spec-min-p": "0.5",
+    "--kv-resident": "32768",
+    "--max-context": "262144",
+    "--conversation-cache-min-free-mib": "8192"
+  },
+  "other_engine_options": {
+    "--pack": "pack",
+    "--native": "Qwen4-35B-A3B-Uncensored-Q4_K_M-trunk40.gguf",
+    "--native-dense-gguf": "Qwen4-35B-A3B-Uncensored-Q4_K_M-trunk40.gguf",
+    "--ple-gguf": "ple-iq4nl.gguf",
+    "--ple-io": "ram",
+    "--max-context": "262144",
+    "--conversation-cache-min-free-mib": "8192"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 262144,
+  "source": "effective engine arguments of the profile"
+}
