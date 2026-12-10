@@ -213,6 +213,20 @@ add("6285-command-without-its-plural", "<tool_call><function=run_commands><param
 add("6285-arguments-object", '<tool_call><function=run_commands><parameter=arguments>{"commands": ["ls"]}</parameter>'
     "</function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
     source="#6285 row 2: the call's parameters inside one `arguments` object")
+add("6285-arguments-envelope-slip", '<tool_call><function=run_commands><parameter=arguments>{"command": "ls"}'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 review, PR #6315: the envelope's own parameters written with the singular slip (17 of the 26 refused"
+           " run_commands calls the runs behind #6285 carried)")
+add("6285-arguments-envelope-string", '<tool_call><function=run_commands><parameter=arguments>docker compose up -d'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ["docker compose up -d"]})],
+    tools=[RUN_COMMANDS], notes=1, source="#6285 review, PR #6315: the envelope carries the declared array's content"
+           " as plain text (8 of the 26 refused calls)")
+add("6285-arguments-envelope-list", '<tool_call><function=run_commands><parameter=arguments>["ls"]</parameter>'
+    "</function></tool_call>", [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=1,
+    source="#6285 review, PR #6315: the envelope carries the declared array's content as a list (1 of the 26)")
+add("6285-arguments-envelope-unsettled-kept", '<tool_call><function=run_commands><parameter=arguments>{"foo": "x"}'
+    "</parameter></function></tool_call>", [("run_commands", {"arguments": {"foo": "x"}})], tools=[RUN_COMMANDS],
+    source="#6285 review, PR #6315: an envelope nothing settles stays as written")
 add("6285-array-of-objects-one-string", '<tool_call><function=run_commands><parameter=commands>[{"cmd":"ls",'
     '"is_background":false}]</parameter></function></tool_call>', [("run_commands", {"commands": ["ls"]})],
     tools=[RUN_COMMANDS], notes=1, source="#6285 row 3: an array of strings written as an array of objects")

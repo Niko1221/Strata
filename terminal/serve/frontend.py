@@ -1749,24 +1749,63 @@ def repair_arguments(args, schema=None, notes=None):
       * the call's parameters inside one JSON object under an undeclared `arguments` (the OpenAI call shape),
       * a parameter named without its plural `s` (borrowed_parameter), its text read as the array of one string,
       * an array of strings written as an array of objects (string_items).
-    Anything the schema does not settle stays as written; each repair is noted in `notes` (the server's repaired-line,
-    #4427)."""
+    The envelope itself can carry the slips: the parameters inside an undeclared `arguments` object are read with the
+    same rules (the envelope unwraps only when the schema then settles every key), and an envelope that holds a plain
+    string or list is the content of the one declared array-of-strings parameter. Anything the schema does not settle
+    stays as written; each repair is noted in `notes` (the server's repaired-line, #4427)."""
     props, required = _tool_params(schema)
     if not props or not isinstance(args, dict) or not args:
         return args
     out = dict(args)
     inner = out.get("arguments")
-    if isinstance(inner, dict) and inner and "arguments" not in props and all(k in props for k in inner):
-        del out["arguments"]
-        for k, v in inner.items():
-            declared = declared_type(props.get(k))
-            if isinstance(v, str) and declared is not None and not _declares(declared, "string"):
-                v = coerce_value(v, declared, notes)
-                if v is _SKIP:
-                    continue
-            out[k] = v
-        if notes is not None:
-            notes.append("an `arguments` object was read as the call's own parameters")
+    if inner is not None and "arguments" not in props:
+        if isinstance(inner, dict) and inner and all(k in props for k in inner):
+            del out["arguments"]
+            for k, v in inner.items():
+                declared = declared_type(props.get(k))
+                if isinstance(v, str) and declared is not None and not _declares(declared, "string"):
+                    v = coerce_value(v, declared, notes)
+                    if v is _SKIP:
+                        continue
+                out[k] = v
+            if notes is not None:
+                notes.append("an `arguments` object was read as the call's own parameters")
+        elif isinstance(inner, dict) and inner:
+            # the envelope's own parameters written in the slips the call itself makes (the runs behind #6285: most of
+            # its refused calls carried {"arguments": {"command": ...}}): the same rules read the inner mapping, and
+            # the envelope unwraps only when the schema then settles every key of the result
+            cand = dict(inner)
+            for k in [k for k in inner if k not in props]:
+                name = borrowed_parameter(k, props, required)
+                if name is None or name in cand:
+                    cand = None
+                    break
+                v = cand[k]
+                del cand[k]
+                cand[name] = [v] if isinstance(v, str) else v    # borrowed_parameter: the text is the one-string array
+            if cand is not None:
+                for k, v in list(cand.items()):
+                    if isinstance(v, list) and v and any(not isinstance(x, str) for x in v) and is_string_array(props.get(k)):
+                        flat = string_items(v, k)
+                        if flat is None:
+                            cand = None
+                            break
+                        cand[k] = flat
+            if cand is not None and all(k in props for k in cand):
+                out = cand
+                if notes is not None:
+                    notes.append("the slips inside the `arguments` object were read as the call's parameters")
+        elif isinstance(inner, (str, list)) and len(required) == 1 and is_string_array(props.get(required[0])):
+            # the envelope carries the declared array's content itself: its text is the array's one string, its list
+            # is the array (its objects read as the strings they carry); otherwise it stays as written
+            v = [inner] if isinstance(inner, str) else inner
+            if not all(isinstance(x, str) for x in v):
+                flat = string_items(v, required[0])
+                v = flat if flat is not None else None
+            if v is not None:
+                out = {required[0]: v}
+                if notes is not None:
+                    notes.append("the `arguments` envelope carried the declared array's own content")
     borrowed = False
     for k in [k for k in out if k not in props]:
         name = borrowed_parameter(k, props, required)
