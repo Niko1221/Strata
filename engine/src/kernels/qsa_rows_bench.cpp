@@ -1,6 +1,5 @@
 // src/kernels/qsa_rows_bench.cpp - QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA
-// layer's decode kernels at a long context, row by row.  GPU, synthetic data at the real geometry (24 query heads x
-// 256, 2 KV heads, indexer 4 x 128, blocks of 4 cells, top-k 2048), INT8 pools, no model.
+// layer's decode kernels at a long context, row by row. GPU, synthetic data at the compiled geometry, INT8 pools, no model.
 //
 // The hypothesis under test: "the decode attention of the QSA layers works row by row, re-reading K/V for every row of
 // the window, so 8 layers x ~0.25 ms explain the ~2.5 ms a row the stage costs".  The kernels measured here are the
@@ -89,7 +88,12 @@ struct Timer {
     }
 };
 
-constexpr int NH = 24, HD = 256, NKV = 2, IQ = 4, ID = 128;
+// Follow the engine geometry: q4_lite has 16 query heads, Flash-Next has 24.
+constexpr int NH = (int) strata::core::kCompiledGeometry.n_head;
+constexpr int HD = (int) strata::core::kCompiledGeometry.head_dim;
+constexpr int NKV = (int) strata::core::kCompiledGeometry.n_head_kv;
+constexpr int IQ = (int) strata::core::kCompiledGeometry.idx_q_heads;
+constexpr int ID = (int) strata::core::kCompiledGeometry.idx_key_dim;
 constexpr int MAXT = 4;
 
 struct Table {   // us[T] for T = 1..MAXT
@@ -129,6 +133,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     const k::QsaShapes s = k::qsa_real_shapes();
+    std::printf("compiled geometry: query_heads=%d kv_heads=%d head_dim=%d indexer_heads=%d indexer_dim=%d\n", NH, NKV, HD, IQ, ID);
     const int64_t PS = s.page_size;
     const int64_t max_cells = (max_ctx + PS - 1) / PS * PS;
     const int64_t max_blocks = max_cells / s.idx_block + 2;                       // verify.cpp: max_blocks_
