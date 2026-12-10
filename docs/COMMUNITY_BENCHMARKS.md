@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-10: NVIDIA RTX 4080 SUPER 16 GB (sm_89), Ryzen 7 7800X3D, 64 GB RAM, Windows 10: Qwen4-35B-A3B quants compared](bench-results/2026-12-10-quant-eval-rtx-4080-super-qwen4-35b-a3b/README.md):
+  release `0.2.29` (engine `0.1.77`), eight Qwen4 configurations (GSQ-RCO IQ2_S / IQ3_XXS / IQ3_S, UD-Q4_K_XL / UD-Q5_K_XL, Q5_1 and IQ4_NL PLE tables, an abliterated build) and Qwen3.8-Flash-Next, 2-3 paired rounds each: task scores within noise of IQ3_XXS for every Qwen4 build, long context 93-100% up to ~1M, a deterministic first-token probe that ranks IQ3_S closest to UD-Q5_K_XL among the GSQ-RCO builds, decode 446 / ~400 / 371 / 235 / 202 tok/s; nine complete `strata bench run` results (reported by `@DanoxUnlimited`).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
