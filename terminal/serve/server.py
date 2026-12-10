@@ -603,6 +603,14 @@ def common_prefix(a: list, b: list) -> int:
     return lo
 
 
+def qwen4_reuse_on() -> bool:
+    """STRATA_QWEN4_REUSE=1 (or true / yes / on): Qwen4 on strata-q4-lite puts the engine's own reply turns back into a client's history so the prompt
+    extends what the engine holds (Service._q4s_resume_ids), keeps the tokens made after a budget's STOP for the answer pass (Service._q4s_overrun),
+    records what each batch slot holds for that (StrataEngine.generate_batched) and writes one `qwen4 reuse:` line per request in the engine's log.
+    Opt-in: unset, every prompt goes to the engine as the template renders it, as before.  Read at each request, so a restart is not needed."""
+    return os.environ.get("STRATA_QWEN4_REUSE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def q4s_dump(ids, held, out, why) -> None:
     """STRATA_Q4S_DUMP=<folder> (diagnosis only, off when unset): one JSON file per Qwen4 request on strata-q4-lite with the prompt as rendered, what the engine
     held, the prompt sent and the reason (Service._q4s_resume_ids), to find where a client's history parts from the engine's."""
@@ -2460,8 +2468,8 @@ class StrataEngine:
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
-                    elif getattr(self, "q4s_engine", False) is True:
-                        # strata-q4-lite: the single request runs on slot 0's conversation and leaves it there (q4_serve_batch.hpp: solo); a picture request
+                    elif getattr(self, "q4s_engine", False) is True and qwen4_reuse_on():
+                        # strata-q4-lite (STRATA_QWEN4_REUSE): the single request runs on slot 0's conversation and leaves it there (q4_serve_batch.hpp: solo); a picture request
                         # leaves nothing the next one can use (the engine starts slot 0 over after it).  Written at the leg's DONE (below, and in `finally`)
                         self._slot_hold(self.slot_held, self.slot_last, 0, [])
                         self.slot_used[0] = time.time()
@@ -2824,7 +2832,7 @@ class StrataEngine:
                 self.last = {**self.last, "generated": None, "decode_ms": None}
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
-            if getattr(self, "q4s_engine", False) is True and not embeddings and q4s_reused is not None:
+            if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and q4s_reused is not None:
                 self._q4s_log(len(ids), len(out), reused=q4s_reused)   # (as generate() writes it: one line per request)
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
@@ -3043,7 +3051,7 @@ class StrataEngine:
             head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         # strata-q4-lite keeps this prompt and the tokens it makes for the next request (q4_serve.hpp: prefix reuse); an ERR or a non-finite end leaves nothing known
-        held = list(ids) if getattr(self, "q4s_engine", False) is True and not embeddings and not prefill_only else None
+        held = list(ids) if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and not prefill_only else None
         self.q4s_resident = (proc0, held) if held is not None else None
         try:
             self.proc.stdin.write(line)
@@ -6184,7 +6192,7 @@ class Service:
         `note` False (a token count): no log line, nothing printed.  `tools`: the request's (as its reply is read), so that a turn whose text differs but
         whose tool calls are the same is put back too (qwen4_dialect.calls_differ); None: by its text only."""
         eng = self.engine
-        if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True:
+        if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True or not qwen4_reuse_on():
             return ids
         out, why = self._q4s_splice(ids, kwargs, eng, tools)
         if not note:
@@ -6209,7 +6217,7 @@ class Service:
         engine reads it again from token 0 (q4_serve.hpp: prefix reuse); the server's cut is a few tokens behind the engine.  Not used when one of them
         ends the turn or the thinking (a stop id, </think>), or past Q4S_OVERRUN_MAX; drafted tokens the engine fed but never sent cannot be known here."""
         eng = self.engine
-        if getattr(eng, "q4s_engine", False) is not True:
+        if getattr(eng, "q4s_engine", False) is not True or not qwen4_reuse_on():
             return []
         held = getattr(eng, "q4s_resident", None)
         if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):

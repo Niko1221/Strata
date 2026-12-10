@@ -17,6 +17,20 @@ if str(TERMINAL) not in sys.path:
 
 from serve import server  # noqa: E402
 
+
+_REUSE = None
+
+
+def setUpModule():          # the reuse check is opt-in (server.qwen4_reuse_on): on for these tests, as it was before the switch
+    global _REUSE
+    from unittest import mock as _mock
+    _REUSE = _mock.patch.dict("os.environ", {"STRATA_QWEN4_REUSE": "1"})
+    _REUSE.start()
+
+
+def tearDownModule():
+    _REUSE.stop()
+
 STOP_ID, THINK_END_ID = 2, 4
 
 

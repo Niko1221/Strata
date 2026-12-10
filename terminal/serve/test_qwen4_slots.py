@@ -22,6 +22,20 @@ if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
 from serve import server  # noqa: E402
+
+
+_REUSE = None
+
+
+def setUpModule():          # the reuse check is opt-in (server.qwen4_reuse_on): on for these tests, as it was before the switch
+    global _REUSE
+    from unittest import mock as _mock
+    _REUSE = _mock.patch.dict("os.environ", {"STRATA_QWEN4_REUSE": "1"})
+    _REUSE.start()
+
+
+def tearDownModule():
+    _REUSE.stop()
 from serve.test_parallel import FAKE_BATCH  # noqa: E402
 from serve.test_qwen4_resident import A, E, HEAD, NL, REPLY, RESULT, SENT, S, T, TE, FakeTok, w  # noqa: E402
 
@@ -214,6 +228,38 @@ class Batched(unittest.TestCase):
         self.assertEqual(len(self.eng._slot_streams()), 1)
         list(self.eng.generate(list(b"look at this"), 64, {"strata_hy4_images": ["a.png"]}, threading.Event()))
         self.assertEqual(self.eng._slot_streams(), [])
+
+
+class Off(Batched):
+    """STRATA_QWEN4_REUSE unset (the default): nothing of the reuse check runs - no splice, no slot record, no log line, the prompt as the client's."""
+
+    def setUp(self):
+        self._off = mock.patch.dict("os.environ", {"STRATA_QWEN4_REUSE": ""})
+        self._off.start()
+        self.addCleanup(self._off.stop)
+        super().setUp()
+
+    def test_nothing_is_recorded_or_logged(self):
+        self.assertFalse(server.qwen4_reuse_on())
+        prompt = list(b"hello there")
+        self.assertEqual(self.run_one(prompt), REPLY_OK)
+        self.assertEqual(self.eng._slot_streams(), [])
+        self.assertEqual(self.eng.slot_held[0], [])                      # as upstream: the solo path records nothing for strata-q4-lite
+        self.assertEqual(self.log_lines(), [])
+
+    def test_the_prompt_is_the_clients(self):
+        svc = object.__new__(server.Service)
+        svc.family, svc.tok, svc.engine = "qwen4", FakeTok(), SlotEngine(HEAD + REPLY)
+        prompt = HEAD + SENT + RESULT
+        self.assertIs(svc._q4s_resume_ids(prompt, {}), prompt)
+        self.assertIsNone(svc.engine.__dict__.get("q4s_why"))
+
+    # (the Batched tests need the switch on)
+    test_a_request_alone_leaves_its_stream_in_slot_0 = None
+    test_the_reason_decided_for_the_request_is_its_own = None
+    test_a_consumer_that_stops_keeps_what_the_engine_made_after_the_stop = None
+    test_a_request_in_a_batch_slot_records_that_slot = None
+    test_a_picture_request_leaves_slot_0_empty = None
 
 
 if __name__ == "__main__":

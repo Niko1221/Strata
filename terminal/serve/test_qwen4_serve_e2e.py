@@ -318,9 +318,11 @@ class Serve(unittest.TestCase):
         self.assertGreaterEqual(cm.exception.code, 400)
         self.assertEqual(ask(h, "hello")["choices"][0]["message"]["content"], "ok")      # the engine is still up: the next request runs
 
-    def two_turns(self, **second):
+    REUSE = {"STRATA_QWEN4_REUSE": "1"}      # the reuse check is opt-in (serve.qwen4_reuse_on)
+
+    def two_turns(self, reuse=True, **second):
         made = "I think.</think>ok<|im_end|>"
-        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"))
+        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"), env=self.REUSE if reuse else None)
         first = ask(h, "hello", reasoning_effort="high")
         self.assertEqual(first["choices"][0]["message"]["content"], "ok")
         history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]   # no reasoning_content, as DevMind sends it
@@ -335,9 +337,14 @@ class Serve(unittest.TestCase):
         self.assertEqual(second[:len(held)], held)                      # turn 2's prompt is turn 1's prompt + the ids the engine made, reasoning and all
         self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], len(held) - 1)      # and the engine resumed (RESUME n): all but its last token, never fed
 
+    def test_without_the_switch_the_prompt_is_the_clients(self):
+        _, held, second, usage = self.two_turns(reuse=False)          # STRATA_QWEN4_REUSE unset: as before, the template's rendering goes to the engine
+        self.assertNotEqual(second[:len(held)], held)
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 0)
+
     def test_a_scratchpad_the_client_moves_before_its_last_message_still_continues(self):
         made = "I think.</think>ok<|im_end|>"
-        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"))
+        h = self.run_harness(scripts=(made, "Again.</think>fine<|im_end|>"), env=self.REUSE)
         pad = {"role": "user", "content": "--- CURRENT SCRATCHPAD ---\nnotes\n---"}           # DevMind: right before the LAST message, on every request
         body = {"model": "qwen4-35b-a3b", "max_tokens": 16, "reasoning_effort": "high"}
         post_json(h.base + "/v1/chat/completions", {**body, "messages": [{"role": "user", "content": "the task"}, pad, {"role": "user", "content": "go"}]})
@@ -352,7 +359,7 @@ class Serve(unittest.TestCase):
     def test_a_call_the_model_closed_twice_sent_back_as_the_client_got_it_still_continues(self):
         # today's log, 5 times: the engine held '<function=run_build></function></function></tool_call>' and the client sent the call it got back
         made = "I build.</think><tool_call>\n<function=run_build>\n</function>\n</function>\n</tool_call><|im_end|>"
-        h = self.run_harness(scripts=(made, "Done.</think>built<|im_end|>"))
+        h = self.run_harness(scripts=(made, "Done.</think>built<|im_end|>"), env=self.REUSE)
         tools = [{"type": "function", "function": {"name": "run_build", "description": "build the project", "parameters": {"type": "object", "properties": {}}}}]
         body = {"model": "qwen4-35b-a3b", "max_tokens": 64, "reasoning_effort": "high", "tools": tools}
         messages = [{"role": "user", "content": "build it"}]

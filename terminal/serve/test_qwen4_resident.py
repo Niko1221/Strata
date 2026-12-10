@@ -20,6 +20,20 @@ if str(TERMINAL) not in sys.path:
 from serve import qwen4_dialect as D  # noqa: E402
 from serve import server  # noqa: E402
 
+
+_REUSE = None
+
+
+def setUpModule():          # the reuse check is opt-in (server.qwen4_reuse_on): on for these tests, as it was before the switch
+    global _REUSE
+    from unittest import mock as _mock
+    _REUSE = _mock.patch.dict("os.environ", {"STRATA_QWEN4_REUSE": "1"})
+    _REUSE.start()
+
+
+def tearDownModule():
+    _REUSE.stop()
+
 S, E, T, TE, A, NL, SYS, USR, TOOL = 1, 2, 3, 4, 5, 6, 7, 8, 9      # <|im_start|> <|im_end|> <think> </think> "assistant\n" "\n" "system\n" "user\n" "tool\n"
 WORDS = {S: "<|im_start|>", E: "<|im_end|>", T: "<think>", TE: "</think>", A: "assistant\n", NL: "\n", SYS: "system\n", USR: "user\n", TOOL: "tool\n"}
 W = {}                                                               # word -> id (10 and up)
