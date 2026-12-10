@@ -1,0 +1,3 @@
+Znacznik: 2026-11-28T02:02:21
+Model: hy4-flash-sq-64 (8080)
+Korekta użytkownika: prefill jest przeliczany z prędkością ~350 t/s, nie ładowany z parkingu.

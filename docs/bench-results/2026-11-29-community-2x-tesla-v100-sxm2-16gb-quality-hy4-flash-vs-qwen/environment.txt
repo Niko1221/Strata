@@ -1,0 +1,31 @@
+# Environment snapshot (taken 2026-11-29, after all quality runs)
+
+Strata project commit: c234774038d1c9249cb33637d27b895d47b39786 2026-11-25 23:59:41 +0100 fix(packaging): bundle libgomp.so.1 with the engine, like libatomic.so.1
+Strata version: strata 0.1.69
+Engine binaries: /srv/Strata/terminal/engine-cuda12/ (strata 0.1.69), engine-cuda12-7344/ (PR #7344 experimental, used for sanity re-runs only)
+CUDA toolkit used to build the engine: Build cuda_12.8.r12.8/compiler.35583870_0
+
+Linux Rumba 7.3.6-300.fc45.x86_64 #1 SMP PREEMPT_DYNAMIC Mon Nov 23 18:24:22 UTC 2026 x86_64 GNU/Linux
+
+CPU(s):                                  44
+Model name:                              Intel(R) Xeon(R) CPU E5-2699 v4 @ 2.20GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      22
+CPU(s) scaling MHz:                      66%
+CPU max MHz:                             25500,0000
+CPU min MHz:                             1200,0000
+
+               total        used        free      shared  buff/cache   available
+Mem:           125Gi        68Gi       1,0Gi       7,3Gi        64Gi        57Gi
+
+index, name, memory.total [MiB], driver_version, power.limit [W]
+0, Tesla V100-SXM2-16GB, 16384 MiB, 580.196.07, 300.00 W
+1, Tesla V100-SXM2-16GB, 16384 MiB, 580.196.07, 300.00 W
+2, NVIDIA GeForce GTX 750 Ti, 2048 MiB, 580.196.07, 38.50 W
+
+NVLink: present on the SXM2 boards but all links inActive (not used; dual-GPU split is engine-internal)
+
+NAME    MODEL               ROTA   SIZE
+sda     SAMSUNG HD321KJ        1 298,1G
+sdb     SAMSUNG HD502HJ        1 465,8G
+nvme0n1 KINGSTON SNV3S4000G    0   3,6T

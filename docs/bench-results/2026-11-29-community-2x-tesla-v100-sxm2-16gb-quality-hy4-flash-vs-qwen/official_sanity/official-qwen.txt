@@ -1,0 +1,14 @@
+sanity-I1   instruction -> PASS  {'content': '{"ok": true, "count": 3}', 'tool_calls': []}
+sanity-I2   instruction -> PASS  {'content': '[-4, 1, 2, 9]', 'tool_calls': []}
+sanity-I3   instruction -> PASS  {'content': '{"project":"Orion","build":17}', 'tool_calls': []}
+sanity-I4   instruction -> PASS  {'content': 'READY', 'tool_calls': []}
+sanity-R1   retrieval   -> PASS  {'content': 'ORBIT-731', 'tool_calls': []}
+sanity-R2   retrieval   -> PASS  {'content': 'CEDAR-284', 'tool_calls': []}
+sanity-R3   retrieval   -> PASS  {'content': 'DELTA-906', 'tool_calls': []}
+sanity-R4   retrieval   -> PASS  {'content': '{"north": "N-124", "south": "S-875"}', 'tool_calls': []}
+sanity-T1   tool_call   -> PASS  {'content': '', 'tool_calls': ['lookup_record']}
+sanity-T2   tool_call   -> PASS  {'content': '', 'tool_calls': ['get_weather']}
+sanity-T3   tool_call   -> PASS  {'content': '', 'tool_calls': ['convert_units']}
+sanity-T4   tool_call   -> PASS  {'content': '', 'tool_calls': ['get_build_status']}
+
+SUMMARY: 12/12 | instruction: 4/4 | retrieval: 4/4 | tool_call: 4/4
