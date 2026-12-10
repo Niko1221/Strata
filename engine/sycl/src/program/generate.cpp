@@ -12638,7 +12638,7 @@ int main(int argc, char **argv) try {
                 };
                 // the serial loop's window size over the chain's outputs from index `from` (`avail` of them)
                 auto t_rule = [&](const float* pr, int from, int avail) {
-                    int T = S_mtp;
+                    int T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires (matches --serve)
                     if (req_spec_min_p > 0.0) {
                         T = 1;
                         while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) req_spec_min_p) ++T;
@@ -14851,7 +14851,7 @@ int main(int argc, char **argv) try {
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 }
             }
-            int T = S_mtp;
+            int T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires (matches --serve)
             {   // the window rule of the round's ACTIVE source (spec/window_rule.hpp)
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = draft_on; wr.draft_on = draft_on; wr.df2_active = use_df2; wr.spec_cost = false; wr.first_window = first_window;
