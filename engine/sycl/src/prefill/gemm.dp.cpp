@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #define DPCT_PROFILING_ENABLED
 #include "bmg_gdn_tiles.hpp"
+#include "../qwen4_bmg.hpp"
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
@@ -727,34 +728,35 @@ namespace strata_bf16_det {
 constexpr int kLanes = 16, kSgPerWg = 4, kOut = 4;
 inline float bf16lo(uint32_t u) { return sycl::bit_cast<float>(u << 16); }
 inline float bf16hi(uint32_t u) { return sycl::bit_cast<float>(u & 0xFFFF0000u); }
-// Four neighboring outputs of several GDN tokens share the same weight loads.
+// Adjacent prompt rows share weight loads for skinny projections.
 // Each dot retains the lane assignment, FP32 FMA order and subgroup reduction.
-void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const uint16_t* w,
-                    float* y, int64_t tokens, int64_t ldy) {
-    constexpr int Rows = 4;
-    constexpr int outputs = (strata::core::kCompiledGeometry.ssm_v_heads > 0 && strata::core::kCompiledGeometry.ssm_v_heads % kOut == 0)
-        ? strata::core::kCompiledGeometry.ssm_v_heads : 48;
-    constexpr int inner = (strata::core::kCompiledGeometry.n_embd > 0 && strata::core::kCompiledGeometry.n_embd % (2 * kLanes) == 0)
-        ? strata::core::kCompiledGeometry.n_embd : 2560;
-    const size_t subgroups = size_t(tokens / Rows) * (outputs / kOut);
-    q.parallel_for(sycl::nd_range<1>(subgroups * kLanes, kSgPerWg * kLanes),
+template<int Outputs, int Inner, int Rows, int Cols, bool FullTiles = false>
+void bmg_skinny_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const uint16_t* w,
+                    float* y, int64_t tokens, int64_t ldy, float beta) {
+    static_assert(Outputs % Cols == 0);
+    constexpr int output_tiles = Outputs / Cols;
+    const size_t subgroups = size_t((tokens + Rows - 1) / Rows) * output_tiles;
+    const size_t groups = (subgroups + kSgPerWg - 1) / kSgPerWg;
+    q.parallel_for(sycl::nd_range<1>(groups * kSgPerWg * kLanes, kSgPerWg * kLanes),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         const auto sg = it.get_sub_group();
         const size_t group = it.get_group(0) * kSgPerWg + sg.get_group_linear_id();
-        const size_t token = group / (outputs / kOut) * Rows;
-        const int out = int(group % (outputs / kOut)) * kOut;
+        if constexpr (!FullTiles) { if (group >= subgroups) return; }
+        const size_t token = group / output_tiles * Rows;
+        const int out = int(group % output_tiles) * Cols;
         const int lane = sg.get_local_linear_id();
-        float sum[Rows][kOut] = {};
-        for (int k = lane; k < inner / 2; k += kLanes) {
-            uint32_t weights[kOut];
+        float sum[Rows][Cols] = {};
+        for (int k = lane; k < Inner / 2; k += kLanes) {
+            uint32_t weights[Cols];
 #pragma unroll
-            for (int o = 0; o < kOut; ++o)
-                weights[o] = reinterpret_cast<const uint32_t*>(w + (out + o) * inner)[k];
+            for (int o = 0; o < Cols; ++o)
+                weights[o] = reinterpret_cast<const uint32_t*>(w + (out + o) * Inner)[k];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                const auto input = reinterpret_cast<const uint32_t*>(x + (token + r) * ldx)[k];
+                const size_t row = FullTiles ? token + r : sycl::min(token + r, size_t(tokens - 1));
+                const auto input = reinterpret_cast<const uint32_t*>(x + row * ldx)[k];
 #pragma unroll
-                for (int o = 0; o < kOut; ++o) {
+                for (int o = 0; o < Cols; ++o) {
                     sum[r][o] = sycl::fma(bf16lo(weights[o]), bf16lo(input), sum[r][o]);
                     sum[r][o] = sycl::fma(bf16hi(weights[o]), bf16hi(input), sum[r][o]);
                 }
@@ -763,12 +765,22 @@ void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const ui
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-            for (int o = 0; o < kOut; ++o) {
+            for (int o = 0; o < Cols; ++o) {
                 const float value = sycl::reduce_over_group(sg, sum[r][o], sycl::plus<float>());
-                if (lane == 0) y[(token + r) * ldy + out + o] = value;
+                if (lane == 0 && (FullTiles || token + r < size_t(tokens))) {
+                    auto& dst = y[(token + r) * ldy + out + o];
+                    dst = beta == 0.0f ? value : sycl::fma(beta, dst, value);
+                }
             }
         }
     });
+}
+void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const uint16_t* w,
+                        float* y, int64_t tokens, int64_t ldy) {
+    constexpr int outputs = strata::core::kCompiledGeometry.ssm_v_heads;
+    constexpr int inner = strata::core::kCompiledGeometry.n_embd;
+    bmg_skinny_projection<(outputs > 0 && outputs % 4 == 0 ? outputs : 48),
+                          (inner > 0 && inner % 32 == 0 ? inner : 2560), 4, 4, true>(q, x, ldx, w, y, tokens, ldy, 0.0f);
 }
 void gemm(sycl::queue& q, const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
                  int64_t ldy, float beta) {
@@ -831,15 +843,69 @@ uint8_t* gemm_stage(size_t need, sycl::queue& q) {
 // build has it (STRATA_DENSE_XMX=1 takes the engine's own XMX kernel instead, for A/B runs); without oneMKL
 // (STRATA_SYCL_NO_ONEMKL, the Windows build) the own kernel always.
 enum class GemmDt { f16, bf16 };
-inline void gemm_run(sycl::queue& q, void* handle, GemmDt dt, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
-                     float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K, float alpha, float beta) {
+#ifndef STRATA_SYCL_NO_ONEMKL
+void transpose_prompt_f16(sycl::queue& q, const uint16_t* source, uint16_t* dst, int n, int k) {
+    constexpr int tile_size = 32, work_item_rows = 8;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint16_t, 2> tile(sycl::range<2>(tile_size, tile_size + 1), h);
+        h.parallel_for(sycl::nd_range<2>{{size_t(n / tile_size * work_item_rows), size_t(k)},
+                                         {work_item_rows, tile_size}},
+            [=](sycl::nd_item<2> item) {
+                const int row = item.get_group(0) * tile_size;
+                const int col = item.get_group(1) * tile_size;
+                const int y = item.get_local_id(0), x = item.get_local_id(1);
+#pragma unroll
+                for (int dy = 0; dy < tile_size; dy += work_item_rows)
+                    tile[y + dy][x] = source[(row + y + dy) * k + col + x];
+                item.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int dy = 0; dy < tile_size; dy += work_item_rows)
+                    dst[(col + y + dy) * n + row + x] = tile[x][y + dy];
+            });
+    });
+}
+#endif
+
+inline void gemm_run(const Gemm& gemm, sycl::queue& q, void* handle, GemmDt dt, const uint16_t* W, int64_t lda, const uint16_t* X, int64_t ldx,
+                     float* Y, int64_t ldy, int64_t N, int64_t T, int64_t K, float alpha, float beta,
+                     bool prepared_f16 = false) {
 #ifndef STRATA_SYCL_NO_ONEMKL
     static const bool own = [] { const char* v = std::getenv("STRATA_DENSE_XMX"); return v && v[0] == '1'; }();
     if (!own) {
         const auto lt = dt == GemmDt::bf16 ? dpct::library_data_t::real_bfloat16 : dpct::library_data_t::real_half;
-        dpct::blas::gemm((dpct::blas::descriptor_ptr) handle, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
-                         (int) N, (int) T, (int) K, &alpha, W, lt, (int) lda, X, lt, (int) ldx, &beta, Y,
-                         dpct::library_data_t::real_float, (int) ldy, dpct::compute_type::f32);
+        // oneMKL selects the K reduction from the matrix shape. Keep the Qwen4
+        // reference row count for each product, including the final partial panel.
+        const auto prefix = qwen4_bmg::PromptPanelScope::first_rows(gemm, T);
+        const bool panelled = prefix.has_value() && T > qwen4_bmg::prompt_panel_rows && qwen4_bmg::supported(q.get_device());
+        const int64_t first = prefix.value_or(0);
+        // This wide product uses the same K reduction across full panels and
+        // the joined 256-row PLE prefix. Keep small tails on their original
+        // GEMM shape, where oneMKL may partition K differently.
+        const bool merge_qkv = panelled && prepared_f16 && beta == 0.0f && N == 8192 && K == 2048 &&
+                               lda == K && ldx == K && ldy == N && T <= 4096 &&
+                               (first == 0 || (first == 256 && T >= 768));
+        // Amortize one transpose over the long prompt's output-projection
+        // panels. Reuse the dequantization scratch and keep the original
+        // weights available for oneMKL's short-panel K partition.
+        const bool repack_output = panelled && prepared_f16 && beta == 0.0f && N == 2048 && K == 4096 &&
+                                   lda == K && ldx == K && ldy == N && T >= 2048 &&
+                                   gemm.scratch_elems() >= N * K && gemm.scratch() != W;
+        if (repack_output) transpose_prompt_f16(q, W, gemm.scratch(), int(N), int(K));
+        const int64_t tail = (T - first) % qwen4_bmg::prompt_panel_rows;
+        const int64_t merge_end = tail <= 128 ? T - tail : T;
+        for (int64_t row = 0; row < T;) {
+            const int64_t end = merge_qkv ? (row == 0 ? merge_end : T)
+                : (panelled ? std::min(T, qwen4_bmg::next_prompt_panel(row, first)) : T);
+            const int rows = int(end - row);
+            const bool transposed = repack_output && rows > 128;
+            constexpr auto nt = oneapi::mkl::transpose::nontrans;
+            const auto op_w = transposed ? nt : oneapi::mkl::transpose::trans;
+            dpct::blas::gemm((dpct::blas::descriptor_ptr) handle, op_w, nt,
+                             (int) N, rows, (int) K, &alpha, transposed ? gemm.scratch() : W, lt,
+                             (int) (transposed ? N : lda), X + row * ldx, lt, (int) ldx,
+                             &beta, Y + row * ldy, dpct::library_data_t::real_float, (int) ldy, dpct::compute_type::f32);
+            row = end;
+        }
         return;
     }
 #else
@@ -848,7 +914,7 @@ inline void gemm_run(sycl::queue& q, void* handle, GemmDt dt, const uint16_t* W,
     strata::prefill::xmxd::gemm_tn(q, dt == GemmDt::bf16 ? strata::prefill::xmxd::Elem::bf16 : strata::prefill::xmxd::Elem::f16,
                                    W, lda, X, ldx, Y, ldy, N, T, K, alpha, beta);
 }
-inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda, const uint16_t* X, int ldb,
+inline bool staged_gemm(const Gemm& gemm, sycl::queue& q, void* handle, const uint16_t* W, int lda, const uint16_t* X, int ldb,
                         GemmDt dt, int64_t N, int64_t T, int64_t K, float alpha, float beta,
                         float* Y, int64_t ldy) {
     // STRATA_SYCL_GEMM_NO_STAGE: the tests' negative control.  0.1.43: not on Battlemage either (the A770 oneMKL bug above did not
@@ -876,7 +942,7 @@ inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda
     if (far_x) q.memcpy(sx, X, x_bytes);
     const uint16_t* Wu = far_w ? (const uint16_t*) sw : W;
     const uint16_t* Xu = far_x ? (const uint16_t*) sx : X;
-    ck(DPCT_CHECK_ERROR(gemm_run(q, handle, dt, Wu, lda, Xu, ldb, Y, ldy, N, T, K, alpha, beta)),
+    ck(DPCT_CHECK_ERROR(gemm_run(gemm, q, handle, dt, Wu, lda, Xu, ldb, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx (staged)");
     return true;
 }
@@ -928,7 +994,14 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             if (kGdnOut > 0 && kGdnOut % 4 == 0 && kGdnIn % 32 == 0 &&
                 N == kGdnOut && K == kGdnIn && ldy == 2 * kGdnOut && beta == 0.0f && T % 4 == 0 && use_bmg_gdn_tiles(queue, T))
                 strata_bf16_det::bmg_gdn_projection(queue, X, xs, W, Y, T, ldy);
-            else
+            else if (K == 2048 && (N == 32 || N == 1) && T >= 512 &&
+                     qwen4_bmg::PromptPanelScope::first_rows(*this, T).has_value() &&
+                     qwen4_bmg::supported(queue.get_device())) {
+                if (N == 32)
+                    strata_bf16_det::bmg_skinny_projection<32, 2048, 8, 4>(queue, X, xs, W, Y, T, ldy, beta);
+                else
+                    strata_bf16_det::bmg_skinny_projection<1, 2048, 2, 1>(queue, X, xs, W, Y, T, ldy, beta);
+            } else
                 strata_bf16_det::gemm(queue, X, xs, W, Y, T, N, K, ldy, beta);
             return;
         }
@@ -975,11 +1048,11 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #endif
-    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) (ldx ? ldx : K), GemmDt::bf16, N, T, K,
+    if (staged_gemm(*this, *strata::q_of(stream_), handle_, W, (int) K, X, (int) (ldx ? ldx : K), GemmDt::bf16, N, T, K,
                     alpha, beta, Y, ldy))
         return;
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
-    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::bf16, W, K, X, ldx ? ldx : K, Y, ldy, N, T, K, alpha, beta)),
+    ck(DPCT_CHECK_ERROR(gemm_run(*this, *strata::q_of(stream_), handle_, GemmDt::bf16, W, K, X, ldx ? ldx : K, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
@@ -1012,9 +1085,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         return;
     }
 #endif
-    if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) K, GemmDt::f16, N, T, K, alpha, beta, Y, ldy))
+    if (staged_gemm(*this, *strata::q_of(stream_), handle_, W, (int) K, X, (int) K, GemmDt::f16, N, T, K, alpha, beta, Y, ldy))
         return;
-    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, W, K, X, K, Y, ldy, N, T, K, alpha, beta)),
+    ck(DPCT_CHECK_ERROR(gemm_run(*this, *strata::q_of(stream_), handle_, GemmDt::f16, W, K, X, K, Y, ldy, N, T, K, alpha, beta)),
        "cublasGemmEx f16");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
@@ -1113,10 +1186,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;
-    auto multiply = [&](int64_t n, float* out) {
+    auto multiply = [&](int64_t first, int64_t n, float* out) {
+        const uint16_t* weights = scratch_;
+        if (ggml_type == 1) {
+            weights = static_cast<const uint16_t*>(W_blocks) + first * K;
+        } else {
+            strata::kernels::dequant_f16(ggml_type, W_blocks, first, n, K, scratch_, stream_);
+        }
         workload_trace::Scope trace("gemm.native_f16_to_f32", stream_, T, n, K, ldx, ldy, ggml_type);
         const float alpha = 1.0f;
-        ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, scratch_, K, X, ldx, out, ldy, n, T, K, alpha, beta)),
+        ck(DPCT_CHECK_ERROR(gemm_run(*this, *strata::q_of(stream_), handle_, GemmDt::f16, weights, K, X, ldx,
+                                    out, ldy, n, T, K, alpha, beta, ggml_type == 1)),
            "cublasGemmEx native");
     };
     if (N * K > scratch_elems_) {
@@ -1126,13 +1206,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            multiply(n, Y + r0);
+            multiply(r0, n, Y + r0);
         }
         return;
     }
-    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-    multiply(N, Y);
+    multiply(0, N, Y);
 }
 
 }  // namespace strata::prefill

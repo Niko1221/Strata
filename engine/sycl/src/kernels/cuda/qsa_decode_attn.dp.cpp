@@ -7,6 +7,7 @@
 #include "strata/core/geometry.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "../../qwen4_bmg.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
@@ -719,6 +720,7 @@ __dpct_inline__ QsaMergeGroupPartial qsa_merge_group_partial(
 }
 
 constexpr int QsaMergeGroupChunks = 32;
+constexpr int QsaMergeHeads = strata::core::kCompiledGeometry.n_head;
 class QsaMergeTwoStageOriginal;
 class QsaMergeTwoStagePartial;
 class QsaMergeTwoStageFinal;
@@ -728,7 +730,7 @@ void launch_qsa_merge_two_stage_original(const float* part_acc,
     sycl::queue* queue) {
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStageOriginal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(part_acc, part_m, part_l, n_chunks, out, 0);
@@ -739,12 +741,10 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     const float* part_m, const float* part_l, int n_chunks,
     float* group_acc, float* group_m, float* group_l, int n_groups,
     float* out, sycl::queue* queue) {
-    // Flash-Next's 24-head shape only (the caller's shape check `n_head == 24` keeps every other geometry off this path);
-    // the kernel itself indexes by G, so the assert no longer stops a q4_* build.
     static_assert(HD == 256 && THREADS == 256);
     auto props = sycl::ext::oneapi::experimental::properties{};
     queue->parallel_for<QsaMergeTwoStagePartial>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * n_groups * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * n_groups * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3> item) {
             const size_t index = item.get_group(2);
@@ -763,7 +763,7 @@ void launch_qsa_merge_two_stage_partial(const float* part_acc,
     // The caller's in-order queue/capture supplies the inter-kernel dependency.
     // No new wait/event/node API, SLM or global barrier is introduced here.
     queue->parallel_for<QsaMergeTwoStageFinal>(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(24) * THREADS),
+        sycl::nd_range<3>(sycl::range<3>(1, 1, size_t(QsaMergeHeads) * THREADS),
                           sycl::range<3>(1, 1, THREADS)), props,
         [=](sycl::nd_item<3>) {
             attn_merge_kernel(group_acc, group_m, group_l, n_groups, out, 0);
@@ -969,36 +969,41 @@ bool qsa_chunk_down_supported(int64_t cap, int64_t n_q, const QsaShapes& s, void
         const char* v = std::getenv("STRATA_SYCL_QSA_CHUNK_DOWN");
         return !v || v[0] == '1';
     }();
-    const bool batch = n_q >= 1 && n_q <= 6;
+    const bool wide = strata::qwen4_bmg::qsa();
+    const bool wide_bmg = wide && G == 8 && s.n_head == 16 && cap == 2051 &&
+                          (n_q == 7 || n_q == 8);
+    const bool batch = (n_q >= 1 && n_q <= 6) || wide_bmg;
     const bool shape = (cap == 2051 && (batch || n_q == 32)) || (cap == 32768 && batch);
-    return enabled && shape && s.n_head == 24 && s.n_head_kv == 2 && s.page_size == 4 &&
-        strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Battlemage;
+    if (!enabled || !shape || s.n_head_kv != 2 || s.page_size != 4) return false;
+    const auto device = strata::q_of(stream)->get_device();
+    if (s.n_head == 16 && G == 8) return wide && strata::qwen4_bmg::verify(device);
+    return s.n_head == 24 && strata::intel_gpu_gen(device) == strata::IntelGpuGen::Battlemage;
 }
 // BEGIN PRIVATE QSA TWO STAGE ENTRY
 uint64_t qsa_merge_two_stage_scratch_floats(int n_chunks) {
-    if (n_chunks <= 0 || n_chunks > INT_MAX / 24)
+    if (n_chunks <= 0 || n_chunks > INT_MAX / QsaMergeHeads)
         throw std::invalid_argument("QSA two-stage scratch arguments");
     const uint64_t n_groups = (uint64_t(n_chunks) + 31) / 32;
-    return n_groups * 24 * (HD + 2) + 64;
+    return n_groups * QsaMergeHeads * (HD + 2) + 64;
 }
 
 void qsa_merge_two_stage_probe(int mode, const float* scratch, int n_chunks,
                                float* group_scratch, float* out, void* stream) {
     if (mode < 0 || mode > 1 || !scratch || !out || !stream || n_chunks <= 0 ||
-        n_chunks > INT_MAX / 24 || (mode == 1 && !group_scratch))
+        n_chunks > INT_MAX / QsaMergeHeads || (mode == 1 && !group_scratch))
         throw std::invalid_argument("QSA two-stage diagnostic arguments");
     auto* queue = strata::q_of(stream);
     if (!queue->is_in_order())
         throw std::invalid_argument("QSA two-stage probe requires an in-order queue");
-    const float* part_m = scratch + size_t(n_chunks) * 24 * HD;
-    const float* part_l = part_m + size_t(n_chunks) * 24;
+    const float* part_m = scratch + size_t(n_chunks) * QsaMergeHeads * HD;
+    const float* part_l = part_m + size_t(n_chunks) * QsaMergeHeads;
     if (mode == 0) {
         launch_qsa_merge_two_stage_original(scratch, part_m, part_l, n_chunks, out, queue);
         return;
     }
     const int n_groups = (n_chunks + 31) / 32;
-    float* group_m = group_scratch + size_t(n_groups) * 24 * HD;
-    float* group_l = group_m + size_t(n_groups) * 24;
+    float* group_m = group_scratch + size_t(n_groups) * QsaMergeHeads * HD;
+    float* group_l = group_m + size_t(n_groups) * QsaMergeHeads;
     launch_qsa_merge_two_stage_partial(scratch, part_m, part_l, n_chunks,
                                       group_scratch, group_m, group_l, n_groups, out, queue);
 }
@@ -2700,7 +2705,12 @@ static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& po
         const char* v = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
         return !v || v[0] == '1';
     }();
-    const bool vector_shape=(cap==2051&&(nq==1||nq==2||nq==3||nq==4||nq==32))||(cap==32768&&nq==1);
+    const bool wide_vector = strata::qwen4_bmg::qsa();
+    const bool vector_shape =
+        (cap == 2051 &&
+         (nq == 1 || nq == 2 || nq == 3 || nq == 4 || nq == 32 ||
+          (wide_vector && G == 8 && s.n_head == 16 && nq >= 5 && nq <= 8))) ||
+        (cap == 32768 && nq == 1);
     if(vector_enabled&&vector_shape){launch_normal_qsa_vector(1,q,pools,ids,steps,cap,s,scratch,attn,nq,stream);return;}
     const int chunks=int((cap+CHUNK-1)/CHUNK);
     const long long stride=qsa_decode_attn_scratch_floats(cap,s);

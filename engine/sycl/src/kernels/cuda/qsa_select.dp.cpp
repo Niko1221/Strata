@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #define DPCT_PROFILING_ENABLED
+#include "../../qwen4_bmg.hpp"
 #include <sycl/sycl.hpp>
 #if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)   // the joint_matrix block scorer (block_scores_xmx)
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -1494,6 +1495,62 @@ void launch_scores_transposed(void* stream, const float* pooled, const float* de
         });
 }
 
+void qwen4_decode_scores16(strata::kprof::QP queue, const float* pooled, const float* dead,
+                           const float* q_idx, const int32_t* steps, int nq,
+                           int64_t max_blocks, float* out) {
+    constexpr int lanes = 16, blocks_per_group = 8, groups = 512;
+    constexpr int threads = blocks_per_group * lanes;
+    queue.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::float4> queries(nq * IDX_HEADS * IDX_DIM / 4, h);
+        h.parallel_for(sycl::nd_range<1>{groups * threads, threads},
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(lanes)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id();
+            const int first = int(it.get_group_linear_id()) * blocks_per_group;
+            int top = 0;
+            for (int qi = 0; qi < nq; ++qi)
+                top = sycl::max(top, steps[qi * kStepCount + kStepNBid]);
+            if (first > top) return;
+            const auto* q4 = reinterpret_cast<const sycl::float4*>(q_idx);
+            for (int i = it.get_local_linear_id(); i < nq * IDX_HEADS * IDX_DIM / 4; i += threads)
+                queries[i] = q4[i];
+            it.barrier(sycl::access::fence_space::local_space);
+            auto dot4 = [](const sycl::float4& k, const sycl::float4& q) {
+                return k.x() * q.x() + k.y() * q.y() + k.z() * q.z() + k.w() * q.w();
+            };
+            for (int b = first + sg.get_group_linear_id(); b <= top && b < max_blocks;
+                 b += groups * blocks_per_group) {
+                const auto* keys = reinterpret_cast<const sycl::float4*>(pooled) + b * (IDX_DIM / 4);
+                const auto* tail = reinterpret_cast<const sycl::float4*>(dead);
+                const auto kl = b < top ? keys[lane] : sycl::float4{};
+                const auto kh = b < top ? keys[lane + lanes] : sycl::float4{};
+                for (int qi = 0; qi < nq; ++qi) {
+                    const auto* step = steps + qi * kStepCount;
+                    const int end = step[kStepNBid];
+                    if (b > end) continue;
+                    const auto low = b == end ? tail[lane] : kl;
+                    const auto high = b == end ? tail[lane + lanes] : kh;
+                    float score = 0.f;
+#pragma unroll
+                    for (int head = 0; head < IDX_HEADS; ++head) {
+                        const int q = (qi * IDX_HEADS + head) * (IDX_DIM / 4) + lane;
+                        // Fold the first SIMD32 butterfly step into registers.
+                        float v = dot4(low, queries[q]) + dot4(high, queries[q + lanes]);
+#pragma unroll
+                        for (int offset = lanes / 2; offset; offset /= 2)
+                            v += sycl::permute_group_by_xor(sg, v, offset);
+                        score += v > 0.f ? v : 0.f;
+                    }
+                    if (!lane) {
+                        if (b == end && step[kStepNKv] % R != 0) score += 1e9f;
+                        out[int64_t(qi) * max_blocks + b] = score;
+                    }
+                }
+            }
+        });
+    });
+}
+
 #if !defined(__HIPCC__)
 // ---- the decode top-k on a thread-block cluster (sm_90+; S19).  One CTA per query (block_topk_reg_kernel, or
 // block_topk_kernel above 33,792 blocks: a --max-context over ~135K) makes four radix passes and two scans over up to
@@ -1924,6 +1981,67 @@ void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb,
     });
 }
 
+// Share a pooled key across four queries. SIMD16 first folds the two
+// halves of the original SIMD32 dot, then keeps the same XOR tree.
+static void qwen4_prompt_scores(const float* pooled, const float* dead, const float* q_idx,
+                                const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                int64_t reach, float* out, strata::kprof::QP queue) {
+    constexpr int Queries = 4, Lanes = 16, Subgroups = 8, Threads = Lanes * Subgroups;
+    queue->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((nq + Queries - 1) / Queries,
+                                      ((reach + Subgroups - 1) / Subgroups) * Threads),
+                          sycl::range<2>(1, Threads)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(Lanes)]] {
+            const int lane = item.get_local_id(1) % Lanes;
+            const int block = item.get_group(1) * Subgroups + item.get_local_id(1) / Lanes;
+            if (block >= reach) return;
+            const auto subgroup = item.get_sub_group();
+            const int64_t first = item.get_group(0) * Queries;
+            int last_block = -1;
+#pragma unroll
+            for (int offset = 0; offset < Queries; ++offset) {
+                const int64_t qi = first + offset;
+                if (qi < nq) last_block = sycl::max(last_block, steps[qi * kStepCount + kStepNBid]);
+            }
+            if (block > last_block) return;
+            sycl::float4 key_lo{}, key_hi{};
+            if (block < last_block) {
+                const auto* key = reinterpret_cast<const sycl::float4*>(pooled + block * IDX_DIM);
+                key_lo = key[lane];
+                key_hi = key[lane + Lanes];
+            }
+            auto dot4 = [](const sycl::float4& k, const sycl::float4& q) {
+                return k.x() * q.x() + k.y() * q.y() + k.z() * q.z() + k.w() * q.w();
+            };
+#pragma unroll
+            for (int offset = 0; offset < Queries; ++offset) {
+                const int64_t qi = first + offset;
+                if (qi >= nq) break;
+                const auto* st = steps + qi * kStepCount;
+                const bool tail = block == st[kStepNBid];
+                if (block > st[kStepNBid]) continue;
+                const auto* dead_key = reinterpret_cast<const sycl::float4*>(dead);
+                const auto lo = tail ? dead_key[lane] : key_lo;
+                const auto hi = tail ? dead_key[lane + Lanes] : key_hi;
+                const auto* query = reinterpret_cast<const sycl::float4*>(q_idx + qi * IDX_HEADS * IDX_DIM);
+                float score = 0.0f;
+#pragma unroll
+                for (int head = 0; head < IDX_HEADS; ++head) {
+                    const auto* q = query + head * (IDX_DIM / 4);
+                    float d = dot4(lo, q[lane]) + dot4(hi, q[lane + Lanes]);
+#pragma unroll
+                    for (int other = Lanes / 2; other > 0; other >>= 1)
+                        d += sycl::permute_group_by_xor(subgroup, d, other);
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (lane == 0) {
+                    if (tail && st[kStepNKv] % R != 0) score += 1e9f;
+                    out[qi * max_blocks + block] = score;
+                }
+            }
+        });
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
@@ -1934,6 +2052,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     static const bool multi = [] { const char* v = std::getenv("STRATA_SCORES_MULTI"); return v == nullptr || std::atoi(v) != 0; }();
     if (multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+        const bool scores16 = qwen4_bmg::qsa();
+        if (scores16 && max_blocks > 4096 && qwen4_bmg::verify(strata::q_of(stream)->get_device())) {
+            qwen4_decode_scores16(strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__),
+                                  pooled, dead, q_idx, steps, int(nq), max_blocks, scores);
+            return;
+        }
         // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
         static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
         if (scores_transposed_on() && early) {   // opt-in: block_scores_multi_t_kernel, the same scores
@@ -1983,6 +2107,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         return;
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    // Qwen4 prompt selection reads batches of up to 256 queries. Use the
+    // measured range around the transition from identity to sparse selection.
+    if (active_blocks > 0 && nq >= 128 && nq <= 256 && reach >= 576 && reach <= 1025 &&
+        qwen4_bmg::qsa() && qwen4_bmg::verify(strata::q_of(stream)->get_device())) {
+        qwen4_prompt_scores(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores,
+                            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__));
+        return;
+    }
     const dpct::dim3 grid((unsigned)((reach + SCORE_WARPS - 1) / SCORE_WARPS),
                           (unsigned)nq);
     {
@@ -2338,6 +2470,87 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Qwen4 on Xe2: one thread per radix bin. The workgroup scans all 256
+// bin counts together; the final two scans emit ties in original cell order.
+template<int Keys>
+void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, int queries,
+                int64_t stride, int64_t cap, int32_t* ids) {
+    constexpr int threads = 256, subgroups = 8;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int, 1> bins(subgroups * 256 + 2, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(queries) * threads, threads),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int query = it.get_group_linear_id(), t = it.get_local_linear_id();
+            const auto group = it.get_group();
+            const auto* st = steps + query * kStepCount;
+            const int cells = st[kStepNKv], full = st[kStepNBid], width = st[kStepWidth];
+            auto* out = ids + int64_t(query) * cap;
+            if (cells <= width) {
+                for (int i = t; i < cells; i += threads) out[i] = i;
+                return;
+            }
+            const int per = (full + 1 + threads - 1) / threads, begin = t * per;
+            auto weight = [&](int b) { return b < full ? R : b == full ? cells - full * R : 0; };
+            uint32_t key[Keys];
+#pragma unroll
+            for (int j = 0; j < Keys; ++j)
+                key[j] = j < per && begin + j <= full ? order_key(scores[int64_t(query) * stride + begin + j]) : 0;
+            uint32_t prefix = 0, mask = 0;
+            int above = 0;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+                for (int w = 0; w < subgroups; ++w) bins[w * 256 + t] = 0;
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                for (int j = 0; j < Keys; ++j) {
+                    if (j < per && (key[j] & mask) == prefix) {
+                        const int count = weight(begin + j);
+                        if (count) {
+                            const unsigned digit = (key[j] >> shift) & 255u;
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space>(bins[(t / 32) * 256 + digit]).fetch_add(count);
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int digit = 255 - t;
+                int count = 0;
+#pragma unroll
+                for (int w = 0; w < subgroups; ++w) count += bins[w * 256 + digit];
+                const int before = above + sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+                if (before < width && before + count >= width) {
+                    bins[subgroups * 256] = digit;
+                    bins[subgroups * 256 + 1] = before;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                prefix |= uint32_t(bins[subgroups * 256]) << shift;
+                mask |= 255u << shift;
+                above = bins[subgroups * 256 + 1];
+                it.barrier(sycl::access::fence_space::local_space);
+            }
+            int greater = 0, equal = 0;
+#pragma unroll
+            for (int j = 0; j < Keys; ++j) {
+                const int count = j < per ? weight(begin + j) : 0;
+                if (key[j] > prefix) greater += count;
+                if (key[j] == prefix) equal += count;
+            }
+            const int earlier = sycl::exclusive_scan_over_group(group, equal, sycl::plus<int>());
+            int ties = sycl::clamp(width - above - earlier, 0, equal);
+            int pos = sycl::exclusive_scan_over_group(group, greater + ties, sycl::plus<int>());
+#pragma unroll
+            for (int j = 0; j < Keys; ++j) {
+                if (j >= per) break;
+                const int b = begin + j, count = weight(b);
+                int emit = 0;
+                if (key[j] > prefix) emit = count;
+                else if (key[j] == prefix) { emit = sycl::min(ties, count); ties -= emit; }
+                for (int c = 0; c < emit; ++c) out[pos++] = b * R + c;
+            }
+        });
+    });
+}
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
@@ -2387,6 +2600,20 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
+    }
+    const int64_t bound = active_blocks > 0 && active_blocks <= max_blocks ? active_blocks : max_blocks;
+    // The smaller workgroup leaves more room for concurrent queries. Bound
+    // register storage by the largest score row this submission can see.
+    const bool long_prefill = active_blocks > 4096 && bound <= 34 * 256;
+    const bool long_decode_topk = qwen4_bmg::qsa();
+    const bool long_decode = long_decode_topk && active_blocks <= 0 && nq <= 8 && bound <= 34 * 256;
+    if ((bound <= 4096 || long_prefill || long_decode) && qwen4_bmg::qsa() && qwen4_bmg::verify(strata::q_of(stream)->get_device())) {
+        auto queue = strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__);
+        if (bound <= 1024) qwen4_topk<4>(queue, scores, steps, int(nq), max_blocks, cap, ids);
+        else if (bound <= 2048) qwen4_topk<8>(queue, scores, steps, int(nq), max_blocks, cap, ids);
+        else if (bound <= 4096) qwen4_topk<16>(queue, scores, steps, int(nq), max_blocks, cap, ids);
+        else qwen4_topk<34>(queue, scores, steps, int(nq), max_blocks, cap, ids);
+        return;
     }
 #if !defined(__HIPCC__)
     // Turing prefill (the `counted` bound) above ~90K cells (22,528 blocks): the wide kernel, which reads the keys

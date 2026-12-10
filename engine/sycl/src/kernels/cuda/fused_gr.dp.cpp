@@ -10,10 +10,16 @@
 #include "strata/core/geometry.hpp"
 #include <unordered_map>
 #include <sycl/sycl.hpp>
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+#include <sycl/ext/oneapi/bfloat16.hpp>
+#endif
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include <utility>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "../../qwen4_bmg.hpp"
+#include "../../qwen4_hc.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -519,6 +525,56 @@ __dpct_inline__ void gr_norm_bounds_port_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
+void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
+    constexpr int Width = 32;
+    const size_t groups = size_t(m.T) * HC;
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(WARPS, h);
+        h.parallel_for(sycl::nd_range<1>{groups * THREADS, THREADS},
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(Width)]] {
+                const int group = item.get_group_linear_id();
+                const int tok = group / HC, stream = group % HC;
+                const auto& a = m.a[tok];
+                const int thread = item.get_local_linear_id();
+                const int lane = thread % Width, warp = thread / Width;
+                const float gate = a.apply ? 2.f * sigmoidf_(a.inj_prev[stream] / float(HC)) : 0.f;
+                auto* output = reinterpret_cast<sycl::float4*>(m.xn + size_t(tok) * D + stream * N);
+                const auto* norm = reinterpret_cast<const sycl::float4*>(a.w_norm + stream * N);
+                const auto* in = reinterpret_cast<const sycl::float4*>(a.R + stream * N);
+                sycl::float4 weighted[N / (THREADS * 4)];
+                float sum = 0.f;
+#pragma unroll
+                for (int chunk = 0; chunk < N / (THREADS * 4); ++chunk) {
+                    const int idx = thread + chunk * THREADS;
+                    auto r = in[idx];
+                    if (a.apply) {
+                        const auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev)[idx];
+                        r = sycl::fma(bo, sycl::float4(gate), r);
+                        reinterpret_cast<sycl::float4*>(a.R_out + stream * N)[idx] = r;
+                    }
+                    sum += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+                    weighted[chunk] = r * norm[idx];
+                }
+                const auto sg = item.get_sub_group();
+#pragma unroll
+                for (int offset = Width / 2; offset; offset /= 2)
+                    sum += sycl::permute_group_by_xor(sg, sum, offset);
+                if (lane == 0) sums[warp] = sum;
+                item.barrier(sycl::access::fence_space::local_space);
+
+                // Repeat the ordered sum in each subgroup so normalization
+                // needs only one work-group barrier.
+                float rs = 0.f;
+#pragma unroll
+                for (int w = 0; w < WARPS; ++w) rs += sums[w];
+                rs = sycl::rsqrt(rs / float(N) + a.eps);
+                if (thread == 0) a.rs[stream] = rs;
+#pragma unroll
+                for (int chunk = 0; chunk < N / (THREADS * 4); ++chunk)
+                    output[thread + chunk * THREADS] = weighted[chunk] * rs;
+            });
+    });
+}
 // Cached normalized product with the original optional pending write.
 __dpct_inline__ void gr_norm_cached_write_kernel(GrMulti m) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -568,9 +624,9 @@ __dpct_inline__ void gr_norm_cached_write_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
-const bool g_gr_norm_direct_bounds = [] {
+const int g_gr_norm_bounds_override = [] {
     const char* value = std::getenv("STRATA_SYCL_GR_NORM_BOUNDS");
-    return value && value[0] == '1';
+    return value ? int(value[0] == '1') : -1;
 }();
 
 bool gr_norm_split() {   // default; STRATA_GR_NORM_SPLIT=0: one work-group per token
@@ -729,23 +785,24 @@ __dpct_inline__ void gr_down_multi_direct_kernel(GrMulti m) {
 // once (<= 4 KB of SLM) and streams the rows through it, 4 lanes per row (one 64-byte line per step), reducing over
 // those 4 lanes once per row. gr_down_reduce then sums the 80 slice partials in a fixed order.
 constexpr int GRS_COLS = 128, GRS_SLICES = D / GRS_COLS, GRS_ROWS = LR + HC;   // 80 slices, 324 rows
-constexpr int GRS_RB = (GRS_ROWS + WARPS * 8 - 1) / (WARPS * 8);                // 6 blocks of 64 rows
+template<int Local> constexpr int gr_row_blocks = (GRS_ROWS + Local / 4 - 1) / (Local / 4);
 // MORE (gr_more_groups): one work-group per (slice, row block) - 480 groups instead of 80; every row's sum is the same
-template <bool MORE = false>
+template <bool MORE = false, int Tokens = 0, int Local = THREADS>
 __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = (int) item.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int g = (int) item.get_group(2);
-    const int T = m.T, sl = MORE ? g / GRS_RB : g, c0 = sl * GRS_COLS;
-    const int r_first = MORE ? (g % GRS_RB) * WARPS * 8 : 0, r_end = MORE ? r_first + WARPS * 8 : GRS_ROWS;
-    for (int i = t; i < T * GRS_COLS; i += THREADS) {
+    constexpr int rows_per_group = Local / 4;  // four lanes compute each row
+    const int T = Tokens ? Tokens : m.T, sl = MORE ? g / gr_row_blocks<Local> : g, c0 = sl * GRS_COLS;
+    const int r_first = MORE ? (g % gr_row_blocks<Local>) * rows_per_group : 0, r_end = MORE ? r_first + rows_per_group : GRS_ROWS;
+    for (int i = t; i < T * GRS_COLS; i += Local) {
         const int k = i / GRS_COLS, c = i - k * GRS_COLS;
         tile[i] = m.xn[(size_t) k * D + c0 + c];
     }
     item.barrier(sycl::access::fence_space::local_space);
     const int rsub = lane >> 2, q = lane & 3;
     const bool inj = m.a[0].w_inject != nullptr;
-    for (int r0 = r_first; r0 < r_end; r0 += WARPS * 8) {
+    for (int r0 = r_first; r0 < r_end; r0 += rows_per_group) {
         const int r = r0 + warp * 8 + rsub;
         const bool ok = r < LR || (r < GRS_ROWS && inj);
         const uint16_t* wrow = r < LR ? m.a[0].w_down + (size_t) r * D : m.a[0].w_inject + (size_t) (ok ? r - LR : 0) * D;
@@ -823,15 +880,17 @@ bool gr_large_grf(sycl::queue* q) {
 // = 480 groups instead of 80, its reduce with 8 loads in flight, and the up kernel with 8 columns per group (320
 // groups instead of 160), where only group 0 writes the per-token lo values (every group computes the same ones). Every
 // output is the same float sum in the same order (gr_bench checksums unchanged). A770, gr_bench 1-6 tokens:
-// 117-180 -> 87-149 us; decode 28.04-28.54 -> 29.99-30.00 tok/s. Default on Alchemist only, where it was measured;
+// 117-180 -> 87-149 us; decode 28.04-28.54 -> 29.99-30.00 tok/s. Enabled on Alchemist and the 2048-wide Qwen4 Battlemage verifier;
 // elsewhere the 80 / 160-group kernels as before. STRATA_GR_MORE_GROUPS=1 forces it on, =0 off.
 bool gr_more_groups(sycl::queue* q) {
-    static const bool v = [q] {
+    static const int override = [] {
         const char* e = std::getenv("STRATA_GR_MORE_GROUPS");
-        if (e != nullptr) return std::atoi(e) != 0;
-        return strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist;
+        return e ? int(std::atoi(e) != 0) : -1;
     }();
-    return v;
+    if (override >= 0) return override != 0;
+    const auto device = q->get_device();
+    return strata::intel_gpu_gen(device) == strata::IntelGpuGen::Alchemist ||
+        (strata::qwen4_bmg::hc() && strata::qwen4_bmg::verify(device));
 }
 bool gr_down_sliced() {   // default (gr_bench: GR read 108.6 -> 76.5 us at 6 tokens); STRATA_GR_DOWN_SLICED=0: direct
     static const bool v = std::getenv("STRATA_GR_DOWN_SLICED") == nullptr || std::atoi(std::getenv("STRATA_GR_DOWN_SLICED")) != 0;
@@ -866,17 +925,18 @@ Consult with your hardware vendor to find the total register size available and
 adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
 // COLS: columns per block (UPM_COLS, or UPM_COLS_MORE with LO_ONCE under gr_more_groups)
-template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false, bool REUSE = false>
+template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false, bool REUSE = false, int Tokens = 0>
 __dpct_inline__ void gr_up_multi_kernel(GrMulti m) {   // stream sum unchanged, so the same bits; more blocks, fewer serial rows per warp
+    constexpr int Capacity = Tokens ? Tokens : kFusedGrMaxT;
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
-    float[kFusedGrMaxT][LR]>(
+    float[Capacity][LR]>(
     sycl::ext::oneapi::this_work_item::get_work_group<3>());
     auto &g = *sycl::ext::oneapi::group_local_memory_for_overwrite<
-        float[kFusedGrMaxT][HC][COLS]>(
+        float[Capacity][HC][COLS]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int T = Tokens ? Tokens : m.T;
     const int d0 = item_ct1.get_group(2) * COLS;
 #pragma unroll
     for (int i = t; i < T * LR; i += THREADS) {   // the down kernel's partial sums, in split order, then silu
@@ -941,9 +1001,9 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         }
         float mine = 0.0f;
         if constexpr (ILP) {   // STRATA_GR_UP_ILP: the T dots first, then their butterflies interleaved step by step -
-            float accs[kFusedGrMaxT];   // each value sees warp_sum's shuffles in warp_sum's order: the same bits
+            float accs[Capacity];   // each value sees warp_sum's shuffles in warp_sum's order: the same bits
 #pragma unroll
-            for (int k = 0; k < kFusedGrMaxT; ++k) {
+            for (int k = 0; k < Capacity; ++k) {
                 float acc = 0.0f;
                 if (k < T) {
                     acc = dot8(wa, lo[k] + lane * 8);
@@ -954,14 +1014,14 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
-                for (int k = 0; k < kFusedGrMaxT; ++k)
+                for (int k = 0; k < Capacity; ++k)
                     if (k < T) accs[k] += dpct::experimental::permute_sub_group_by_xor(
                                    0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), accs[k], o);
 #pragma unroll
-            for (int k = 0; k < kFusedGrMaxT; ++k) if (k < T && lane == k) mine = accs[k];
+            for (int k = 0; k < Capacity; ++k) if (k < T && lane == k) mine = accs[k];
         } else {
 #pragma unroll
-        for (int k = 0; k < kFusedGrMaxT; ++k) {
+        for (int k = 0; k < Capacity; ++k) {
             if (k >= T) break;
             float acc = dot8(wa, lo[k] + lane * 8);
             if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
@@ -1166,42 +1226,651 @@ void launch_gr_up_prepared_lo(const GrMulti& m0, dpct::queue_ptr stream) {
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS, false, false, true>(m); });
 }
 // gr_more_groups launches (BIG: large GRF, as gr_large_grf)
-template <bool BIG>
-void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
-    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> tl(sycl::range<1>((size_t) kFusedGrMaxT * GRS_COLS), cgh);
-        const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES * GRS_RB) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-        auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
-            gr_down_sliced_kernel<true>(m, tl.get_multi_ptr<sycl::access::decorated::no>().get());
-        };
-        if constexpr (BIG)
-            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<1>>>(
-                nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, body);
-        else
-            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<0>>>(nr, body);
-    });
+void launch_gr_down_reduce_more(dpct::queue_ptr st, const GrMulti& m) {
     const unsigned nred = unsigned((m.T * GRS_ROWS + 127) / 128);
-    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<BIG ? 1 : 0>>>(
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<0>>>(
         sycl::nd_range<3>(sycl::range(1, 1, nred) * sycl::range(1, 1, 128), sycl::range(1, 1, 128)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_down_reduce_kernel<true>(m); });
 }
-template <bool BIG>
+template <bool BIG, int Tokens = 0, int Local = THREADS>
+void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> tl(sycl::range<1>(size_t(Tokens ? Tokens : kFusedGrMaxT) * GRS_COLS), cgh);
+        const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES * gr_row_blocks<Local>) * sycl::range(1, 1, Local), sycl::range(1, 1, Local));
+        auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            gr_down_sliced_kernel<true, Tokens, Local>(m, tl.get_multi_ptr<sycl::access::decorated::no>().get());
+        };
+        if constexpr (BIG)
+            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<1>, dpct_kernel_scalar<Tokens>, dpct_kernel_scalar<Local>>>(
+                nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, body);
+        else
+            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<0>, dpct_kernel_scalar<Tokens>, dpct_kernel_scalar<Local>>>(nr, body);
+    });
+    launch_gr_down_reduce_more(st, m);
+}
+struct Qwen4DownArgs {
+    const uint16_t* down;
+    const uint16_t* inject;
+    const float* xn;
+    float* partials;
+    int tokens;
+};
+
+template<int Tokens>
+void qwen4_gr_down(sycl::queue* queue, const GrMulti& m) {
+    // Preserve the four-lane dot and the ordered slice reduction. SIMD16
+    // holds four rows per subgroup, with one vector load per dot8 activation.
+    constexpr int Local = 64, Rows = Local / 4, Parts = GRS_COLS / 8;
+    constexpr int Capacity = Tokens ? Tokens : kFusedGrMaxT;
+    using V = sycl::float8;
+    const Qwen4DownArgs a{m.a[0].w_down, m.a[0].w_inject, m.xn, m.part2, m.T};
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<V, 1> tile(size_t(Capacity) * Parts, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(GRS_SLICES) * gr_row_blocks<Local> * Local, Local},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int T = Tokens ? Tokens : a.tokens;
+                const int id = it.get_local_linear_id(), g = it.get_group_linear_id(), q = id % 4;
+                const int slice = g / gr_row_blocks<Local>, column = slice * GRS_COLS;
+                const int row = (g % gr_row_blocks<Local>) * Rows + id / 4;
+                for (int i = id; i < T * Parts; i += Local) {
+                    const auto* src = reinterpret_cast<const V*>(a.xn + size_t(i / Parts) * D + column);
+                    tile[i] = src[i % Parts];
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const bool active = row < LR || (row < GRS_ROWS && a.inject);
+                const auto* weight = row < LR ? a.down + size_t(row) * D :
+                    active ? a.inject + size_t(row - LR) * D : a.down;
+                const auto* w = reinterpret_cast<const sycl::uint4*>(weight + column);
+                sycl::uint4 weights[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    weights[j] = active ? w[q + 4 * j] : sycl::uint4(0);
+                const auto sg = it.get_sub_group();
+#pragma unroll
+                for (int k = 0; k < Capacity; ++k) {
+                    if (k >= T) break;
+                    float acc = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const auto v = tile[k * Parts + q + 4 * j];
+                        const float x[8]{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
+                        acc += dot8(weights[j], x);
+                    }
+                    acc += sycl::permute_group_by_xor(sg, acc, 1);
+                    acc += sycl::permute_group_by_xor(sg, acc, 2);
+                    if (q == 0 && active)
+                        a.partials[(size_t(slice) * kFusedGrMaxT + k) * GRS_ROWS + row] = acc;
+                }
+            });
+    });
+    launch_gr_down_reduce_more(queue, m);
+}
+
+inline sycl::uint4 qwen4_hc_unpack_words(sycl::uint2 sig, uint32_t exponents, unsigned bias) {
+    uint32_t words[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t pair = (i < 2 ? sig.x() : sig.y()) >> (16 * (i % 2));
+        const uint32_t bits = exponents >> (8 * i);
+        const unsigned e0 = bits & 15u, e1 = (bits >> 4) & 15u;
+        const uint32_t exponent0 = e0 == 15 ? 0 : bias + e0;
+        const uint32_t exponent1 = e1 == 15 ? 0 : bias + e1;
+        words[i] = (pair & 0x7fu) | ((pair & 0x80u) << 8) | (exponent0 << 7) |
+                   ((pair & 0x7f00u) << 8) | ((pair & 0x8000u) << 16) | (exponent1 << 23);
+    }
+    return sycl::uint4(words[0], words[1], words[2], words[3]);
+}
+
+template<size_t Elements>
+inline void qwen4_hc_down_weights(const uint8_t* packed, int row, int slice,
+                                 sycl::sub_group sg, sycl::uint4 (&weights)[4]) {
+    using namespace sycl::ext::oneapi::experimental;
+    constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
+    const size_t stripe = (size_t(row) * D + (slice / 4) * (GRS_COLS * 4)) / 8;
+    const auto* low_words = reinterpret_cast<const uint32_t*>(packed);
+    const auto* exponent_words = reinterpret_cast<const uint32_t*>(packed + Elements);
+    const auto* metadata = reinterpret_cast<const uint32_t*>(packed + Elements + Elements / 2);
+    using Space = sycl::access::address_space;
+    constexpr auto decorated = sycl::access::decorated::yes;
+    sycl::uint8 low_bytes;
+    sycl::uint4 exponents;
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(low_words + stripe * 2),
+               low_bytes, props);
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(exponent_words + stripe),
+               exponents, props);
+    constexpr size_t Group = strata::qwen4_bmg::hc_down_exponent_group;
+    const unsigned biases = metadata[(size_t(row) * D + slice * GRS_COLS) / (4 * Group)];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned bias = (biases >> (8 * j)) & 255u;
+        const uint32_t exponent = exponents[j];
+        // The mantissa and low exponent bit are already in the low byte.
+        auto expand = [bias](uint32_t delta) {
+            const uint32_t zeros = ((delta + 0x01010101u) & 0x08080808u) >> 3;
+            return (delta + bias * 0x01010101u) & ~(zeros * 0xffu);
+        };
+        const uint32_t lo = expand(exponent & 0x07070707u) | ((exponent << 4) & 0x80808080u);
+        const uint32_t hi = expand((exponent >> 4) & 0x07070707u) | (exponent & 0x80808080u);
+        uint32_t result[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t pair = low_bytes[2 * j + i / 2] >> (16 * (i % 2));
+            const uint32_t first = (lo >> (8 * i)) & 255u, second = (hi >> (8 * i)) & 255u;
+            result[i] = (pair & 255u) | (first << 8) | ((pair & 0xff00u) << 8) | (second << 24);
+        }
+        weights[j] = sycl::uint4(result[0], result[1], result[2], result[3]);
+    }
+}
+
+// One SIMD lane owns an output coordinate. The four subgroups keep the four
+// K chains used by the BF16 reference. Load each 8-value segment once for the
+// whole window and keep its eight token accumulators in registers.
+template<int Rows>
+static void qwen4_down_stream(sycl::queue *queue, const GrMulti &m,
+                               const uint8_t *packed) {
+  constexpr int tile_rows = 16, splits = 4, threads = 64,
+                bank_tiles = LR / tile_rows;
+  const auto *xn = m.xn;
+  auto *partial = m.part2;
+  const bool inject = m.a[0].w_inject != nullptr;
+  strata::kprof::kp(queue, __FILE__, __func__, __LINE__)
+      ->submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> sums(splits * Rows * tile_rows, h);
+        h.parallel_for(
+            sycl::nd_range<2>{
+                {size_t(GRS_SLICES), size_t(bank_tiles + 1) * threads},
+                {1, threads}},
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+              const int slice = it.get_group(0), tile = it.get_group(1);
+              const bool tail = tile == bank_tiles;
+              if (tail && !inject)
+                return;
+              const auto sg = it.get_sub_group();
+              const int lane = sg.get_local_linear_id(),
+                        part = sg.get_group_linear_id();
+              const int lanes = tail ? HC : tile_rows;
+              const int ft = tail ? 0 : tile;
+              const auto *data =
+                  tail ? packed + strata::qwen4_bmg::hc_q8_bytes(size_t(D) * LR)
+                       : packed;
+              const auto *scales = reinterpret_cast<const sycl::half *>(
+                  data + (tail ? size_t(D) * HC : size_t(D) * LR));
+              const auto *words = reinterpret_cast<const uint32_t *>(data);
+              float sum[Rows]{};
+              for (int piece = 0; piece < 4; ++piece) {
+                const int key = slice * GRS_COLS + part * 8 + piece * 32;
+                const int blk = ft * (D / 32) + key / 32;
+                const float scale = float(scales[blk * lanes + (lane % lanes)]);
+                sycl::uint2 raw{};
+                const int word0 = blk * lanes * 8 + (key % 32) / 4 * lanes;
+                if (!tail) {
+                  namespace xp = sycl::ext::oneapi::experimental;
+                  constexpr auto prop =
+                      xp::properties{xp::data_placement_striped, xp::full_group,
+                                     xp::contiguous_memory};
+                  xp::group_load(
+                      sg,
+                      sycl::address_space_cast<
+                          sycl::access::address_space::global_space,
+                          sycl::access::decorated::yes>(words + word0),
+                      raw, prop);
+                } else {
+                  raw[0] = words[word0 + lane % lanes];
+                  raw[1] = words[word0 + lanes + lane % lanes];
+                }
+                const auto fp =
+                    raw.as<sycl::vec<int8_t, 8>>().convert<float>() * scale;
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+                const auto weights = fp.convert<sycl::ext::oneapi::bfloat16,
+                                                sycl::rounding_mode::rte>()
+                                         .convert<float>();
+#else
+                const auto bits = fp.as<sycl::uint8>();
+                const auto weights =
+                    ((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u)
+                        .as<sycl::float8>();
+#endif
+#pragma unroll
+                for (int t = 0; t < Rows; ++t) {
+                  const auto x =
+                      *reinterpret_cast<const sycl::float8 *>(xn + t * D + key);
+                  float acc = 0.f;
+#pragma unroll
+                  for (int k = 0; k < 8; ++k)
+                    acc = sycl::fma(weights[k], x[k], acc);
+                  sum[t] += acc;
+                }
+              }
+              for (int t = 0; t < Rows; ++t)
+                sums[(part * Rows + t) * tile_rows + lane] = sum[t];
+              it.barrier(sycl::access::fence_space::local_space);
+              if (lane < lanes)
+                for (int t = part; t < Rows; t += splits) {
+                  const int n = t * tile_rows + lane, step = Rows * tile_rows,
+                            row = tail ? LR + lane : tile * tile_rows + lane;
+                  partial[(size_t(slice) * kFusedGrMaxT + t) * GRS_ROWS + row] =
+                      (sums[n] + sums[n + step]) +
+                      (sums[n + 2 * step] + sums[n + 3 * step]);
+                }
+            });
+      });
+  launch_gr_down_reduce_more(queue, m);
+}
+
+template <int Tokens, bool Packed>
+void qwen4_gr_down_reduced(sycl::queue* queue, const GrMulti& m, const uint8_t* packed) {
+    constexpr int Lanes = 4, Threads = Lanes * GRS_SLICES;
+    const auto* down = m.a[0].w_down;
+    const auto* inject = m.a[0].w_inject;
+    const auto* xn = m.xn;
+    auto* out = m.part;
+    float* inject_out[Tokens];
+    for (int t = 0; t < Tokens; ++t) {
+        inject_out[t] = m.a[t].inject_out;
+    }
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(Tokens * GRS_SLICES, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(GRS_ROWS) * Threads, Threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                // One work-group owns all 128-channel slices of a weight row.
+                // Each slice retains the original four-lane FP32 reduction.
+                const int row = it.get_group_linear_id();
+                if (row >= LR && !inject) return;
+                const int id = it.get_local_linear_id(), lane = id % Lanes, slice = id / Lanes;
+                const int column = slice * GRS_COLS;
+                const auto sg = it.get_sub_group();
+                sycl::uint4 wv[4];
+                if constexpr (Packed) {
+                    using namespace strata::qwen4_bmg;
+                    if (row < LR)
+                        qwen4_hc_down_weights<hc_up_elements>(packed, row, slice, sg, wv);
+                    else
+                        qwen4_hc_down_weights<hc_inject_elements>(packed + hc_down_packed_bytes, row - LR, slice, sg, wv);
+                } else {
+                    const auto* weights = row < LR ? down + size_t(row) * D : inject + size_t(row - LR) * D;
+                    const auto* w = reinterpret_cast<const sycl::uint4*>(weights + column);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) wv[j] = w[lane + 4 * j];
+                }
+#pragma unroll
+                for (int k = 0; k < Tokens; ++k) {
+                    const auto* x = reinterpret_cast<const sycl::float8*>(xn + size_t(k) * D + column);
+                    float sum = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const auto v = x[lane + 4 * j];
+                        const float activation[8]{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
+                        sum += dot8(wv[j], activation);
+                    }
+                    sum += sycl::permute_group_by_xor(sg, sum, 1);
+                    sum += sycl::permute_group_by_xor(sg, sum, 2);
+                    if (lane == 0) partial[k * GRS_SLICES + slice] = sum;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (id < Tokens) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int slice_idx = 0; slice_idx < GRS_SLICES; ++slice_idx)
+                        sum += partial[id * GRS_SLICES + slice_idx];
+                    if (row < LR) out[size_t(id) * LR + row] = sum;
+                    else inject_out[id][row - LR] = sum;
+                }
+            });
+    });
+}
+
+template <bool BIG, int Tokens = 0>
 void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
     const sycl::nd_range<3> nr(sycl::range(1, 1, UPM_BLOCKS_MORE) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-    auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS_MORE, false, true>(m); };
+    auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS_MORE, false, true, false, Tokens>(m); };
     if constexpr (BIG)
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more, dpct_kernel_scalar<1>>>(
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more, dpct_kernel_scalar<1>, dpct_kernel_scalar<Tokens>>>(
             nr, sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
                                                             sycl::ext::intel::experimental::grf_size<256>}, body);
     else
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more, dpct_kernel_scalar<0>>>(
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more, dpct_kernel_scalar<0>, dpct_kernel_scalar<Tokens>>>(
             nr, sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync}, body);
 }
 
 
+struct Q81Block {sycl::half2 ds;int8_t qs[32];};
+static_assert(sizeof(Q81Block)==36 && offsetof(Q81Block,qs)==4);
+
+struct Qwen4UpRow {
+    const float* R;
+    const float* bo;
+    const float* inj;
+    float* R_out;
+    float* lo;
+    float* mixed;
+    bool apply;
+};
+template<int Rows>
+struct Qwen4UpArgs {
+    Qwen4UpRow row[Rows];
+    Q81Block* q8[Rows];
+    const void* weights;
+    const float* xn;
+    const float* part;
+    int tokens;
+};
+
+// Verified dense batches keep each token's fields at a fixed stride. Passing one
+// base row avoids the device-private array that variable indexing otherwise needs.
+struct Qwen4StridedUpArgs {
+    Qwen4UpRow base;
+    Q81Block* q8;
+    const void* weights;
+    const float* xn;
+    const float* part;
+    int tokens;
+};
+
+static bool qwen4_up_strided(const GrMulti& m) {
+    const auto& a = m.a[0];
+    if (!a.lo || !a.mixed || !a.q8_mixed ||
+        (a.apply && (!a.R || !a.R_out || !a.inj_prev || !a.bo_prev))) return false;
+    for (int t = 1; t < m.T; ++t) {
+        const auto& b = m.a[t];
+        if (b.apply != a.apply || b.lo != a.lo + t * LR || b.mixed != a.mixed + t * N ||
+            reinterpret_cast<const Q81Block*>(b.q8_mixed) !=
+                reinterpret_cast<const Q81Block*>(a.q8_mixed) + t * (N / 32)) return false;
+        if (a.apply && (b.R != a.R + t * D || b.R_out != a.R_out + t * D ||
+                        b.bo_prev != a.bo_prev + t * N || b.inj_prev != a.inj_prev + t * HC)) return false;
+    }
+    return true;
+}
+
+template<int T> inline Qwen4UpRow up_row(const Qwen4UpArgs<T>& a, int t) { return a.row[t]; }
+inline Qwen4UpRow up_row(const Qwen4StridedUpArgs& a, int t) {
+    const auto& r = a.base;
+    return {r.apply ? r.R + t * D : r.R, r.apply ? r.bo + t * N : r.bo,
+            r.apply ? r.inj + t * HC : r.inj, r.apply ? r.R_out + t * D : r.R_out,
+            r.lo + t * LR, r.mixed + t * N, r.apply};
+}
+template<int T> inline Q81Block* up_q8(const Qwen4UpArgs<T>& a, int t) { return a.q8[t]; }
+inline Q81Block* up_q8(const Qwen4StridedUpArgs& a, int t) { return a.q8 + t * (N / 32); }
+
+inline void qwen4_hc_up_weights(const uint8_t* packed, size_t row_base, int lane,
+                               sycl::sub_group sg, sycl::uint4& first, sycl::uint4& second) {
+    using namespace sycl::ext::oneapi::experimental;
+    constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
+    constexpr size_t Elements = strata::qwen4_bmg::hc_up_elements;
+    using Space = sycl::access::address_space;
+    constexpr auto decorated = sycl::access::decorated::yes;
+    const auto* sig = reinterpret_cast<const uint32_t*>(packed);
+    const auto* exp = reinterpret_cast<const uint32_t*>(packed + Elements);
+    const auto* metadata = reinterpret_cast<const uint32_t*>(packed + Elements + Elements / 2);
+    sycl::uint4 low;
+    sycl::uint2 high;
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(sig + row_base * 2), low, props);
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(exp + row_base), high, props);
+    const unsigned bias = metadata[row_base / 32] >> (8 * (lane / 8));
+    first = qwen4_hc_unpack_words({low[0], low[1]}, high[0], bias & 255u);
+    second = qwen4_hc_unpack_words({low[2], low[3]}, high[1], (bias >> 16) & 255u);
+}
+
+template<bool VectorRne>
+inline sycl::uint4 qwen4_hc_up_q6_words(const uint8_t* packed, size_t chunk) {
+    constexpr size_t elements = strata::qwen4_bmg::hc_up_elements;
+    const uint32_t low = reinterpret_cast<const uint32_t*>(packed)[chunk];
+    const uint32_t high = reinterpret_cast<const uint16_t*>(packed + elements / 2)[chunk];
+    const float scale = reinterpret_cast<const float*>(packed + 3 * elements / 4)[chunk / 2];
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+    if constexpr (VectorRne) {
+        const sycl::uint8 low_shifts(0, 4, 8, 12, 16, 20, 24, 28);
+        const sycl::uint8 high_shifts(0, 2, 4, 6, 8, 10, 12, 14);
+        const sycl::uint8 nibbles = (sycl::uint8(low) >> low_shifts) & 15u;
+        const sycl::uint8 upper = (sycl::uint8(high) >> high_shifts) & 3u;
+        const sycl::int8 codes = (nibbles | (upper << 4)).as<sycl::int8>() - 32;
+        const sycl::float8 weights = codes.convert<float>() * scale;
+        // oneAPI's vector conversion emits the eight-element BF16 RNE builtin.
+        return weights.convert<sycl::ext::oneapi::bfloat16, sycl::rounding_mode::rte>().as<sycl::uint4>();
+    }
+#endif
+    sycl::uint4 words;
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int k = 2 * pair + j;
+            const int code = int(((low >> (4 * k)) & 15u) | (((high >> (2 * k)) & 3u) << 4)) - 32;
+            // The packer checks the reconstructed words on the host. Use
+            // the same finite RNE conversion on every SYCL target.
+            const auto bits = sycl::bit_cast<uint32_t>(float(code) * scale);
+            const auto bf16 = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+            word |= bf16 << (16 * j);
+        }
+        words[pair] = word;
+    }
+    return words;
+}
+
+template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false>
+// The Qwen4 low-rank up dot has 32 groups of eight products. Pair the
+// groups from the first step of the existing reduction in a SIMD16 kernel.
+void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
+    constexpr int Width = strata::qwen4_bmg::hc_up_lanes;
+    constexpr int Threads = Quant ? 512 : 256, Columns = Quant ? 32 : 16;
+    constexpr int Capacity = Tokens ? Tokens : kFusedGrMaxT;
+    std::conditional_t<Strided, Qwen4StridedUpArgs, Qwen4UpArgs<Capacity>> a{};
+    a.weights = Packed ? static_cast<const void*>(packed_up) : m.a[0].w_up;
+    a.xn = m.xn; a.part = m.part; a.tokens = m.T;
+    if constexpr (Strided) {
+        const auto& v = m.a[0];
+        a.base = {v.R, v.bo_prev, v.inj_prev, v.R_out, v.lo, v.mixed, v.apply};
+        a.q8 = reinterpret_cast<Q81Block*>(v.q8_mixed);
+    } else {
+        for (int k = 0; k < m.T; ++k) {
+            const auto& v = m.a[k];
+            a.row[k] = {v.R, v.bo_prev, v.inj_prev, v.R_out, v.lo, v.mixed, v.apply};
+            if constexpr (Quant) a.q8[k] = reinterpret_cast<Q81Block*>(v.q8_mixed);
+        }
+    }
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float,1> lo(size_t(Capacity) * LR, h);
+        sycl::local_accessor<float,1> weighted(size_t(Capacity) * HC * Columns, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(N / Columns) * Threads, Threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(Width)]] {
+                const int t = it.get_local_linear_id(), lane = t % Width, warp = t / Width;
+                const int T = Tokens ? Tokens : a.tokens;
+                const int column = it.get_group_linear_id() * Columns;
+                for (int i = t; i < T * LR; i += Threads) {
+                    const float x = (0.f + a.part[i]) / float(HC);
+                    const float y = x / (1.f + sycl::native::exp(-x));
+                    lo[i] = y;
+                    if (it.get_group_linear_id() == 0) up_row(a, i / LR).lo[i % LR] = y;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const auto sg = it.get_sub_group();
+                const Qwen4UpRow row = up_row(a, lane < T ? lane : 0);
+                for (int r = warp; r < HC * Columns; r += Threads / Width) {
+                    const int stream = r / Columns, d = column + r % Columns;
+                    const int i = stream * N + d;
+                    const size_t row_base = size_t(i) * (LR / 8);
+                    sycl::uint4 wa, wb;
+                    if constexpr (Q6) {
+                        const auto* codes = static_cast<const uint8_t*>(a.weights);
+                        wa = qwen4_hc_up_q6_words<Q6 == 2>(codes, row_base + lane);
+                        wb = qwen4_hc_up_q6_words<Q6 == 2>(codes, row_base + lane + Width);
+                    } else if constexpr (Packed) {
+                        qwen4_hc_up_weights(static_cast<const uint8_t*>(a.weights), row_base, lane, sg, wa, wb);
+                    } else {
+                        const auto* weights = static_cast<const sycl::uint4*>(a.weights) + row_base;
+                        wa = weights[lane];
+                        wb = weights[lane + Width];
+                    }
+                    float mine = 0.f;
+#pragma unroll
+                    for (int k = 0; k < Capacity; ++k) {
+                        if (k >= T) break;
+                        const auto* x = lo.get_multi_ptr<sycl::access::decorated::no>().get() + k * LR;
+                        float sum = dot8(wa, x + lane * 8);
+                        sum += dot8(wb, x + (lane + Width) * 8);
+#pragma unroll
+                        for (int offset = Width / 2; offset; offset /= 2)
+                            sum += sycl::permute_group_by_xor(sg, sum, offset);
+                        if (lane == k) mine = sum;
+                    }
+                    if (lane < T) {
+                        if (row.apply) {
+                            const float ip = 2.f * sigmoidf_(row.inj[stream] / float(HC));
+                            row.R_out[i] = sycl::fma(row.bo[d], ip, row.R[i]);
+                        }
+                        const float norm = a.xn[size_t(lane) * D + i];
+                        weighted[lane * HC * Columns + r] = norm * sigmoidf_(mine);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                auto mixed = [&](int k, int d) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int c = 0; c < HC; ++c)
+                        sum += weighted[(k * HC + c) * Columns + d];
+                    return sum / float(HC);
+                };
+                if constexpr (Quant) {
+                    // Each subgroup owns one Q8_1 block. Pair the two halves
+                    // before continuing the quantizer's original XOR tree.
+                    for (int i = t; i < T * Width; i += Threads) {
+                        const int k = i / Width, d = i % Width;
+                        const float low = mixed(k, d), high = mixed(k, d + Width);
+                        up_row(a, k).mixed[column + d] = low;
+                        up_row(a, k).mixed[column + d + Width] = high;
+                        float sum = low + high;
+                        float maximum = sycl::fmax(sycl::fabs(low), sycl::fabs(high));
+#pragma unroll
+                        for (int offset = Width / 2; offset; offset /= 2) {
+                            sum += sycl::permute_group_by_xor(sg, sum, offset);
+                            maximum = sycl::fmax(maximum, sycl::permute_group_by_xor(sg, maximum, offset));
+                        }
+                        const float scale = q8_1_finite(maximum / 127.f);
+                        auto& block = up_q8(a, k)[column / Columns];
+                        block.qs[d] = q8_1_quant(low, scale, maximum);
+                        block.qs[d + Width] = q8_1_quant(high, scale, maximum);
+                        if (d == 0) block.ds = q8_1_ds(scale, sum);
+                    }
+                } else {
+                    for (int i = t; i < T * Columns; i += Threads) {
+                        const int k = i / Columns, d = i % Columns;
+                        up_row(a, k).mixed[column + d] = mixed(k, d);
+                    }
+                }
+            });
+    });
+}
+
+bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_up, bool q6) {
+    bool quant = true;
+    for (int k = 0; k < m.T; ++k) quant = quant && m.a[k].q8_mixed;
+    if (quant && N == 2048 && HC == 4 && LR == 256 && m.T >= 2 && m.T <= 8 &&
+        strata::qwen4_bmg::verify(queue->get_device()) && qwen4_up_strided(m)) {
+        const bool enabled = strata::qwen4_bmg::hc();
+        if (enabled) {
+            auto launch_rows = [&]<bool Packed, int Encoding>() {
+                switch(m.T){
+                    case 2: qwen4_gr_up<2,Packed,true,Encoding,true>(queue,m,packed_up); break;
+                    case 3: qwen4_gr_up<3,Packed,true,Encoding,true>(queue,m,packed_up); break;
+                    case 4: qwen4_gr_up<4,Packed,true,Encoding,true>(queue,m,packed_up); break;
+                    case 8: qwen4_gr_up<8,Packed,true,Encoding,true>(queue,m,packed_up); break;
+                    default: qwen4_gr_up<0,Packed,true,Encoding,true>(queue,m,packed_up); break;
+                }
+            };
+            if(q6 && packed_up) {
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+                launch_rows.template operator()<true,2>();
+#else
+                launch_rows.template operator()<true,1>();
+#endif
+            } else launch_rows.template operator()<false,0>();
+            return true;
+        }
+    }
+    if (q6 && packed_up) {
+        if (quant && m.T <= 4) {
+            const char* trace = std::getenv("STRATA_TRACE");
+            if (trace && trace[0] == '1') {
+                [[maybe_unused]] static const int q6_up_dispatch = std::fprintf(stderr,
+                    "strata trace: Qwen4 lossless 6-bit HC up projection, rows=%d\n", m.T);
+            }
+            switch (m.T) {
+                case 1: qwen4_gr_up<1, true, true, 1>(queue, m, packed_up); break;
+                case 2: qwen4_gr_up<2, true, true, 1>(queue, m, packed_up); break;
+                case 3: qwen4_gr_up<3, true, true, 1>(queue, m, packed_up); break;
+                case 4: qwen4_gr_up<4, true, true, 1>(queue, m, packed_up); break;
+            }
+            return true;
+        }
+        packed_up = nullptr; // The original BF16 weights cover other widths and unquantized outputs.
+    }
+    auto launch = [&]<bool Packed, bool Quant>() {
+        switch (m.T) {
+            case 1: qwen4_gr_up<1, Packed, Quant>(queue, m, packed_up); break;
+            case 2: qwen4_gr_up<2, Packed, Quant>(queue, m, packed_up); break;
+            case 3: qwen4_gr_up<3, Packed, Quant>(queue, m, packed_up); break;
+            case 4: qwen4_gr_up<4, Packed, Quant>(queue, m, packed_up); break;
+        }
+    };
+    if (m.T > 4) {
+        if (quant) qwen4_gr_up<0, false, true>(queue, m, nullptr);
+        else qwen4_gr_up<0, false, false>(queue, m, nullptr);
+    } else if (packed_up) {
+        if (quant) launch.template operator()<true, true>();
+        else launch.template operator()<true, false>();
+    } else {
+        if (quant) launch.template operator()<false, true>();
+        else launch.template operator()<false, false>();
+    }
+    return quant;
+}
+
 // SYCL port: the up step with COLS columns per block. 16 (160 blocks, 8 rows per warp one after another) was
 // latency-bound on Xe2 (B70: 23.7 us for 6.55 MB of BF16, 46% of the bandwidth). STRATA_GR_UP_COLS=8 / 4 run 320 /
 // 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
+template<bool Down>
+void launch_gr_more(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_down = nullptr, bool q8_down = false) {
+    if (Down && q8_down && packed_down) {
+        if constexpr (N == 2048 && LR == 256 && HC == 4) {
+            switch (m.T) {
+                case 4: qwen4_down_stream<4>(queue, m, packed_down); return;
+                case 5: qwen4_down_stream<5>(queue, m, packed_down); return;
+                case 6: qwen4_down_stream<6>(queue, m, packed_down); return;
+                case 7: qwen4_down_stream<7>(queue, m, packed_down); return;
+                case 8: qwen4_down_stream<8>(queue, m, packed_down); return;
+            }
+        }
+        packed_down = nullptr;
+    }
+
+    auto launch = [&]<bool Big, int Tokens = 0, int Local = THREADS>() {
+        if constexpr (Down) launch_gr_down_more<Big, Tokens, Local>(queue, m);
+        else launch_gr_up_more<Big, Tokens>(queue, m);
+    };
+    if (gr_large_grf(queue)) launch.template operator()<true>();
+    else if (strata::qwen4_bmg::hc() && strata::qwen4_bmg::verify(queue->get_device())) {
+        if constexpr (Down && N == 2048 && LR == 256 && HC == 4) {
+            if (reinterpret_cast<uintptr_t>(m.xn) % alignof(sycl::float8) == 0) {
+                auto reduced = [&]<int Tokens>() {
+                    if (packed_down) qwen4_gr_down_reduced<Tokens, true>(queue, m, packed_down);
+                    else qwen4_gr_down_reduced<Tokens, false>(queue, m, nullptr);
+                };
+                switch (m.T) {
+                    case 1: reduced.template operator()<1>(); break;
+                    case 2: reduced.template operator()<2>(); break;
+                    case 3: reduced.template operator()<3>(); break;
+                    case 4: qwen4_gr_down<4>(queue, m); break;
+                    default: qwen4_gr_down<0>(queue, m); break;
+                }
+                return;
+            }
+        }
+        if (m.T == 1) launch.template operator()<false, 1, 128>();
+        else if (m.T == 2) launch.template operator()<false, 2, 128>();
+        else launch.template operator()<false, 0, 128>();
+    }
+    else launch.template operator()<false>();
+}
 inline int gr_up_cols() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_GR_UP_COLS");
@@ -2387,8 +3056,6 @@ void launch_gr_up_lo_vec4(dpct::queue_ptr st,const GrMulti& m) {
 
 
 // Match the original quantizer type name: AOT coalesces identical layouts.
-struct Q81Block {sycl::half2 ds;int8_t qs[32];};
-static_assert(sizeof(Q81Block)==36 && offsetof(Q81Block,qs)==4);
 __dpct_inline__ float b60_gr_q8_warp_max(float value){
  #pragma unroll
  for(int off=16;off>0;off>>=1)value=sycl::fmax(value,dpct::experimental::permute_sub_group_by_xor(0xffffffffu,sycl::ext::oneapi::this_work_item::get_sub_group(),value,off));
@@ -3838,6 +4505,12 @@ static float* down_partials(sycl::queue* q) {
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+    return fused_gr_read_multi_packed(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, nullptr);
+}
+
+bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                                unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
+                                const uint8_t* packed_down, bool q6_up, bool q8_down) {
     strata::workload_trace::Scope trace("decode.gr_read_api", stream, n_tok, D, LR, HC, N, 30);
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
@@ -3999,7 +4672,9 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
         return false;   // SYCL port: never writes the q8_1 images (STRATA_QFUSE is not supported here)
     }
-    const bool cached_norm=!gf_enabled(st,m)&&g_gr_cached_norm_mode>0&&g_gr_norm_direct_bounds&&gr_norm_split()&&
+    const bool direct_bounds = g_gr_norm_bounds_override < 0
+        ? strata::qwen4_bmg::hc() && strata::qwen4_bmg::verify(st->get_device()) : g_gr_norm_bounds_override != 0;
+    const bool cached_norm=!gf_enabled(st,m)&&g_gr_cached_norm_mode>0&&direct_bounds&&gr_norm_split()&&
         gr_down_sliced()&&gr_cached_norm_safe(a,n_tok,xn_scratch);
     m.part = down_partials(st);
     static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(),
@@ -4019,12 +4694,21 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }();
         (void) note;
     }
+    const bool qwen4_read = N == 2048 && LR == 256 && HC == 4 && direct_bounds &&
+        gr_norm_split() && gr_down_sliced() && gr_more_groups(st) && !gr_large_grf(st) &&
+        strata::qwen4_bmg::hc() && strata::qwen4_bmg::verify(st->get_device()) &&
+        gr_reuse_safe(a, n_tok, xn_scratch) && gr_cached_norm_safe(a, n_tok, xn_scratch);
     {
-        if(cached_norm)
+        if (qwen4_read && !cached_norm && !g_gr_lo_once) {
+            launch_qwen4_gr_norm(st, m);
+            // The up projection reads normalized residuals from xn. Any
+            // pending residual was already written by normalization.
+            for (int t = 0; t < n_tok; ++t) m.a[t].apply = false;
+        } else if (cached_norm)
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_norm_cached_write>>(
                 sycl::nd_range<3>(sycl::range(1,1,n_tok*HC)*sycl::range(1,1,THREADS),sycl::range(1,1,THREADS)),
                 [=](sycl::nd_item<3>)[[sycl::reqd_sub_group_size(32)]]{gr_norm_cached_write_kernel(m);});
-        else if (g_gr_norm_direct_bounds && gr_norm_split())
+        else if (direct_bounds && gr_norm_split())
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_norm_bounds_k>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n_tok * HC) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS)),
                 [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_norm_bounds_port_kernel(m); });
@@ -4062,8 +4746,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if (gr_down_sliced() && gr_more_groups(st) && !lo_once) {
         m.part2 = slice_partials(st);
         m.nsplit = 1;
-        if (gr_large_grf(st)) launch_gr_down_more<true>(st, m);
-        else launch_gr_down_more<false>(st, m);
+        launch_gr_more<true>(st, m, packed_down, q8_down);
     } else if (gr_down_sliced()) {
         m.part2 = slice_partials(st);
         m.nsplit = 1;
@@ -4167,6 +4850,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
     const bool private_q8=b60_gr_q8_up32_enabled() && n_tok==1 && a[0].q8_mixed &&
         !a[0].q8_down && !a[0].q8_up && gf_enabled(st,m) && gf_phase("down") && !gf_phase("up") && gr_combo_silu_enabled();
+    bool quantized = private_q8;
     if(private_q8)launch_b60_gr_q8_up32_t1(st,m);
     else if(gf_enabled(st,m) && gf_phase("up")) gf_dispatch_up(st,m);
     else if(gf_enabled(st,m) && gr_combo_silu_enabled()) launch_gr_up_from_lo(st,m);
@@ -4187,9 +4871,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }else if (lo_once) {
         launch_gr_up_prepared_lo(m, st);
     } else if (gr_more_groups(st)) {
-
-        if (gr_large_grf(st)) launch_gr_up_more<true>(st, m);
-        else launch_gr_up_more<false>(st, m);
+        if (qwen4_read && m.nsplit == 1) {
+            quantized = launch_qwen4_gr_up(st, m, packed_up, q6_up);
+        } else {
+            launch_gr_more<false>(st, m);
+        }
     } else {
         launch_gr_up_multi(st, m, gr_large_grf(st));   // STRATA_GR_UP_COLS (16 default, 8, 4): the same bits; Arc A-series: large GRF
     }
@@ -4199,7 +4885,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     need to rewrite this code.
     */
     const dpct::err0 e = 0;
-    return private_q8; // only the private T1 branch writes the image; all other paths retain fallback
+    return quantized;
 }
 
 // the bench only (AMD latency-hidden kernels): nothing to switch on the SYCL port

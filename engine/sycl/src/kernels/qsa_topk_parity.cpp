@@ -14,6 +14,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "../qwen4_bmg.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -186,6 +187,9 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
 }  // namespace
 
 int main(int argc, char** argv) {
+    auto& queue = dpct::get_in_order_queue();
+    if (strata::qwen4_bmg::verify(queue.get_device()))
+        strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
