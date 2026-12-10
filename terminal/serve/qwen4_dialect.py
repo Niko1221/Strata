@@ -22,6 +22,10 @@ THINK_ID, THINK_END_ID = 248068, 248069
 TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
 SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
 SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
+#: what closes the thinking when its budget is spent (server.Service.wrap_up_text).  The template writes `<think>` + the reasoning (trimmed) +
+#: `</think>` + the answer (trimmed), with no line break around the tag.  The Qwen form's wrap-up (`...answer.\n</think>\n\n`) leaves
+#: the engine holding tokens that the next turn's history never renders, so that turn reads its whole prompt again.
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.</think>"
 
 #: a client's word -> the template's `reasoning_effort` (None: thinking off)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
