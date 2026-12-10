@@ -56,6 +56,13 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    if (spec && cfg.lookup.enabled()) {
+        E.select_slot(0);
+        spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
+        std::string werr;
+        if (cfg.lookup.warm && !spec->warm(werr)) { proto("ERR lookup warm-up: %s", werr.c_str()); return 1; }
+        std::fprintf(stderr, "q4-lite: host drafts on (lookup min match %d, max window %d, numeric digit0 %d)\n", cfg.lookup.min_match, cfg.lookup.max_t, cfg.lookup.digit0);
+    }
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
