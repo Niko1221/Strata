@@ -9769,6 +9769,15 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (cyc_ != nullptr) { err = "prefill: multi-prompt read declined (a cyclic layer split)"; return false; }
 #endif
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    for (size_t stage_i = 0; ; ++stage_i) {
+        Prefill* q = this;
+        for (size_t k = 0; k < stage_i && q != nullptr; ++k) q = q->next_;
+        if (q == nullptr) break;
+        for (const Seg& sg : segs) {
+            core::SessionState* target = (stage_i < sg.stage_ss.size() && sg.stage_ss[stage_i]) ? sg.stage_ss[stage_i] : (q->impl_ ? q->impl_->ss : nullptr);
+            if (target && target->shared_kv && !core::shared_kv_prepare_write(*target, sg.pos0, sg.n, (void*) q->impl_->cs, err)) return false;
+        }
+    }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
@@ -11186,6 +11195,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return ok;
     }
 #endif
+    for (Prefill* q = this; q != nullptr; q = q->next_) {
+        if (q->impl_ && q->impl_->ss && q->impl_->ss->shared_kv &&
+            !core::shared_kv_prepare_write(*q->impl_->ss, pos0, n, (void*) q->impl_->cs, err))
+            return false;
+    }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     constexpr bool lm_hip = true;
 #else
