@@ -27,6 +27,9 @@
 // batch, whose description the host cannot change until that job's `done` has landed.
 #pragma once
 
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
@@ -67,6 +70,11 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    /// Q4S (.strata Section 4): when non-null, `blob` is the raw Section 4 slab body and `*q4s` is its 256-B header
+    /// (zero-copy mmap); when null on a kNativeTypeQ4s layer, `blob` starts with Q4sBlobHeader followed by body at +256.
+    const strata::core::Q4sBlobHeader* q4s = nullptr;
+#endif
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has
@@ -318,6 +326,11 @@ private:
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
+    uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
+    // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
+    // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
+    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
     L3Prefetch pfq_;

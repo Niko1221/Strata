@@ -7,7 +7,9 @@
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { copyTree } from './copy-tree.mjs';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
@@ -76,9 +78,17 @@ export function parseSkillFile(text) {
   const raw = String(text ?? '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
   const m = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   if (!m) return { name: null, title: null, description: null, body: raw.trim() };
+  const lines = m[1].split('\n');
   const field = key => {
-    const line = new RegExp(`^${key}:\\s*(.*)$`, 'mi').exec(m[1])?.[1]?.trim();
-    if (line === undefined) return null;
+    const at = lines.findIndex(l => new RegExp(`^${key}:`, 'i').test(l));
+    if (at < 0) return null;
+    const head = lines[at].slice(key.length + 1).trim();
+    // The value runs on under its key while the lines are indented (#7484): a plain or quoted value wrapped over lines, or a `>` / `|` block.
+    const more = [];
+    for (let j = at + 1; j < lines.length && (lines[j] === '' || /^\s/.test(lines[j])); j++) more.push(lines[j].trim());
+    while (more.length && more[more.length - 1] === '') more.pop();
+    if (/^[|>][-+]?$/.test(head)) return head.startsWith('|') ? more.join('\n') : more.filter(Boolean).join(' ');
+    const line = [head, ...more].filter(Boolean).join(' ');
     try { if (/^["']/.test(line)) return typeof JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) === 'string' ? JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) : line; } catch { /* plain scalar */ }
     return line;
   };
@@ -112,15 +122,21 @@ export function materializeSkills(root, skills, folders = {}) {
   const manifest = readOwned(root);
   const keep = new Set();
   for (const s of skills) {
-    const slug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
-    if (!slug || !s.body?.trim()) continue;
+    if (!s.body?.trim()) continue;
+    const naturalSlug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
+    const slug = naturalSlug || `skill-${createHash('sha256').update(s.id).digest('hex').slice(0, 16)}`;
     let unique = slug, n = 2;
     // A folder the person put here by hand is theirs: a skill with the same name goes under another name instead of over it (#6857).
     while (keep.has(unique) || isForeign(root, unique, manifest)) unique = `${slug}-${n++}`;
     keep.add(unique);
     const dir = join(root, unique);
     mkdirSync(dir, { recursive: true });
-    const text = skillFileText({ name: unique, description: `${s.name}. ${s.description ?? ''}`.trim(), body: s.body, hidden: s.enabled === false });
+    const triggerList = Array.isArray(s.triggers) ? s.triggers.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6) : [];
+    const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
+    const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
+    const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
+    const text = skillFileText({ name: unique, title: naturalSlug ? null : s.name,
+      description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }
@@ -141,7 +157,23 @@ export function materializeSkills(root, skills, folders = {}) {
 const OWNED = '.strata-skills.json';
 /** Where a removed skill's folder goes: next to the agent skills folder, outside what the agent scans. */
 export const SKILLS_REMOVED = 'skills-removed';
-const KEEP_REMOVED = 40;
+export const KEEP_ARCHIVED_SKILLS = 40;
+export const MAX_ARCHIVED_SKILLS_BYTES = 128 * 1024 * 1024;
+const KEEP_REMOVED = KEEP_ARCHIVED_SKILLS;
+
+function directoryBytes(root) {
+  let total = 0;
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) total += directoryBytes(full);
+    else if (entry.isFile()) {
+      try { total += statSync(full).size; } catch { /* ignore */ }
+    }
+  }
+  return total;
+}
 
 /** The folder names Strata wrote here the last time, or null when there is no note yet (a folder from 0.2.20 or older). */
 function readOwned(root) {
@@ -178,17 +210,43 @@ function isForeign(root, name, manifest) {
   return !(manifest === null && looksWritten(root, name));
 }
 
-/** Move a folder Strata wrote out of the scanned folder into `skills-removed/<name>-<time>`, so a skill whose source went missing for a moment can be put back. */
-function moveAside(root, name) {
-  const from = join(root, name), bin = join(dirname(root), SKILLS_REMOVED);
-  mkdirSync(bin, { recursive: true });
-  const to = join(bin, `${name}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
-  try { renameSync(from, to); } catch {
-    cpSync(from, to, { recursive: true });                  // a rename can fail on Windows while a watcher holds the folder
-    rmSync(from, { recursive: true, force: true });
+/** Move a user-created or workspace skill folder into `skills-removed/<name>-<time>` (#7209). */
+export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REMOVED, maxBytes = MAX_ARCHIVED_SKILLS_BYTES } = {}) {
+  const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
+  mkdirSync(removedRoot, { recursive: true });
+  const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
+  try { renameSync(sourceDir, to); } catch {
+    copyTree(sourceDir, to);      // (not cpSync: #8466, copy-tree.mjs)
+    rmSync(sourceDir, { recursive: true, force: true });
   }
   try {
-    const old = readdirSync(bin, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
-    for (const gone of old.slice(0, Math.max(0, old.length - KEEP_REMOVED))) rmSync(join(bin, gone), { recursive: true, force: true });
+    const entries = readdirSync(removedRoot, { withFileTypes: true })
+      .filter(e => e.isDirectory())
+      .map(e => {
+        const full = join(removedRoot, e.name);
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(full).mtimeMs; } catch { /* ignore */ }
+        return { name: e.name, full, mtimeMs };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.mtimeMs - b.mtimeMs);
+    while (entries.length > maxCount) {
+      const gone = entries.shift();
+      rmSync(gone.full, { recursive: true, force: true });
+    }
+    if (Number.isFinite(maxBytes) && maxBytes >= 0) {
+      const sized = entries.map(e => ({ ...e, bytes: directoryBytes(e.full) }));
+      let totalBytes = sized.reduce((sum, e) => sum + e.bytes, 0);
+      while (sized.length > 0 && totalBytes > maxBytes) {
+        const oldest = sized.shift();
+        rmSync(oldest.full, { recursive: true, force: true });
+        totalBytes -= oldest.bytes;
+      }
+    }
   } catch { /* the backups are a convenience */ }
+  return to;
+}
+
+/** Move a folder Strata wrote out of the scanned folder into `skills-removed/<name>-<time>`, so a skill whose source went missing for a moment can be put back. */
+function moveAside(root, name) {
+  archiveSkillFolder(join(root, name), join(dirname(root), SKILLS_REMOVED));
 }

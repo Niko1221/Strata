@@ -43,14 +43,14 @@ test('the host route resumes only when no "Update Strata" job is running; the pa
   const route = index.slice(index.indexOf("path === '/api/chat/resume-after-update'"));
   assert.match(route.slice(0, 600), /j\.kind === 'update-strata' && j\.state === 'running'\)\) return error\(res, 409/);
   assert.match(route.slice(0, 700), /agent\.resumeAfterUpdate\(\)/);
-  const chat = src('../src/screens/Chat.tsx'), bar = src('../src/components/ChatToolbar.tsx');
-  assert.match(chat, /api\.post\('\/api\/chat\/resume-after-update'/);
+  const chat = src('../src/screens/Chat.tsx'), pauseLib = src('../src/lib/agent-pause.ts'), card = src('../src/components/SidebarUpdateCard.tsx');
+  assert.match(pauseLib, /api\.post\('\/api\/chat\/resume-after-update'/);
   assert.match(chat, /text === '\/resume-agents'/);
   assert.match(chat, /id: 'resume-agents', label: '\/resume-agents', hint: 'Let the paused agents work again'/);
   assert.match(chat, /onResumeAfterUpdate=\{resumeAfterUpdate\}/);
-  assert.match(bar, /\/api\/agent\/status/);
-  assert.match(bar, /tr\(paused \? 'Resume agents' : 'Pause for update'\)/);
-  assert.match(bar, /if \(paused\) \{ if \(await onResumeAfterUpdate\(\)\) setPaused\(false\); \}/);
+  assert.match(card, /\/api\/agent\/status/);
+  assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
+  assert.match(card, /if \(paused\) \{ if \(await resumeAfterUpdate\(\)\) setPaused\(false\); \}/);
 });
 
 test('every new sentence has a key and a real translation in all nine other languages', () => {

@@ -25,7 +25,7 @@ FILES = ["metal/src/engine/window.cpp", "metal/src/engine/prompt_chain.inc", "me
 
 
 def show(rev, path):
-    r = subprocess.run(["git", "show", "%s:%s" % (rev, path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = subprocess.run(["git", "show", "%s:engine/%s" % (rev, path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else ""
 
 

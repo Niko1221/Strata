@@ -136,6 +136,6 @@ test('host server wires shapeEngines, allows .strata local preview, and skips Qw
   assert.match(indexSrc, /shapeEngines/, '/api/control/status exposes shapeEngines');
 
   const nativeSrc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(nativeSrc, /!isHy4Family\(args\.family\)&&!isInklingFamily\(args\.family\)/, 'Inkling install skips Qwen engineStep and keeps default vision');
+  assert.match(nativeSrc, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily\(args\.family\)&&!isLing32Family\(args\.family\)/, 'Inkling install skips Qwen engineStep and keeps default vision');
   assert.match(nativeSrc, /shapes:Array\.isArray\(engine\.shapes\)/, 'strata_status forwards shape engines to UI');
 });

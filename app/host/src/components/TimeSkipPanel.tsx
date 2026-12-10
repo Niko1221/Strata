@@ -1,3 +1,4 @@
+import '../styles/time-skip.css';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { PreviewArtifact } from '../lib/artifacts';

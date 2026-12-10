@@ -52,6 +52,56 @@ class QuickCheckReadsTheEntrypointOnce(unittest.TestCase):
         self.assertEqual(sha.call_count, 3 * 3)                      # entrypoint, runtime library and BUILD.json, each time
 
 
+class AStartHashesTheEngineItPicksOnly(unittest.TestCase):
+    """#7622: a start hashed every installed copy that fits the PC (13 copies: 13 s with the GPU idle). The copies that are not picked are only looked at
+    (files there, sizes right); the picked one is read in full, and a picked copy that fails its hash hands over to the next best."""
+
+    def setUp(self):
+        speak_about_pc(self)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.folders = {v: make_package(self.root, version=v, backend="cuda") for v in ("0.1.44", "0.1.45", "0.1.46")}
+        p = mock.patch.dict(os.environ, {ec.ENV_BACKEND: "cuda"})
+        p.start()
+        self.addCleanup(p.stop)
+        ec._HASHED_OK.clear()
+
+    def test_three_copies_cost_one_copys_hash(self):
+        real = ec._sha256
+        with mock.patch.object(ec, "_sha256", side_effect=real) as sha:
+            picked = ec.resolve(self.root, full=True)
+        self.assertEqual(picked.version, "0.1.46")
+        self.assertEqual(sha.call_count, 3)                          # entrypoint, runtime library and BUILD.json of ONE copy
+
+    def test_a_broken_newest_copy_is_refused_and_the_next_one_is_read_in_full(self):
+        exe = self.folders["0.1.46"] / ec.read_manifest(self.folders["0.1.46"]).entrypoint
+        data = exe.read_bytes()
+        exe.write_bytes(bytes([data[0] ^ 1]) + data[1:])             # the same size, other content: only a hash sees it
+        real = ec._sha256
+        with mock.patch.object(ec, "_sha256", side_effect=real) as sha:
+            picked = ec.resolve(self.root, full=True)
+        self.assertEqual(picked.version, "0.1.45")
+        self.assertEqual(sha.call_count, 2 + 3)                      # the broken copy stops at its entrypoint (read twice: a failed hash is read again once), then the next copy is read whole
+
+    def test_every_copy_broken_is_still_an_integrity_error(self):
+        for folder in self.folders.values():
+            exe = folder / ec.read_manifest(folder).entrypoint
+            data = exe.read_bytes()
+            exe.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        with self.assertRaises(ec.EngineIntegrityError) as caught:
+            ec.resolve(self.root, full=True)
+        self.assertEqual(str(caught.exception).count("does not match its recorded SHA-256"), 3)
+
+    def test_a_copy_with_a_wrong_size_is_refused_without_a_hash(self):
+        exe = self.folders["0.1.46"] / ec.read_manifest(self.folders["0.1.46"]).entrypoint
+        exe.write_bytes(exe.read_bytes() + b"x")
+        real = ec._sha256
+        with mock.patch.object(ec, "_sha256", side_effect=real) as sha:
+            picked = ec.resolve(self.root, full=True)
+        self.assertEqual((picked.version, sha.call_count), ("0.1.45", 3))
+
+
 class WizardKeysDoNotReadTheEngine(Base):
     def test_twenty_down_keys_on_the_screens_read_the_entrypoint_at_most_once(self):
         root = Path(os.environ["STRATA_COMPONENTS_DIR"])
