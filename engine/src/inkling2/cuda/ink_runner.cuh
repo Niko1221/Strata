@@ -278,6 +278,7 @@ struct InkCudaModel {
     bool trunk_attn_fp16 = false;  // true on sm_70/75: .attn.* BF16 weights converted in-place to FP16 at load!
 
     uint8_t* d_trunk = nullptr;
+    bool d_trunk_managed = false;
     void*    h_embed_raw = nullptr;      // opt-in mapped pinned host RAM for model.llm.embed.weight (0 MiB VRAM!)
     uint8_t* d_embed_mapped = nullptr;   // GPU device pointer to h_embed_raw
     bool     all_sf4_vram = false;       // true when opt-in 100%-VRAM compact mode placed all 3,072 experts as SF4 in GDDR7
@@ -361,6 +362,52 @@ struct InkCudaModel {
         if (avail == 0) return static_cast<size_t>(-1);
         const uint64_t os_res = std::max<uint64_t>(2ull << 30, std::min<uint64_t>(avail / 4, 4ull << 30));
         return (avail > os_res) ? static_cast<size_t>(avail - os_res) : 0u;
+    }
+
+    // Opt-in CPU-preferred Unified Memory for a trunk that does not fit beside the expert/KV allocations.
+    // The feature is limited to one GPU; the default cudaMalloc path is unchanged.
+    bool allocate_trunk_storage(size_t bytes, std::string& err) {
+        const size_t alloc_bytes = std::max<size_t>(256, bytes);
+        d_trunk_managed = false;
+        const char* managed_env = std::getenv("STRATA_INK_MANAGED_TRUNK");
+        if (!managed_env || std::strcmp(managed_env, "1") != 0) {
+            INK_CK(cudaMalloc(&d_trunk, alloc_bytes));
+            return true;
+        }
+        if (ls_active || ep2_active) {
+            err = "STRATA_INK_MANAGED_TRUNK=1 currently supports a single GPU without layer split";
+            return false;
+        }
+        int managed = 0, concurrent = 0;
+        cudaError_t e = cudaDeviceGetAttribute(&managed, cudaDevAttrManagedMemory, primary_gpu);
+        if (e == cudaSuccess) e = cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, primary_gpu);
+        if (e != cudaSuccess || !managed || !concurrent) {
+            err = "STRATA_INK_MANAGED_TRUNK=1 requires managed memory and concurrent managed access on the selected GPU";
+            if (e != cudaSuccess) err += std::string(": ") + cudaGetErrorString(e);
+            return false;
+        }
+        e = cudaMallocManaged(&d_trunk, alloc_bytes, cudaMemAttachGlobal);
+        if (e != cudaSuccess) {
+            err = std::string("cudaMallocManaged trunk allocation failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        cudaMemLocation cpu_location{};
+        cpu_location.type = cudaMemLocationTypeHost;
+        cudaMemLocation gpu_location{};
+        gpu_location.type = cudaMemLocationTypeDevice;
+        gpu_location.id = primary_gpu;
+        e = cudaMemAdvise(d_trunk, alloc_bytes, cudaMemAdviseSetPreferredLocation, cpu_location);
+        if (e == cudaSuccess) e = cudaMemAdvise(d_trunk, alloc_bytes, cudaMemAdviseSetAccessedBy, gpu_location);
+        if (e != cudaSuccess) {
+            err = std::string("Unified Memory trunk advice failed: ") + cudaGetErrorString(e);
+            cudaFree(d_trunk);
+            d_trunk = nullptr;
+            return false;
+        }
+        d_trunk_managed = true;
+        std::fprintf(stderr, "[InkCUDA] trunk: Unified Memory, CPU-preferred (%zu MiB), GPU %d concurrent access\n",
+                     alloc_bytes / (1024u * 1024u), primary_gpu);
+        return true;
     }
 
     bool load(const std::string& strata_path, int gpu_id, bool build_screen, std::string& err,
@@ -655,7 +702,7 @@ struct InkCudaModel {
             }
             new_trunk_bytes = (new_trunk_bytes + 255ull) & ~255ull;
             trunk_bytes = new_trunk_bytes;
-            INK_CK(cudaMalloc(&d_trunk, trunk_bytes));
+            if (!allocate_trunk_storage(trunk_bytes, err)) return false;
             constexpr size_t kQ8StageBytes = 64ull << 20;
             uint16_t* d_bf16_tmp = nullptr;
             uint32_t* d_sf4_amax = nullptr;
@@ -773,7 +820,7 @@ struct InkCudaModel {
             compact_trunk_built = true;   // only once the whole compact trunk is on the card
         } else {
             // 1. Load Section 1 (Contiguous GPU Trunk + DSpark) in one DMA transfer
-            INK_CK(cudaMalloc(&d_trunk, trunk_bytes));
+            if (!allocate_trunk_storage(trunk_bytes, err)) return false;
             {
                 const size_t CH = 64ull << 20;
                 uint8_t* hbuf = halloc_pinned<uint8_t>(std::min(CH, trunk_bytes));
@@ -784,7 +831,8 @@ struct InkCudaModel {
                         cudaFreeHost(hbuf);
                         return false;
                     }
-                    INK_CK(cudaMemcpy(d_trunk + done, hbuf, want, cudaMemcpyHostToDevice));
+                    if (d_trunk_managed) std::memcpy(d_trunk + done, hbuf, want);
+                    else INK_CK(cudaMemcpy(d_trunk + done, hbuf, want, cudaMemcpyHostToDevice));
                     done += want;
                 }
                 INK_CK(cudaFreeHost(hbuf));
@@ -1748,8 +1796,11 @@ struct InkCudaModel {
                 trunk_bytes = (size_t)ei_h.off;
             }
         }
-        INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
-        if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        if (!allocate_trunk_storage(trunk_bytes, err)) return false;
+        if (trunk_bytes > 0) {
+            if (d_trunk_managed) std::memcpy(d_trunk, sec1.data(), trunk_bytes);
+            else INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        }
         double t_trunk = now_s() - t0;
 
         trunk_attn_fp16 = stage_trunk_attn_fp16[0];
@@ -2944,6 +2995,7 @@ struct InkCudaModel {
         all_sf4_vram = false;
         compact_trunk_built = false;
         if (d_trunk) { cudaFree(d_trunk); d_trunk = nullptr; }
+        d_trunk_managed = false;
     }
 };
 
@@ -7451,9 +7503,30 @@ struct InkCudaRunner {
     // STRATA_INK_LANE_PROBE_OLD=1 brings it back. Runs once after the runner exists, before any request; a slot is reset when a request takes it, so the probe leaves no state behind.
     void pick_cold_lane() {
         auto& h = m.hybrid;
-        if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) return;   // forced lane, or nothing is cold
+        const auto log_lane_config = [&]() {
+            std::fprintf(stderr,
+                         "[InkHybrid] cold lane config: lane=%s host=%s graph=%s workers=%d\n",
+                         h.exact_mode ? "exact-gpu" : "cpu",
+                         h.sec4_is_pinned ? "pinned-direct" : "pageable-bounce",
+                         h.exact_graph ? "enabled" : "eager",
+                         h.n_threads);
+        };
+        if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) {
+            if (h.active && m.n_host_experts > 0) log_lane_config();
+            return;   // forced lane, or nothing is cold
+        }
         if (m.ls_active || has_img_step) {
             std::fprintf(stderr, "[InkHybrid] cold experts: no launch probe on this configuration, computed on the CPU where they are\n");
+            log_lane_config();
+            return;
+        }
+        // A pageable host arena requires eager bounce-ring transfers. MSI A/B evidence
+        // showed CPU cold-expert compute is faster in this mode; reserve the launch
+        // probe for pinned arenas where exact CUDA-Graph staging is available.
+        if (!h.sec4_is_pinned) {
+            h.set_lane(false);
+            std::fprintf(stderr, "[InkHybrid] cold experts: auto selects CPU for pageable host arena (STRATA_INK_EXACT=1 forces GPU copy-in)\n");
+            log_lane_config();
             return;
         }
         // The first 24 token ids of a plain chat prompt (the chat template's header and a user question): the experts they route to are those of real text,
@@ -7528,6 +7601,7 @@ struct InkCudaRunner {
                      kTimed, (int)v_cpu.size(), t_cpu, t_card, exact ?"copied into the card and computed by its kernels (identical answers wherever an expert lives)"
                                                   : "computed on the CPU where they are (the answer can differ from an all-resident run in rounding)",
                      " (STRATA_INK_EXACT=1 or 0 forces a lane)");
+        log_lane_config();
     }
 
     // Speculative Tree-32 / Block-8 verify (100% CUDA-Graph capturable with safe eager fallback!)
