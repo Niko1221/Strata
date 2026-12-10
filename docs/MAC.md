@@ -181,6 +181,16 @@ Each token reads 64 layers' experts instead of 48, so decode is slower. Limits: 
 chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
 (a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
 
+**Looped-Qwen4-35B-A3B** (sliderforthewin, `ckpt_best_alesha_v3.safetensors` + `.json`, format `alesha-v3`, on the `q4_lite` build): the
+nested `loop_config` is read (core 12..28, `delta_rms_match`), the four QSA mixers load and the other core steps pass R through, and the
+per-stream RMS match of the low-rank deltas with tanh gates runs in `loop_rm_comb`.  Both releases load: v2.2 (46 tensors, `lora_rank 0`)
+and the v1.0 step-40 file (its 342 all-zero LoRA pairs are skipped, no work).  `--loop-pullback b2plus` (or `c0,c1,c2,c3`,
+`--loop-passes 2` only) applies HanaLLM's B2+ fit R = h2 + c_s (h2 - h1) per hc stream at the coda's entry, in decode windows
+(`loop_parity` checks it, c = 0 is bit-identical); its constants were fitted on v1.0.  Measured (UD-Q6_K_XL, M4 Max, teacher-forced mean
+NLL over 1022 tokens each of prose / code / math): stock 0.968 / 0.431 / 0.469; v1.0 T=2 0.964 / 0.428 / 0.473, T=3 0.973 / 0.436 / 0.473,
+T=2 + b2plus 0.965 / 0.430 / 0.471; v2.2 T=2 0.951 / 0.431 / 0.466, T=3 0.951 / 0.436 / 0.471 - within the noise of stock on code and
+math, as the adapter's own multi-seed audit says.  Decode reads 56 (T=2) or 72 (T=3) layers a token instead of 40.
+
 ## Measured (M5 Max, 128 GB)
 
 **Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Strata engine version
