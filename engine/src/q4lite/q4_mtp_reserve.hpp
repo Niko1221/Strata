@@ -45,17 +45,36 @@ inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1, doub
     return static_cast<uint64_t>(std::max(1000.0, r));
 }
 
-// Blackwell Q8_G64 MTP reserve (replaces 203 MiB FP32 trunk with 54 MiB Q8_G64 -> saves 149 MiB!).
-inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool q8_trunk) {
-    if (!q8_trunk) return q4_mtp_reserve_mib(chunk, ctx, slots);
-    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+// Whether Q4Mtp::load and the startup reserve planner use the Q8_G64 trunk + Q4_G64 shortlist head (single predicate so reserve sizing and allocation never diverge).
+#define Q4_MTP_HAS_Q8_TRUNK_PRED 1
+inline constexpr bool q4_mtp_use_q8_trunk(int halo_mode, bool bw_mtp_q8) {
+    return halo_mode == 0 && bw_mtp_q8;
+}
+
+// Lazy gdn_chunk prefill workspace (src/prefill/gdn_chunk.cu Ws::ensure: A + P + gcum for ceil(chunk / 64) chunks at HV = 32, CH = 64) above the chunk=256 baseline.
+inline uint64_t q4_gdn_chunk_ws_mib(int chunk, int hv = 32) {
+    const uint64_t n_chunks = static_cast<uint64_t>((std::max(chunk, 64) + 63) / 64);
+    const uint64_t bytes = n_chunks * static_cast<uint64_t>(std::max(hv, 1)) * (2ull * 64ull * 64ull + 64ull) * sizeof(float);
+    return (bytes + (1ull << 20) - 1) >> 20;
+}
+inline uint64_t q4_gdn_chunk_ws_extra_mib(int chunk, int hv = 32) {
+    const uint64_t base = q4_gdn_chunk_ws_mib(256, hv);
+    const uint64_t cur = q4_gdn_chunk_ws_mib(chunk, hv);
+    return cur > base ? (cur - base) : 0;
+}
+
+// Blackwell Q8_G64 MTP reserve (replaces 203 MiB FP32 trunk with 54 MiB Q8_G64 + 52 MiB Q4_G64 shortlist head, plus lazy gdn_chunk workspace above chunk 256).
+inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool q8_trunk, double lazy_per_token_mib = 0.0) {
+    if (!q8_trunk) return q4_mtp_reserve_mib(chunk, ctx, slots, lazy_per_token_mib);
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib)
+                             + static_cast<double>(q4_gdn_chunk_ws_extra_mib(chunk));
     const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsQ8Mib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(850.0, r));
 }
 
 // NVIDIA DFlash2 reserve: DF2P pack blob (~387 MiB for bf16-selector q4_0 pack, ~213 MiB for selq4 pack) +
 // 5-layer 2K KV rings (10 MiB) + block/head scratch (~22 MiB) + BwGpuSuffixIndex (4 MiB) + upload tile staging (12 MiB)
-// + 5 block-input tap rows per prefill chunk token (5 * 2048 * 4 B = 0.04 MiB/tok), plus verify-window graphs and margin.
+// + 5 block-input tap rows per prefill chunk token (5 * 2048 * 4 B = 0.04 MiB/tok), plus verify-window graphs, gdn_chunk workspace above chunk 256, and margin.
 constexpr uint64_t kDflash2DefaultPackMib = 390;
 constexpr double kDflash2ScratchMib = 48.0;
 constexpr double kDflash2TapPerTokenMib = 0.04;
@@ -70,7 +89,8 @@ inline uint64_t q4_dflash2_extra_mib(int chunk, uint64_t pack_mib = kDflash2Defa
 inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1, uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
     const double c = static_cast<double>(std::max(chunk, 16));
     const double p = static_cast<double>(std::max<uint64_t>(pack_mib, 64));
-    const double extra_chunk = std::max(0.0, c - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib);
+    const double extra_chunk = std::max(0.0, c - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib)
+                             + static_cast<double>(q4_gdn_chunk_ws_extra_mib(chunk));
     const double r = std::ceil(p + kDflash2ScratchMib + kDflash2TapPerTokenMib * c + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(720.0, r));
 }

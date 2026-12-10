@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
         if (plan_m.drop_mtp) o.mtp.clear();
         else {
             uint64_t res = plan_m.reserve_mib;
-            if (bw::mtp_q8_on(o.device)) {
+            if (q4_mtp_use_q8_trunk(halo, bw::mtp_q8_on(o.device))) {
                 const uint64_t bw_res = q4_mtp_reserve_mib_bw(o.max_tokens, o.max_ctx, std::max(1, o.parallel), true);
                 res = std::max<uint64_t>(o.vram_reserve_mb, bw_res);
             }

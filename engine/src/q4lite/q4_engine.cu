@@ -974,9 +974,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
         I.pf_stage_tried = true;
         size_t freeb = 0, totb = 0;
-        // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
-        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {
-            const size_t avail = freeb - (384ULL << 20);
+        // Keep >= 384 MiB + lazy gdn_chunk prefill workspace (A + P + gcum for ceil(max_tokens / 64) chunks) free so decode/verify graphs & gdn_chunk never OOM
+        const size_t gdn_ws_keep = static_cast<size_t>((std::max(opt.max_tokens, 64) + 63) / 64) * (2ULL << 20);
+        const size_t pf_keep_free = (384ULL << 20) + gdn_ws_keep;
+        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > pf_keep_free + (64ULL << 20)) {
+            const size_t avail = freeb - pf_keep_free;
             const size_t nsl = static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.n_exp);
             int want_nbuf = (avail >= (256ULL << 20)) ? 2 : 1;
             size_t cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
