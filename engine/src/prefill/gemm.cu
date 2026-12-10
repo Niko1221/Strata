@@ -6,6 +6,7 @@
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
 #ifdef STRATA_USE_HIP
@@ -1398,6 +1399,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    // STRATA_Q8_INPLACE=1: the matrix holds packed planes, not the GGUF blocks MMQ reads (dequant_f16 reads the planes)
+    if (type == 8 && strata::kernels::native_q8_0_is_inplace(W)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe

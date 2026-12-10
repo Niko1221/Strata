@@ -2698,9 +2698,8 @@ bool q8_sm60_on() {
 #endif
 }
 bool q8_inplace_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
+    // HIP: the matrices STRATA_Q8_PACKED=1 would copy, packed in their own allocation and read by
+    // native_q8_0_packed_kernel (bitwise the packed copy's outputs; see native_q8_0_inplace_eligible)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_Q8_INPLACE");
         const bool yes = v && v[0] == '1' && v[1] == '\0';
@@ -2708,7 +2707,6 @@ bool q8_inplace_on() {
         return yes;
     }();
     return on;
-#endif
 }
 int q8_inplace_min_out() {
     static const int v = [] {
@@ -2858,9 +2856,20 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
 #endif
-    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
+    if (registry.empty()) return false;
     const auto found = registry.find(weights);
-    if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    if (found == registry.end()) return false;
+    // STRATA_Q8_INPLACE=1 on HIP: the planes replaced the GGUF blocks, so the GGUF-layout kernels cannot read this matrix -
+    // the packed kernel runs it whatever the column count (with the exact multi-column layout, the default, that is what a
+    // packed copy runs too: the same bits)
+    const bool in_place = static_cast<const void*>(found->second.qs) == weights;
+    if (found->second.n_in != n_in || found->second.n_out != n_out) {
+        if (!in_place) return false;
+        std::fprintf(stderr, "strata q8 inplace: in-place tensor (%d x %d) read as %d x %d\n", found->second.n_out,
+                     found->second.n_in, n_out, n_in);
+        std::abort();
+    }
+    if (ncols > 1 && !g_multi_exact && !in_place) return false;   // packed = the EXACT layout only
     validate_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_pointer(y);
@@ -3057,21 +3066,25 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 }
 
 bool native_q8_0_inplace_enabled() {
-#if defined(__HIPCC__)
-    return false;
-#else
     return q8_inplace_on();
-#endif
 }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
 #if defined(__HIPCC__)
-    (void) n_in; (void) n_out;
-    return false;
+    // HIP has no q8sm60 kernel: in place takes exactly the shapes STRATA_Q8_PACKED=1 copies, which
+    // native_q8_0_packed_kernel runs for every column count
+    return q8_packed_shape(n_in, n_out);
 #else
     return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
            q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();
 #endif
+}
+
+bool native_q8_0_is_inplace(const void* weights) {
+    const auto& reg = q8_packed_registry();
+    if (reg.empty() || !weights) return false;
+    const auto it = reg.find(weights);
+    return it != reg.end() && static_cast<const void*>(it->second.qs) == weights;
 }
 
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
@@ -3764,7 +3777,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::halo_q4_fast()) {
+    if (strata::core::halo_q4_fast() && !native_q8_0_is_inplace(weights)) {   // (these read the GGUF blocks)
         if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
         if (ncols >= 1 && ncols <= 7 && rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
@@ -3863,7 +3876,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
-        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
+        dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
+        !(ggml_type == 8 && native_q8_0_is_inplace(weights))) {   // an in-place Q8_0 matrix has no GGUF blocks
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;

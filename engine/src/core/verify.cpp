@@ -2369,7 +2369,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    wout->native_type == 8 &&
+                                    // the megakernel reads the GGUF blocks: none left in a STRATA_Q8_INPLACE=1 matrix
+                                    !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
+                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
