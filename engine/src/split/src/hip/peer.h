@@ -1,5 +1,5 @@
-// AMD only: peer access between the cards, and the start probe that decides whether the engine may use it (the policy is hip/peer_policy.hpp). The only file
-// under src/split that enables peer access (tests/split/test_split_engine.py allows exactly this one, and only for HIP). Measured on 4 x Radeon AI PRO R9700
+// AMD: peer access between the cards, and the start probe that decides whether the engine may use it (the policy is hip/peer_policy.hpp). The only file
+// under src/split that enables HIP peer access (hip/peer_cuda.h is its NVIDIA build, only with STRATA_SPLIT_CUDA_PEER=ON; tests/split/test_split_engine.py allows these two). Measured on 4 x Radeon AI PRO R9700
 // (phaseA-tests/sfnx/RESULTS-HIP.md, peer test): every directed pair can access its peer, kernel stores into a peer's memory run at 27-28 GB/s with 0 mismatching
 // words, and a flag round trip over peer memory takes 2.1-2.3 us (13-20 us through stream memory ops). Kernel READS from a peer are slow across the two pairs
 // (7.5 GB/s), so the engine only pushes: the sender stores into the receiver's memory, the receiver reads its own. hipMemcpyPeerAsync is NOT used. Nothing on the

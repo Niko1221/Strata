@@ -25,8 +25,10 @@
 #include <thread>
 #if FNX_HIP
 #include "hip/peer.h"
-#include "hip/rccl.h"
+#elif FNX_CUDA_PEER
+#include "hip/peer_cuda.h"   // NVIDIA, only in a build with -DSTRATA_SPLIT_CUDA_PEER=ON: the same push
 #endif
+#include "hip/rccl.h"   // RCCL on AMD, NCCL on NVIDIA (FNX_PF_NCCL): both loaded at run time
 
 namespace fnx {
 
@@ -76,6 +78,24 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ctx_pages = (int) (ctx_pages * ratio);
     }
     int n_pages = ctx_pages + extra_pages;
+#if !FNX_HIP
+    {   // FNX_PF_NCCL=1 (NVIDIA, off by default): the prompt chunk sums through NCCL, the RCCL path's code (hip/rccl.h: libnccl.so.2 loaded at run time, the
+        // self-test, one communicator per card). Started before the prompt rows are picked from the cards' free memory (below), so the pick counts NCCL's
+        // buffers. The engine calls no peer API itself, but NCCL chooses its own way between the cards: host memory where the driver refuses peer access,
+        // its own peer mappings where the driver offers P2P (NCCL_P2P_DISABLE=1 keeps it in host memory). Unset or 0: nothing is loaded and the host
+        // exchange runs as before. A failure at start is one line and the host exchange.
+        std::vector<int> devs;
+        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+        const RcclDecision rd = nccl_decide(std::getenv("FNX_PF_NCCL"), [&](std::string& why) {
+            std::shared_ptr<RcclState> st;
+            if (!rccl_open(devs, st, why)) return false;
+            rccl_ = st;
+            return true;
+        });
+        if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());
+        rccl_on_ = rd.use;
+    }
+#endif
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
     constexpr size_t PF_MARGIN_MIB = 2000;
@@ -117,7 +137,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     pf_jobs_ = pf_c_ * TOPK / PF_JOB + NEXP;   // jobs of up to PF_JOB pairs per expert, at most
     set_prompt_rows(pf_c_);
-    // FNX_PEER (AMD only; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
+    // FNX_PEER (AMD, and NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON; hip/peer_policy.hpp has the rules: 0 host exchange, 1 try the peer push, unset the build's default): every directed pair is probed at start
     // (kernel stores into the peer, a full read-back compare on both sides, a flag round trip); any failure leaves the host exchange for the whole run with one line.
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
@@ -149,6 +169,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         void* p = nullptr;
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
+        own_dev(p);
+        return p;
+    };
+#elif FNX_CUDA_PEER
+    // NVIDIA built with STRATA_SPLIT_CUDA_PEER=ON: the same peer push for the decode exchange (the window sums and the attention merge), used only if every
+    // directed pair passes the probe (stores, full compares, flag round trips), so only where CUDA P2P works (NVLink, workstation cards, a P2P-enabled driver);
+    // FNX_PEER=0 forces the host exchange. The prompt path keeps its own exchange (NCCL or host memory). The default build has none of this.
+    {
+        std::vector<int> devs;
+        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
+        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), CUDA_PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+        if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
+        peer_on = pd.use;
+        peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+        if (peer_on) std::fprintf(stderr, "fnx: peer push (NVIDIA): %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+    }
+    auto pxalloc = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) throw std::runtime_error("FNX_PEER: device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+        ck(cudaMemset(p, 0, bytes), "peer mailbox clear");
         own_dev(p);
         return p;
     };
@@ -283,7 +323,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
@@ -295,6 +335,13 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+#if FNX_CUDA_PEER
+    // the peer build with the push on: the line below would say the opposite of the peer lines just printed
+    if (peer_on)
+        std::fprintf(stderr, "fnx: HOSTRING build with the peer push: decode pushes into the peers' memory (the lines above), the rest "
+                             "goes through page-locked host memory; IOMMU and BAR1 checks skipped\n");
+    else
+#endif
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
     for (int c = 0; c < NCARD; ++c) {

@@ -16,6 +16,8 @@ namespace fnx {
 
 // The default when FNX_PEER is unset: off until the screens (RESULTS-HIP.md) say the peer push beats the host exchange on the 8-user round and the 103K prompt.
 constexpr bool PEER_DEFAULT_ON = true;
+// NVIDIA, only in a build with -DSTRATA_SPLIT_CUDA_PEER=ON (hip/peer_cuda.h): the build is the opt-in, so the probe runs unless FNX_PEER=0, as on AMD.
+constexpr bool CUDA_PEER_DEFAULT_ON = true;
 
 struct PeerDecision {
     bool use = false;
