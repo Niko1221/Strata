@@ -1835,6 +1835,33 @@ def unwrap_arguments(args: dict, props: dict) -> bool:
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+class _NameAliases(dict):
+    """OutputParser.aliases after fold_name_case(): the exact aliases (a spelling -> the declared name), and on a miss the
+    spelling with its case folded, when that names exactly one declared tool (`Bash` for a declared `bash`).  `in`,
+    `get` and `[]` answer both; iterating gives the exact aliases only."""
+
+    def __init__(self, exact: dict, folded: dict):
+        super().__init__(exact)
+        self.folded = folded
+
+    def _fold(self, key):
+        return self.folded.get(key.casefold()) if isinstance(key, str) else None
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or self._fold(key) is not None
+
+    def __getitem__(self, key):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        name = self._fold(key)
+        if name is None:
+            raise KeyError(key)
+        return name
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1954,6 +1981,17 @@ class OutputParser:
         self._restore(snap)
         return ok
 
+    def fold_name_case(self) -> None:
+        """The config's "tool_name_case": "fold" (opt-in; the default "exact" never calls this): a declared tool, or one of
+        its aliases, written in another case is that tool, under the name the request declared.  OpenCode declares
+        `bash`, `edit`, `read`, ...; Qwen4-35B-A3B sometimes writes `<function=Bash>`, the way other agents name it.  Only
+        when the case-folded spelling names exactly one declared tool (with `bash` and `Bash` both declared, `BASH` is
+        not guessed); an exact name or alias always wins.  No other spelling is guessed."""
+        folded: dict[str, set] = {}
+        for spelling, name in [(n, n) for n in self.schemas if isinstance(n, str)] + list(self.aliases.items()):
+            folded.setdefault(spelling.casefold(), set()).add(name)
+        self.aliases = _NameAliases(dict(self.aliases), {k: next(iter(v)) for k, v in folded.items() if len(v) == 1})
+
     def _callable(self, name: str) -> bool:
         """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with
         none declared, only where `declared_only` is off."""
@@ -1975,6 +2013,8 @@ class OutputParser:
             if after[1:].lstrip().startswith(("=", "function")):
                 return "wait"
             if any(k.startswith(bare) for k in list(self.schemas) + list(self.aliases) if isinstance(k, str)):
+                return "wait"
+            if isinstance(self.aliases, _NameAliases) and any(k.startswith(bare.casefold()) for k in self.aliases.folded):
                 return "wait"
         return None
 
