@@ -66,6 +66,24 @@ class Cached(UpdaterCase):
         self.remember(engine="0.1.56", engine_installed="0.1.56")
         self.assertIsNone(engine_update.notice(self.components))
 
+    def test_a_cached_app_that_is_not_newer_than_the_running_app_is_never_offered(self):
+        # the check of an update that installs Control and the app is recorded by the new Control while the old app runs: after the app
+        # install the app's own version is the offer, and the app's sidebar said "Update available v0.2.28" on 0.2.28
+        self.install_current("0.1.45")
+        self.remember(app="0.2.28")
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.28"}):
+            self.assertIsNone(ec.cached_offers(self.components)["app"])
+            self.assertIsNone(ec.app_offers(self.components)["app"], "`strata components engine`, which the app's host reads")
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.29"}):
+            self.assertIsNone(ec.cached_offers(self.components)["app"])
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.27"}):
+            self.assertEqual(ec.cached_offers(self.components)["app"], "0.2.28", "an older app still gets the offer")
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "dev"}):
+            self.assertEqual(ec.cached_offers(self.components)["app"], "0.2.28", "a version that cannot be compared keeps it")
+        env = {k: v for k, v in os.environ.items() if k != "STRATA_APP_VERSION"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(ec.cached_offers(self.components)["app"], "0.2.28", "the Terminal (no app version) is unchanged")
+
     def test_the_line_is_dropped_when_the_engine_changed_since_the_check(self):
         self.install_current("0.1.45")
         self.remember(engine="0.1.56", engine_installed="0.1.44")
