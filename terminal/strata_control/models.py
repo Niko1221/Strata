@@ -787,9 +787,7 @@ def _assess_projector(path: Path) -> dict:
         row["plain"] = f"{path.name} is the picture reader Strata uses for this model family; pictures will work."
     else:
         row["status"] = "other_name"
-        row["plain"] = (f"{path.name} is a picture reader of the right kind but not the file Strata checks; "
-                        "Strata uses the official one (mmproj-Qwen3.8-Flash-Next-BF16.gguf) and "
-                        "downloads it when it is not in the folder.")
+        row["plain"] = f"{path.name} is a picture reader. Check which picture reader the chosen model needs."
     return row
 
 
