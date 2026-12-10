@@ -342,6 +342,32 @@ class ScoringTests(unittest.TestCase):
 
 
 class RunTests(StandardBase):
+    def test_report_hashes_the_dflash2_pack_loaded_by_this_engine(self):
+        planned = self.root / "draft full.q4_0.pack"
+        loaded = self.root / "draft small.q4_0-selq4.pack"
+        planned.write_bytes(b"planned draft")
+        loaded.write_bytes(b"actual draft")
+        stale = f"DFlash2 drafter on ({planned}, old start)\n".encode()
+        live = self.root / "server.log"
+        live.write_bytes(stale + f"engine: DFlash2 drafter on ({loaded}, spec 16)\n".encode())
+        capture = self.root / "console.log"
+        capture.touch()
+
+        doc, out = self.run_standard(
+            plan={"engine_argv": ["--draft", "dflash2", "--draft-model", str(planned)]},
+            started_engine=True, engine_run_log=(live, len(stale)), engine_log=capture,
+        )
+
+        config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["engine_options"]["--draft-model"], loaded.name)
+        self.assertEqual(doc["configuration"]["mtp"]["--draft-model"], loaded.name)
+        files = {row["path"]: row["sha256"] for row in doc["model"]["files"]}
+        self.assertEqual(files[loaded.name], bench_facts.sha256_file(loaded))
+        self.assertNotIn(planned.name, files)
+        report = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn(loaded.name, report)
+        self.assertNotIn(planned.name, report)
+
     def test_a_full_run_follows_the_protocol(self):
         doc, out = self.run_standard()
         self.assertEqual(bs.validate(doc), [])
