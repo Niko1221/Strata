@@ -2342,17 +2342,28 @@ class Strata:
             info["busy"] = bool(s.get("busy"))
             info["activity"] = {k: s.get(k) for k in ("phase", "generated", "tokens_per_s", "queued", "elapsed_s")
                                 if s.get(k) is not None}
+        st, met = http_json(base + "/metrics", api_key=key, timeout=self.health_timeout)
+        met = met if st == 200 and isinstance(met, dict) else {}
+        hwn = met.get("hardware") or {}
+        cards = [c for c in (hwn.get("gpus") or []) if isinstance(c, dict)][:16]
+        if cards:
+            # the per-card breakdown: a card's number is its engine family's own (docs/REPLICAS.md), so the
+            # aggregate's one GPU row cannot say which of cuda:0 and hip:0 a figure belongs to
+            info["gpus"] = [{"index": c.get("index"), "backend": c.get("backend"), "name": c.get("name"),
+                             "util_pct": c.get("util"), "temp_c": c.get("temp"),
+                             "used_mib": (round(c["mem_used"] / 2**20)
+                                          if isinstance(c.get("mem_used"), (int, float)) else None),
+                             "total_mib": (round(c["mem_total"] / 2**20)
+                                           if isinstance(c.get("mem_total"), (int, float)) else None)}
+                            for c in cards]
         if "gpu" not in info:                           # older servers: the Monitor's numbers
-            st, met = http_json(base + "/metrics", api_key=key, timeout=self.health_timeout)
-            if st == 200 and isinstance(met, dict):
-                hwn = met.get("hardware") or {}
-                if hwn.get("gpu_mem_total"):
-                    info["gpu"] = {"used_mib": round(hwn.get("gpu_mem_used", 0) / 2**20),
-                                   "total_mib": round(hwn["gpu_mem_total"] / 2**20)}
-                if hwn.get("ram_total"):
-                    info["ram"] = {"used_gib": round(hwn.get("ram_used", 0) / 2**30, 1),
-                                   "total_gib": round(hwn["ram_total"] / 2**30, 1)}
-                info["engine_version"] = (met.get("engine") or {}).get("version")
+            if hwn.get("gpu_mem_total"):
+                info["gpu"] = {"used_mib": round(hwn.get("gpu_mem_used", 0) / 2**20),
+                               "total_mib": round(hwn["gpu_mem_total"] / 2**20)}
+            if hwn.get("ram_total"):
+                info["ram"] = {"used_gib": round(hwn.get("ram_used", 0) / 2**30, 1),
+                               "total_gib": round(hwn.get("ram_total") / 2**30, 1)}
+            info["engine_version"] = (met.get("engine") or {}).get("version")
         return info
 
     def tracked_server(self) -> dict | None:

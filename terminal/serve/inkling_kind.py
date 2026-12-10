@@ -414,7 +414,7 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
         cards = gpu_list(cfg)
         if len(cards) >= 2:
             return None, 0.0
-        g = gpu_reader(cards[0] if cards else 0, amd=backend == "hip")
+        g = gpu_reader(cards[0] if cards else 0, family="hip" if backend == "hip" else None)
         total = g.read().get("mem_total") if g.ok() else None
     except Exception:                                   # noqa: BLE001 - a card that cannot be read leaves the decision to the engine
         return None, 0.0

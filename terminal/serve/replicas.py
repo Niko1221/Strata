@@ -488,7 +488,9 @@ class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    # gpu_busy is NOT propagated: each engine's frozen-check busy signal reads its OWN card (the server sets one per
+    # engine in Service.start_telemetry) - a replica mid-prompt on its card is not frozen because another card idles.
+    PROPAGATE = {"silence_s"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
         if len(engines) < 2:

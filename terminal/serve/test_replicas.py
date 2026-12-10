@@ -482,7 +482,8 @@ class ReplicaService(unittest.TestCase):
         self.assertEqual(snapshot["topology"]["stages"], [])
         self.assertEqual(snapshot["topology"]["replica_stages"][1]["stages"][1]["device_index"], 3)
         self.assertEqual(snapshot["topology"]["replica_devices"],
-                         [{"replica": 0, "devices": [0, 1]}, {"replica": 1, "devices": [2, 3]}])
+                         [{"replica": 0, "devices": [0, 1], "backend": "cuda"},
+                          {"replica": 1, "devices": [2, 3], "backend": "cuda"}])
         second.spawn = (*second.spawn[:4], {"CUDA_DEVICE_ORDER": "PCI_BUS_ID",
                                             "CUDA_VISIBLE_DEVICES": "9,3"}, *second.spawn[5:])
         with urllib.request.urlopen(self.base + "/v1/telemetry", timeout=10) as response:

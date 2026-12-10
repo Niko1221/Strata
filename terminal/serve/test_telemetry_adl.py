@@ -14,7 +14,7 @@ import serve.telemetry as t
 class Degrades(unittest.TestCase):
     def test_reader_never_raises(self):
         for index in (0, 1, 5):
-            r = t.monitor_reader(index, amd=True)
+            r = t.monitor_reader(index, family="hip")
             self.assertIsInstance(r.read(), dict)
             self.assertIsInstance(r.name(), str)
             if hasattr(r, "close"):
@@ -36,15 +36,15 @@ class OnlyTheMonitor(unittest.TestCase):
 
     def test_reader_choice(self):
         with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
-            self.assertIsInstance(t.gpu_reader(0, amd=True), t._Amd)             # the server's checks: unchanged
+            self.assertIsInstance(t.gpu_reader(0, family="hip"), t._Amd)         # the server's checks: unchanged
             win.assert_not_called()
-            t.monitor_reader(1, amd=True)                                        # the Monitor: ADL2 when sysfs reads nothing
+            t.monitor_reader(1, family="hip")                                    # the Monitor: ADL2 when sysfs reads nothing
             win.assert_called_once_with(1)
         with mock.patch.object(t.os, "name", "posix"), mock.patch.object(t, "_AmdWin") as win:
-            self.assertIsInstance(t.monitor_reader(0, amd=True), t._Amd)
+            self.assertIsInstance(t.monitor_reader(0, family="hip"), t._Amd)
             win.assert_not_called()
         with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win, mock.patch.object(t, "_Nvml"), mock.patch.object(t, "_Metal"):
-            t.monitor_reader(0, amd=False)                                       # NVIDIA / Metal: never ADL2
+            t.monitor_reader(0)                                                  # NVIDIA / Metal: never ADL2
             win.assert_not_called()
 
 
@@ -73,8 +73,8 @@ class SampleRule(unittest.TestCase):
         b = {"util": 20, "mem_used": 2 << 30, "mem_total": 32 << 30, "temp": 70.0, "power": 80.0, "power_limit": 300.0,
              "pcie_gen": 5, "pcie_gen_max": 5, "pcie_width": 4, "pcie_width_max": 16}
         tel = t.Telemetry.__new__(t.Telemetry)
-        tel.gpus = [(0, FakeWin("AMD Radeon RX 9070 XT", a)), (1, FakeWin("AMD Radeon AI PRO R9700", b))]
-        tel.gpu = tel.gpus[0][1]
+        tel.gpus = [(None, 0, FakeWin("AMD Radeon RX 9070 XT", a)), (None, 1, FakeWin("AMD Radeon AI PRO R9700", b))]
+        tel.gpu = tel.gpus[0][2]
         tel.ps, tel.extra, tel._disk_prev = None, None, None
         tel.fallback = mock.Mock(cpu=lambda: None, ram=lambda: (None, None))
         s = tel.sample()
@@ -84,6 +84,30 @@ class SampleRule(unittest.TestCase):
         self.assertEqual(s["gpu_pcie_bottleneck"]["width"], 4)
         self.assertEqual([g["pcie_width"] for g in s["gpus"]], [8, 4])
         self.assertEqual([g["power_limit"] for g in s["gpus"]], [300.0, 300.0])
+
+
+class MixedFamilies(unittest.TestCase):
+    """cuda:0 and hip:0 are two different cards (docs/REPLICAS.md): a mixed run samples each card with its own
+    family's reader, every "gpus" row names its family, the aggregates span both, and each card's load is
+    readable on its own (the frozen-check busy signal of one engine, #1317)."""
+
+    def test_pairs_drive_the_readers_rows_and_per_card_load(self):
+        cuda = {"util": 90, "mem_used": 8 << 30, "mem_total": 16 << 30, "temp": 70.0, "power": 300.0}
+        hip = {"util": 10, "mem_used": 4 << 30, "mem_total": 24 << 30, "temp": 55.0, "power": 150.0}
+        readers = {("cuda", 0): FakeWin("NVIDIA GeForce RTX 4070 Ti", cuda),
+                   ("hip", 0): FakeWin("AMD Radeon RX 7900 XTX", hip)}
+        with mock.patch.object(t, "monitor_reader", lambda index, family: readers[(family, index)]), \
+                mock.patch.object(t.threading, "Thread"):
+            tel = t.Telemetry(gpu_cards=[("cuda", 0), ("hip", 0)])
+        self.assertEqual(tel.static["gpu_name"], "NVIDIA GeForce RTX 4070 Ti + AMD Radeon RX 7900 XTX")
+        s = tel.sample()
+        self.assertEqual([(g["index"], g["backend"]) for g in s["gpus"]], [(0, "cuda"), (0, "hip")])
+        self.assertEqual(s["gpu_util"], 50.0)                       # the mean of the two cards' load
+        self.assertEqual(s["gpu_mem_used"], 12 << 30)               # the total of the two cards' memory
+        self.assertEqual(tel.card_util("cuda", 0), 90)              # each card's own load, by (family, index)
+        self.assertEqual(tel.card_util("hip", 0), 10)
+        self.assertIsNone(tel.card_util("hip", 1))
+        self.assertIsNone(tel.card_util("cuda", 1))
 
 
 class Mapping(unittest.TestCase):

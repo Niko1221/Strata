@@ -527,7 +527,11 @@ class MonitorApp(App):
         key = "index" if kind == "device" else "slot" if kind == "slot" else "id"
         value = row.get(key)
         if kind in ("device", "slot"):
-            return (kind, str(value)) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+            if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+                return None
+            # a card's number is its family's own (docs/REPLICAS.md): cuda:0 and hip:0 are two cards, so the
+            # selection's identity carries the family too, or the two share one identity and the selection is lost
+            return ("device", f"{row.get('backend')}:{value}") if kind == "device" else ("slot", str(value))
         return (kind, value) if isinstance(value, str) and value else None
 
     def _remember_selection(self) -> None:

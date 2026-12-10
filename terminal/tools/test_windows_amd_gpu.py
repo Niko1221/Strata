@@ -81,7 +81,7 @@ class Adapters(unittest.TestCase):
                 mock.patch.object(T, "gpu_reader", return_value=mock.Mock(ok=lambda: False)), \
                 mock.patch.object(T, "_CpuRamFallback"), mock.patch.object(T, "_cpu_name", return_value="cpu"), \
                 mock.patch.object(T.threading, "Thread"):
-            t = T.Telemetry(amd=True)
+            t = T.Telemetry(gpu_cards=[("hip", 0)])
         self.assertEqual(t.static["gpu_name"], "AMD Radeon RX 6900 XT")
         self.assertEqual(t.static["gpu_vram_total_mib"], 16384)
 

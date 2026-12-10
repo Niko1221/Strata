@@ -518,7 +518,10 @@ function hwAverages(samples) {
 function hwSample(win, last, now, hw, working) {
   const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
   if (!working || !w) return win;
-  const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+  // sorted by family then index: a card's number is its family's own (docs/REPLICAS.md), so cuda:0 and
+  // hip:0 share the number 0 and an index-only sort swaps the two cards' temperature columns between samples
+  const g = [...(hw.gpus || [])].sort((a, b) => (a.backend || "").localeCompare(b.backend || "") ||
+                                            (a.index || 0) - (b.index || 0));
   if (!g.length && hw.gpu_power == null) return win;
   win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
   return win.length > 21600 ? win.slice(-18000) : win;
@@ -660,7 +663,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   speedWin = keepNewest(speedWin, SPEED_KEPT);
   fillSpeedRange();
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
-  const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
+  // a card's number is its family's own (docs/REPLICAS.md): when the run mixes families the label names both,
+  // so "GPU 0" never stands for cuda:0 and hip:0 at once
+  const mixedCards = new Set((hw.gpus || []).map((g) => g.backend || "")).size > 1;
+  const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index}${mixedCards && g.backend ? " " + String(g.backend).toUpperCase() : ""} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));

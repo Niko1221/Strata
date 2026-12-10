@@ -3321,7 +3321,7 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
     it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
     try:
         from serve.telemetry import free_vram_mib
-        return free_vram_mib(int(index or 0), amd=amd)
+        return free_vram_mib(int(index or 0), family="hip" if amd else None)
     except Exception:                                  # noqa: BLE001
         return None
 
@@ -4286,7 +4286,7 @@ def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None
         return None
     out = {}
     for i in indices:
-        g = gpu_reader(i, amd=hip)
+        g = gpu_reader(i, family="hip" if hip else None)
         if not g.ok():
             return None
         total = g.read().get("mem_total")
@@ -5257,15 +5257,39 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    def free_vram_mib(self) -> int | None:
-        """Free VRAM on the engine's (first) GPU, from the backend's reader - NVML, the amdgpu sysfs files (#301) or
-        IOKit on macOS (Metal backend); on an integrated Intel GPU what the system can still give it (#6448) - through
-        telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
+    def _vram_cards(self) -> list[tuple]:
+        """The (family, index) of every card the run's engines use.  A replica run's cards, each with its own family
+        (replicas.replica_backends aligns with gpu_groups; an entry with no family runs the config's engine) - a
+        card's number is its family's own, so ("cuda", 0) and ("hip", 0) are two cards (docs/REPLICAS.md).  A
+        non-replica run: the engine's one card on the config's family."""
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        backend = getattr(self, "backend", None)
+        if groups:
+            families = list(getattr(self, "replica_backends", None) or [])
+            out = []
+            for k, g in enumerate(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.extend((family, int(c)) for c in g)
+            return out
+        return [(backend, int(getattr(self, "gpu_index", 0) or 0))]
+
+    def _card_frees(self) -> list[tuple]:
+        """[(family, index, free_mib_or_None), ...] of every card the run's engines use, each read with its own
+        family through telemetry.free_vram_mib; [] when the reading fails (nothing is refused for that)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
-        except Exception:
-            return None
+            return [(family, index, free_vram_mib(index, family)) for family, index in self._vram_cards()]
+        except Exception:                                  # noqa: BLE001
+            return []
+
+    def free_vram_mib(self) -> int | None:
+        """Free VRAM on the engine's card(s), from the backend's reader - NVML, the amdgpu sysfs files (#301) or
+        IOKit on macOS (Metal backend); on an integrated Intel GPU what the system can still give it (#6448) - through
+        telemetry.free_vram_mib.  A replica run's cards are numbered per family (cuda:0 and hip:0 are two cards,
+        docs/REPLICAS.md): the free VRAM of the card with the most of them, each read with its own family.  None when
+        no card can be read (then nothing is refused)."""
+        frees = [free for _, _, free in self._card_frees() if free is not None]
+        return max(frees) if frees else None
 
     FATAL_GPU_MAX = 3            # fatal GPU errors of one engine within FATAL_GPU_WINDOW_S: after that it is not started again
     FATAL_GPU_WINDOW_S = 600.0
@@ -5403,24 +5427,41 @@ class Service:
                 else:
                     print(f"[strata] the before_load command failed ({why}); checking the free VRAM", flush=True)
         if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
+            # A replica run's cards are numbered per family (cuda:0 and hip:0 are two cards, docs/REPLICAS.md):
+            # free_vram_mib() is the card with the most free of the run's cards, each read with its own family, so
+            # the load is refused only when every card that can be read is short - one card with room is enough.
             free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib and self._release_orphan_encoder():
-                free = self.free_vram_mib()                      # the encoder's share is back: the card is judged without our own process (#4352)
+                free = self.free_vram_mib()                  # the encoder's share is back: the cards are judged without our own process (#4352)
             deadline = time.time() + self.vram_free_wait_s   # memory another process just gave back can take a moment
             while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
                 time.sleep(0.5)
                 free = self.free_vram_mib()
+            many = len(self._vram_cards()) > 1
+
+            def _figure():
+                if many:
+                    # every card named with its family: a card's number is its family's own (docs/REPLICAS.md)
+                    return ", ".join(f"{f} MiB on GPU {i} ({fam})" if f is not None
+                                     else f"GPU {i} ({fam}): no reading"
+                                     for fam, i, f in self._card_frees())
+                return f"{free} MiB of VRAM"
+
             if free is not None and free < self.min_free_vram_mib:
                 if hook_failed and not self.before_load_ignore_failure:
-                    print(f"[strata] the before_load command failed ({hook_failed}) and only {free} MiB of VRAM is "
-                          f"free (the model needs {self.min_free_vram_mib}): not loading; 503", flush=True)
-                raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
-                              f"{self.min_free_vram_mib} (min_free_vram_mib) - it stays unloaded until that is free"
+                    print(f"[strata] the before_load command failed ({hook_failed}) and only {_figure()} "
+                          f"{'are' if many else 'is'} free (the model needs {self.min_free_vram_mib}): "
+                          "not loading; 503", flush=True)
+                raise GpuBusy(f"the GPU{'s' if many else ''} {'are' if many else 'is'} in use by another program: "
+                              f"{_figure()}{'' if many else ' free'}, the model needs "
+                              f"{self.min_free_vram_mib} (min_free_vram_mib) - "
+                              + ("they stay unloaded until one of them has that much free" if many
+                                 else "it stays unloaded until that is free")
                               + (f"; the before_load command failed ({hook_failed})" if hook_failed else ""),
                               retry_after=15)
             if hook_failed and not self.before_load_ignore_failure:
-                print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
-                      "loading", flush=True)
+                print(f"[strata] the before_load command failed ({hook_failed}), but {_figure()} "
+                      f"{'are' if many else 'is'} free: loading", flush=True)
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
             print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
@@ -5671,18 +5712,59 @@ class Service:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
-                                       gpu_index=int(getattr(self, "gpu_index", 0) or 0),
-                                       gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
-            if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
+                                       gpu_cards=self._telemetry_cards())
+            engine = getattr(self, "engine", None)
+            if engine is not None and hasattr(engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
-                # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
-                def _any_gpu_busy():
-                    now = self.telemetry.snapshot()["now"]
-                    if (now.get("gpu_util") or 0) >= 10:
-                        return True
-                    return any((g.get("util") or 0) >= 10 for g in (now.get("gpus") or ()))
-                self.engine.gpu_busy = _any_gpu_busy
+                # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host
+                # sleeps).  Each engine watches its OWN cards: a replica mid-prompt on its card is not frozen because
+                # another replica's card idles - a card's number is its family's own, so cuda:0 and hip:0 are two
+                # cards (docs/REPLICAS.md).
+                children = list(getattr(engine, "engines", None) or [engine])
+                for child, pairs in zip(children, self._busy_cards(engine, children)):
+                    child.gpu_busy = self._gpu_busy_of(pairs)
+
+    def _telemetry_cards(self) -> list[tuple]:
+        """The (family, index) pairs the sampler reads: a replica run's cards, each with its own family (replicas.
+        replica_backends aligns with gpu_groups; an entry with no family runs the config's engine); a non-replica
+        run's cards, all on the config's family."""
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        backend = getattr(self, "backend", None)
+        if groups:
+            families = list(getattr(self, "replica_backends", None) or [])
+            out = []
+            for k, g in enumerate(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.extend((family, int(c)) for c in g)
+            return out
+        indices = list(getattr(self, "gpu_indices", None) or [])
+        if len(indices) > 1:
+            return [(backend, int(i)) for i in indices]
+        return [(backend, int(getattr(self, "gpu_index", 0) or 0))]
+
+    def _busy_cards(self, engine, children) -> list[list[tuple]]:
+        """Each engine's own cards as (family, index) pairs, aligned with `children`: a replica's group with the
+        replica's family; a plain engine, every card of the run."""
+        if not hasattr(engine, "replica_view"):
+            return [self._telemetry_cards()]
+        backend = getattr(self, "backend", None)
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        families = list(getattr(self, "replica_backends", None) or [])
+        out = []
+        for k in range(len(children)):
+            if k < len(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.append([(family, int(c)) for c in groups[k]])
+            else:
+                out.append(self._telemetry_cards())     # no group recorded for this replica: the run's cards
+        return out
+
+    def _gpu_busy_of(self, pairs):
+        """One engine's frozen-check busy signal: True while any of its own cards is at work (#1317 / #6473)."""
+        def busy():
+            self.telemetry.snapshot()               # keeps the sampler awake while the engine is quiet (as before)
+            return any((self.telemetry.card_util(family, index) or 0) >= 10 for family, index in pairs)
+        return busy
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
@@ -8181,20 +8263,35 @@ def make_handler(svc: Service):
                                visibility[stage["engine_ordinal"]]
                                if stage["engine_ordinal"] < len(visibility) else None}
                               for stage in reported]
-                    snapshot["topology"]["selected_devices"] = indices if replica_engines else visibility or indices
-                    replica_devices = getattr(svc, "replica_gpu_groups", []) if replica_engines else []
-                    snapshot["topology"]["replica_devices"] = [
-                        {"replica": i, "devices": list(devices)}
-                        for i, devices in enumerate(replica_devices[:16])]
+                    # A card's number is its engine family's own: cuda:0 and hip:0 are two cards (docs/REPLICAS.md),
+                    # so a replica run's wire carries each card's family with its index.  A non-replica run keeps
+                    # the plain list it has always sent.
+                    families = list(getattr(svc, "replica_backends", None) or [])
+                    backend = getattr(svc, "backend", None)
+                    groups = list(getattr(svc, "replica_gpu_groups", None) or []) if replica_engines else []
+                    if replica_engines:
+                        selected = [{"backend": (families[k] if k < len(families) else None) or backend,
+                                     "index": int(card)}
+                                    for k, g in enumerate(groups) for card in g]
+                        snapshot["topology"]["selected_devices"] = selected
+                        snapshot["topology"]["replica_devices"] = [
+                            {"replica": i, "devices": [int(card) for card in g],
+                             "backend": (families[i] if i < len(families) else None) or backend}
+                            for i, g in enumerate(groups[:16])]
+                    else:
+                        snapshot["topology"]["selected_devices"] = visibility or indices
+                        snapshot["topology"]["replica_devices"] = []
                     replica_stages = []
                     for replica, child in enumerate((replica_engines or [])[:16]):
                         child_reported = (list(getattr(child, "terminal_stages", []) or [])
                                           if child.alive() else [])
                         spawn = getattr(child, "spawn", None)
                         child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
-                        configured_cards = (set(replica_devices[replica])
-                                            if replica < len(replica_devices) else set())
+                        # the child's OWN family: a HIP child's environment has no CUDA_DEVICE_ORDER, so resolving
+                        # its stages with the server's backend left every one of its stages without a card
+                        child_family = (families[replica] if replica < len(families) else None) or backend
+                        child_visibility = visible_device_order(child_env, child_family)
+                        configured_cards = (set(groups[replica]) if replica < len(groups) else set())
                         child_stages = []
                         for stage in child_reported:
                             ordinal = stage["engine_ordinal"]
@@ -8212,11 +8309,19 @@ def make_handler(svc: Service):
                     snapshot["topology"]["source"] = "engine_start_log" if stages else None
                     snapshot["quality"]["placement"] = ("reported" if snapshot["topology"]["resolved"] else
                                                          "partial" if stages else "unavailable")
-                    present = {d.get("index") for d in snapshot["devices"]}
-                    for index in indices:
-                        if index not in present:
-                            snapshot["devices"].append({"index": index, "name": None, "mem_used": None,
-                                                        "mem_total": None, "util": None, "temp": None, "power": None})
+                    if replica_engines:
+                        present = {(d.get("backend"), d.get("index")) for d in snapshot["devices"]}
+                        for row in selected:
+                            if (row["backend"], row["index"]) not in present:
+                                snapshot["devices"].append({"index": row["index"], "backend": row["backend"],
+                                                            "name": None, "mem_used": None, "mem_total": None,
+                                                            "util": None, "temp": None, "power": None})
+                    else:
+                        present = {d.get("index") for d in snapshot["devices"]}
+                        for index in indices:
+                            if index not in present:
+                                snapshot["devices"].append({"index": index, "name": None, "mem_used": None,
+                                                            "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
             if path == "/api/requests" and svc.api_monitor:
@@ -10551,6 +10656,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
+        svc.replica_backends = backends                 # each replica's engine family (None: the config's own)
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
         svc.gpu_index = split["decode_gpu"]
