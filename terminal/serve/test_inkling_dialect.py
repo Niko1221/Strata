@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -14,6 +17,46 @@ from serve import frontend, inkling_dialect, inkling_kind, toolformat
 
 
 class TestInklingDialect(unittest.TestCase):
+    def test_slow_capability_probe_preserves_vision(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / ("strata-inkling.exe" if sys.platform == "win32" else "strata-inkling")
+            model = Path(td) / "model.gguf"
+            vision = Path(td) / "vision.strata"
+            exe.touch()
+            model.touch()
+            vision.touch()
+            cfg = {"args": ["--native", str(model), "--vision", str(vision)], "drafting": "off", "backend": "metal"}
+
+            def slow_probe(command, *, timeout, **_):
+                if timeout < 33:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return subprocess.CompletedProcess(command, 0, stdout="arch=inkling2_loop images=1")
+
+            with patch.dict(inkling_kind._PROBES, {}, clear=True):
+                with patch("subprocess.run", side_effect=slow_probe) as run:
+                    result = inkling_kind.engine_args(cfg, str(exe), announce=False)
+            self.assertIn("--vision", result)
+            self.assertEqual(run.call_args.kwargs["timeout"], 120.0)
+
+    def test_timed_out_capability_probe_is_retried_instead_of_cached(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / ("strata-inkling.exe" if sys.platform == "win32" else "strata-inkling")
+            model = Path(td) / "model.gguf"
+            exe.touch()
+            model.touch()
+            args = ["--native", str(model), "--vision", "vision.strata"]
+            with patch.dict(inkling_kind._PROBES, {}, clear=True):
+                with patch("subprocess.run", side_effect=[
+                    subprocess.TimeoutExpired("probe", 120),
+                    subprocess.CompletedProcess("probe", 0, stdout="arch=inkling2_loop images=1"),
+                ]) as run:
+                    self.assertIsNone(inkling_kind.probe(str(exe), args))
+                    info = inkling_kind.probe(str(exe), args)
+                    self.assertEqual(inkling_kind.probe(str(exe), args), info)
+            self.assertEqual(info["images"], "1")
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [120.0, 120.0])
+
     @staticmethod
     def channels(raw, step=1):
         """(reasoning, content) the dialect streams for raw model output fed `step` characters at a time."""
