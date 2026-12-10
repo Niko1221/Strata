@@ -577,7 +577,7 @@ def _mark_forced_thinking(messages: list[dict]) -> list[dict]:
 
 
 def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False, thinking: bool = False) -> str:
-    """Append an explicit non-thinking turn opener to a rendered Inkling-2-Mini prompt (#6612, #6620, #6627).
+    """Set the reply boundary for an Inkling-2-Mini prompt with thinking effort 0.
 
     Inkling-2-Mini's `chat_template.jinja` ends at `<|end_message|>` with no assistant opener, so even with
     `Thinking effort level: 0` the model still generates `<|message_model|><|content_thinking|>...<|end_message|>`
@@ -585,8 +585,7 @@ def finish_prompt(prompt: str, *, has_tools: bool = False, forced: bool = False,
     - Without tools: append `<|message_model|><|content_text|>` so generation starts directly in visible text
       and matches the next turn's rendered assistant prefix verbatim.
     - With tools: append an empty thinking turn `<|message_model|><|content_thinking|><|end_message|>` so the
-      model immediately selects either `<|message_model|><|content_text|>` or a tool invocation without wasting
-      tokens or looping inside hidden thinking.
+      model can select a reply or tool invocation. The model may open another thinking turn before choosing.
     With `thinking` (a level above 0) nothing is appended: the model opens its own thinking turn, then its answer or a call.
     Idempotent if the prompt already carries an opener or when a forced tool-call opener will be appended.
     """
