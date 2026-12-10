@@ -33,6 +33,9 @@ MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start
 LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none of the Qwen4-35B-A3B builds (its model_name and its model file name no build), so the Loop flags are left out. "
                  "Keep the model_name as qwen4-35b-a3b-<build>, or the model file name setup made")
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
+#: the person's own draft-head subset for the MTP (the engine's default is <mtp folder>/draft_vocab.bin)
+DRAFT_VOCAB_FLAG = "--mtp-draft-vocab"
+OWN_DRAFT_VOCAB_NOTE = "the draft layer reads its token subset from {} (--mtp-draft-vocab in this model's options)"
 
 
 def is_qwen4(cfg) -> bool:
@@ -254,6 +257,18 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
 
 
+def persons_draft_vocab(cfg: dict) -> str | None:
+    """The draft-head subset file the person set by hand (`--mtp-draft-vocab FILE` in user_args, or added to "args" since setup wrote them), else None.
+    A value setup wrote itself (for DFlash2) is not the person's and is not carried over to the MTP."""
+    from strata_control import user_args
+    mine = [str(a) for a in user_args.capture(cfg)]
+    if DRAFT_VOCAB_FLAG in mine:
+        i = mine.index(DRAFT_VOCAB_FLAG)
+        if i + 1 < len(mine) and not mine[i + 1].startswith("--"):
+            return mine[i + 1]
+    return None
+
+
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
@@ -326,12 +341,18 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
+            added = qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl")
+            args += added
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            vocab = persons_draft_vocab(cfg)
+            if vocab and added and gguf and be != "metal" and DRAFT_VOCAB_FLAG not in args:
+                args += [DRAFT_VOCAB_FLAG, vocab]                      # the person's own draft-head subset: the generic start took it out with the other MTP flags (drafting "off")
+                if announce:
+                    print(f"[strata] Qwen4-35B-A3B: {OWN_DRAFT_VOCAB_NOTE.format(vocab)}", flush=True)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
