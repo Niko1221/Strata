@@ -62559,7 +62559,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 856,
+     "line": 858,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62580,7 +62580,7 @@
    "last_date": "2026-12-05",
    "status": "rollback",
    "owner": "q4lite",
-   "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path. Default on from sm_75 (and on every HIP card); below sm_75 (V100, P40) the default is off, because the one-kernel form is 4.7 percent slower there (V100 Compact plain decode 88.9 against 93.1 tok/s, same ids). STRATA_Q4_D_HC=1 forces it on everywhere, 0 turns it off everywhere.",
+   "note": "CUDA-only (compiled out on HIP): defaults off below sm_75 (V100 4.7 percent slower, P40 11.6 percent slower vs. k_hc_up_mix) and below 64 SMs (RTX 5060 Ti 36 SMs ~5 percent slower than the three-launch path with k_hc_up_mix_m<8>); defaults on at sm_75+ with >= 64 SMs (A100 108 SMs +4.4 to +4.5 percent faster than D_HC=0, paired with k_hc_up_mix_r_m<4>). Explicit 1 forces it on on CUDA, 0 turns it off on CUDA.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63282,26 +63282,32 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 867,
+     "line": 870,
      "backend": "cuda-hip",
      "fn": "q4_arch_int"
     },
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 897,
+     "line": 901,
      "backend": "hip",
      "fn": "q4_arch_flag"
     },
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 903,
+     "line": 907,
+     "backend": "cuda-hip",
+     "fn": "q4_arch_int"
+    },
+    {
+     "file": "engine/src/q4lite/q4_hc.cu",
+     "line": 947,
      "backend": "cuda-hip",
      "fn": "q4_arch_int"
     }
    ],
    "parse": "int",
    "default_state": "off",
-   "code_default": "2 (STRATA_Q4_ARCH=1: the arch value)",
+   "code_default": "4 (STRATA_Q4_ARCH=1: the arch value)",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -63315,7 +63321,7 @@
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (value 2 = 0.2.29, 4 = arch; the old notes call it STRATA_Q4_HC_4COL)",
+   "note": "strata-q4-lite hyper-connection up/mix positions per block (DPB): on CUDA N=1, defaults to 4 on the two-launch nd path (k_hc_up_mix_r_m<4>) and unpacked S8F path (k_hc_up_mix_mf<4>), and 8 on the three-launch path (k_hc_up_mix_m<8>). Explicit STRATA_Q4_HC_DPB=2 (or <4) rolls all CUDA paths back to the 2-col kernels (k_hc_up_mix_r / k_hc_up_mix / k_hc_up_mix_f); 4 forces 4-col across all CUDA paths; 8 selects 8-col on the three-launch path (clamped to 4 on nd/S8F). On HIP, off by default; non-zero or STRATA_Q4_ARCH=1 enables N=2..16 verify weight reuse via k_hc_up_mix_n<N> (old notes call it STRATA_Q4_HC_4COL).",
    "retire_after": "",
    "retired_in": ""
   },
