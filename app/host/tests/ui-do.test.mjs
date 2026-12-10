@@ -15,13 +15,13 @@ const load = async name => {
 const withI18n = async entry => {
   const built = await build({ stdin: { contents: `export * from './src/lib/i18n'; export * from './src/lib/${entry}';`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await mod.loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
+  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) await mod.loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
   return mod;
 };
 
-const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 
-test('the ui catalogs have the same keys and placeholders in all nine languages, none still English, none in another catalog', () => {
+test('the ui catalogs have the same keys and placeholders in all supported languages, none still English, none in another catalog', () => {
   const en = locale('ui-en');
   const slots = text => [...text.matchAll(/\{\d+\}/g)].map(m => m[0]).sort();
   const others = new Set();
@@ -245,9 +245,9 @@ test('#3723 a first start opens in the first of the computer\'s languages that S
   assert.equal(detectLanguage(['zh-CN', 'en']), 'zh');
   assert.equal(detectLanguage(['zh-TW']), 'zh');
   assert.equal(detectLanguage(['pt-BR']), 'pt');
-  assert.equal(detectLanguage(['sv-SE', 'de-DE', 'en']), 'de', 'the first one that is offered, not the first one');
+  assert.equal(detectLanguage(['sv-SE', 'de-DE', 'en']), 'sv', 'the first supported locale is offered first');
   assert.equal(detectLanguage(['ja']), 'ja');
-  assert.equal(detectLanguage(['sv-SE', 'fi']), null);
+  assert.equal(detectLanguage(['sv-SE', 'fi']), 'sv');
   assert.equal(detectLanguage([]), null);
   assert.equal(detectLanguage(undefined), null);
   assert.equal(detectLanguage(['KO_kr']), 'ko');

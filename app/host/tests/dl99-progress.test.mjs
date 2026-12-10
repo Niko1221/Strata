@@ -75,11 +75,11 @@ test('DL99: an install that ended with every file in, for a model the missing en
   assert.match(page, /engineNotReadyAfterInstall\(installJob\?\.state, installed\?\.ready, (?:isHy4Selected \? true : )?native\?\.engine\?\.usable\) \? /, 'hooked to the install job, the model and the engine');
   assert.ok(page.includes(`tr("${NOT_READY}")`));
   assert.equal(lib.tr(NOT_READY), NOT_READY);
-  // all nine languages have it (scripts/make-engine-locales.py)
+  // all supported languages have it (scripts/make-engine-locales.py)
   const en = JSON.parse(readFileSync(new URL('../src/locales/engine-en.json', import.meta.url), 'utf8'));
   const key = Object.keys(en).find(k => en[k] === NOT_READY);
   assert.ok(key, 'in the English catalog');
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const t = JSON.parse(readFileSync(new URL(`../src/locales/engine-${l}.json`, import.meta.url), 'utf8'))[key];
     assert.ok(t && t !== NOT_READY && t.includes('>'), `${l}: ${t}`);
   }

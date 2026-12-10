@@ -1,5 +1,5 @@
 /** #5484: the GPU load card says what it measures (the share of time the GPU had work, not compute in use), as the label's
- *  tooltip in the app's Monitor (all nine languages) and on the web page's Monitor (English-only view). */
+ *  tooltip in the app's Monitor (all supported languages) and on the web page's Monitor (English-only view). */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -15,7 +15,7 @@ test('the app Monitor gives the GPU load label its tooltip, translated', async (
 });
 
 test('the sentence is in all nine catalogs, translated in eight', async () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
   const ids = new Set();
   for (const lang of langs) {
     const cat = JSON.parse(await read(`../src/locales/${lang}.json`));

@@ -1,0 +1,18 @@
+{
+  "vp01": "{0} nedladdning",
+  "vp02": "behöver {0} minne",
+  "vp04": "Passar",
+  "vp05": "Passar med SSD-streaming",
+  "vp06": "Passar inte",
+  "vp07": "Visa detaljer",
+  "vp08": "Dölj detaljer",
+  "vp09": "{0} RAM + VRAM",
+  "vp10": "Stäng förhandsgranskning",
+  "vp11": "Gratis just nu",
+  "vp12": "{0} gratis",
+  "vp13": "{0}: {1} fri från {2}",
+  "vp14": "Det tar ungefär",
+  "vp15": "Ingenting. Det passar i minnet.",
+  "vp16": "Läser från din SSD nu: {0}",
+  "vp17": "Den här versionen skulle ta ungefär {0} grafikminne och {1} RAM."
+}

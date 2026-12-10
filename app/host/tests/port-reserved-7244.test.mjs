@@ -24,7 +24,7 @@ test('the page says the port is reserved, in every language, with both port numb
   assert.ok(store.includes(`tr('${en.portReservedBody}',[shell.portNotice.wanted,shell.portNotice.used])`), 'the toast uses the catalog sentence word for word');
   assert.match(en.portReservedBody, /WSL/);
   assert.match(en.portReservedBody, /Settings and set App port/);
-  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const catalog = JSON.parse(await readFile(new URL(`../src/locales/${lang}.json`, import.meta.url), 'utf8'));
     assert.ok(catalog.portReservedTitle?.includes('{0}'), `${lang}: title`);
     assert.ok(catalog.portReservedBody?.includes('{0}') && catalog.portReservedBody.includes('{1}'), `${lang}: body names both ports`);

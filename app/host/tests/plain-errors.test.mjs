@@ -4,11 +4,11 @@ import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 
-const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const languages = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const catalogs = Object.fromEntries(await Promise.all(languages.map(async l => [l, ({ ...JSON.parse(await readFile(`src/locales/${l}.json`, 'utf8')), ...JSON.parse(await readFile(`src/locales/engine-${l}.json`, 'utf8')), ...JSON.parse(await readFile(`src/locales/gui-${l}.json`, 'utf8')) })])));
 const built = await build({ stdin: { contents: "export * from './src/lib/plain-errors'; export * from './src/lib/i18n';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
 const { plainFailure, plainFailureText, chatFailure, setTranslationLanguage, loadCatalog } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
+for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
 
 const cases = [
   ['Strata’s tunnel for this address is already running (PID 31), so Strata did not start a second one. Stop it first (or use it as it is), then connect again here.', 'tunnel-own-running', /tunnel for this address is already running/],
@@ -74,7 +74,7 @@ test('an ordinary sentence is left as it is and gets no Details', () => {
   assert.equal(f.detail, undefined);
 });
 
-test('every plain message and next step is translated in all nine languages', () => {
+test('every plain message and next step is translated in all supported languages', () => {
   const en = catalogs.en;
   const ids = Object.fromEntries(Object.entries(en).map(([id, text]) => [text, id]));
   for (const [raw] of cases) {
@@ -186,7 +186,7 @@ test('in a chat, an engine line no rule knows becomes one plain sentence with th
 
 // GUI-1116 (owner 11-16: every language checked for 0.2.16): the engine-failure sentences of 7bcb5a69c have catalog keys, so the chat shows
 // them in the person's language instead of English. The translations are drafts on the lane's [DRAFT] list for the release review.
-test('the engine-failure sentences and next steps are translated in all nine languages', () => {
+test('the engine-failure sentences and next steps are translated in all supported languages', () => {
   const sentences = [chatFailure('the model stopped; the next request restarts it'), chatFailure('HTTP 500: weird engine text')].flatMap(f => [f.message, f.next]);
   assert.equal(sentences.length, 4);
   for (const text of sentences) {

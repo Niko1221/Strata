@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { build } from 'esbuild';
 
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const built = await build({ stdin: { contents: "export * from './src/lib/i18n';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
 const { tr, setTranslationLanguage, loadCatalog } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 for (const l of LANGS) await loadCatalog(l);
@@ -16,7 +16,7 @@ const fieldTexts = [...settings.matchAll(/(?:label|group|hint):'([^']{4,})'/g)].
 const { draftingHint } = await import(new URL('../server/native-settings.mjs', import.meta.url));
 const mention = t => /Draft layer|MTP per request|Recovery|GPU & memory|draft layer/.test(t);
 
-test('every text of the engine settings fields that names the draft layer, MTP, or the two groups is translated in all nine languages', async () => {
+test('every text of the engine settings fields that names the draft layer, MTP, or the two groups is translated in all supported languages', async () => {
   const texts = [...new Set(fieldTexts.filter(mention)), draftingHint(1.2), draftingHint(0.8)];
   assert.ok(texts.length >= 6, 'the texts were found');
   for (const l of LANGS) {

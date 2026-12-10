@@ -301,9 +301,9 @@ test('the run-config checker knows what setup writes for Qwen4 and nothing in it
   assert.equal(checkRunConfig(JSON.stringify({ ...q4Cfg, reasoning_effort: 'high' })).ok, true);
 });
 
-test('the strings of the Qwen4 panel are in all ten languages with the same placeholders and no speed figure', () => {
+test('the strings of the Qwen4 panel are in all supported languages with the same placeholders and no speed figure', () => {
   const dir = join(root, 'src', 'locales');
-  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
+  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
   const keys = ['q413', 'q417', 'q418', 'q419', 'q421', 'q423', 'q424', 'q425', 'q426', 'q433', 'q440'];      // the strings still in the catalogs (0.2.26.1 removed the Models-page paragraphs' strings)
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
@@ -357,11 +357,11 @@ test('Unsloth UD-Q4_K_XL (the default GGUF pick) sits after the three, is never 
   const dir = join(root, 'src', 'locales');
   const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
   assert.equal(en.q440, 'Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking.');
-  for (const l of ['de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+  for (const l of ['de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv']) {
     const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
     assert.ok(typeof c.q440 === 'string' && c.q440.length > 20 && c.q440 !== en.q440, `${l} q440 is translated`);
   }
-  for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+  for (const l of ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv']) {
     const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
     for (const k of [...Array.from({ length: 12 }, (_, i) => `q4${String(i + 1).padStart(2, '0')}`), 'q414', 'q415', 'q416', 'q420', 'q422', 'q427', 'q428', 'q429', 'q430', 'q431', 'q432', 'q434', 'q435', 'q436']) assert.ok(!(k in c), `${l} ${k} is gone`);
   }
@@ -511,7 +511,7 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   const en = JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8'));
   assert.equal(en.q425, QWEN4_STRATA_COMING_LABEL);
   assert.equal(en.q426, QWEN4_STRATA_COMING_NOTE);
-  for (const l of ['de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he']) {
+  for (const l of ['de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv']) {
     const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
     assert.ok(typeof c.q425 === 'string' && c.q425.includes('MTP') && c.q425 !== en.q425, `${l} q425`);
     assert.ok(typeof c.q426 === 'string' && c.q426.length > 30 && c.q426 !== en.q426, `${l} q426`);
@@ -680,7 +680,7 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
   }
 });
 
-test('parallel requests on the .strata builds (0.2.27): one table in the Python, the server and the screens; the engine takes the flag, the default is the measured rule, Loop on is one request, the string is in ten languages', async () => {
+test('parallel requests on the .strata builds (0.2.27): one table in the Python, the server and the screens; the engine takes the flag, the default is the measured rule, Loop on is one request, the string is in all supported languages', async () => {
   const family = py('qwen4_family.py');
   const choices = /PARALLEL_CHOICES = \(([^)]*)\)/.exec(family)[1].split(',').map(s => s.trim()).filter(Boolean).map(Number);
   const max = Number(/PARALLEL_MAX = (\d+)/.exec(family)[1]);
@@ -745,7 +745,7 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
   const note = /LOOP_ONE_REQUEST_NOTE = "([^"]+)"/.exec(family)[1];
   assert.ok(settings.includes(`"${note}"`), 'the Settings screen says it');
   const dir = join(root, 'src', 'locales');
-  for (const l of ['en', 'de', 'es', 'fr', 'pt', 'ru', 'zh', 'ja', 'ko', 'he']) {
+  for (const l of ['en', 'de', 'es', 'fr', 'pt', 'ru', 'zh', 'ja', 'ko', 'he', 'sv']) {
     const c = JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'));
     assert.ok(typeof c.q437 === 'string' && c.q437.length > 10, `${l} q437`);
   }

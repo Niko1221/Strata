@@ -20,7 +20,7 @@ const bundle = async entry => {
 };
 const src = path => readFileSync(join(root, path), 'utf8');
 const py = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
-const LANGS = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
+const LANGS = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv'];
 
 const strata = { exe: 'component:strata-q4-lite/strata-q4-lite', arch: 'qwen4exp_q4_lite', model_name: 'qwen4-35b-a3b-compact', args: ['--model', '/m/Qwen4-35B-A3B-Compact.strata', '--ple-gguf', '/m/P.gguf', '--max-ctx', '8192'] };
 const gguf = { exe: 'component:strata-q4-lite', arch: 'qwen4exp_q4_lite', model_name: 'qwen4-35b-a3b-ud-q4_k_xl', args: ['--native', '/m/trunk40.gguf', '--ple-gguf', '/m/s2.gguf'] };
@@ -89,7 +89,7 @@ test('the words under the two buttons: Qwen4 only; every other family keeps its 
   assert.ok(src('server/native-control.mjs').includes('qwen4RamReserveArgs(launch,args.resourceProfile,snapshot.hardware?.ram_gb,ramReserve().gib)'), 'applied at Load, with the person\'s reserve');
 });
 
-test('both sentences are translated in all ten languages', () => {
+test('both sentences are translated in all supported languages', () => {
   for (const lang of LANGS) {
     const c = JSON.parse(readFileSync(join(root, 'src', 'locales', `gtui-${lang}.json`), 'utf8'));
     assert.ok(typeof c.q438 === 'string' && c.q438.length > 8 && /20/.test(c.q438), `${lang} q438`);
