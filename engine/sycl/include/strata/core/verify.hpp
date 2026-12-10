@@ -559,6 +559,11 @@ private:
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
+#if defined(STRATA_HAVE_Q4S)
+    float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
+    float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]
+    float* q4s_act_ = nullptr;    // Q4S (.strata): SwiGLU/S_xd + FWHT-128 scratch [max_t * top_k, n_ff]
+#endif
     const float* had_sx_ = nullptr;   // APR: device sign vectors for x (n_embd) and h (n_ff); nullptr = identity
     const float* had_sh_ = nullptr;
     float* hit_xs_ = nullptr;

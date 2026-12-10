@@ -91,6 +91,9 @@ export class ChildProjector {
     };
   }
 
+  /** A finished helper that gets a new turn: the end, failure and stop of the last turn no longer apply. */
+  #startOver() { this.endedAt = null; this.failure = null; this.workStartedAt = null; this.limitReached = false; this.progressStop = null; }
+
   #cardId(callId) { return `${this.id}:${callId}`; }
 
   #step(step) {
@@ -126,6 +129,8 @@ export class ChildProjector {
         this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + (Number(f.chunk.usage.outputTokens) || 0);
         row = true;
       } else if (f.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
+        // Text from a helper that had finished is its new turn: its row starts over as waiting, then working (#7456).
+        if (this.finished) { this.#startOver(); set('queued'); }
         if (this.status === 'queued') set('working');
         const text = String(f.chunk?.text ?? '');
         if (text) { this.#step({ said: text }); row = true; }
@@ -140,7 +145,7 @@ export class ChildProjector {
       case 'turn/start':
         // A request was sent. Whether the engine has room for it yet is told by its first word: until then the helper is waiting for its turn.
         // A helper that had finished and got a new message starts over as waiting.
-        if (this.finished) { this.endedAt = null; this.failure = null; this.workStartedAt = null; this.limitReached = false; this.progressStop = null; set('queued'); }
+        if (this.finished) { this.#startOver(); set('queued'); }
         break;
       case 'assistant/message': {
         const text = (d.message?.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('').trim();

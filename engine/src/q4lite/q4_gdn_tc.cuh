@@ -446,7 +446,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                    const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                    const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                    const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
-                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
+                   uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0, float* __restrict__ yf = nullptr) {
     // NORM (SPLIT only): the output norm of gdn_out_norm_kernel fused: the scan writes the FP16 y16 = o rsqrt(mean(o^2) + eps) gamma
     // sigmoid(z) itself (the sums of squares across the block's 8 warps through shared memory), and not the FP32 o: one pass less
     // over the 24 KB-a-token output.  Another summation order than the kernel's 4 partials (not bitwise).
@@ -653,7 +653,8 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
                         const int col = c0 + gid + 8 * hc;
                         const float zz = zr[nt][e + 2 * hc];
                         const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * (1.0f / (1.0f + __expf(-zz)));
-                        y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
+                        if (yf) yf[(c_t0 + t) * rs + (size_t) vh * S + col] = v;
+                        else y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
                     }
                 }
         }

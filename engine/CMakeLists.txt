@@ -23,6 +23,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/mgpu.cmake)        # strata_mgpu: the shared multi-GPU layer (topology probe, planner, transports), P0
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/comm.cmake)        # strata_comm: expert-parallel dispatch, one copy per card (STRATA_UNIEP_MULTICAST), tests
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/bridge.cmake)      # strata_bridge: the hybrid cache translator (.strata-bridge), opt-in library + tests
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -444,6 +446,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # token-budgeted sub-chunk prefill yield beside decoding writers (STRATA_PREFILL_YIELD_TOKENS)
+  add_executable(prefill_yield_test tests/program/prefill_yield_test.cpp)
+  target_compile_features(prefill_yield_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_yield_test COMMAND prefill_yield_test)
   # KKT shared-memory layout arithmetic for sm_75 (host-only, no CUDA device).
   add_executable(gdn_chunk_layout_test tests/program/gdn_chunk_layout_test.cpp)
   target_include_directories(gdn_chunk_layout_test PRIVATE include)
@@ -517,6 +523,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
   target_include_directories(qsa_query_rows_test PRIVATE include)
   add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
+  add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
+  target_include_directories(test_q4_phase1_logic PRIVATE include)
+  add_test(NAME test_q4_phase1_logic COMMAND test_q4_phase1_logic)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
@@ -987,6 +997,12 @@ strata_cpu_tests()
 
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
+
+# expert-parallel dispatch, one copy per destination card (STRATA_UNIEP_MULTICAST, opt-in): its tests and kernels
+strata_comm()
+
+# the hybrid cache translator between Qwen hybrid models (.strata-bridge sidecars): a library and its tests, opt-in
+strata_bridge()
 
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
 # to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
