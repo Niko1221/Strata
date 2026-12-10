@@ -401,13 +401,13 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
 
 #ifdef STRATA_SESSION_SHA256
 bool conversation_kv_stream_targets(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
-                                    const ConversationKv& file, std::array<SessionPart, 5>& parts,
+                                    const ConversationKv* file, std::array<SessionPart, 5>& parts,
                                     std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    if (file.format != l.format || file.cells != l.cells || file.pooled_rows != l.pooled_rows ||
-        file.page_size != l.page_size || file.heads != g.n_head_kv || file.head_dim != g.head_dim ||
-        file.idx_dim != g.idx_key_dim) return false;
+    if (file && (file->format != l.format || file->cells != l.cells || file->pooled_rows != l.pooled_rows ||
+        file->page_size != l.page_size || file->heads != g.n_head_kv || file->head_dim != g.head_dim ||
+        file->idx_dim != g.idx_key_dim)) return false;
     const auto dst = pools(st);
     const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     for (size_t i = 0; i < parts.size(); ++i) {

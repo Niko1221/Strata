@@ -424,7 +424,8 @@ void full_session(int fmt, int mode, int experts) {
               "streamed file equals captured file");
         check(slurp(p1)==slurp(p2),"streamed file is byte-identical to the captured file");
 #ifdef STRATA_SESSION_SHA256
-        auto stream_draft = [&](size_t at) {
+        auto stream_draft = [&](size_t at, bool cancel_after_write = false, bool deny = false,
+                                size_t expected_live = 65) {
             SessionReadLimits limit;
             check(conversation_session_read_limits(limit, ss, g, &draft.state, 96, 1, err), "MTP read limits");
             uint64_t metadata = 0;
@@ -432,11 +433,28 @@ void full_session(int fmt, int mode, int experts) {
                   metadata >= (16u << 20), "fixed staged slabs and metadata accounted");
             ConversationStreamStats stats;
             SavedConversation staged;
+            bool read_started = false, wrote = false;
+            SessionStatus status;
             auto read = [&](SessionReadTarget& target, SavedConversation& out, std::string& why) {
+                read_started = true;
                 limit.target = &target;
-                return session_file_read(p2, id, out, n2, why, limit);
+                if (deny) limit.admit = [](uint64_t, std::string&) { return false; };
+                if (cancel_after_write) limit.cancelled = [&] { return wrote; };
+                const auto transfer = target.transfer;
+                target.transfer = [&, transfer](const SessionPart& part, size_t offset, const uint8_t* p,
+                                               size_t bytes, size_t block) {
+                    wrote = true;
+                    return transfer(part, offset, p, bytes, block);
+                };
+                return session_file_read(p2, id, out, n2, why, limit, &status);
             };
-            const auto result = conversation_snapshot_stream(ss, g, &draft.state, at, read, staged, stats, err);
+            const auto result = conversation_snapshot_stream(ss, g, &draft.state, expected_live, at, read, staged, stats, err);
+            if (deny) check(read_started && !wrote && status.error == SessionError::memory,
+                            "staged RAM refusal is transient and never writes a destination");
+            if (cancel_after_write) check(wrote && status.error == SessionError::cancelled,
+                                         "staged cancellation after writing is not file corruption");
+            if (expected_live > (size_t) ss.max_cells)
+                check(!read_started && !stats.pinned_bytes, "bad local extent refuses before file read or slabs");
             if (result == ConversationRestore::restored) {
                 check(stats.pinned_bytes <= (16u << 20) && stats.draft_kv_bytes > 0,
                       "MTP shares the existing pinned budget");
@@ -484,6 +502,14 @@ void full_session(int fmt, int mode, int experts) {
         check(ckpt_save(mounted_mtp, ss, g, err) && mounted_mtp.gdn == mtp_checkpoint.gdn &&
               mounted_mtp.ple == mtp_checkpoint.ple && ss.ple_prev[1] == mtp_checkpoint.ids.back(),
               "staged MTP selects the earlier running checkpoint");
+        check(stream_draft(0, false, true) != ConversationRestore::restored, "staged MTP honors RAM refusal");
+        check(stream_draft(0, true) != ConversationRestore::restored, "staged MTP honors cancellation after a copy");
+        check(stream_draft(0, false, false, 97) != ConversationRestore::restored, "unavailable target capacity is local");
+        auto* saved_alias = draft.state.host_device_base;
+        draft.state.host_device_base = nullptr;
+        check(stream_draft(0) != ConversationRestore::restored, "draft host alias missing: local refusal before read");
+        draft.state.host_device_base = saved_alias;
+        check(stream_draft(0) == ConversationRestore::restored, "same staged fixture can be retried after refusals");
         {
             std::fstream damage(p2, std::ios::in | std::ios::out | std::ios::binary);
             damage.seekg(-16, std::ios::end);
@@ -525,7 +551,7 @@ void full_session(int fmt, int mode, int experts) {
                 bounded.target = &target;
                 return session_file_read(p1, id, out, n1, why, bounded);
             };
-            const auto result = conversation_snapshot_stream(ss, g, nullptr, at, read, staged, stats, err);
+            const auto result = conversation_snapshot_stream(ss, g, nullptr, ids.size(), at, read, staged, stats, err);
             if (result == ConversationRestore::restored)
                 check(stats.pinned_bytes <= (16u << 20) && stats.h2d_bytes >= sizes.gdn,
                       "device copies use bounded staging");

@@ -904,13 +904,30 @@ private:
 } // namespace
 
 ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGeometry& g,
-    const QsaState* draft, size_t checkpoint_tokens,
+    const QsaState* draft, size_t expected_live_tokens, size_t checkpoint_tokens,
     const std::function<bool(SessionReadTarget&, SavedConversation&, std::string&)>& read,
     SavedConversation& image, ConversationStreamStats& stats, std::string& error) {
     SessionReadTarget target;
     StreamStaging staging;
     ConversationStateSizes z;
-    if (!conversation_session_sizes(g, ss, z, error)) return ConversationRestore::invalid;
+    const size_t layers = owned_qsa(ss);
+    // Check this runtime's write targets before touching the SSD entry. An unavailable alias or extent is a local
+    // refusal, not grounds for the file reader to quarantine an otherwise valid snapshot.
+    if (expected_live_tokens == 0 || checkpoint_tokens > expected_live_tokens ||
+        !checkpoint_targets(ss, g, expected_live_tokens, z, error)) {
+        if (error.empty()) error = "invalid staged restore extent";
+        return ConversationRestore::transfer_failed;
+    }
+    std::array<SessionPart, 5> expected{};
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_stream_targets(owned(ss, j), g, (int64_t) expected_live_tokens, true, nullptr, expected, error)) {
+            if (error.empty()) error = "staged target K/V is unavailable";
+            return ConversationRestore::transfer_failed;
+        }
+    if (draft && !conversation_kv_stream_targets(*draft, g, (int64_t) expected_live_tokens, false, nullptr, expected, error)) {
+        if (error.empty()) error = "staged MTP draft K/V is unavailable";
+        return ConversationRestore::transfer_failed;
+    }
     // The staged GDN writes replace its saved recurrence, not deferred updates from the outgoing request.
     if (!sync(error) || !prepare_deferred(nullptr, &ss, error) || !staging.init(target, stats)) {
         if (error.empty()) error = "pinned staging allocation failed";
@@ -919,12 +936,12 @@ ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGe
     target.restore_live = checkpoint_tokens == 0;
     target.restore_checkpoint = checkpoint_tokens;
     target.live_state = {SessionPart{ss.gdn_state, z.gdn, true}, SessionPart{ss.ple_hist, ss.ple_hist ? z.ple : 0, true}};
-    const size_t layers = owned_qsa(ss);
     target.kv = [&](size_t j, size_t tokens, const ConversationKv& k, std::array<SessionPart, 5>& parts) {
+        if (tokens != expected_live_tokens) return false;  // the payload must agree with the committed index
         if (j < layers)
-            return conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, k, parts, error);
+            return conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, &k, parts, error);
         if (!draft || j != layers ||
-            !conversation_kv_stream_targets(*draft, g, (int64_t) tokens, false, k, parts, error)) return false;
+            !conversation_kv_stream_targets(*draft, g, (int64_t) tokens, false, &k, parts, error)) return false;
         for (const auto& p : parts) if (!add(stats.draft_kv_bytes, p.bytes)) return false;
         return true;
     };
@@ -943,7 +960,8 @@ ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGe
 #else
     const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec};
 #endif
-    if (parsed.kv.size() != layers + (draft ? 1 : 0) || !view_validate(view, ss, g, error) ||
+    if (parsed.live.ids.size() != expected_live_tokens || parsed.kv.size() != layers + (draft ? 1 : 0) ||
+        !view_validate(view, ss, g, error) ||
         parsed.live.tails.size() != owned_qsa(ss) * z.tail ||
         parsed.live.dead.size() != owned_qsa(ss) * z.dead ||
         parsed.live.block_pos.size() != owned_qsa(ss) * z.block_pos) return ConversationRestore::invalid;

@@ -21686,12 +21686,13 @@ int main(int argc, char** argv) {
                     }
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
-            auto build_spill_limits = [&](strata::core::SessionReadLimits& limits, std::string& why) {
+            auto build_spill_limits = [&](strata::core::SessionReadLimits& limits, std::string& why,
+                                          [[maybe_unused]] bool staged = false) {
                 if (!strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
                         (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) return false;
                 uint64_t metadata_bytes = 0;
 #ifdef STRATA_SESSION_SHA256
-                if (limits.target && !strata::core::conversation_stream_host_bytes(limits, metadata_bytes, why))
+                if (staged && !strata::core::conversation_stream_host_bytes(limits, metadata_bytes, why))
                     return false;
 #endif
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
@@ -22207,24 +22208,26 @@ int main(int argc, char** argv) {
                 ConversationRestore result = ConversationRestore::transfer_failed;
                 std::string why;
                 try {
-                    if (kvg_ensure((int64_t) stream_tokens + 256, kv_quiesce)) {
-                        result = conversation_snapshot_stream(ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                            taken.live ? 0 : (size_t) taken.tokens,
-                            [&](SessionReadTarget& target, SavedConversation& out, std::string& e) {
+                    SessionReadLimits staged_limits;
+                    // Check the budget before any slab allocation, then recheck in the reader before parsing.
+                    if (build_spill_limits(staged_limits, why, true) && staged_limits.admit(0, why)) {
+                        if (kvg_ensure((int64_t) stream_tokens + 256, kv_quiesce)) {
+                            result = conversation_snapshot_stream(ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                                stream_tokens, taken.live ? 0 : (size_t) taken.tokens,
+                                [&](SessionReadTarget& target, SavedConversation& out, std::string& e) {
+                                    staged_limits.target = &target;
+                                    return spill.take_serial(taken.serial, *spill_id, staged_limits, out, e);
+                                }, image, stats, why);
+                            if (!use_mtp && result == ConversationRestore::transfer_failed &&
+                                stats.pinned_bytes == 0 && !stop_req.load()) {
                                 SessionReadLimits limits;
-                                limits.target = &target;
-                                return build_spill_limits(limits, e) &&
-                                    spill.take_serial(taken.serial, *spill_id, limits, out, e);
-                            }, image, stats, why);
-                        if (!use_mtp && result == ConversationRestore::transfer_failed &&
-                            stats.pinned_bytes == 0 && !stop_req.load()) {
-                            SessionReadLimits limits;
-                            if (build_spill_limits(limits, why) && spill.take_serial(taken.serial, *spill_id, limits, image, why))
-                                result = conversation_snapshot_restore(image, ss, g, (const QsaState*) nullptr, why);
-                            if (result == ConversationRestore::restored) stats.backend = "sync allocation fallback";
+                                if (build_spill_limits(limits, why) && spill.take_serial(taken.serial, *spill_id, limits, image, why))
+                                    result = conversation_snapshot_restore(image, ss, g, (const QsaState*) nullptr, why);
+                                if (result == ConversationRestore::restored) stats.backend = "sync allocation fallback";
+                            }
+                        } else {
+                            why = "the K/V cannot grow to the SSD snapshot";
                         }
-                    } else {
-                        why = "the K/V cannot grow to the SSD snapshot";
                     }
                 } catch (const std::bad_alloc&) {
                     why = "not enough RAM for SSD restore";
