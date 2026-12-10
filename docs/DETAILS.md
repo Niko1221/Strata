@@ -434,6 +434,33 @@ API without the engine or the vision encoder. The first generation request or `P
 `application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
 aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 
+**Keep a lazy model asleep while the NVIDIA GPUs are busy** (opt-in). `terminal/tools/gpu_busy_guard.py`
+is a `before_load` command that reads each NVIDIA card's used and total VRAM. It exits 1 when at least
+`--min-gpus` cards are at least `--min-percent`% full. With `"before_load_strict": true`, Strata keeps
+the model unloaded and answers **503**; a router can then try another provider. A missing `nvidia-smi`,
+a failed query, or malformed output also exits 1, so a failed probe never wakes the model blindly.
+
+```json
+{
+  "lazy_load": true,
+  "before_load": [
+    "python", "/path/to/Strata/terminal/tools/gpu_busy_guard.py",
+    "--min-gpus", "4", "--min-percent", "90"
+  ],
+  "before_load_strict": true,
+  "before_load_timeout_s": 15
+}
+```
+
+The defaults are four busy cards at 90%; pass `--min-gpus 1` for a single-card policy. Set
+`STRATA_GPU_GUARD_MIN_GPUS`, `STRATA_GPU_GUARD_MIN_PERCENT`, or `STRATA_GPU_GUARD_QUERY` instead of
+command-line arguments when needed. The query override also makes
+the guard testable without an NVIDIA GPU. It checks every card `nvidia-smi` reports, not just the model's
+selected card. This is a VRAM-occupancy check, not process ownership: training that uses little VRAM needs
+a different policy. The helper uses only Python's standard library and `nvidia-smi`; it is not tied to
+Linux. The tests mock the query on every platform and add one real process check with a POSIX shell
+fixture. That fixture is skipped on Windows.
+
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
 (`"vram_segment_mib"`). `POST /v1/vram` with `{"reserve_mib": 8000}` shrinks it between requests until that much VRAM is free;
