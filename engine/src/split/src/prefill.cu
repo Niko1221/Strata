@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
+#include "pf_islands.cuh"   // FNX_PF_ISLANDS (CUDA, opt-in build): the chunk sums over peer islands
 #include "pf_ring_plan.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
@@ -350,6 +351,10 @@ struct Engine::Pf {
     std::vector<std::function<void()>> post;
     int dev = 0;
     unsigned seq = 0;
+#if FNX_PF_ISLANDS && !FNX_HIP
+    PfIslands isl;                    // the cards' peer islands (pf_islands.cuh), the same on every card
+    PfIslandBufs ib;                  // this card's buffers for the island sum
+#endif
 #if FNX_HIP
     // FNX_PF_PEER small-chunk sum (pf_common.cuh k_pfa_*): this card's mailbox [2 sets][NCARD senders][a2a_rows * N] f32 and flags [NCARD], the peers' pointers, the push kernel's counter
     int a2a_rows = 0;
@@ -751,6 +756,12 @@ void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* 
         return;
     }
 #endif
+#if FNX_PF_ISLANDS && !FNX_HIP
+    if (p.isl.on && !own_out) {   // the sum over the peer islands (pf_islands.cuh) instead of the host ring
+        pf_islands_run(p.isl, p.ib, g, x, C, seq, err, s);
+        return;
+    }
+#endif
     pf_ring_run(p.ring_ce, p.dev, g, x, C, seq, err, s, own_out);
     ckc(cudaGetLastError(), "ring");
 }
@@ -837,6 +848,9 @@ void Engine::pf_seq_reset(unsigned start) {
         if (p.att_pend >= 0) throw std::runtime_error("prefill: sequence numbers restarted with an attention merge pending");
         ckc(cudaSetDevice(p.dev), "set");
         ckc(cudaMemset(p.ring_ce.flags, 0, 2 * PF_RING_STEPS * sizeof(unsigned)), "prompt ring flags");
+#if FNX_PF_ISLANDS && !FNX_HIP
+        if (p.ib.flags) std::memset(p.ib.flags, 0, 2 * 3 * NCARD * sizeof(unsigned));
+#endif
 #if FNX_HIP
         if (p.a2a_flag) ckc(cudaMemset(p.a2a_flag, 0, NCARD * sizeof(unsigned)), "small-chunk sum flags");
 #endif
@@ -854,6 +868,16 @@ void Engine::pf_seq_reset(unsigned start) {
 void Engine::prefill_alloc() {
     if (!pf_.empty()) throw std::runtime_error("prefill_alloc: the prompt path's buffers exist already");
     pf_.resize(NCARD);
+#if FNX_PF_ISLANDS && !FNX_HIP
+    PfIslands islands;
+    {
+        int devs[NCARD];
+        for (int c = 0; c < NCARD; ++c) devs[c] = cb_[c]->dev;
+        std::string line;
+        islands = pf_islands_probe(devs, line);
+        std::fprintf(stderr, "fnx: %s\n", line.c_str());
+    }
+#endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
@@ -1011,6 +1035,27 @@ void Engine::prefill_alloc() {
 #endif
         }
         p->dev = b.dev;
+#if FNX_PF_ISLANDS && !FNX_HIP
+        p->isl = islands;
+        if (islands.on && !p->ring_sm) {   // ~21 MB a buffer at 4,096 rows: device own, sum, 2 fin, 2 per mate, 2 per card of another island; host 2 per such card
+            PfIslandBufs& ib = p->ib;
+            const size_t full = (size_t) pf_c_ * N;
+            ib.own = palloc<__half>(full);
+            ib.sum = palloc<__half>(full);
+            for (int k = 0; k < 2; ++k) {
+                ib.fin[k] = palloc<__half>(full);
+                for (int d = 0; d < NCARD; ++d) {
+                    if (d == c) continue;
+                    if (islands.isl[d] == islands.isl[c]) ib.in[k][d] = palloc<__half>(full);
+                    else {
+                        ib.hin[k][d] = hpalloc<__half>(full);
+                        ib.hdin[k][d] = palloc<__half>(full);
+                    }
+                }
+            }
+            ib.flags = hpalloc<unsigned>(2 * 3 * NCARD);
+        } else p->isl.on = false;
+#endif
 #if FNX_HIP
         if (rccl_on_) {
             p->rccl = true;
@@ -1179,6 +1224,19 @@ void Engine::prefill_alloc() {
         }
         r.nflags = n.ring_ce.flags;
         r.next_dev = n.dev;
+#if FNX_PF_ISLANDS && !FNX_HIP
+        if (p.isl.on)
+            for (int d = 0; d < NCARD; ++d) {
+                if (d == c) continue;
+                const PfIslandBufs& o = pf_[d]->ib;
+                for (int k = 0; k < 2; ++k) {
+                    p.ib.p_in[k][d] = o.in[k][c];
+                    p.ib.p_hin[k][d] = o.hin[k][c];
+                    p.ib.p_fin[k][d] = o.fin[k];
+                }
+                p.ib.p_flags[d] = o.flags;
+            }
+#endif
 #if FNX_HIP
         if (p.a2a_rows > 0) {
             ckc(cudaSetDevice(p.dev), "set");
