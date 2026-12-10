@@ -397,6 +397,24 @@ private:
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool drain_pipeline(std::string& err);
 
+    // ---- PHOTON v3 post-L2 compression (--photon; the nefon track) ----------------------
+    // Prompts of at least kPhotonPostL2MinPromptTokens take this instead of the stock path.
+    // Per window (at most init's chunk size): run L0-L2 exact (run_impl with the stage bounds
+    // at [0,3)), collapse the 4-stream residual with the C=8 chunker into the exact h_bar the
+    // Skip-KV MLPs read plus the coarse streams, then sweep L3-L39 at 1/8 rate (run_impl with
+    // the bounds at [3,40) over M_c coarse tokens, with the photon gate/conv substitutions);
+    // the last 1024 tokens run the stock path exact, so decode starts from an exact tail.
+    // Layer-major and layer splits are bypassed while photon is armed (stock path handles
+    // those; photon + split is a later phase). GDN/conv state and the QSA pools carry across
+    // the calls in place, as the stock path leaves them.
+    enum class PhotonPhase { Off, ExactWindow, CoarseSweep };
+    bool photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    PhotonPhase photon_phase_ = PhotonPhase::Off;  // per run_impl invocation; the layer pass keys its substitutions on it
+    void* photon_hbar_ = nullptr;    // [max_win, n_embd] FP16 exact stream (Skip-KV MLP input); cudaMalloc'd, cast at use
+    float* photon_coarse_ = nullptr; // [max_win/8, hc*n_embd] FP32 coarse streams (the sweep's stack input)
+    int64_t photon_max_win_ = 0;
+    void photon_release_buffers();   // frees the lazily-allocated photon buffers; release()/reset() call it
+
     int64_t stage_lb_ = 0, stage_le_ = -1;
     bool tap_block_ = false;
     std::vector<int> tap_layers_;

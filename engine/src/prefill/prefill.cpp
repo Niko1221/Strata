@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/q4_photon_post_l2.hpp"   // PHOTON v3 post-L2 compression (--photon)
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -1926,6 +1927,7 @@ void Prefill::reset() {
 }
 
 void Prefill::release() {
+    photon_release_buffers();   // the lazy PHOTON chunker buffers, if any were taken
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
@@ -4738,7 +4740,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
-        bool batched = hand_in_ == nullptr && m.tok_dev != nullptr;
+        // A coarse sweep has no tokens: its stack input is the chunker's residual, already in m.R.
+        bool batched = hand_in_ == nullptr && photon_phase_ != PhotonPhase::CoarseSweep && m.tok_dev != nullptr;
         const core::NativeEmbed* nemb = core::native_embed();
         const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
         if (batched && nemb == nullptr &&
@@ -4768,7 +4771,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, m.cs);
             }
         }
-        for (int64_t t = 0; hand_in_ == nullptr && !batched && t < T;) {
+        for (int64_t t = 0; hand_in_ == nullptr && photon_phase_ != PhotonPhase::CoarseSweep && !batched && t < T;) {
             const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
             if (row) {
                 // #1996: the picture's rows live in the caller's (pageable) memory.  A run of consecutive rows is
@@ -4796,7 +4799,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        // A coarse sweep's m.R already holds the chunker's coarse streams -- nothing to broadcast.
+        if (hand_in_ == nullptr && photon_phase_ != PhotonPhase::CoarseSweep) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
@@ -4857,7 +4861,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stats_.ms_ple += ms_since(tp);
             return true;
         };
-        for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+        // A coarse sweep has no tokens of its own: the PLE history stays where the exact windows left it.
+        if (photon_phase_ != PhotonPhase::CoarseSweep)
+            for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
@@ -10669,6 +10675,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #else
     constexpr bool lm_hip = false;
 #endif
+    // PHOTON v3 post-L2 compression (--photon): single-GPU prompts of at least the threshold take
+    // the windowed compression path instead of the stock one. Layer-major and layer splits stay
+    // on the stock path while photon is armed (photon + split is a later phase).
+    if (strata::kernels::photon_post_l2_active() && n >= strata::kernels::kPhotonPostL2MinPromptTokens &&
+        hand_in_ == nullptr && impl_ != nullptr && next_ == nullptr) {
+        return photon_prefill(tokens, n, pos0, err);
+    }
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
@@ -10747,5 +10760,113 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
+// ============================================================================
+// PHOTON v3 post-L2 compression (--photon; the nefon track)
+// ============================================================================
+// Per prompt of at least kPhotonPostL2MinPromptTokens: windows of at most the init chunk size
+// (aligned down to a multiple of 8 for the chunker), each = exact L0-L2 (run_impl with the stage
+// bounds at [0,3)) -> the C=8 chunker (m.R's 4-stream residual becomes the exact h_bar the
+// Skip-KV MLPs read plus the coarse streams) -> the coarse sweep L3-L39 at 1/8 rate (run_impl
+// with the bounds at [3,40) over M_c coarse tokens, with the photon gate/conv substitutions).
+// The last 1024 tokens run the stock path exact, so decode starts from an exact tail; every
+// state carries across the calls in place (GDN/conv via the layer passes, the QSA pools via the
+// skip-KV writer, the PLE history via the stock advance the exact windows make).
+
+void Prefill::photon_release_buffers() {
+    if (photon_hbar_) { cudaFree(photon_hbar_); photon_hbar_ = nullptr; }
+    if (photon_coarse_) { cudaFree(photon_coarse_); photon_coarse_ = nullptr; }
+    photon_max_win_ = 0;
+}
+
+bool Prefill::photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    Impl& m = *impl_;
+    const core::ModelGeometry& g = *m.g;
+
+    // The adapter loads once, here, where the context and the compute stream exist.
+    std::string load_err;
+    if (!strata::kernels::photon_adapter_load_once((cudaStream_t) m.cs, load_err)) {
+        err = "prefill photon: " + load_err;
+        return false;
+    }
+
+    // The buffers are lazy and sized for the init chunk: the exact h_bar [win, n_embd] FP16 and
+    // the coarse streams [win/8, n_embd*hc] FP32.
+    const int64_t win_max = chunk() - chunk() % 8;
+    if (win_max < 8) {
+        err = "prefill photon: the init chunk is below 8 tokens";
+        return false;
+    }
+    if (!photon_hbar_ || !photon_coarse_ || photon_max_win_ != win_max) {
+        photon_release_buffers();
+        photon_max_win_ = win_max;
+        if (cudaMalloc((void**) &photon_hbar_, (size_t) win_max * g.n_embd * sizeof(half)) != cudaSuccess ||
+            cudaMalloc((void**) &photon_coarse_, (size_t) (win_max / 8) * (size_t) g.n_embd * g.hc * sizeof(float)) != cudaSuccess) {
+            err = "prefill photon: no room for the chunker buffers";
+            photon_release_buffers();
+            return false;
+        }
+    }
+
+    // The split: the last 1024 tokens stay exact (decode's starting point); the compressed prefix
+    // is a multiple of 8 -- the chunker's requirement -- and every window stays inside the chunk.
+    constexpr int64_t kTail = 1024;
+    const int64_t n_tail = std::min(kTail, n);
+    int64_t n_pre = n - n_tail;
+    n_pre -= n_pre % 8;
+    if (n_pre < 8) {   // degenerate: everything exact
+        return run_impl(tokens, n, pos0, err);
+    }
+
+    const int64_t save_lb = stage_lb_, save_le = stage_le_;
+    auto restore = [&] { stage_lb_ = save_lb; stage_le_ = save_le; photon_phase_ = PhotonPhase::Off; };
+    auto save_on_chunk = on_chunk;
+
+    for (int64_t w = 0; w < n_pre; ) {
+        const int64_t win = std::min(win_max, n_pre - w);
+        const int64_t m_c = win / 8;
+
+        // 1. Exact L0-L2 on the window: the stock pass over three layers. run_impl completes
+        //    cleanly and leaves m.R = the post-L2 4-stream residual with ple_prev advanced.
+        stage_lb_ = 0; stage_le_ = 3;
+        photon_phase_ = PhotonPhase::Off;
+        on_chunk = nullptr;   // the MTP drafter must not tap a post-L2 residual
+        const bool ok_exact = run_impl(tokens + w, win, pos0 + w, err);
+        on_chunk = save_on_chunk;
+        if (!ok_exact) { restore(); return false; }
+
+        // 2. The chunker: collapse the window's streams into the exact h_bar + the coarse pool.
+        try {
+            strata::kernels::launch_photon_chunk_post_l2(
+                m.R, strata::kernels::photon_adapter_weights(), static_cast<half*>(photon_hbar_), photon_coarse_,
+                nullptr, nullptr, static_cast<int>(win), (cudaStream_t) m.cs);
+        } catch (const std::exception& e) {
+            err = std::string("prefill photon chunker: ") + e.what();
+            restore();
+            return false;
+        }
+
+        // 3. The coarse sweep: the coarse streams become the stack residual for one run_impl call
+        //    whose chunk size IS M_c, over the layer range [3, n_layers) with the substitutions.
+        const cudaError_t cp = cudaMemcpyAsync(
+            m.R, photon_coarse_, (size_t) m_c * (size_t) g.n_embd * g.hc * sizeof(float),
+            cudaMemcpyDeviceToDevice, (cudaStream_t) m.cs);
+        if (cp != cudaSuccess) {
+            err = std::string("prefill photon coarse copy: ") + cudaGetErrorString(cp);
+            restore();
+            return false;
+        }
+        stage_lb_ = 3; stage_le_ = g.n_layers;
+        photon_phase_ = PhotonPhase::CoarseSweep;
+        const bool ok_coarse = run_impl(nullptr, m_c, pos0 + w, err);
+        restore();
+        if (!ok_coarse) return false;
+
+        w += win;
+    }
+
+    // 4. The exact tail: the stock path with on_chunk intact -- decode continues from here.
+    if (n_tail > 0) return run_impl(tokens + n_pre, n_tail, pos0 + n_pre, err);
+    return true;
+}
 }  // namespace strata::prefill
 

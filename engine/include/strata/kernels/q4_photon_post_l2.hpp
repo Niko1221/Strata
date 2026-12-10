@@ -234,4 +234,35 @@ void launch_photon_skip_kv_write_mode_a(
     cublasHandle_t cublas,
     cudaStream_t stream);
 
+// ----------------------------------------------------------------------------
+// Photon runtime holder (the q4_photon_cfg pattern from the Hopfield PR): the
+// adapter path is set once at startup (--photon); the .hfp itself loads lazily
+// at the first photon prompt, where the GPU context and scratch exist, into
+// the weights singleton. An empty path = the feature is off and the stock
+// prompt path runs.
+// ----------------------------------------------------------------------------
+
+// Prompts below this run the stock path (nefon's photon_threshold).
+constexpr int64_t kPhotonPostL2MinPromptTokens = 8192;
+
+inline std::string& photon_adapter_path_mut() { static std::string p; return p; }
+inline void photon_post_l2_configure(const std::string& adapter_path) { photon_adapter_path_mut() = adapter_path; }
+inline bool photon_post_l2_active() { return !photon_adapter_path_mut().empty(); }
+
+inline PhotonAdapterWeights& photon_adapter_weights() { static PhotonAdapterWeights w; return w; }
+
+// Loads the configured adapter once (first photon prompt); later calls no-op.
+// Returns false (with the reason in err) on a missing, truncated or wrong-shape file.
+inline bool photon_adapter_load_once(cudaStream_t stream, std::string& err) {
+    PhotonAdapterWeights& w = photon_adapter_weights();
+    if (w.loaded) return true;
+    try {
+        w.load(photon_adapter_path_mut(), stream);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 }  // namespace strata::kernels
