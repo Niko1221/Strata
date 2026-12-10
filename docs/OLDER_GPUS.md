@@ -138,6 +138,7 @@ sums round differently.
 | `STRATA_DEQUANT_WIDE=0` | sm_61 | on | Back to the old dequantization. |
 | `STRATA_SM61_TABLE=0` | sm_61 | on | Back to the CUDA expert layout and `native_mmvq`. |
 | `STRATA_DENSE_F32=1` | Pascal | off | Large dense GEMMs as `cublasSgemm`. |
+| `STRATA_HC_Q8_WIDE=1` | sm_61, Qwen4 (`q4_lite`) builds | off | Q8_0 hyper-connection down projection with its weights staged by 16-byte loads (bitwise the same output). |
 | `STRATA_BF16_TC=0\|1` | sm_7x | on below sm_75 | BF16 projections on the FP16 tensor cores. |
 | `STRATA_PROMPT_ATTN_OLD=1` | Volta | off | The decode kernel for prompts instead of the Volta kernel. |
 | `STRATA_ATTN_PRE75=0` | sm_70, gfx103x | on | Turns the #540 attention kernel off. `=1` turns it on for another wave32 AMD card. |
@@ -257,6 +258,13 @@ The GEMM route is opt-in because its equality is a property of the cuBLAS build,
 12.4.5.8 only. Run `gemm_f32_parity` (a build with `-DSTRATA_BUILD_TESTS=ON`; exit 0 = every size bitwise) with your toolkit's
 library before you set it.
 
+A Qwen4 (`q4_lite`) build has one more opt-in for these cards, `STRATA_HC_Q8_WIDE=1`. The default Q8_0 hyper-connection read
+(`STRATA_HC_Q8`) loads its down weights two bytes at a time, because a Q8_0 block is 34 bytes; a thread issues 96 such loads. With the
+switch a warp first copies its rows into shared memory with 16-byte loads (10 loads a thread) and then does the same arithmetic in
+the same order: `hc_q8_wide_parity` compares every output with the default read bit for bit. It covers windows of up to 5 tokens
+(wider ones keep the default kernel) and only the default down kernel, the one a card below sm_80 runs. Measured on a GTX 1080 Ti
+only (GP102, sm_61); a P40 is the same die but was not run. Numbers: [below](#gtx-1080-ti-sm_61-strata_hc_q8_wide).
+
 `STRATA_GR_FAST=1` is slower on the P40 below 5 tokens, and `STRATA_PREFILL_CPU_SHARE=auto` and `STRATA_ADAPT_OVERLAP=1` gave
 nothing there.
 
@@ -269,6 +277,35 @@ Two things to know when measuring on such a card:
   answers byte for byte.
 
 Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA_VERIFY_PROFILE=1`.
+
+### GTX 1080 Ti (sm_61): `STRATA_HC_Q8_WIDE`
+
+A Qwen4 (`q4_lite`) build, CUDA 12.9.1, driver 582.78, Windows 11. `fused_gr_bench 300 1 5 24`: the Q8_0 hyper-connection read with
+cold weights (24 sets in turn), two runs each way, the same in both runs within 1 us. Times in microseconds.
+
+| Tokens | Down, default | Down, `STRATA_HC_Q8_WIDE=1` | Up, default | Up, with the switch | Whole read, default | Whole read, with the switch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 22.5 | 15.4 | 16.4 | 17.4 | 33.8 | 27.8 |
+| 2 | 24.6 | 17.4 - 18.4 | 19.5 | 20.5 | 38.7 | 33.4 |
+| 3 | 28.7 | 20.5 | 23.6 | 24.6 | 47.3 | 40.5 |
+| 4 | 35.8 | 22.5 | 25.6 | 27.6 | 56.6 | 45.4 |
+| 5 | 49.2 | 25.6 | 31.7 | 33.8 | 75.1 | 54.6 |
+
+The up kernel is the same code both ways; its stamps read 1 to 2 us higher with the switch. `hc_q8_wide_parity` (64 cases) checks
+that every output is the same bytes as the default read.
+
+End to end, the same binary with the switch off and on: Qwen4-35B-A3B, Unsloth UD-Q3_K_XL and UD-Q4_K_XL, `--spec 3` MTP
+drafting, `--kv int8`, `--pcie-frac 0`, 262K context, a Ryzen 5 9600X with DDR5-5600. Eight greedy requests (a story, a code
+answer, summaries of a 3.7K-token and a 16K-token document, each twice), two runs each way, in the order off, on, on, off:
+
+| File | Decode, default | Decode, with the switch | Prompt reading |
+| --- | ---: | ---: | --- |
+| UD-Q3_K_XL | 94.3 / 94.7 tok/s | 99.5 / 99.9 tok/s | about 1,010 tok/s both ways |
+| UD-Q4_K_XL | 86.5 / 89.6 tok/s | 93.0 / 93.1 tok/s | about 950 tok/s both ways |
+
+With the reproducible settings above (`--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0`, `STRATA_IQ_MT_MIN=1`,
+`STRATA_PREFILL_CPU_SHARE=0`, plus `--adapt-every 100000` and a fixed `--expert-cache`), four runs off, on, off, on gave the same
+eight answers, byte for byte, for both files.
 
 ## Quadro RTX 8000 and other Turing cards
 
