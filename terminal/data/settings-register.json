@@ -35904,6 +35904,72 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_IQ512_DOWN",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 974,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3f49465577",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "3f49465577",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Dispatch multi-token (nt >= 2) IQ expert down projections in native_down_rows_impl to AVX-512 iq512x_rows (1) or iq512_rows (2) (CPU AVX-512, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IQ512_DOWN_MIN",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 978,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3f49465577",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "3f49465577",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Minimum batch size nt for STRATA_IQ512_DOWN dispatch in native_down_rows_impl (CPU AVX-512, default 2).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ512_FUSED_MAX",
    "backends": [
     "cpu"
