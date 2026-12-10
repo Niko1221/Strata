@@ -70775,6 +70775,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SCORES_THREAD_BR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 3242,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "198d8a5087",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "198d8a508",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Key blocks a CTA of the prompt block scorer on Turing/Volta (block_scores_thread_kernel) scores, a multiple of 32 (32..4096). Not set: picked per call - the smallest range that gives about 4 CTAs per SM, within 128..512 (large calls keep the old 512). The scores are the same bits for every range. Qwen4-35B-A3B cold 16.5K read on a Quadro RTX 6000: the scorer 170.6 -> 70.3 ms. Other cards do not run this kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SCORES_THREAD_TRACE",
    "backends": [
     "hip"
