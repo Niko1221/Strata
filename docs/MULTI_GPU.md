@@ -237,6 +237,7 @@ memory), and the last line shown is the engine's own reason.
 
 ## Limits
 
+- There is no fixed cap on the number of cards in a layer split: every card the runtime reports can be a stage. `auto` searches every placement only for two, three or four cards; with more it places the layers in proportion to each card's speed. Stage telemetry reports up to 16 stages.
 - Every card needs compute capability 7.5 (RTX 20 or newer), unless you opt into the CUDA 12 engine for older cards.
 - Works across cards: images (`--vision`), control vectors, KV streaming (`--kv-resident`) and mid-prompt checkpoints
   (`--prompt-cache-every`). Each card keeps its own part.
