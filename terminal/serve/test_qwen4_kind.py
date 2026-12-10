@@ -379,6 +379,20 @@ class StrataServe(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_cuda_forwards_the_requested_initial_kv_cells(self):
+        flag = "--kv-init-cells"
+        cfg = {**self.CFG, "backend": "cuda"}
+        base = server.engine_args(cfg, announce=False)
+        self.assertNotIn(flag, base)
+        requested = {**cfg, "user_args": [flag, "131072"]}
+        argv = server.engine_args(requested, announce=False)
+        idx = argv.index(flag)
+        self.assertEqual(argv[idx + 1], "131072")
+        self.assertEqual(argv[:idx] + argv[idx + 2:], base)
+        hip = {**cfg, "backend": "hip"}
+        self.assertEqual(server.engine_args({**hip, "user_args": [flag, "131072"]}, announce=False),
+                         server.engine_args(hip, announce=False))
+
     def test_the_program_and_the_build(self):
         self.assertTrue(K.is_strata_q4_exe("C:/engine/shapes/q4_lite/strata-q4-lite.exe"))
         self.assertTrue(K.is_strata_q4_exe("/opt/strata-q4-lite"))
