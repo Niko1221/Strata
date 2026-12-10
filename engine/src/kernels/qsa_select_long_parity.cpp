@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
     }
     ck(cudaSetDevice(device), "cudaSetDevice");
     if (k::qsa_topk_multi_scratch_ints(1) <= 0) {
-        std::puts("SKIP: this build has no multi-CTA select (CUDA with STRATA_EXPERIMENTAL_SM60)");
+        std::puts("SKIP: this build has no multi-CTA select (CUDA build required)");
         return 77;
     }
     const char* dx = std::getenv("STRATA_SCORES_DX");
