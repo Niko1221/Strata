@@ -5794,10 +5794,17 @@ class Service:
         return out
 
     def _gpu_busy_of(self, pairs):
-        """One engine's frozen-check busy signal: True while any of its own cards is at work (#1317 / #6473)."""
+        """One engine's frozen-check busy signal: True while any of its own cards is at work (#1317 / #6473).
+        A card whose own reading is missing falls back to the run's overall gpu_util, as before the per-card split."""
         def busy():
-            self.telemetry.snapshot()               # keeps the sampler awake while the engine is quiet (as before)
-            return any((self.telemetry.card_util(family, index) or 0) >= 10 for family, index in pairs)
+            snap = self.telemetry.snapshot()        # keeps the sampler awake while the engine is quiet (as before)
+            utils = [self.telemetry.card_util(family, index) for family, index in pairs]
+            if any((u or 0) >= 10 for u in utils):
+                return True
+            if any(u is None for u in utils):
+                now = (snap or {}).get("now") or {}
+                return (now.get("gpu_util") or 0) >= 10
+            return False
         return busy
 
     def _tok_s(self):
