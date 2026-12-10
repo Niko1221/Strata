@@ -18526,6 +18526,7 @@ int main(int argc, char** argv) {
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP / DFlash2 / Suffix proposal
             bool draft_ready = false;
+            bool df2_skipped = false;      ///< STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO: skipped DF2 taps while active > threshold
             std::array<float, strata::kernels::kVerifyMaxT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
@@ -18593,6 +18594,19 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        // STRATA_DF2_MAX_ACTIVE_SLOTS=<N> / STRATA_DF2_BATCH_AUTO=1 (opt-in, #8956): back off batch DFlash2 drafting
+        // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
+        // speed while avoiding extra verify rows, MoE expert fan-out, and per-slot D2H tap copies at high concurrency.
+        const int batch_df2_max_active = batch_df2
+            ? strata::program::batch_groups::df2_max_active_slots(
+                  std::getenv("STRATA_DF2_MAX_ACTIVE_SLOTS"), std::getenv("STRATA_DF2_BATCH_AUTO"), native_pack)
+            : 0;
+        int64_t bt_df2_backoff_windows = 0;
+        (void) bt_df2_backoff_windows;
+        if (batch_df2 && batch_df2_max_active > 0) {
+            std::fprintf(stderr, "strata batch: DFlash2 auto-backoff active (max_active_slots=%d; active > %d skips DF2 with 0-ULP verify)\n",
+                         batch_df2_max_active, batch_df2_max_active);
+        }
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
@@ -18924,7 +18938,11 @@ int main(int argc, char** argv) {
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
-                if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) return false;   // a returning solo request goes on from the slot's ring
+                if (bs[(size_t) b].df2_skipped) {
+                    df2.reset();   // slot skipped DF2 taps during high-batch backoff: never copy a stale ring
+                } else if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) {
+                    return false;   // a returning solo request goes on from the slot's ring
+                }
 #endif
             } else
             if (batch_mtp) {
@@ -19067,11 +19085,16 @@ int main(int argc, char** argv) {
             bool used_sfx[64] = {};
             int sfx_match_used[64] = {};
             int nact_all = 0;
+            bool df2_backoff = false;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
+                df2_backoff = strata::program::batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
+                if (df2_backoff) {
+                    ++bt_df2_backoff_windows;
+                } else {
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
@@ -19092,9 +19115,9 @@ int main(int argc, char** argv) {
                         sfx_src = pr.src;
                         sfx_tok = pr.tok;
                     }
-                    // 2) Compute DFlash2 draft budget for comparison
+                    // 2) Compute DFlash2 draft budget for comparison (0 if this slot skipped taps during earlier backoff)
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
-                    const int df2_max = strata::program::batch_groups::df2_extra_rows(
+                    const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
                         spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
@@ -19135,7 +19158,7 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < nact; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    if (b >= 64 || df2_extra[b] == 0 || q.draft_ready || used_sfx[b]) continue;
+                    if (b >= 64 || df2_extra[b] == 0 || q.draft_ready || used_sfx[b] || q.df2_skipped) continue;
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
@@ -19161,10 +19184,12 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                }
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
-            const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
+            const size_t start_slot = strata::program::batch_groups::df2_canonical_slot_order(
+                batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
@@ -19424,7 +19449,10 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (batch_df2 && sl.active) {
+                if (batch_df2 && sl.active && (df2_backoff || sl.df2_skipped)) {
+                    sl.draft_ready = false;
+                    sl.df2_skipped = true;
+                } else if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
@@ -19632,6 +19660,11 @@ int main(int argc, char** argv) {
                     for (const auto& dsl : slot_df2) { cu += dsl->n_catchups; cr += dsl->n_catchup_rows; dr += dsl->n_deferred_rows; cm += dsl->ms_catchup; }
                     std::fprintf(stderr, "strata batch: DFlash2 slots: %lld rows deferred (no spare window row), %lld catch-ups replayed %lld rows in %.1f ms (%.2f ms each)\n",
                                  (long long) dr, (long long) cu, (long long) cr, cm, cu > 0 ? cm / (double) cu : 0.0);
+                    if (bt_df2_backoff_windows > 0) {
+                        std::fprintf(stderr, "strata batch: DFlash2 auto-backoff skipped drafting on %lld windows (max_active_slots=%d)\n",
+                                     (long long) bt_df2_backoff_windows, batch_df2_max_active);
+                    }
+                    bt_df2_backoff_windows = 0;
                 }
 #endif
                 if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
@@ -26299,17 +26332,25 @@ int main(int argc, char** argv) {
                     }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (batch_df2) {
-                        // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
-                        strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
-                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                        float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
-                            !d.draft(d.landing(), 1, sl.p - 1, sl.x, dd, pp, err)) {
-                            std::fprintf(stderr, "strata batch: DFlash2 admission for slot %d failed: %s\n", admit_slot, err.c_str());
-                            return 1;
+                        int active_after = 0;
+                        for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == admit_slot) ++active_after;
+                        if (strata::program::batch_groups::df2_batch_backoff(active_after, batch_df2_max_active)) {
+                            sl.draft_ready = false;
+                            sl.df2_skipped = true;
+                        } else {
+                            // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
+                            strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
+                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                            float pp[strata::core::Dflash2Drafter::kDrafts];
+                            if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
+                                !d.draft(d.landing(), 1, sl.p - 1, sl.x, dd, pp, err)) {
+                                std::fprintf(stderr, "strata batch: DFlash2 admission for slot %d failed: %s\n", admit_slot, err.c_str());
+                                return 1;
+                            }
+                            for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
+                            sl.draft_ready = true;
+                            sl.df2_skipped = false;
                         }
-                        for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                        sl.draft_ready = true;
                     } else
 #endif
                     if (batch_mtp) {

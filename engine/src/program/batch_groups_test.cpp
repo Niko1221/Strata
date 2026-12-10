@@ -292,6 +292,32 @@ int main() {
           !bg::slot_read_ahead_on("1", "1", "0") && bg::slot_read_ahead_on("1", "1", "1"),
           "slot read ahead: only with the slot read, the wide read and its own switch");
 
+    // STRATA_DF2_MAX_ACTIVE_SLOTS / STRATA_DF2_BATCH_AUTO (#8956): opt-in batch DFlash2 backoff
+    check(bg::df2_max_active_slots(nullptr, nullptr, true) == 0 &&
+          bg::df2_max_active_slots("", "", true) == 0 &&
+          bg::df2_max_active_slots(nullptr, "0", true) == 0,
+          "df2 backoff: unset defaults stay off");
+    check(bg::df2_max_active_slots(nullptr, "1", true) == bg::kDf2AutoMaxActiveSlots,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 defaults to 4 active slots on native GGUF");
+    check(bg::df2_max_active_slots(nullptr, "1", false) == 0,
+          "df2 backoff: STRATA_DF2_BATCH_AUTO=1 stays off on non-native packs unless explicit threshold set");
+    check(bg::df2_max_active_slots("6", nullptr, false) == 6 &&
+          bg::df2_max_active_slots("4", "1", true) == 4 &&
+          bg::df2_max_active_slots("8", "1", true) == 8,
+          "df2 backoff: explicit STRATA_DF2_MAX_ACTIVE_SLOTS sets threshold");
+    check(bg::df2_max_active_slots("0", "1", true) == 0 &&
+          bg::df2_max_active_slots("-2", "1", true) == 0,
+          "df2 backoff: explicit <=0 disables STRATA_DF2_BATCH_AUTO=1");
+    check(!bg::df2_batch_backoff(16, 0) && !bg::df2_batch_backoff(1, 4) && !bg::df2_batch_backoff(4, 4),
+          "df2 backoff: active <= threshold or disabled keeps DFlash2 active");
+    check(bg::df2_batch_backoff(5, 4) && bg::df2_batch_backoff(16, 4) && bg::df2_batch_backoff(32, 4),
+          "df2 backoff: active > threshold engages backoff");
+    check(bg::df2_canonical_slot_order(true, false, true, 8, 8) &&
+          bg::df2_canonical_slot_order(true, true, false, 4, 64) &&
+          !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&
+          !bg::df2_canonical_slot_order(false, false, true, 4, 8),
+          "df2 backoff: canonical ascending slot order when all active slots fit in one window");
+
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
