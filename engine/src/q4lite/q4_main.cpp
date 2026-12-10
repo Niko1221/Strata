@@ -37,6 +37,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
+#include "q4_cvec.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -97,6 +98,7 @@ struct Opts {
     bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
+    Q4CvecOpts cvec;                    // --control-vector-scaled FILE:S / --control-vector FILE, --control-vector-layer-range A B, --cvec-mode, --cvec-dir (q4_cvec.hpp)
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
@@ -167,6 +169,16 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
+        else if (a == "--control-vector-scaled" || a == "--control-vector" || a == "--cvec-mode" || a == "--cvec-dir" || a == "--cvec-combine") {   // the control vector (q4_cvec.hpp), strata.exe's flags
+            std::string v = next(), perr;
+            bool ok = true;
+            if (a == "--cvec-mode") { ok = v == "project" || v == "add"; o.cvec.mode = v == "add" ? 1 : 0; if (!ok) perr = "--cvec-mode project|add, got " + v; }
+            else if (a == "--cvec-dir") ok = q4_cvec_parse_dir(v, o.cvec, perr);
+            else if (a == "--cvec-combine") ok = q4_cvec_parse_combine(v, o.cvec, perr);
+            else ok = q4_cvec_parse_scaled(a == "--control-vector" ? v + ":1" : v, o.cvec, perr);
+            if (!ok) { std::fprintf(stderr, "%s\n", perr.c_str()); return false; }
+        }
+        else if (a == "--control-vector-layer-range") { o.cvec.first = std::atoi(next()); o.cvec.last = std::atoi(next()); }
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
         else if (a == "--gpu") o.device = std::atoi(next());
@@ -364,9 +376,9 @@ int main(int argc, char** argv) {
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
 #if defined(STRATA_USE_HIP)
-    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 cvec=1 version=%s\n", Q4LITE_VERSION); return 0; }
 #else
-    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 cvec=1 version=%s\n", Q4LITE_VERSION); return 0; }
 #endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
@@ -635,6 +647,8 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    std::string cvec_summary;   // the control vector (q4_cvec.hpp): loaded once the engine holds the card, before the first forward captures a graph
+    if (!q4_cvec_load(o.cvec, model.cfg.n_layers, model.cfg.D, model.cfg.hc, cvec_summary, err)) { std::fprintf(stderr, "control vector: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
@@ -871,6 +885,7 @@ int main(int argc, char** argv) {
             char xb[160];
             std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
             sc.extra_info = xb;
+            if (!cvec_summary.empty()) sc.extra_info += " cvec=" + cvec_summary;   // the server sends cvec=0|1 only to an engine whose INFO names a vector
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
         sc.model_base = o.model;

@@ -1551,6 +1551,7 @@ class StrataEngine:
             lct = sampling.get("loop_cd_thinking")
             if isinstance(lct, bool):
                 keys += f" loop_cd_thinking={1 if lct else 0}"
+            keys += StrataEngine.projection_key(sampling)        # cvec=0|1 (only a request that reaches here with an engine whose INFO names a vector: see _run)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
                 keys += " image=" + ling32_kind.encode_path(p)
             return keys
@@ -6493,6 +6494,9 @@ class Service:
                 sampling = {**(sampling or {}), "loop_passes": 1}
         if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0) < 2:
             sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
+        if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) \
+                and str(((getattr(self.engine, "info", None) or {}).get("cvec")) or "0") in ("0", "", "None"):
+            sampling = {k: v for k, v in sampling.items() if k != "experimental_speed_projection"}     # cvec= only to a strata-q4-lite that holds a control vector (an older one answers ERR to the key)
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)

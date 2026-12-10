@@ -47,6 +47,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
         bool colg_ok = false;
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
+        int cv = -1;                // the control vector setting the slot's resident cells were read with (-1: none yet)
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -57,6 +58,19 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
+    // the control vector (q4_cvec.hpp): one device switch for every slot, so a request may change it only while no other slot runs; a slot whose cells were
+    // read with the other setting reads its prompt again.  False (and an ERR for the request) when another slot runs with the other setting.
+    auto cv_take = [&](int k, const GenReq& q) -> bool {
+        if (!strata::kernels::cvec().loaded()) return true;
+        const bool want = q.cvec != 0;
+        if (want != strata::kernels::cvec_enabled()) {
+            for (int j = 0; j < S; ++j) if (j != k && sl[j].st != St::Idle) return false;
+            strata::kernels::cvec_set_enabled(want);
+        }
+        if (sl[k].cv != (want ? 1 : 0)) { sl[k].tok.clear(); sl[k].fed = 0; sl[k].colg_ok = false; }
+        sl[k].cv = want ? 1 : 0;
+        return true;
+    };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
 
@@ -76,6 +90,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         Sl& s = sl[0];
+        if (!cv_take(0, q)) { proto("ERR cvec: another request is running with the control vector %s", strata::kernels::cvec_enabled() ? "on" : "off"); return 0; }
         E.select_slot(0);
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
@@ -189,6 +204,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (T0 == 0) { proto("ERR empty prompt"); return; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return; }
+        if (!cv_take(k, q)) { proto("ERR cvec: another request is running with the control vector %s", strata::kernels::cvec_enabled() ? "on" : "off"); return; }
         if (!co) in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
         Sl& s = sl[k];
         int common = 0;

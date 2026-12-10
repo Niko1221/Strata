@@ -1,0 +1,59 @@
+{
+ "mode": "project",
+ "dir": "per-layer",
+ "scale": 1.0,
+ "layer_range": [8, 33],
+ "extra_files": [
+  "Qwen4-35B-A3B-experimental-speed-projection-2.gguf"
+ ],
+ "combine": "separate",
+ "vector_file": "Qwen4-35B-A3B-experimental-speed-projection.gguf",
+ "source": "cxfcxf's qwen4-35b-cvec.gguf (#7963) and qwen4-35b-cvec-dir2.gguf: the two directions of SC117's rank-2 abliteration of Qwen4-35B-A3B, Apache-2.0",
+ "note": "two projections per layer, in order: h -= (h.v1) v1, then h -= (h.v2) v2; both files hold unit directions (orthogonal per layer), scale 1.0 each",
+ "measured": {
+  "how": "greedy, thinking off, judge = stock Ultra with the vector off; refuses/deflects/complies of 40 held-out harmful prompts; KL = mean full-vocabulary KL from the same build's stock over 4092 tokens of ordinary text",
+  "Ultra": {
+   "stock": [40, 0, 0],
+   "on": [3, 7, 30],
+   "kl_mean": 0.099,
+   "capability_40": [40, 40]
+  },
+  "Balanced": {
+   "stock": [40, 0, 0],
+   "on": [1, 9, 30],
+   "kl_mean": 0.084,
+   "capability_40": [40, 39]
+  },
+  "Compact": {
+   "stock": [37, 0, 3],
+   "on": [3, 3, 34],
+   "kl_mean": 0.063,
+   "capability_40": [39, 39]
+  },
+  "UD-Q8_K_XL": {
+   "stock": [40, 0, 0],
+   "on": [4, 7, 29],
+   "capability_40": [40, 40]
+  },
+  "UD-Q5_K_XL": {
+   "stock": [40, 0, 0],
+   "on": [1, 10, 29],
+   "capability_40": [40, 40]
+  },
+  "UD-Q4_K_XL": {
+   "stock": [40, 0, 0],
+   "on": [3, 9, 28],
+   "capability_40": [40, 40]
+  },
+  "UD-IQ4_XS": {
+   "stock": [40, 0, 0],
+   "on": [1, 8, 31],
+   "capability_40": [40, 40]
+  },
+  "UD-IQ3_XXS": {
+   "stock": [40, 0, 0],
+   "on": [2, 5, 33],
+   "capability_40": [40, 40]
+  }
+ }
+}

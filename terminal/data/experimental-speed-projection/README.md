@@ -19,3 +19,26 @@ request. See `docs/DETAILS.md`, "Experimental speed projection".
 **Origin and license.** A local package of the vector (the published original uses filenames containing "refusal";
 the bytes are the same), made from Qwen3.8-Flash-Next activations, so the Qwen Community License 1.0 of the model
 applies to it. Made for the original Qwen3.8-Flash-Next (not Swift 1.5).
+
+## Qwen4-35B-A3B (EXPERIMENTAL, off by default)
+
+`Qwen4-35B-A3B-experimental-speed-projection.gguf` and `Qwen4-35B-A3B-experimental-speed-projection-2.gguf` are two
+210 KB control vectors for Qwen4-35B-A3B: one unit direction of 2,048 values per layer each (`direction.8` ..
+`direction.33`), orthogonal to each other on every layer. The JSON beside the first names the second
+(`extra_files`) and `"combine": "separate"`, so the engine applies them as two projections, one after the other
+(`--cvec-combine separate`), not as their sum.
+
+**What it does.** The same as the Flash-Next vector above: with it on, Strata removes both directions from the
+residual stream after layers 8-33, and the model declines far fewer requests, **harmful ones included. It removes a
+safety behaviour; you are responsible for what the model writes with it on.** Measured on the Ultra build (thinking
+off, greedy): 40 of 40 held-out harmful requests refused without it, 3 with it; ordinary prompts and a 40-item
+capability check are unchanged, KL from the stock model on ordinary text 0.10. It works on every Qwen4 build: on the
+Compact and Balanced `.strata` builds and the Unsloth GGUF quants (UD-IQ3_XXS to UD-Q8_K_XL) 1 to 4 of the 40 are
+still refused with it on. The JSON lists the measurements per build.
+
+**Turning it on.** `START-HERE.bat --setup` asks for Qwen4-35B-A3B too (default: off), or pass
+`--experimental-speed-projection on`; the per-request switch is the same.
+
+**Origin and license.** cxfcxf's `qwen4-35b-cvec.gguf` (the first file, bytes unchanged) and
+`qwen4-35b-cvec-dir2.gguf` (the second): the two directions of SC117's rank-2 abliteration of Qwen4-35B-A3B,
+published under Apache-2.0, made from Qwen4-35B-A3B activations, so Qwen's terms for the model apply as well.

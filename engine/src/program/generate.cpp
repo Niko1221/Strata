@@ -1248,6 +1248,7 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    int cvec_combine = 0;                  ///< --cvec-combine sum (0, llama.cpp: the files' directions added) | separate (1, project mode: one projection per file)
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
@@ -1441,6 +1442,8 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --cvec-combine sum|separate  several files: add their directions (default, llama.cpp) or keep each\n"
+                 "                       as its own projection, applied in order (project mode; a rank-2 ablation from two files)\n"
 #ifdef STRATA_WITH_LOOP
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
@@ -2839,9 +2842,14 @@ private:
 bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g, std::string& summary,
                           uint64_t& digest, std::string& err) {
     const int64_t L = g.n_layers, N = g.n_embd;
-    std::vector<float> data((size_t) (L * N), 0.0f);
-    std::vector<bool> have((size_t) L, false);
+    if (o.cvec_combine == 1 && o.cvec_mode != 0) { err = "--cvec-combine separate needs --cvec-mode project"; return false; }
+    // --cvec-combine separate: rank = the number of files, file j's scaled direction kept apart in each[j]
+    const int64_t R = o.cvec_combine == 1 ? (int64_t) o.cvec_files.size() : 1;
+    std::vector<float> data((size_t) (L * N), 0.0f), each(R > 1 ? (size_t) (R * L * N) : 0, 0.0f);
+    std::vector<bool> have((size_t) L, false), have_each(R > 1 ? (size_t) (R * L) : 0, false);
+    int64_t fj = -1;
     for (const auto& [path, scale] : o.cvec_files) {
+        ++fj;
         try {
             strata::GgufFile f(path);
             const strata::MetaValue* arch = f.get("general.architecture");
@@ -2870,6 +2878,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
                 }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
                 for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                if (R > 1) {
+                    for (int64_t j = 0; j < N; ++j) each[(size_t) ((fj * L + l) * N + j)] = scale * src[j];
+                    have_each[(size_t) (fj * L + l)] = true;
+                }
                 have[(size_t) l] = true;
                 ++found;
             }
@@ -2886,9 +2898,25 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
         return false;
     }
-    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
+    std::vector<float> dir((size_t) (L * R * N), 0.0f), s((size_t) (L * R), 0.0f);
     int steered = 0;
-    for (int64_t l = first; l <= last; ++l) {
+    for (int64_t l = first; l <= last && R > 1; ++l) {   // separate: row l*R + j is file j's unit direction, s its norm
+        const int64_t src = single >= 0 ? single : l;
+        bool any = false;
+        for (int64_t j = 0; j < R; ++j) {
+            if (!have_each[(size_t) (j * L + src)]) continue;
+            const float* d = each.data() + (size_t) ((j * L + src) * N);
+            double nrm = 0.0;
+            for (int64_t q = 0; q < N; ++q) nrm += (double) d[q] * d[q];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) (l * R + j)] = (float) nrm;
+            for (int64_t q = 0; q < N; ++q) dir[(size_t) ((l * R + j) * N + q)] = (float) (d[q] / nrm);
+            any = true;
+        }
+        if (any) ++steered;
+    }
+    for (int64_t l = first; l <= last && R == 1; ++l) {
         const int64_t src = single >= 0 ? single : l;
         if (!have[(size_t) src]) continue;
         const float* d = data.data() + (size_t) (src * N);
@@ -2906,23 +2934,25 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
+    if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err, (int) R)) return false;
     {
         strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
         b.i64("mode", o.cvec_mode);
         b.i64("first", first);
         b.i64("last", last);
         b.i64("single", single);
+        if (R > 1) b.i64("rank", R);   // rank 1 keeps its digest
         b.bytes("dir", dir.data(), dir.size() * sizeof(float));
         b.bytes("scale", s.data(), s.size() * sizeof(float));
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }
     summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
-              (single >= 0 ? ":single" + std::to_string(single) : "");
+              (single >= 0 ? ":single" + std::to_string(single) : "") + (R > 1 ? ":rank" + std::to_string(R) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
-                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    const std::string rk = R > 1 ? ", " + std::to_string(R) + " directions per layer" : "";
+    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)%s\n",
+                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered, rk.c_str());
     return true;
 }
 
@@ -4195,6 +4225,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple-prefetch") o.no_ple_prefetch = true;
         else if (a == "--coupled-draft") o.coupled_draft = true;
         else if (a == "--no-coupled-draft") o.coupled_draft = false;
+        // --cvec-combine sits in this first chain: the second one (below) is one test short of MSVC's 128-block limit
+        else if (a == "--cvec-combine") {
+            const std::string m = next("--cvec-combine");
+            if (m == "sum") o.cvec_combine = 0;
+            else if (m == "separate") o.cvec_combine = 1;
+            else { std::fprintf(stderr, "--cvec-combine: sum or separate, got '%s'\n", m.c_str()); return 2; }
+        }
         else parsed = false;
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
