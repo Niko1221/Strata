@@ -285,7 +285,7 @@ class Install(unittest.TestCase):
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            qwen4_tokenizer_dir=lambda *x, **y: tok, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
                            hy4_pc=(lambda g, r: (None, float(r), True)) if unified else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [])
-            with mock.patch.multiple(setup, **patches):
+            with mock.patch.multiple(setup, SHAPE_ENGINE={}, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
             return rc, written, says, fetched, root
 
@@ -589,7 +589,7 @@ class GgufBuild(unittest.TestCase):
             _kind = qwen4_family.gguf_ple_kind(model)                                                          # the PLE shard of the quant: pinned in GGUF_PLE_SHARDS, so the fixture unpins it there too
             ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
             quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
-            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
+            with mock.patch.multiple(setup, SHAPE_ENGINE={}, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
