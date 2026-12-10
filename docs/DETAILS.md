@@ -1558,8 +1558,8 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`; `ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite`): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
 - strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
   OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
