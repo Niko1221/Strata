@@ -164,8 +164,6 @@ void photon_collapse_and_rmspool_c8_fused_kernel(
 // RoPE base the adapter was trained against.
 // ----------------------------------------------------------------------------
 constexpr float kPhotonRmsNormEps    = 1e-6f;        // ModelConfig::RMS_NORM_EPS
-constexpr float kPhotonQsaRopeTheta  = 10000000.0f; // ModelConfig::QSA_ROPE_THETA (NEOX, 1e7)
-constexpr int   kPhotonQsaIdxOutDim  = 640;         // ModelConfig::QSA_IDX_OUT_DIM (raw K at cols 512..639)
 
 #define PHOTON_CUBLAS_CHECK(call)                                                   \
     do {                                                                            \
@@ -362,193 +360,78 @@ void photon_skip_v3_conv_diff_rmsnorm_kernel(
     }
 }
 
-// Fuse causally-interpolated K_coarse_raw + dK[t], apply the EXACT k_norm_p1 and
-// exact position-(base+t) NEOX RoPE-64, quantize per-32-group INT8 K & V, and write
-// into VRAM or Tier-2 cold KV (nefon photon_skip_kv_fuse_quant_store_kernel, verbatim
-// except the ModelConfig constants moved to the kPhoton* names above).
-// Grid: (T_tile, 2 KV-heads), 256 threads/CTA.
+// ----------------------------------------------------------------------------
+// Skip-KV fusion (Strata adaptation): the coarse projections and the Skip-KV
+// MLP residuals meet here -- causally interpolated with the adapter's per-position
+// weights, added, and written to the exact-position tensors the STOCK append and
+// indexer machinery consume. No norm, no rope, no quantization: the exact tokens
+// are a consecutive run [base, base + 8*M_c), so the stock rms/rope/kv_append/
+// indexer-append calls do all of that at the exact positions, with the model's
+// own weights and Strata's paged/int8/streaming storage. (nefon's
+// photon_skip_kv_fuse_quant_store_kernel folded all of it into one kernel because
+// it wrote its own KV pool; here the stock path owns storage.)
+// ----------------------------------------------------------------------------
+
+// K and V: one block per (exact token, KV head), 256 threads = the head's dims.
+// The interpolation blends the chunk's two neighbouring coarse rows with the
+// adapter's causal left-chunk weights (coarse_alpha column 0 for K, 1 for V).
+// coarse_alpha is always present (the launcher requires an HFP5 v3 adapter).
 __global__ __launch_bounds__(256)
-void photon_skip_kv_fuse_quant_store_kernel(
-    const float* __restrict__ k_coarse_raw, // [M_c, 512]
-    const float* __restrict__ v_coarse,     // [M_c, 512]
-    const float* __restrict__ skip_out,     // [T_tile, 1152] (0..511 dK, 512..1023 dV, 1024..1151 dIdxK)
-    const float* __restrict__ k_norm_p1,    // [256]
-    const float* __restrict__ coarse_alpha, // optional [8, 3] causal left-chunk interp weights (K, V, IdxK)
-    int8_t* __restrict__ vram_k,            // [vram_cap, 2, 256]
-    int8_t* __restrict__ vram_v,            // [vram_cap, 2, 256]
-    half* __restrict__ vram_ks,             // [vram_cap, 2, 8]
-    half* __restrict__ vram_vs,             // [vram_cap, 2, 8]
-    int vram_cap,
-    int8_t* __restrict__ t2_k,              // optional Tier-2 mapped [cold_max, 2, 256]
-    int8_t* __restrict__ t2_v,
-    half* __restrict__ t2_ks,
-    half* __restrict__ t2_vs,
-    int t2_cap,
-    int base_token_pos,
+void photon_skip_kv_fuse_kernel(
+    const float* __restrict__ k_coarse,     // [M_c, 512] coarse K projection (raw)
+    const float* __restrict__ v_coarse,     // [M_c, 512] coarse V projection (raw)
+    const float* __restrict__ skip_out,     // [T_tile, 1152] (dK 0..511 | dV 512..1023 | dIdxK 1024..1151)
+    const float* __restrict__ coarse_alpha, // [8, 3] causal left-chunk interp weights (K, V, IdxK)
+    float* __restrict__ exact_k,            // [win, 512] out, pre-norm
+    float* __restrict__ exact_v,            // [win, 512] out, raw
     int tile_token_offset,
     int T_tile
 ) {
-    constexpr int D = 256;
-    constexpr int R = 64;
-    constexpr int HALF_R = 32;
-    const int lt = blockIdx.x; // 0..T_tile-1
-    const int h  = blockIdx.y; // 0..1
+    const int lt = blockIdx.x;              // 0..T_tile-1 (exact token within the tile)
+    const int h  = blockIdx.y;              // 0..1 KV head
     if (lt >= T_tile) return;
-    const int d   = threadIdx.x; // 0..255
-    const int grp = d >> 5;
-    const int lane = d & 31;
-
-    const int rel_t  = tile_token_offset + lt;
-    const int m      = rel_t >> 3; // chunk index in 0..M_c-1
+    const int d = threadIdx.x;              // 0..255 dims within the head
+    const int t = tile_token_offset + lt;   // exact token within the window
+    const int m = t >> 3;                   // chunk index
     const int m_prev = (m > 0) ? (m - 1) : 0;
-    const int r      = rel_t & 7;
-    const int pos    = base_token_pos + rel_t;
-
-    const float ak = coarse_alpha ? coarse_alpha[r * 3 + 0] : 1.0f;
-    const float av = coarse_alpha ? coarse_alpha[r * 3 + 1] : 1.0f;
-    const float kc = (1.0f - ak) * k_coarse_raw[static_cast<size_t>(m_prev) * 512 + h * D + d]
-                   + ak          * k_coarse_raw[static_cast<size_t>(m)      * 512 + h * D + d];
-    const float vc = (1.0f - av) * v_coarse[static_cast<size_t>(m_prev) * 512 + h * D + d]
-                   + av          * v_coarse[static_cast<size_t>(m)      * 512 + h * D + d];
-
-    const float kv = kc + skip_out[static_cast<size_t>(lt) * 1152 + h * D + d];
-    const float vv = vc + skip_out[static_cast<size_t>(lt) * 1152 + 512 + h * D + d];
-
-    // Exact k_norm (+1.0)
-    float sq = kv * kv;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-    __shared__ float s_red[8];
-    __shared__ float s_k[R];
-    if (lane == 0) s_red[grp] = sq;
-    __syncthreads();
-    if (d == 0) {
-        float tot = s_red[0]+s_red[1]+s_red[2]+s_red[3]+s_red[4]+s_red[5]+s_red[6]+s_red[7];
-        s_red[0] = rsqrtf(tot / float(D) + kPhotonRmsNormEps);
-    }
-    __syncthreads();
-
-    float kn = kv * s_red[0] * k_norm_p1[d];
-    if (d < R) s_k[d] = kn;
-    __syncthreads();
-    if (d < R) {
-        const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float inv_freq = powf(kPhotonQsaRopeTheta, -2.0f * float(pair) / float(R));
-        float cs, sn;
-        sincosf(float(pos) * inv_freq, &sn, &cs);
-        kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
-                          : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
-    }
-
-    float k_amax = fabsf(kn);
-    float v_amax = fabsf(vv);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        k_amax = fmaxf(k_amax, __shfl_xor_sync(0xFFFFFFFFu, k_amax, off));
-        v_amax = fmaxf(v_amax, __shfl_xor_sync(0xFFFFFFFFu, v_amax, off));
-    }
-    const float ks = fmaxf(k_amax / 127.0f, 1e-8f);
-    const float vs = fmaxf(v_amax / 127.0f, 1e-8f);
-    const int8_t kq = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(kn / ks, -127.0f), 127.0f)));
-    const int8_t vq = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(vv / vs, -127.0f), 127.0f)));
-
-    if (pos < vram_cap) {
-        const size_t dst = (static_cast<size_t>(pos) * 2 + h) * D + d;
-        vram_k[dst] = kq;
-        vram_v[dst] = vq;
-        if (lane == 0) {
-            const size_t sc = (static_cast<size_t>(pos) * 2 + h) * 8 + grp;
-            vram_ks[sc] = __float2half(ks);
-            vram_vs[sc] = __float2half(vs);
-        }
-    } else if (t2_k != nullptr && (pos - vram_cap) < t2_cap) {
-        const int cpos = pos - vram_cap;
-        const size_t dst = (static_cast<size_t>(cpos) * 2 + h) * D + d;
-        t2_k[dst] = kq;
-        t2_v[dst] = vq;
-        if (lane == 0) {
-            const size_t sc = (static_cast<size_t>(cpos) * 2 + h) * 8 + grp;
-            t2_ks[sc] = __float2half(ks);
-            t2_vs[sc] = __float2half(vs);
-        }
-    }
+    const int r = t & 7;                    // position within the chunk
+    const float ak = coarse_alpha[r * 3 + 0];
+    const float av = coarse_alpha[r * 3 + 1];
+    const size_t crow = static_cast<size_t>(m) * 512 + h * 256 + d;
+    const size_t prow = static_cast<size_t>(m_prev) * 512 + h * 256 + d;
+    const float kc = (1.0f - ak) * k_coarse[prow] + ak * k_coarse[crow];
+    const float vc = (1.0f - av) * v_coarse[prow] + av * v_coarse[crow];
+    const size_t srow = static_cast<size_t>(lt) * 1152;
+    exact_k[static_cast<size_t>(t) * 512 + h * 256 + d] = kc + skip_out[srow + h * 256 + d];
+    exact_v[static_cast<size_t>(t) * 512 + h * 256 + d] = vc + skip_out[srow + 512 + h * 256 + d];
 }
 
-// Pool every 4 consecutive exact tokens' idx_k_raw = idx_k_coarse[t/8] + dIdxK[t],
-// apply the exact idx_k_norm_p1 + NEOX RoPE at the block-start position 4*b, and
-// write FP16 to idx_pool[b] (nefon photon_skip_idx_pool_store_kernel, verbatim
-// except the ModelConfig constants). Grid: T_tile / 4 blocks, 128 threads/CTA.
+// The indexer keys: the coarse indexer K projection blended the same causal way
+// (coarse_alpha column 2) plus the MLP's dIdxK residual -- pre-norm, pre-rope:
+// the stock indexer append pools, norms and ropes it at the exact positions.
 __global__ __launch_bounds__(128)
-void photon_skip_idx_pool_store_kernel(
-    const float* __restrict__ idx_qk_coarse, // [M_c, 640] (raw K at cols 512..639)
-    const float* __restrict__ skip_out,      // [T_tile, 1152] (dIdxK at cols 1024..1151)
-    const float* __restrict__ idx_k_norm_p1, // [128]
-    const float* __restrict__ coarse_alpha,  // optional [8, 3] causal left-chunk interp weights
-    half* __restrict__ vram_idx_pool,        // [vram_blocks, 128]
-    int vram_blocks,
-    half* __restrict__ t2_idx_pool,          // optional [t2_blocks, 128]
-    int t2_blocks,
-    int base_token_pos,
+void photon_skip_idx_fuse_kernel(
+    const float* __restrict__ idx_coarse,   // [M_c, 128] coarse indexer K projection (raw)
+    const float* __restrict__ skip_out,     // [T_tile, 1152] (dIdxK at 1024..1151)
+    const float* __restrict__ coarse_alpha, // [8, 3]
+    float* __restrict__ exact_idx,          // [win, 128] out, pre-norm
     int tile_token_offset,
-    int num_tile_blocks
+    int T_tile
 ) {
-    constexpr int D = 128;
-    constexpr int R = 64;
-    constexpr int HALF_R = 32;
-    const int lb = blockIdx.x;
-    if (lb >= num_tile_blocks) return;
-    const int d = threadIdx.x; // 0..127
-
-    const int lt0    = lb * 4;
-    const int rel_t  = tile_token_offset + lt0;
-    const int m      = rel_t >> 3; // all 4 tokens belong to the same 8-token chunk m!
+    const int lt = blockIdx.x;
+    if (lt >= T_tile) return;
+    const int d = threadIdx.x;              // 0..127
+    const int t = tile_token_offset + lt;
+    const int m = t >> 3;
     const int m_prev = (m > 0) ? (m - 1) : 0;
-    const int r0     = rel_t & 7;  // 0 or 4
-    const int blk    = (base_token_pos + rel_t) >> 2;
-
-    const float ai = coarse_alpha
-        ? 0.25f * (coarse_alpha[(r0 + 0) * 3 + 2] + coarse_alpha[(r0 + 1) * 3 + 2]
-                 + coarse_alpha[(r0 + 2) * 3 + 2] + coarse_alpha[(r0 + 3) * 3 + 2])
-        : 1.0f;
-    const float base_k = (1.0f - ai) * idx_qk_coarse[static_cast<size_t>(m_prev) * kPhotonQsaIdxOutDim + 512 + d]
-                       + ai          * idx_qk_coarse[static_cast<size_t>(m)      * kPhotonQsaIdxOutDim + 512 + d];
-    float avg = base_k + 0.25f * (
-        skip_out[static_cast<size_t>(lt0 + 0) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 1) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 2) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 3) * 1152 + 1024 + d]);
-
-    float sq = avg * avg;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-    __shared__ float s_red[4];
-    __shared__ float s_k[R];
-    if ((d & 31) == 0) s_red[d >> 5] = sq;
-    __syncthreads();
-    if (d == 0) {
-        s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(D) + kPhotonRmsNormEps);
-    }
-    __syncthreads();
-
-    float kn = avg * s_red[0] * idx_k_norm_p1[d];
-    if (d < R) s_k[d] = kn;
-    __syncthreads();
-    if (d < R) {
-        const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float start_pos = float(blk * 4);
-        const float inv_freq = powf(kPhotonQsaRopeTheta, -2.0f * float(pair) / float(R));
-        float cs, sn;
-        sincosf(start_pos * inv_freq, &sn, &cs);
-        kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
-                          : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
-    }
-
-    if (blk < vram_blocks) {
-        vram_idx_pool[static_cast<size_t>(blk) * D + d] = __float2half(kn);
-    } else if (t2_idx_pool != nullptr && (blk - vram_blocks) < t2_blocks) {
-        t2_idx_pool[static_cast<size_t>(blk - vram_blocks) * D + d] = __float2half(kn);
-    }
+    const int r = t & 7;
+    const float ai = coarse_alpha[r * 3 + 2];
+    const float ic = (1.0f - ai) * idx_coarse[static_cast<size_t>(m_prev) * 128 + d]
+                    + ai * idx_coarse[static_cast<size_t>(m) * 128 + d];
+    exact_idx[static_cast<size_t>(t) * 128 + d] =
+        ic + skip_out[static_cast<size_t>(lt) * 1152 + 1024 + d];
 }
+
 }  // namespace
 
 // ----------------------------------------------------------------------------
@@ -785,56 +668,44 @@ void launch_photon_coarse_conv(
 }
 
 // ----------------------------------------------------------------------------
-// Mode A Skip-KV writer (nefon launch_photon_skip_kv_write_mode_a). Strata
-// adaptation: the destination pools come in as a plain description (PhotonSkipKvPool)
-// instead of nefon's QsaPagedKvCache/Tier2ColdKvPool types -- WP2 fills it from
-// Strata's QSA state. Per-layer carving and the tiling (T_TILE keeps scratch at or
-// under 48 MiB) are nefon's.
+// Mode A Skip-KV MLP + fusion (nefon launch_photon_skip_kv_write_mode_a,
+// restructured).  Per tile of the window: the HFP5 prep on h_bar_2 (4-tap causal
+// conv + intra-chunk mean-differential + phase-r RMSNorm) -> cuBLAS FP16 GEMM (w1)
+// -> SiLU -> cuBLAS FP16 GEMM (w2) -> the two fuse kernels write the exact-position
+// K/V/idx tensors.  Storage -- norm, rope, quantization, paging, the host copy,
+// streaming, the indexer's pooling -- is the stock path's, run by the pass code on
+// those tensors; this launcher only produces them.  The cuBLAS handle is photon-owned
+// (created on first use, process lifetime) so the MLP GEMMs never touch the engine's
+// gemm context.  T_TILE keeps the scratch total at or under 21 MiB.
 // ----------------------------------------------------------------------------
-void launch_photon_skip_kv_write_mode_a(
-    const float* k_coarse_raw,      // [M_c, 512] FP32
-    const float* v_coarse,          // [M_c, 512] FP32
-    const float* idx_qk_coarse,     // [M_c, 640] FP32 (raw K at cols 512..639)
-    const half* h_bar_2,            // [8*M_c, 2048] FP16
+void launch_photon_skip_kv_fuse(
+    const float* k_coarse,      // [M_c, 512] coarse K projection (raw)
+    const float* v_coarse,      // [M_c, 512] coarse V projection (raw)
+    const float* idx_coarse,    // [M_c, 128] coarse indexer K projection (raw)
+    const void* h_bar_2,         // [8*M_c, 2048] FP16 exact hidden, opaque at this boundary (cast below)
     const PhotonQsaSkipLayer& skip,
-    const float* k_norm_p1,         // [256] model QSA K-norm weights (exact form)
-    const float* idx_k_norm_p1,     // [128] model QSA indexer K-norm weights
-    const PhotonSkipKvPool& pool,
-    int qsa_ord,
-    int base_token_pos,             // exact starting token position (multiple of 8)
+    float* exact_k,              // [8*M_c, 512] out, pre-norm
+    float* exact_v,              // [8*M_c, 512] out, raw
+    float* exact_idx,            // [8*M_c, 128] out, pre-norm
+    void* d_scratch,             // >= 21 MiB (T_TILE x (2048+SH) halfs + T_TILE x 1152 floats)
     int M_c,
-    void* d_scratch,                // >= 48 MiB
-    cublasHandle_t cublas,
     cudaStream_t stream)
 {
     if (!skip.is_v3) {
         throw std::runtime_error(
-            "launch_photon_skip_kv_write_mode_a: this branch ports the HFP5 (v3) prep only");
+            "launch_photon_skip_kv_fuse: this branch ports the HFP5 (v3) prep only");
     }
     const int N_tok = M_c * 8;
     const int SH = skip.skip_hidden;
-    const int T_TILE = (SH > 1024) ? 1024 : 2048; // multiple of 8 & 4; stays <= 24 MiB per buffer!
+    const int T_TILE = (SH > 1024) ? 1024 : 2048; // multiple of 8; the largest tile of any SH
     // Bump offsets into d_scratch (nefon's ScratchBumpAllocator, inlined; every offset
     // is a whole-MiB multiple, so the float buffer lands 256-aligned like nefon's).
     half*  d_xn       = reinterpret_cast<half*>(d_scratch);
     half*  d_mid      = d_xn + static_cast<size_t>(T_TILE) * 2048;
     float* d_skip_out = reinterpret_cast<float*>(d_mid + static_cast<size_t>(T_TILE) * SH);
 
-    int8_t* vram_k   = pool.k_int8  + static_cast<size_t>(qsa_ord) * pool.l_kv_stride;
-    int8_t* vram_v   = pool.v_int8  + static_cast<size_t>(qsa_ord) * pool.l_kv_stride;
-    half*   vram_ks  = pool.k_scale + static_cast<size_t>(qsa_ord) * pool.l_sc_stride;
-    half*   vram_vs  = pool.v_scale + static_cast<size_t>(qsa_ord) * pool.l_sc_stride;
-    half*   vram_idx = pool.idx_pool + static_cast<size_t>(qsa_ord) * pool.l_idx_stride;
-
-    const bool has_t2 = (pool.t2_k != nullptr) && (pool.t2_cap > 0);
-    int8_t* t2_k   = has_t2 ? pool.t2_k  + static_cast<size_t>(qsa_ord) * pool.t2_cap * 2 * 256 : nullptr;
-    int8_t* t2_v   = has_t2 ? pool.t2_v  + static_cast<size_t>(qsa_ord) * pool.t2_cap * 2 * 256 : nullptr;
-    half*   t2_ks  = has_t2 ? pool.t2_ks + static_cast<size_t>(qsa_ord) * pool.t2_cap * 2 * 8 : nullptr;
-    half*   t2_vs  = has_t2 ? pool.t2_vs + static_cast<size_t>(qsa_ord) * pool.t2_cap * 2 * 8 : nullptr;
-    half*   t2_idx = has_t2 ? pool.t2_idx + static_cast<size_t>(qsa_ord) * pool.t2_blocks * 128 : nullptr;
-    const int t2_cap = has_t2 ? pool.t2_cap : 0;
-    const int t2_blocks = has_t2 ? pool.t2_blocks : 0;
-
+    static cublasHandle_t cublas = nullptr;   // photon-owned, process lifetime
+    if (cublas == nullptr) PHOTON_CUBLAS_CHECK(cublasCreate(&cublas));
     cublasSetStream(cublas, stream);
     const float one = 1.0f, zero = 0.0f;
 
@@ -843,7 +714,7 @@ void launch_photon_skip_kv_write_mode_a(
 
         // HFP5 prep: 4-tap causal conv + intra-chunk mean-differential + phase-r RMSNorm.
         photon_skip_v3_conv_diff_rmsnorm_kernel<<<cur, 256, 0, stream>>>(
-            h_bar_2, skip.conv_w, skip.diff_w, skip.norm_w, skip.pos_bias, d_xn, off, cur);
+            static_cast<const half*>(h_bar_2), skip.conv_w, skip.diff_w, skip.norm_w, skip.pos_bias, d_xn, off, cur);
 
         PHOTON_CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      SH, cur, 2048,
@@ -861,17 +732,10 @@ void launch_photon_skip_kv_write_mode_a(
                      &zero, d_skip_out, CUDA_R_32F, 1152,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        const float* c_alpha = skip.coarse_alpha;
-        photon_skip_kv_fuse_quant_store_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
-            k_coarse_raw, v_coarse, d_skip_out, k_norm_p1, c_alpha,
-            vram_k, vram_v, vram_ks, vram_vs, pool.max_tokens,
-            t2_k, t2_v, t2_ks, t2_vs, t2_cap,
-            base_token_pos, off, cur);
-
-        photon_skip_idx_pool_store_kernel<<<cur / 4, 128, 0, stream>>>(
-            idx_qk_coarse, d_skip_out, idx_k_norm_p1, c_alpha,
-            vram_idx, pool.vram_blocks, t2_idx, t2_blocks,
-            base_token_pos, off, cur / 4);
+        photon_skip_kv_fuse_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
+            k_coarse, v_coarse, d_skip_out, skip.coarse_alpha, exact_k, exact_v, off, cur);
+        photon_skip_idx_fuse_kernel<<<cur, 128, 0, stream>>>(
+            idx_coarse, d_skip_out, skip.coarse_alpha, exact_idx, off, cur);
     }
     PHOTON_CUDA_CHECK(cudaPeekAtLastError());
 }

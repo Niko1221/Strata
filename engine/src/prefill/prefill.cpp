@@ -4865,7 +4865,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (photon_phase_ != PhotonPhase::CoarseSweep)
             for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
-        for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
+        // PHOTON coarse sweep: each coarse query stands in for an 8-token chunk; its
+        // selection budget covers the exact positions up to the chunk's end (the chunk
+        // center is that query's ROPE position -- these steps are about the budget).
+        if (photon_phase_ == PhotonPhase::CoarseSweep) {
+            for (int64_t t = 0; t < T; ++t)
+                strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount,
+                                               p0 + 8 * t + 7, s);
+        } else {
+            for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
+        }
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
             err = "prefill: the QSA step records' upload failed";
             return false;
@@ -5762,6 +5771,76 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
+                    // KV streaming state: shared by both branches of the sweep below and by
+                    // the attention tail, which selects its pools through it.
+                    const bool staged = st.kv_mode == 1;
+                    if (photon_phase_ == PhotonPhase::CoarseSweep) {
+                        // ---- PHOTON coarse QSA: the Skip-KV MLP + fuse produce the
+                        // exact-position tensors; the stock norm/rope/append/indexer
+                        // run on them at the exact consecutive positions; the queries
+                        // get chunk-center rope instead of consecutive. Plain int8/fp16
+                        // KV only (the config strata-q4 runs); rot/q4/hybrid = later.
+                        try {
+                            const auto& skip = strata::kernels::photon_adapter_weights().qsa_skip[qsa_index];
+                            strata::kernels::launch_photon_skip_kv_fuse(
+                                m.Kc, m.Vc, m.idx_raw,
+                                photon_hbar_, skip,
+                                photon_exact_k, photon_exact_v, photon_exact_idx,
+                                photon_scratch, static_cast<int>(T), (cudaStream_t) m.cs);
+                        } catch (const std::exception& e) {
+                            err = std::string("prefill photon skip-KV: ") + e.what();
+                            return false;
+                        }
+                        const int64_t win = T * 8;
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        // K: the stock norm + rope at the exact consecutive positions
+                        if (qsa_fuse_nr()) {
+                            rms_rope_rows(photon_exact_k, kKvW, kHeadDim, photon_exact_k, kKvW,
+                                          (const float*) wkn->data, win, kNKv, kHeadDim, EPS, p0,
+                                          strata::kernels::rope_scaling(), m.cs);
+                        } else {
+                            rms_rows(photon_exact_k, (const float*) wkn->data, win * 2, 256, 256, EPS, m.cs);
+                            rope(photon_exact_k, win, kNKv, kHeadDim, kKvW, p0,
+                                 strata::kernels::rope_scaling(), m.cs);
+                        }
+                        // KV: the stock append (streaming setup mirrored from the stock path)
+                        if (staged) {
+                            if (kv_pending == qsa_index) {
+                                if (cudaStreamWaitEvent(m.cs, m.kv_ready, 0) != cudaSuccess) {
+                                    err = "prefill: waiting for KV prefetch";
+                                    return false;
+                                }
+                                kv_pending = -1;
+                            } else {
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                            }
+                        }
+                        static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
+                        const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+                        const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                        kv_append(photon_exact_k, photon_exact_v, win, p0, st.page_table, s.page_size,
+                                  st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
+                                  st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, host_w,
+                                  staged ? &m.stage : nullptr);
+                        if (host_by_dma)
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                core::qsa_kv_format(st), p0 / s.page_size,
+                                                                (p0 + win + s.page_size - 1) / s.page_size, s, m.cs);
+                        // The indexer: the stock append pools, norms and ropes the exact keys
+                        strata::kernels::native_qsa_indexer_append_batch(photon_exact_idx, win, p0, 0,
+                                                                         (const float*) wikn->data, EPS, ib, s,
+                                                                         st.max_cells, strata::kernels::rope_scaling(), m.cs);
+                        // Queries: the stock norm, chunk-center rope instead of consecutive
+                        split_q(m.Qf, m.q, T, m.cs);
+                        rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                        rope_chunk_center(m.q, T, kNHead, kHeadDim, kQW, p0, 8.0, 3.5,
+                                          strata::kernels::rope_scaling(), m.cs);
+                        rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
+                        rope_chunk_center(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, 8.0, 3.5,
+                                          strata::kernels::rope_scaling(), m.cs);
+                    } else {
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -5770,7 +5849,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         if (kv_pending == qsa_index) {
@@ -5863,6 +5941,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                        strata::kernels::rope_scaling(), m.cs);
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                    }
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
@@ -10801,6 +10880,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 void Prefill::photon_release_buffers() {
     if (photon_hbar_) { cudaFree(photon_hbar_); photon_hbar_ = nullptr; }
     if (photon_coarse_) { cudaFree(photon_coarse_); photon_coarse_ = nullptr; }
+    if (photon_exact_k) { cudaFree(photon_exact_k); photon_exact_k = nullptr; }
+    if (photon_exact_v) { cudaFree(photon_exact_v); photon_exact_v = nullptr; }
+    if (photon_exact_idx) { cudaFree(photon_exact_idx); photon_exact_idx = nullptr; }
+    if (photon_scratch) { cudaFree(photon_scratch); photon_scratch = nullptr; }
     photon_max_win_ = 0;
 }
 
@@ -10826,7 +10909,11 @@ bool Prefill::photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std
         photon_release_buffers();
         photon_max_win_ = win_max;
         if (cudaMalloc((void**) &photon_hbar_, (size_t) win_max * g.n_embd * sizeof(half)) != cudaSuccess ||
-            cudaMalloc((void**) &photon_coarse_, (size_t) (win_max / 8) * (size_t) g.n_embd * g.hc * sizeof(float)) != cudaSuccess) {
+            cudaMalloc((void**) &photon_coarse_, (size_t) (win_max / 8) * (size_t) g.n_embd * g.hc * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &photon_exact_k, (size_t) win_max * 512 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &photon_exact_v, (size_t) win_max * 512 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &photon_exact_idx, (size_t) win_max * 128 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&photon_scratch, 24u << 20) != cudaSuccess) {
             err = "prefill photon: no room for the chunker buffers";
             photon_release_buffers();
             return false;

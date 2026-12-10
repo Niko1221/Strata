@@ -413,6 +413,10 @@ private:
     void* photon_hbar_ = nullptr;    // [max_win, n_embd] FP16 exact stream (Skip-KV MLP input); cudaMalloc'd, cast at use
     float* photon_coarse_ = nullptr; // [max_win/8, hc*n_embd] FP32 coarse streams (the sweep's stack input)
     int64_t photon_max_win_ = 0;
+    float* photon_exact_k = nullptr;    // [win, 512] exact-position K (pre-norm) -- Skip-KV fuse output
+    float* photon_exact_v = nullptr;    // [win, 512] exact-position V (raw)
+    float* photon_exact_idx = nullptr;  // [win, 128] exact-position indexer keys (pre-norm)
+    void* photon_scratch = nullptr;     // Skip-KV MLP pipeline scratch (<= 21 MiB)
     void photon_release_buffers();   // frees the lazily-allocated photon buffers; release()/reset() call it
 
     int64_t stage_lb_ = 0, stage_le_ = -1;

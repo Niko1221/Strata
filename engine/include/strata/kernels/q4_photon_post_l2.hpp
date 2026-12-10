@@ -188,57 +188,28 @@ void launch_photon_coarse_conv(
     int64_t T, int64_t c_channels, cudaStream_t stream);
 
 // ----------------------------------------------------------------------------
-// Mode A Skip-KV destination: a plain description of Strata's QSA pools. The
-// per-layer layout matches nefon's QsaPagedKvCache carving so the store kernels
-// stay verbatim:
-//   k_int8/v_int8:   [layer][max_tokens][2 heads][256]  (INT8, per-32-group scales)
-//   k_scale/v_scale: [layer][max_tokens][2][8]          (half)
-//   idx_pool:        [layer][blocks][128]               (half, 4 tokens per block)
-// WP2 fills this from Strata's QSA state; the Tier-2 fields are the later-phase
-// host-DRAM overflow (nullptr / 0 = disabled).
+// Mode A Skip-KV MLP + fusion (nefon launch_photon_skip_kv_write_mode_a,
+// restructured).  Produces the exact-position K/V/idx tensors the STOCK append and
+// indexer machinery consume -- norm, rope, quantization, paging, the host copy,
+// streaming and the indexer's pooling are all the stock path's, run by the pass code
+// on these tensors (the exact tokens are a consecutive run, so the stock calls apply
+// at the exact positions with the model's own weights).  The coarse projections
+// arrive raw -- the pass skips its own K norm/rope/append for the coarse sweep --
+// and h_bar_2 is the chunker's exact stream.  HFP5 (v3) adapters only here.
 // ----------------------------------------------------------------------------
-struct PhotonSkipKvPool {
-    int8_t* k_int8 = nullptr;   // base of the 10-layer INT8 K pool
-    int8_t* v_int8 = nullptr;
-    half*  k_scale = nullptr;
-    half*  v_scale = nullptr;
-    half*  idx_pool = nullptr;  // base of the 10-layer indexer pool
-    size_t l_kv_stride = 0;     // per layer: max_tokens * 2 * 256 (elements)
-    size_t l_sc_stride = 0;     // per layer: max_tokens * 2 * 8 (elements)
-    size_t l_idx_stride = 0;    // per layer: vram_blocks * 128 (elements)
-    int    max_tokens  = 0;     // VRAM-resident KV tokens per layer
-    int    vram_blocks = 0;     // VRAM-resident indexer blocks
-    // Optional Tier-2 host-DRAM overflow (later phase):
-    int8_t* t2_k = nullptr;
-    int8_t* t2_v = nullptr;
-    half*  t2_ks = nullptr;
-    half*  t2_vs = nullptr;
-    half*  t2_idx = nullptr;
-    int    t2_cap = 0;          // cold tokens beyond max_tokens
-    int    t2_blocks = 0;       // cold indexer blocks (t2_cap / 4)
-};
-
-// Mode A High-Recall Skip-KV writer (nefon launch_photon_skip_kv_write_mode_a): per
-// 8-token chunk, causally interpolate the coarse K/V/idx (coarse_alpha's left-chunk
-// blend), add the Skip-KV MLP residual (h_bar_2 -> 2048 -> SH (SiLU) -> 1152 via
-// cuBLAS FP16 GEMMs), apply the exact k_norm/idx_k_norm + exact-position NEOX RoPE,
-// quantize per-32-group INT8, and write into the pool (or Tier-2). k_norm_p1 and
-// idx_k_norm_p1 are the model's own QSA norm weights (WP2: Strata's QSA state).
-// HFP5 (v3) adapters only on this branch.
-void launch_photon_skip_kv_write_mode_a(
-    const float* k_coarse_raw,      // [M_c, 512] FP32
-    const float* v_coarse,          // [M_c, 512] FP32
-    const float* idx_qk_coarse,     // [M_c, 640] FP32 (raw K at cols 512..639)
-    const half* h_bar_2,            // [8*M_c, 2048] FP16
+void launch_photon_skip_kv_fuse(
+    const float* k_coarse,      // [M_c, 512] coarse K projection (raw)
+    const float* v_coarse,      // [M_c, 512] coarse V projection (raw)
+    const float* idx_coarse,    // [M_c, 128] coarse indexer K projection (raw)
+    const void* h_bar_2,         // [8*M_c, 2048] FP16 exact hidden, opaque at this boundary
+                                 // (the .cu casts it; host TUs have no `half` type, and
+                                 // run_impl's local `half` would shadow it anyway)
     const PhotonQsaSkipLayer& skip,
-    const float* k_norm_p1,         // [256] model QSA K-norm weights (exact form)
-    const float* idx_k_norm_p1,     // [128] model QSA indexer K-norm weights
-    const PhotonSkipKvPool& pool,
-    int qsa_ord,
-    int base_token_pos,             // exact starting token position (multiple of 8)
+    float* exact_k,              // [8*M_c, 512] out, pre-norm
+    float* exact_v,              // [8*M_c, 512] out, raw
+    float* exact_idx,            // [8*M_c, 128] out, pre-norm
+    void* d_scratch,             // >= 21 MiB
     int M_c,
-    void* d_scratch,                // >= 48 MiB
-    cublasHandle_t cublas,
     cudaStream_t stream);
 
 // ----------------------------------------------------------------------------
