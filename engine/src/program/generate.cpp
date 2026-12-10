@@ -21686,12 +21686,20 @@ int main(int argc, char** argv) {
                     }
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
-            auto build_spill_limits = [&](strata::core::SessionReadLimits& limits, std::string& why, uint64_t metadata_bytes = 0) {
+            auto build_spill_limits = [&](strata::core::SessionReadLimits& limits, std::string& why) {
+                if (!strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                        (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why)) return false;
+                uint64_t metadata_bytes = 0;
+#ifdef STRATA_SESSION_SHA256
+                if (limits.target && !strata::core::conversation_stream_host_bytes(limits, metadata_bytes, why))
+                    return false;
+#endif
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 pools_budget.shrink((size_t) -1);
                 limits.cancelled = [&] { return stop_req.load(); };
                 limits.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
                 limits.admit = [floor, metadata_bytes, &o](uint64_t need, std::string& w) {
+                    if (need > UINT64_MAX - metadata_bytes) { w = "SSD restore size overflow"; return false; }
                     need += metadata_bytes;
                     const auto mem = strata::core::sample_host_memory();
                     if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
@@ -21700,13 +21708,12 @@ int main(int argc, char** argv) {
                         std::to_string(o.conversation_cache_min_free_mib) + " MiB floor, " + ram_note(mem) + ")";
                     return false;
                 };
-                return strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                    (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why);
+                return true;
             };
             bool stream_pending = false;
             bool stream_installed = false;
 #ifdef STRATA_SESSION_SHA256
-            size_t stream_tokens = 0, stream_checks = 0;
+            size_t stream_tokens = 0;
             uint64_t stream_bytes = 0;
 #endif
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
@@ -21719,13 +21726,18 @@ int main(int argc, char** argv) {
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
 #ifdef STRATA_SESSION_SHA256
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id &&
-                    spill.persistent() && !use_mtp && strata::core::conversation_stream_enabled() &&
+                    spill.persistent() && (!use_mtp || !multi_gpu) && strata::core::conversation_stream_enabled() &&
                     std::getenv("STRATA_CKPT_REREAD") == nullptr && std::getenv("STRATA_SNAPSHOT_VERIFY") == nullptr) {
                     stream_pending = from_ssd = true;
                     stream_tokens = sp_entry->live.ids.size();
-                    stream_checks = sp_entry->checkpoints.size();
                     stream_bytes = sp_entry->bytes;
                     taken = sp;
+                } else if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id && use_mtp &&
+                           strata::core::conversation_stream_enabled()) {
+                    // Explicit staged MTP never silently switches to a whole-file host image.
+                    std::fprintf(stderr, "strata serve: conversation cache: staged MTP restore unavailable "
+                                         "(requires a persistent single-GPU snapshot without restore diagnostics); "
+                                         "reading the prompt without this SSD entry\n");
                 } else
 #endif
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
@@ -22196,18 +22208,16 @@ int main(int argc, char** argv) {
                 std::string why;
                 try {
                     if (kvg_ensure((int64_t) stream_tokens + 256, kv_quiesce)) {
-                        result = conversation_snapshot_stream(ss, g, taken.live ? 0 : (size_t) taken.tokens,
+                        result = conversation_snapshot_stream(ss, g, use_mtp ? &mtp.kv_state() : nullptr,
+                            taken.live ? 0 : (size_t) taken.tokens,
                             [&](SessionReadTarget& target, SavedConversation& out, std::string& e) {
                                 SessionReadLimits limits;
                                 limits.target = &target;
-                                ConversationStateSizes state;
-                                if (!conversation_session_sizes(g, ss, state, e)) return false;
-                                const uint64_t metadata = stream_checks *
-                                    (state.gdn + state.ple + (uint64_t(2) << 20)) + (uint64_t(16) << 20);
-                                return build_spill_limits(limits, e, metadata) &&
+                                return build_spill_limits(limits, e) &&
                                     spill.take_serial(taken.serial, *spill_id, limits, out, e);
                             }, image, stats, why);
-                        if (result == ConversationRestore::transfer_failed && stats.pinned_bytes == 0 && !stop_req.load()) {
+                        if (!use_mtp && result == ConversationRestore::transfer_failed &&
+                            stats.pinned_bytes == 0 && !stop_req.load()) {
                             SessionReadLimits limits;
                             if (build_spill_limits(limits, why) && spill.take_serial(taken.serial, *spill_id, limits, image, why))
                                 result = conversation_snapshot_restore(image, ss, g, (const QsaState*) nullptr, why);
@@ -22240,10 +22250,21 @@ int main(int argc, char** argv) {
                         "read+verify+H2D %.1f ms (wait %.1f ms, DMA spans %.1f ms, pinned %zu bytes, H2D %zu bytes, %s)\n",
                         stream_tokens, (long long) resume, ms, stats.wait_ms, stats.dma_ms, stats.pinned_bytes,
                         stats.h2d_bytes, stats.backend.c_str());
+                    if (use_mtp)
+                        std::fprintf(stderr, "strata serve: conversation cache: streamed MTP draft K/V %zu bytes\n",
+                                     stats.draft_kv_bytes);
                 } else {
                     if (result == ConversationRestore::invalid) spill.drop_serial(taken.serial);
                     // The normal zero-start prefill below resets the running state and residency maps.
-                    // Other decode slots still own their original generations.
+                    // Other decode slots still own their original generations. Discard the draft's resident ring too;
+                    // its host pages are rewritten by position before a zero-start prefill can read them.
+                    if (use_mtp) {
+                        qsa_state_zero(mtp.kv_state(), g, main_cs);
+                        if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                            std::printf("ERR resetting MTP after staged SSD restore\n");
+                            return 1;
+                        }
+                    }
                     live.clear();
                     live_imgs.clear();
                     checks.clear();
@@ -22445,7 +22466,7 @@ int main(int argc, char** argv) {
                     }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
-            if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
+            if (use_mtp && resume > 0 && reread_to <= 0 && !stream_installed) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
             if (use_mtp) mtp.set_prompt_len(n);

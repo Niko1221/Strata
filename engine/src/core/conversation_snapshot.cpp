@@ -411,8 +411,21 @@ bool conversation_kv_stream_targets(const QsaState& st, const ModelGeometry& g, 
     const auto dst = pools(st);
     const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     for (size_t i = 0; i < parts.size(); ++i) {
-        if (sizes[i] && !dst[i]) return false;
-        parts[i] = {dst[i], sizes[i], i == 4 || st.kv_mode == 0};
+        const bool device = i == 4 || st.kv_mode == 0;
+        void* p = dst[i];
+        if (sizes[i] && !p) return false;
+        if (!device && sizes[i]) {
+            // Streamed and draft-ring pools store CUDA aliases, not necessarily CPU addresses.
+            const auto alias = reinterpret_cast<uintptr_t>(p);
+            const auto base = reinterpret_cast<uintptr_t>(st.host_device_base);
+            if (!st.host_cpu_base || !base || alias < base || alias - base > st.host_allocation_bytes ||
+                sizes[i] > st.host_allocation_bytes - (alias - base)) {
+                error = "conversation snapshot: staged K/V outside its authoritative host allocation";
+                return false;
+            }
+            p = st.host_cpu_base + (alias - base);
+        }
+        parts[i] = {p, sizes[i], device};
     }
     return true;
 }

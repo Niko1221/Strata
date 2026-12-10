@@ -825,6 +825,23 @@ bool conversation_stream_enabled() {
     return mode && (!std::strcmp(mode, "async") || !std::strcmp(mode, "pread"));
 }
 
+bool conversation_stream_host_bytes(const SessionReadLimits& limits, uint64_t& bytes, std::string& error) {
+    size_t tokens_and_images = 0, checkpoints = 0;
+    size_t per_checkpoint = sizeof(ConversationCheckpoint);
+    // The decoder limits image keys and token IDs independently for each checkpoint.
+    if (!product(tokens_and_images, {limits.max_tokens, sizeof(int32_t) + sizeof(ConversationImageKey)}) ||
+        !add(per_checkpoint, tokens_and_images)) return fail(error, "staged metadata size overflow");
+    for (auto n : limits.max_state_bytes)
+        if (n > SIZE_MAX || !add(per_checkpoint, (size_t) n))
+            return fail(error, "staged metadata size overflow");
+    if (limits.max_checkpoints == UINT64_MAX ||
+        !product(checkpoints, {limits.max_checkpoints + 1, per_checkpoint}) ||
+        !add(checkpoints, SessionReadTarget::max_blocks * SessionReadTarget::block_bytes))
+        return fail(error, "staged metadata size overflow");
+    bytes = checkpoints;
+    return true;
+}
+
 namespace {
 class StreamStaging {
 public:
@@ -886,22 +903,30 @@ private:
 };
 } // namespace
 
-ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGeometry& g, size_t checkpoint_tokens,
+ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGeometry& g,
+    const QsaState* draft, size_t checkpoint_tokens,
     const std::function<bool(SessionReadTarget&, SavedConversation&, std::string&)>& read,
     SavedConversation& image, ConversationStreamStats& stats, std::string& error) {
     SessionReadTarget target;
     StreamStaging staging;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return ConversationRestore::invalid;
-    if (!staging.init(target, stats) || !sync(error)) {
+    // The staged GDN writes replace its saved recurrence, not deferred updates from the outgoing request.
+    if (!sync(error) || !prepare_deferred(nullptr, &ss, error) || !staging.init(target, stats)) {
         if (error.empty()) error = "pinned staging allocation failed";
         return ConversationRestore::transfer_failed;
     }
     target.restore_live = checkpoint_tokens == 0;
     target.restore_checkpoint = checkpoint_tokens;
     target.live_state = {SessionPart{ss.gdn_state, z.gdn, true}, SessionPart{ss.ple_hist, ss.ple_hist ? z.ple : 0, true}};
+    const size_t layers = owned_qsa(ss);
     target.kv = [&](size_t j, size_t tokens, const ConversationKv& k, std::array<SessionPart, 5>& parts) {
-        return j < owned_qsa(ss) && conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, k, parts, error);
+        if (j < layers)
+            return conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, k, parts, error);
+        if (!draft || j != layers ||
+            !conversation_kv_stream_targets(*draft, g, (int64_t) tokens, false, k, parts, error)) return false;
+        for (const auto& p : parts) if (!add(stats.draft_kv_bytes, p.bytes)) return false;
+        return true;
     };
     SavedConversation parsed;
     const bool read_ok = read(target, parsed, error);
@@ -918,7 +943,7 @@ ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGe
 #else
     const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec};
 #endif
-    if (parsed.kv.size() != owned_qsa(ss) || !view_validate(view, ss, g, error) ||
+    if (parsed.kv.size() != layers + (draft ? 1 : 0) || !view_validate(view, ss, g, error) ||
         parsed.live.tails.size() != owned_qsa(ss) * z.tail ||
         parsed.live.dead.size() != owned_qsa(ss) * z.dead ||
         parsed.live.block_pos.size() != owned_qsa(ss) * z.block_pos) return ConversationRestore::invalid;
@@ -940,6 +965,9 @@ ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGe
             !copy(st.idx_block_pos, installed->block_pos.data() + j * z.block_pos, z.block_pos, error) ||
             !copy(st.idx_pooled + row * g.idx_key_dim, dead, z.dead, error)) return ConversationRestore::transfer_failed;
     }
+    // Rebuild the MTP ring from the authoritative pool at the selected prefix, not the saved live tail.
+    if (draft && !conversation_kv_stream_finish(*draft, g, (int64_t) tokens, error))
+        return ConversationRestore::transfer_failed;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     ss.ple_prev[0] = tokens >= 2 ? installed->ids[tokens - 2] : -1;
     ss.ple_prev[1] = installed->ids[tokens - 1];
