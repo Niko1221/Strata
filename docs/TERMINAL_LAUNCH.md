@@ -109,10 +109,10 @@ strata launch --show-key
 | `--yes` | No questions. It never restarts a running model. |
 | `--restart` | Stop a model that is serving other choices (or holds the port), then start these. |
 | `--open` | Open the server's web page once it serves. |
-| `--plan` | Show what would happen and exit. It lists the model, context, picture setting and what would download (0 when everything is here). |
+| `--plan` | Show what would happen and exit. It lists the model, context, picture setting and what would download (0 when everything is here). With `--replicas`, it weighs engine staleness for every replica family and its fit and vendor rows follow the first replica's family. |
 | `--feed URL\|DIR` | The signed update feed. Default: `STRATA_UPDATE_FEED` or the project's. |
 | `--output human\|json` | Output format. |
-| `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). |
+| `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). `--status` names each running launch's engine and its replica groups. |
 
 Presets are small files in `launch-presets/` beside the profiles folder. A run uses the shared profile `launch-<name>` and the shared
 tuning presets (`strata presets`), so the app sees them too.

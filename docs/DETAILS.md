@@ -432,7 +432,8 @@ model files stay in the OS file cache, so loading again takes seconds while that
 API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
 `before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
 `application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
-aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
+aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`; with replicas it also carries a `replicas`
+list: each replica's engine family, version, VRAM and whether it is running.
 
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
@@ -917,7 +918,8 @@ restores that prefix and leaves the parked conversation in place (the log says "
 allocation failures fall back to ordinary prompt processing. With `--layer-split` a parked conversation holds one image per
 stage. Parked snapshots are not kept across restarts; session files are. `STRATA_SNAPSHOT_FULL_CAPTURE=1` disables K/V
 retention for diagnostics. The Monitor tab's **Conversation cache** card shows parked, restored and evicted counts and the
-prompt tokens the cache gave back; `/metrics` has the same under `"conversation_cache"`.
+prompt tokens the cache gave back; `/metrics` has the same under `"conversation_cache"`. With replicas these counts are
+sums over every replica's log.
 
 The opt-in block exchange is for the Qwen3.8-Flash-Next CUDA engine: a single, non-batched session with host-backed
 streaming K/V and a whole conversation returned from the RAM cache. A draft layer, if used, also needs a verified

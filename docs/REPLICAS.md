@@ -76,7 +76,8 @@ In PowerShell, `--%` passes the quoted pipe through to the batch file. In Comman
 The batch file uses the model selected in that checkout. The Terminal saves the topology with a named launch preset
 when you pass `--save-preset NAME`. Explicit groups supply the card selection, so leave out `--gpu` and `--gpu-roles`
 (`--gpus` in source setup). Separate groups with `|` and the cards in each group with commas. An entry without a family
-uses the primary engine.
+uses the primary engine. `--backend` cannot be combined with a `--replicas` spec that names families: the spec names
+each replica's family, and the launch refuses the pair.
 
 **Each family numbers its own cards.** A CUDA entry's card `0` is the first NVIDIA card, numbered as `nvidia-smi`
 numbers them; a HIP entry's card `0` is the first AMD card, numbered as the HIP runtime numbers them. The same number
@@ -86,7 +87,9 @@ refuses at start and says which.
 **Both engine packages must be installed.** Terminal launch can fetch missing standard packages, and
 `strata update --backend amd` or `strata update --backend nvidia` can install them ahead of time. For a model with
 its own engine component, such as Qwen4-35B-A3B, install that model's engine package for each family first.
-Source startup uses installed packages. For a run config with a fixed local engine executable, give each replica that
+Source startup checks before it compiles or downloads that every family the spec names has its engine package
+installed, and names the missing one with the `strata update --backend <family>` hint. For a run config with a fixed
+local engine executable, give each replica that
 uses a different backend its own executable in the JSON config. The startup lines name the engine family and cards
 assigned to each replica.
 
@@ -109,6 +112,8 @@ runs on the replica the router picked, and its state stays there.
 Host RAM: every engine keeps its own copy of the experts, so two replicas need two copies. `"replica_shared_arena":
 true` (opt-in) backs all replicas' expert arenas with one shared memory object, so the experts are in RAM once; the
 first engine to start reads them in and the others skip the read. Without it each replica's start reads its own copy.
+The arena is refused, with a logged reason, when the replicas' engines are different versions or the model is a .strata
+build: that engine does not take the flag.
 
 Graphics memory: each replica holds the whole model plus its own session state, as one engine on one card group does.
 
@@ -118,11 +123,12 @@ CPU cores: on Linux the replicas get disjoint physical cores, so the engines' ho
 ## Limits
 
 - The desktop app has no replica picker.
-- The Monitor samples the per-card graphs with the primary engine family's tool. On a mixed pair the AMD card's graph
-  stays empty, because its card number belongs to the HIP runtime's numbering. The per-replica rows the server reports
-  are correct.
-- The image reader (`strata-vision`) is the server's own one process, whatever the number of replicas; a request with
-  pictures goes through the same router as any other.
+- The Monitor, the web page, the stall detector and the free-VRAM guard read each replica's card with its own engine
+  family, and label cards with their family when a run spans families (GPU 0 CUDA, GPU 0 HIP). Known limit: the
+  PCIe-bottleneck note is still keyed by the bare index, so on a mixed run it may attribute a reading to the wrong card.
+- The image reader (`strata-vision`) is the server's own one process, whatever the number of replicas; it follows the
+  FIRST replica entry's engine family and card, so order the entries so the family that can read pictures for the model
+  comes first. A request with pictures goes through the same router as any other.
 - The two engines can answer the same prompt differently. Builds for different card families are not bit-identical;
   that is expected, not a defect to report.
 - No session hand-over between replicas (unlike split-serving, [SPLIT_SERVE.md](SPLIT_SERVE.md)): a conversation stays

@@ -144,7 +144,7 @@ Record the actual CPU, compiler, model and validation results when reporting an 
 
 `strata launch` and the app start the engine installed in Strata's component folder, not the one in your checkout. To use your own build,
 run `strata components add-build <folder>`, where the folder holds the engine program you built (`strata`, its libraries and `BUILD.json`).
-Strata first checks that the program runs on this computer (`strata --version`) and is for this computer's kind of graphics card. It then
+Strata first checks that the program runs on this computer (`strata --version`) and is for a kind of graphics card this computer has, even when it is not the one detected first. It then
 copies it in as a local engine, not signed by Strata, and uses it from then on. `strata components engines` and `strata doctor` show it as
 a local build. Strata never switches to a local build by itself, not even when it is newer than the released engines.
 `strata components use newest` goes back to the released engines, and `strata components remove <folder>` deletes the local build.
