@@ -209,8 +209,8 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d](2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti, Quadro P6000 | 7 |
 | [2026-12-06-standard-rtx-3090-qwen4-ultra](2026-12-06-standard-rtx-3090-qwen4-ultra/) | [Benchmark] Qwen4-35B-A3B Ultra on RTX 3090 (Ampere, sm_86): standard results + Loop silently off when model_name is changed | 1 |
 | [2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd](2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 9 |
-| [2026-12-09-standard-arc-gpu-37c8864f](2026-12-09-standard-arc-gpu-37c8864f/) | Strata standard benchmark: Intel Arc GPU | 12 |
-| [2026-12-09-standard-arc-gpu-7084551e](2026-12-09-standard-arc-gpu-7084551e/) | Strata standard benchmark: Intel Arc GPU | 12 |
+| [2026-12-09-standard-arc-gpu-37c8864f](2026-12-09-standard-arc-gpu-37c8864f/) | Exploratory community benchmark run: Intel Arc GPU (draft protocol; not a standard result) | 12 |
+| [2026-12-09-standard-arc-gpu-7084551e](2026-12-09-standard-arc-gpu-7084551e/) | Exploratory community benchmark run: Intel Arc GPU (draft protocol; not a standard result) | 12 |
 
 ## Loose files
 

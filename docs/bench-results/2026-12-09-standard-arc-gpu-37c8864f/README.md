@@ -2,7 +2,7 @@
 > a claim of profile conformance. The protocol (`strata-qwen38-thinking-v1-draft.1`)
 > is a draft, and the model measured in this run is a coder derivative, not the
 > declared `qwen3.8-flash-next-thinking` profile.
-# Strata standard benchmark: Intel Arc GPU
+# Exploratory community benchmark run: Intel Arc GPU (draft protocol; not a standard result)
 
 Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261209T093635Z-37c8864f`, started 2026-12-09T09:36:35Z. **Status: complete.**
 
