@@ -45,7 +45,7 @@ class BenchTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         # The telemetry sampler reads the machine's real GPU on a timer; a card's first reading lands
         # between two benchmark runs and makes their reported environments differ. Use no GPU.
-        patcher = mock.patch("serve.telemetry.gpu_reader", lambda index=0, amd=False: _NoGpu())
+        patcher = mock.patch("serve.telemetry.gpu_reader", lambda index=0, family=None: _NoGpu())
         patcher.start()
         self.addCleanup(patcher.stop)
         tok = ByteTokenizer()
