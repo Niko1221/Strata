@@ -61,6 +61,15 @@ and their limits. Report what you actually measured and label estimates separate
   suite on two forms (2x PG500 NUMA-local: chat decode 104.5, 16K prompt 3 620.6, agent 112.5;
   3-card even 13/14/13: chat 105.3, 16K prompt 4 161.3, agent 110.5), plus single-card and
   3-replicated-instance observations, MTP acceptance 33-51 %, and a llama.cpp b12973 comparison.
+- [2026-12-04: RTX 5070 Ti 16 GB, Ryzen 5 7600X, 61.7 GiB RAM](bench-results/2026-12-04-community-rtx-5070ti-qwen4-35b-a3b-q4_k_m-mtp/README.md):
+  Qwen4-35B-A3B Q4_K_M with an MTP draft packed by `tools/qwen4_mtp_rt.py` from the standalone
+  `MTP/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` sidecar; prompt-lookup speculation (`--spec 2`) versus the neural
+  IQ4_NL MTP drafter (`--spec 4 --spec-min-p 0.5`), 131,072-token context; chat decode +20.2 % and agent
+  decode +25.0 % (medians of 3, engine timings), internal wall-clock A/B tg +20.9 %, pp50k roughly flat,
+  F30-F35 correct and needle BRUME-42 found on both passes (anti-cache prompt_tokens=50345 every 50k
+  pass), VRAM +34 MiB; draft accepts 74.9 % on chat-shaped prompts. Quick community suite, not a
+  standard-protocol result. This run exercises the GGUF Q4_K_M packing path of PR #7786, which its
+  author noted was previously untested.
 - [2026-12-04: AMD Radeon VII 16 GB (gfx906), Xeon E5-2690 v3, 126 GiB RAM](bench-results/2026-12-04-community-radeon-vii-qwen4/README.md):
   Qwen4-35B-A3B UD-IQ3_XXS through a native-experts pack, 32,768-token context; decode 49.9 tok/s and first token
   0.55 s on short chat, 478.9 tok/s at a 4K prompt, 515.1 tok/s at 16K; 70.7% conversation-cache hits over an agent session.
