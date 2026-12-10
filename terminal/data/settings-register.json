@@ -71622,6 +71622,92 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SESSION_COMPRESS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_file.cpp",
+     "line": 1721,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "off",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 427
+    },
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 430
+    },
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 434
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:937"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Write compressed NVMe snapshots when OpenZL is available. The default writes original V1 files.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_DECOMPRESS_WORKERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_file.cpp",
+     "line": 864,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 996
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1000
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1015
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:937"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Set the async OpenZL decode worker count from 1 to 8. The default is 4, capped at the read queue depth.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SESSION_GOLDEN_PRINT",
    "backends": [
     "cuda-hip"
@@ -71651,6 +71737,232 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_READ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_read_ahead.hpp",
+     "line": 28,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/conversation_state.cpp",
+     "line": 811,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 902
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 915
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 995
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1016
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:935"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Select async snapshot restore or force bounded worker pread. The default is synchronous.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_READ_QD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_state.cpp",
+     "line": 829,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:935",
+    "docs/DETAILS.md:937"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Set the async snapshot restore queue to 2, 4, or 8 pinned 4 MiB slabs. The default is 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_SCOPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14574,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:931"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Separate persistent conversation cache namespaces for the same model deployment.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_TEMPLATE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14553,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "The Terminal supplies the resolved chat template path for the persistent cache identity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_TOKENIZER_DIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14549,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "The Terminal supplies the tokenizer directory for the persistent cache identity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_VISION_MMPROJ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14555,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "The Terminal supplies the vision projector path for the persistent cache identity when configured.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_VISION_MODEL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14554,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "The Terminal supplies the vision model path for the persistent cache identity when configured.",
    "retire_after": "",
    "retired_in": ""
   },
