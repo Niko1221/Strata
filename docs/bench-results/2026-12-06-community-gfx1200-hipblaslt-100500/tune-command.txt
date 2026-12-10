@@ -1,0 +1,6 @@
+# Calibration on the RX 9060 XT box, nothing else on the GPU. Tool: this tree's tune_hipblaslt
+# (docs/AMD_HIP.md, "Tuning table"), built against the system ROCm 10.2 (hipblaslt 10.2-2, library 1.5.0).
+# The binary used was built from a checkout that differs from tools/hip/tune_hipblaslt.cpp only in one #include path.
+# The cases are the 67 rows of the shipped gfx1200-hipblaslt-100202.txt (cases-67.txt is exactly this list):
+CASES=$(awk 'NR>2 {printf " --case %s,%s,%s,%s,%s", $1, $5, $2, $3, $4}' terminal/tools/hip/gfx1200-hipblaslt-100202.txt)
+./tune_hipblaslt $CASES --tuning-out gfx1200-hipblaslt-100500.txt

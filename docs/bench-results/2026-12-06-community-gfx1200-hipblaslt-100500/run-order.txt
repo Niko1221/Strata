@@ -1,0 +1,30 @@
+2026-12-06 03:59:20 U1-table: loaded after 84 s; prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+2026-12-06 04:02:36 U1-table: bench exit 0, 7 requests
+2026-12-06 04:02:49 U1-table: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-06 04:04:03 U2-none: loaded after 71 s; prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+2026-12-06 04:10:27 U2-none: bench exit 0, 7 requests
+2026-12-06 04:10:40 U2-none: prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+2026-12-06 04:11:59 U3-none: loaded after 76 s; prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+2026-12-06 04:18:36 U3-none: bench exit 0, 7 requests
+2026-12-06 04:18:49 U3-none: prefill gemm: hipBLASLt summary launches=0 fallbacks=0 unique_fallback_shapes=0
+2026-12-06 04:19:58 U4-table: loaded after 66 s; prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+2026-12-06 04:23:16 U4-table: bench exit 0, 7 requests
+2026-12-06 04:23:29 U4-table: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:02:13 V1-up-79rows: loaded after 59 s; prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+2026-12-07 00:06:00 V1-up-79rows: bench exit 0, 7 requests
+2026-12-07 00:06:13 V1-up-79rows: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:07:33 V2-up-1201tbl: loaded after 76 s; prefill gemm: hipBLASLt tuning enabled (32 rows, gfx1200, version 100500)
+2026-12-07 00:15:46 V2-up-1201tbl: bench exit 1, 6 requests
+2026-12-07 00:15:57 V2-up-1201tbl: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:19:41 V3-up-79rows: loaded after 79 s; prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+2026-12-07 00:22:43 V3-up-79rows: bench exit 0, 7 requests
+2026-12-07 00:22:56 V3-up-79rows: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:23:56 V4-up-67rows: loaded after 57 s; prefill gemm: hipBLASLt tuning enabled (67 rows, gfx1200, version 100500)
+2026-12-07 00:27:12 V4-up-67rows: bench exit 0, 7 requests
+2026-12-07 00:27:25 V4-up-67rows: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:38:28 V5-up-79rows: loaded after 61 s; prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+2026-12-07 00:41:28 V5-up-79rows: bench exit 0, 7 requests
+2026-12-07 00:41:41 V5-up-79rows: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
+2026-12-07 00:42:40 V6-up-79rows: loaded after 56 s; prefill gemm: hipBLASLt tuning enabled (79 rows, gfx1200, version 100500)
+2026-12-07 00:45:46 V6-up-79rows: bench exit 0, 7 requests
+2026-12-07 00:45:59 V6-up-79rows: prefill gemm: hipBLASLt summary launches=0 fallbacks=2 unique_fallback_shapes=2
