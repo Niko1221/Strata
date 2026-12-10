@@ -114,6 +114,11 @@ const cases = {
     const c = H.parseChatMarkdown(exportrd, 1, 0.5);
     assert.equal(c.messages[1].text, "answer", "thinking is still dropped");
   },
+  import_keeps_export_shaped_markup_inside_fenced_code() {
+    const code = "~~~html\n<details><summary>Thinking</summary>\nexample\n</details>\n~~~";
+    const chat = H.parseChatMarkdown("## You\n\nShow markup\n\n## Model\n\n" + code + "\n");
+    assert.equal(chat.messages[1].text, code);
+  },
   rewind_a_question() {
     const m = convo();
     const plan = H.rewind(m, 2);
