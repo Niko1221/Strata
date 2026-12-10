@@ -693,7 +693,7 @@ class Hog:
                 self.proc.kill()
 
 
-FACT_RE = re.compile(r"experts?.*(gpu|vram|host|ram|resident)|hit.?rate|cache.?hit|hits?=|expert cache|offload", re.I)
+FACT_RE = re.compile(r"experts?\b.*(gpu|vram|host|ram|resident)|hit.?rate|cache.?hit|hits?=|expert cache|offload", re.I)
 
 
 def engine_facts(elog: str, api: "Api"):
