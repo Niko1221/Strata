@@ -2491,8 +2491,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["args"] = strip_draft_flags(args)
             return Decision(asked, "mtp", NOT_SUPPORTED)
         if fit == "family":                                       # a Qwen3.8-Flash-Next-family file the drafter was not made for (other sizes): the MTP, and the person is told
-            cfg["args"] = strip_draft_flags(args)
-            return Decision(asked, "mtp", NOT_SUPPORTED)
+            cfg["args"] = strip_draft_flags(args)                 # (unless the MTP is what they named: then there is nothing to explain, and on a
+            return Decision(asked, "mtp", "" if asked == "mtp" else NOT_SUPPORTED)   # Qwen4 GGUF build DFlash2 by name does run, #8809)
         if asked == "auto" and qwen4_auto_plain(backend, name, vram_mib):             # Qwen4 Ultra on a CUDA card that cannot hold its experts: Auto starts it plain (qwen4_fit.MTP_AUTO_OFF_BUILDS); a named MTP still wins
             cfg["mtp"] = False
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
