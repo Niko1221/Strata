@@ -3829,6 +3829,9 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
     check("gdn_conv");
 }
+void gdn_l2(float* h, int64_t T, float eps, void* stream) {   // the q/k L2 norm the PHOTON coarse conv must match
+    gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
+}
 // The recurrence dispatch, shared by the two entry points below so the state-only form cannot drift from the full
 // one.  `with_out` false runs exactly the same kernels minus the output normalization (the CUDA-only KVA path).
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,

@@ -5699,6 +5699,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const auto& photon_gate = strata::kernels::photon_adapter_weights().gdn_gates[gdn_index];
                         strata::kernels::launch_photon_coarse_conv(conv, m.qkv, (const float*) wc->data, m.hbuf,
                                                                    T, g.ssm_conv_channels, (cudaStream_t) m.cs);
+                        // The stock gdn_conv folds the q/k L2 norm into the conv; the coarse conv does not, and the
+                        // delta-rule recurrence needs unit-norm k (else I - beta*k*k^T diverges). Apply the same norm.
+                        gdn_l2(m.hbuf, T, EPS, m.cs);
                         if (photon_gate.v_scale)
                             strata::kernels::launch_photon_gdn_scale_v(m.hbuf, photon_gate.v_scale, T,
                                                                         g.ssm_conv_channels,
