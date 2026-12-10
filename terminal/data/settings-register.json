@@ -60390,6 +60390,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_ATTN_P2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4512,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4641,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": 0,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA sm_80+ G<=8 QSA prompt attention fast paths (0=default 0-ULP Free-Half i8v3, 1=2-pass Q.K + Free-Half s16 P.V, 2=2-pass Q.K + Free-Half u16 P.V, 3=3-pass split3 Q.K + Free-Half u16 P.V transposed fused-gate p2t)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_ATTN_Q4",
    "backends": [
     "cuda-hip",
@@ -82701,5 +82740,6 @@
     "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
    }
   }
- ]
+ ],
+ "count": 2060
 }
