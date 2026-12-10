@@ -1574,6 +1574,10 @@ struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
+    // super-chunk (STRATA_Q36_SUPER_CHUNK=N): T<=N*tmax rows live in xsuper/hsuper; the per-chunk buffers keep tmax
+    int super_n = 1;
+    float *xsuper = nullptr, *hsuper = nullptr;
+    int32_t *tok_super = nullptr, *pos_super = nullptr;
     int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
@@ -1970,6 +1974,19 @@ struct Engine {
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
+        if (const char* v = std::getenv("STRATA_Q36_SUPER_CHUNK")) super_n = std::max(1, std::min(64, std::atoi(v)));
+        if (super_n > 8) {   // xsuper + hsuper take 32 MiB per 2048-token chunk, 2 GiB at N=64
+            std::fprintf(stderr, "strata-q36: super-chunk capped at 8 (requested %d)\n", super_n);
+            super_n = 8;
+        }
+        if (super_n > 1) {
+            xsuper = dalloc((size_t) T * super_n * N);
+            hsuper = dalloc((size_t) T * super_n * N);
+            tok_super = dalloc_t<int32_t>((size_t) T * super_n);
+            pos_super = dalloc_t<int32_t>(64);   // one start position per sub-chunk (super_n <= 64)
+            std::fprintf(stderr, "strata-q36: super-chunk %d x %zu tokens, x+h buffers %.0f MiB\n",
+                         super_n, T, 2.0 * (double) T * (double) super_n * (double) N * 4.0 / 1048576.0);
+        }
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
@@ -3043,6 +3060,50 @@ struct Engine {
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
+
+    /// Super-chunk (STRATA_Q36_SUPER_CHUNK=N): T rows (<= super_n * tmax) are embedded and normed once, then every layer
+    /// runs its sub-chunks back to back with the layer's experts staged ONCE — stream_take is called here, not in layer.
+    /// The per-chunk buffers stay tmax-sized; only hsuper grows (N * 16 MiB per 2048 tokens), and each sub-chunk is copied
+    /// through h in and out.  The GDN recurrence and the KV writes still walk the tokens in order, so the bits do not move.
+    void forward_super(int T, int64_t p0, int chunk, int heads) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        if (profile) cudaEventRecord(prof_c, st);
+        if (main_hybrid && use_mmq) {
+            std::vector<int> seq;
+            for (size_t l = 0; l < m->layers.size(); ++l)
+                if (lhy(l)) seq.push_back((int) l);
+            stream_begin(seq);
+        }
+        K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_super, T, N, xsuper, st);
+        k_rms<<<T, kThreads, 0, st>>>(xsuper, m->layers[0].attn_norm, hsuper, N, m->eps);
+        const int nsub = (T + chunk - 1) / chunk;
+        int32_t hpos[64];
+        for (int k = 0; k < nsub && k < 64; ++k) hpos[k] = (int32_t) (p0 + (int64_t) k * chunk);
+        CK(cudaMemcpyAsync(pos_super, hpos, (size_t) std::min(nsub, 64) * 4, cudaMemcpyHostToDevice, st));
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const bool last = l + 1 == m->layers.size();
+            // stream_take only when the streamed path is armed: stream_begin() above needs main_hybrid && use_mmq,
+            const uint8_t* sb = (main_hybrid && use_mmq && lhy(l)) ? stream_take((int) l) : nullptr;
+            const float* wn = last ? m->out_norm : m->layers[l + 1].attn_norm;
+            int k = 0;
+            for (int off = 0; off < T; off += chunk, ++k) {
+                const int Tsub = std::min(chunk, T - off);
+                CK(cudaMemcpyAsync(h, hsuper + (size_t) off * N, (size_t) Tsub * N * 4, cudaMemcpyDeviceToDevice, st));
+                layer(m->layers[l], l, Tsub, p0 + off, pos_super + k, false, false, wn, h, sb);
+                CK(cudaMemcpyAsync(hsuper + (size_t) off * N, h, (size_t) Tsub * N * 4, cudaMemcpyDeviceToDevice, st));
+            }
+            if (sb) stream_done();
+        }
+        if (heads > 0) head_rows(hsuper + (size_t) (T - heads) * N, heads, logits, pick);
+        if (profile) {
+            cudaEventRecord(prof_d, st);
+            cudaEventSynchronize(prof_d);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, prof_c, prof_d);
+            t_total += (double) ms;
+        }
+    }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
         const auto& g = m->g;
@@ -3724,7 +3785,11 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, T);
-            forward(T, pos, i + T == n ? 1 : 0, false, false);
+            if (super_n > 1 && T > tmax && !(m->has_mtp && mtp_d > 0)) {
+                CK(cudaMemcpyAsync(tok_super, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                forward_super(T, pos, tmax, i + T == n ? 1 : 0);
+            } else
+                forward(T, pos, i + T == n ? 1 : 0, false, false);
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
