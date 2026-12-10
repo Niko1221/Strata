@@ -81,21 +81,27 @@ int main() {
         if (!ok(cudaMalloc(&w.dev, bytes), "W") || !ok(cudaMemcpy(w.dev, h.data(), bytes, cudaMemcpyHostToDevice), "W copy")) return 1;
         ws.push_back(w);
     }
-    int64_t max_k = 0, max_n = 0;
-    for (const Weight& w : ws) { if (w.s.K > max_k) max_k = w.s.K; if (w.s.N > max_n) max_n = w.s.N; }
+    int64_t max_k = 0, max_production_n = 0;
+    for (const Weight& w : ws) {
+        if (w.s.K > max_k) max_k = w.s.K;
+        if (w.s.production && w.s.N > max_production_n) max_production_n = w.s.N;
+    }
     const int64_t Ts[] = {16, 64, 512, 4096};
     const int64_t Tmax = 4096;
     uint16_t* X = nullptr;
-    float* Y[2] = {nullptr, nullptr};
-    if (!ok(cudaMalloc((void**) &X, (size_t) Tmax * max_k * 2), "X") || !ok(cudaMalloc((void**) &Y[0], (size_t) Tmax * max_n * 4), "Y0") ||
-        !ok(cudaMalloc((void**) &Y[1], (size_t) Tmax * max_n * 4), "Y1"))
-        return 1;
+    if (!ok(cudaMalloc((void**) &X, (size_t) Tmax * max_k * 2), "X")) return 1;
     fill_f16<<<(unsigned) ((Tmax * max_k + 255) / 256), 256, 0, st>>>((__half*) X, Tmax * max_k, 17u, 2.0f);
     if (!ok(cudaStreamSynchronize(st), "fill")) return 1;
 
     int bad = 0, bad_other = 0, checked = 0;
     for (const Weight& w : ws) {
+        // Keep padded rows in the production checks without reserving the output head's stride for them.
+        const int64_t ldy = w.s.production ? max_production_n : w.s.N;
+        const size_t stride_bytes = (size_t) ldy * sizeof(float);
         for (const int64_t T : Ts) {
+            const size_t output_bytes = T * stride_bytes;
+            float* Y = nullptr;
+            if (!ok(cudaMalloc((void**) &Y, output_bytes), "Y")) return 1;
             std::vector<uint8_t> out[2];
             for (int on = 0; on < 2; ++on) {
 #ifdef _WIN32
@@ -106,16 +112,17 @@ int main() {
                 strata::prefill::Gemm gemm;          // a fresh one reads the variable at its first native()
                 std::string err;
                 if (!gemm.init(st, scratch_elems, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
-                cudaMemset(Y[on], 0xff, (size_t) T * max_n * 4);
+                if (!ok(cudaMemsetAsync(Y, 0xff, output_bytes, st), "Y memset")) return 1;
                 for (int rep = 0; rep < (on ? 2 : 1); ++rep)   // cached: the first call fills the cache, the second reads it
-                    gemm.native(X, qts[w.s.qt].type, w.dev, Y[on], T, w.s.N, w.s.K, max_n, 0.0f);
+                    gemm.native(X, qts[w.s.qt].type, w.dev, Y, T, w.s.N, w.s.K, ldy, 0.0f);
                 if (!ok(cudaStreamSynchronize(st), "run") || !ok(cudaDeviceSynchronize(), "device")) return 1;
-                out[on].resize((size_t) T * max_n * 4);
-                cudaMemcpy(out[on].data(), Y[on], out[on].size(), cudaMemcpyDeviceToHost);
+                out[on].resize(output_bytes);
+                if (!ok(cudaMemcpy(out[on].data(), Y, out[on].size(), cudaMemcpyDeviceToHost), "Y readback")) return 1;
             }
+            if (!ok(cudaFree(Y), "Y free")) return 1;
             long long diff = 0;
             for (int64_t r = 0; r < T; ++r)
-                if (std::memcmp(&out[0][(size_t) r * max_n * 4], &out[1][(size_t) r * max_n * 4], (size_t) w.s.N * 4) != 0) ++diff;
+                if (std::memcmp(&out[0][r * stride_bytes], &out[1][r * stride_bytes], (size_t) w.s.N * sizeof(float)) != 0) ++diff;
             const bool fits = w.s.N * w.s.K <= scratch_elems;
             if (w.s.production) ++checked;
             if (diff || !w.s.production)
