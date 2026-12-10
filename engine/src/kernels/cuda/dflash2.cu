@@ -2155,6 +2155,15 @@ static int df2_q4_auto(int rows) {
         return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
                (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
     });
+    // gfx1200 (RX 9060 XT, 8 columns, cold weights, bench medians): one warp a row (31) up to 3072 rows, 2 warps x 4 rows (42) above; bitwise the same results.
+    // Qwen4 (20 runs): down 36.0 -> 28.4 us, fc 58.1 -> 49.1, qkv 15.8 -> 12.6, o 11.4 -> 10.1, gate+up 58.4 -> 51.0.  Flash-Next (10 runs): down 60.4 -> 44.0,
+    // fc 103.5 -> 81.6, o 30.1 -> 23.9, kv 13.6 -> 12.2, qkv (6144 rows) 36.7 -> 35.9, gate+up 83.5 -> 80.2.  gfx1201 keeps the table below.
+    static strata::core::PerDeviceFlag<> gfx1200_dev;
+    if (gfx1200_dev.get(dev, [](int d) {
+            cudaDeviceProp p;
+            return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1200");
+        }))
+        return rows <= 3072 ? 31 : 42;
     if (rdna34) return rows <= 640 ? 31 : 26;
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
