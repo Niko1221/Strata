@@ -355,6 +355,36 @@ overwrite local branches or edits just to make `git pull` succeed.
 
 ## Logs and bug reports
 
+### A streamed answer ends early or the saved answer is incomplete
+
+For `POST /v1/chat/completions`, compare the same request at three boundaries before deciding where content was lost:
+
+1. **Server record.** On a private test instance, use the [API request monitor](DETAILS.md#api-request-monitor)
+   (`api_monitor: true`, or `terminal/serve/server.py --api-monitor`) to inspect the request and recorded answer.
+   Check its truncation indicators: a bounded monitor record is not evidence that the model omitted the rest.
+   The monitor assembles server-side content; it is not a capture of what the client received or of native token IDs.
+2. **Client receipt.** Retain the HTTP status, received SSE events, any stream error, the response's `finish_reason`,
+   and whether `data: [DONE]` arrived. A connection ending is not a completion marker. `[DONE]` alone is not success
+   either: an error event can precede it. Keep ordinary content, reasoning and tool-call arguments separate.
+3. **Saved result.** Assemble the received content in event order and compare it with the client's saved answer.
+   Compare like representations: raw SSE framing is different from decoded content. Do not repair malformed JSON
+   or replace the failed answer with a retry before preserving the original.
+
+Use a synthetic, non-sensitive request and correlate the monitor row and client record by time and request details.
+The monitor ID and the `chatcmpl-...` response ID are different identifiers; do not assume they match. A new request
+is a new observation, even with the same prompt. Include relevant stop sequences, output limits and `response_format`
+in the report, without keys or private inputs.
+
+If the server record is complete but client receipt is shorter, investigate delivery or client assembly. If receipt
+is complete but storage differs, investigate persistence. If the same malformed text is present at every observed
+boundary, this narrows the search upstream of those boundaries; it does not identify the model's internal cause.
+When a record is truncated or missing, leave that boundary unresolved.
+
+Requesting JSON in a prompt is different from enabling [JSON output validation](DETAILS.md#streaming-and-tool-calls): a normal
+finish does not prove valid JSON or a correct answer. For validated JSON streams, inspect in-band errors as well.
+These instructions describe Chat Completions; `/v1/responses` uses different terminal events. Share only the short,
+redacted excerpts needed to show the mismatch, together with the versions and environment listed below.
+
 **Sending logs for a bug report.**
 - **App:** Settings → Engine → Diagnostics → View logs → Save logs. It writes one text file,
   `strata-diagnostics-<date>.txt`, into your Downloads folder and shows where. It holds the engine's messages, the failed
