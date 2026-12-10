@@ -45,18 +45,27 @@ cmake -S engine/sycl -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_C
     -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=${IQ_DECODE_FAST:-ON} ${aot:+"-DSTRATA_SYCL_AOT=$aot"} "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake   # STRATA_CMAKE_EXTRA: e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp
 cmake --build "$build" --target strata -j "$jobs"
 
+# The picture reader: terminal/tools/vision, the own tower's CPU build (no llama.cpp/mtmd, no oneAPI runtime at
+# start), the same reader the CUDA packages carry.  The SYCL packages left it out, so Qwen4 pictures were always off
+# on Intel (#8078).  STRATA_PORTABLE=ON: an AVX2 baseline, so the package runs on older x86 CPUs too.
+vision_build=${BUILD_VISION_DIR:-$repo/build-vision-sycl}
+cmake -S terminal/tools/vision -B "$vision_build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE=ON
+cmake --build "$vision_build" --target strata-vision -j "$jobs"
+
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
 commit=${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}   # a git archive has no .git: pass COMMIT=
 stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-sycl-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$build/strata" "$stage/"
+cp "$vision_build/bin/strata-vision" "$stage/"
 code=${aot:+AOT $aot}; code=${code:-JIT from SPIR-V}
-echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false}" > "$stage/BUILD.json"
+echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"vision\": \"cpu\"}" > "$stage/BUILD.json"
 # libsycl and the MKL SYCL libraries come through ldd; the Unified Runtime adapters (level zero, opencl) are dlopen'd, so they are named
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" \
     --also 'libur_adapter_level_zero*.so*' --also 'libur_adapter_opencl*.so*' --bundle-system 'libz.so.1' --out "$stage"
 pkg_sym="$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-sycl"
-symbols_keep elf "$repo" "$pkg_sym" "$stage/strata"   # strip BEFORE patchelf so objcopy never leaves .dynstr outside PT_LOAD (#7663)
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-vision"   # strip BEFORE patchelf so objcopy never leaves .dynstr outside PT_LOAD (#7663); the reader too
 # RUNPATH $ORIGIN on the engine and on every bundled library (the same way tools/packaging/build_hip_linux.sh does it)
 for f in "$stage/strata" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"

@@ -6,7 +6,8 @@
 
 Without --exe it configures and builds engine/sycl (icx 2026.x under the Visual Studio environment of --vcvars, AOT for --aot, default bmg-g31 = Arc Pro B70)
 with `-DSTRATA_SYCL_PARITY=OFF` and no oneMKL (the Windows build uses the engine's own XMX dense GEMM), at most --jobs compile jobs (default 8: the AOT device
-code is memory hungry; start with 20 GB of RAM free).  Then it stages strata.exe + BUILD.json + licences, copies the Unified Runtime adapters (ur_*.dll,
+code is memory hungry; start with 20 GB of RAM free).  Then it stages strata.exe, the CPU picture reader (`terminal/tools/vision`,
+STRATA_PORTABLE=ON: no oneAPI runtime, so it starts on a PC without oneAPI), BUILD.json + licences, copies the Unified Runtime adapters (ur_*.dll,
 umf*.dll: loaded by name at run time), lets package_engine.py bundle everything strata.exe imports (sycl9.dll and its friends from the oneAPI runtime, the
 Visual C++ runtime), and checks the result with package_engine.py --verify and binary_deps.py.  The Level Zero loader (ze_loader.dll) and the compute runtime stay the
 PC's own (the Intel graphics driver).  The package runs with a minimal PATH and no ONEAPI_ROOT: `--smoke` does that (strata.exe --help under `cmd /c` with PATH=System32 only).
@@ -110,6 +111,8 @@ def main(argv=None) -> int:
     ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70); the Windows package has no SPIR-V fallback")
     ap.add_argument("--exe", type=Path, default=None, help="package this strata.exe instead of building (its build must be the Windows no-oneMKL one)")
     ap.add_argument("--build-dir", type=Path, default=None)
+    ap.add_argument("--vision-build-dir", type=Path, default=None,
+                    help="the CPU picture reader's build folder (default build-vision-win in the repository root)")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--python", default=sys.executable)
@@ -159,7 +162,7 @@ def main(argv=None) -> int:
     try:
         shutil.copy2(exe, stage / "strata.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false}\n' % (ver, a.aot),
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false, "vision": "cpu"}\n' % (ver, a.aot),
             encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
@@ -172,6 +175,17 @@ def main(argv=None) -> int:
                 if dll.stem.lower().endswith("d"):          # the debug builds need the debug C runtime: never shipped
                     continue
                 shutil.copy2(dll, stage / dll.name)
+        # The picture reader: the own tower's CPU build (terminal/tools/vision; STRATA_PORTABLE=ON so the shipped reader
+        # runs on every AVX2 PC, not just the build machine).  The SYCL packages used to leave it out, so Qwen4 pictures
+        # were always off on Intel (#8078); the CUDA packages carry the same reader (build_vision_windows.bat).  It
+        # imports the Visual C++ runtime (bundled below for strata.exe) and no oneAPI library.
+        vision_build = a.vision_build_dir or REPO / "build-vision-win"
+        run(["cmake", "-G", "Ninja", "-S", str(REPO / "terminal" / "tools" / "vision"), "-B", str(vision_build),
+             "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=ON",
+             "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"], a.vcvars, None)
+        run(["cmake", "--build", str(vision_build), "--target", "strata-vision", "--", "-j", str(a.jobs)],
+            a.vcvars, None)
+        shutil.copy2(vision_build / "bin" / "strata-vision.exe", stage / "strata-vision.exe")
         search = ["--search", str(sbin), "--search", str(Path(a.oneapi) / "tcm" / "latest" / "bin")]
         for d in vc_redist_dirs(a.vcvars):
             search += ["--search", d]
