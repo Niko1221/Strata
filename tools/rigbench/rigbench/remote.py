@@ -107,6 +107,21 @@ class Remote:
             info["error"] = err.strip()[-400:]
         return info
 
+    def gpu_snapshot(self) -> list[dict]:
+        """One nvidia-smi reading of every GPU, for the app's sidebar."""
+        rc, out, _ = self.run("nvidia-smi --query-gpu=" + ",".join(GPU_FIELDS) + " --format=csv,noheader,nounits",
+                              timeout=20, login=False)
+        rows = []
+        for line in out.splitlines():
+            p = [x.strip() for x in line.split(",")]
+            if len(p) != len(GPU_FIELDS) or not p[0].isdigit():
+                continue
+            num = lambda v: float(v) if v.replace(".", "", 1).isdigit() else None
+            rows.append({"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]),
+                         "mem_total": num(p[4]), "power": num(p[5]), "temp": num(p[6]),
+                         "pcie_gen": num(p[8]), "pcie_width": num(p[9])})
+        return rows
+
     # ---- API port -------------------------------------------------------------------------------
     def tunnel(self, remote_port: int, remote_host: str = "127.0.0.1") -> "Tunnel":
         return Tunnel(self, remote_port, remote_host)

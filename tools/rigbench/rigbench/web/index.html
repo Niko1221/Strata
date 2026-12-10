@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RigBench</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='6' width='26' height='8' rx='2' fill='%231F7A5A'/%3E%3Crect x='3' y='18' width='26' height='8' rx='2' fill='%231F7A5A' opacity='.55'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="6" width="26" height="8" rx="2"/><rect x="3" y="18" width="26" height="8" rx="2" class="b2"/></svg>
+      <span>RigBench</span>
+    </div>
+    <label class="side-label" for="profile">Machine</label>
+    <select id="profile" class="side-select"></select>
+    <div class="rig" id="rig" aria-live="polite"></div>
+    <nav class="nav" aria-label="Pages">
+      <a href="#run" data-page="run">Test a model</a>
+      <a href="#models" data-page="models">Models</a>
+      <a href="#results" data-page="results">Results</a>
+      <a href="#machines" data-page="machines">Machines</a>
+    </nav>
+    <div class="side-foot">RigBench __VERSION__</div>
+  </aside>
+
+  <main class="main">
+    <!-- ======================================================== run -->
+    <section class="page" id="page-run">
+      <header class="head">
+        <h1>Test a model</h1>
+        <p class="lede">Pick a model and a server, then choose the tests. If the model is not on the server yet, RigBench copies it to the server's model storage first, starts the server, runs the tests and writes a report.</p>
+      </header>
+
+      <div class="live" id="live" hidden>
+        <div class="live-top">
+          <div>
+            <h2 id="live-title">Running</h2>
+            <p class="muted" id="live-sub"></p>
+          </div>
+          <div class="live-actions">
+            <a class="btn ghost" id="live-report" hidden target="_blank">Open report</a>
+            <button class="btn ghost" id="live-stop">Stop</button>
+            <button class="btn ghost" id="live-close" hidden>Close</button>
+          </div>
+        </div>
+        <ol class="track" id="track"></ol>
+        <div class="progress" id="progress" hidden><div class="bar"><i id="progress-bar"></i></div><span id="progress-text"></span></div>
+        <details class="log-wrap" id="log-wrap"><summary>Show the log</summary><pre class="log" id="log"></pre></details>
+      </div>
+
+      <ol class="steps">
+        <li class="step">
+          <span class="step-n">1</span>
+          <div class="step-body">
+            <div class="step-head"><h2>Model</h2><input type="search" id="model-filter" placeholder="Filter models" aria-label="Filter models"></div>
+            <div class="pick" id="model-pick" role="radiogroup" aria-label="Model"></div>
+          </div>
+        </li>
+        <li class="step">
+          <span class="step-n">2</span>
+          <div class="step-body">
+            <h2>Server</h2>
+            <div class="seg" id="server-pick" role="radiogroup" aria-label="Server"></div>
+            <pre class="cmd" id="server-cmd"></pre>
+            <div class="switches">
+              <label class="switch"><input type="checkbox" id="start"><span></span>Start the server with this model</label>
+              <label class="switch"><input type="checkbox" id="stop_after"><span></span>Stop the server afterwards</label>
+            </div>
+          </div>
+        </li>
+        <li class="step">
+          <span class="step-n">3</span>
+          <div class="step-body">
+            <div class="step-head"><h2>Tests</h2><label class="switch"><input type="checkbox" id="quick"><span></span>Quick run</label></div>
+            <div class="tiles" id="suites"></div>
+            <details class="more">
+              <summary>More settings</summary>
+              <div class="form-grid">
+                <label>Prompt lengths<input type="text" id="lengths" placeholder="512, 2k, 8k, 16k, 32k"></label>
+                <label>Parallel requests<input type="text" id="levels" placeholder="1, 2, 4, 8"></label>
+                <label>Recall lengths<input type="text" id="needle_lengths" placeholder="4k, 16k, 32k"></label>
+                <label>Runs per length<input type="number" id="repeats" min="1" placeholder="3"></label>
+                <label>Thinking<select id="thinking"><option value="default">Model default</option><option value="on">On</option><option value="off">Off</option></select></label>
+                <label>Model name in requests<input type="text" id="model" placeholder="The first one the server lists"></label>
+              </div>
+              <label class="switch"><input type="checkbox" id="allow_code_exec"><span></span>Run the model's code on this computer to grade the code tests</label>
+              <p class="hint">The code runs in a separate Python process with a 10-second limit. That is not a sandbox, so leave it off for models you do not trust.</p>
+            </details>
+          </div>
+        </li>
+      </ol>
+
+      <div class="launch">
+        <input type="text" id="label" placeholder="Name this run, for example: two cards, tensor parallel" aria-label="Run name">
+        <button class="btn" id="run">Start test</button>
+        <button class="btn ghost" id="check">Test connection</button>
+      </div>
+    </section>
+
+    <!-- ======================================================== models -->
+    <section class="page" id="page-models" hidden>
+      <header class="head row">
+        <div>
+          <h1>Models</h1>
+          <p class="lede">Link the folders where your models live: on the server, on this computer, on a mounted network share, or on another machine you reach over SSH. RigBench finds GGUF, Strata and safetensors models in them.</p>
+        </div>
+        <div class="head-actions"><button class="btn ghost" id="scan-all">Scan all folders</button><button class="btn" id="add-source">Add a folder</button></div>
+      </header>
+      <div class="sources" id="sources"></div>
+      <div class="table-head">
+        <h2 id="models-count">Models</h2>
+        <input type="search" id="lib-filter" placeholder="Filter models" aria-label="Filter models">
+      </div>
+      <div class="table-wrap"><table class="table" id="lib"></table></div>
+    </section>
+
+    <!-- ======================================================== results -->
+    <section class="page" id="page-results" hidden>
+      <header class="head row">
+        <div>
+          <h1>Results</h1>
+          <p class="lede">Every run keeps a report, a Markdown summary for sharing and the raw numbers. Tick two or more runs to compare them.</p>
+        </div>
+        <div class="head-actions"><button class="btn" id="compare" disabled>Compare selected</button></div>
+      </header>
+      <div class="table-wrap"><table class="table" id="runs"></table></div>
+    </section>
+
+    <!-- ======================================================== machines -->
+    <section class="page" id="page-machines" hidden>
+      <header class="head row">
+        <div>
+          <h1>Machines</h1>
+          <p class="lede">How RigBench reaches the server, where copied models go, and how each server program starts. RigBench logs in with your SSH key, so <code>ssh</code> to the server must work without a password.</p>
+        </div>
+        <div class="head-actions"><button class="btn ghost" id="add-profile">Add a server machine</button><button class="btn" id="save">Save changes</button></div>
+      </header>
+      <form id="machine-form" class="cards" autocomplete="off"></form>
+      <details class="more raw">
+        <summary>Edit the settings file directly</summary>
+        <p class="hint" id="cfg-path"></p>
+        <textarea id="cfg-raw" spellcheck="false"></textarea>
+        <button class="btn ghost" id="save-raw">Save the file</button>
+      </details>
+    </section>
+  </main>
+</div>
+
+<dialog id="dlg" aria-labelledby="dlg-title">
+  <form method="dialog" class="dlg" id="dlg-form">
+    <h2 id="dlg-title">Add a model folder</h2>
+    <label class="field">Where is it?
+      <div class="seg" id="dlg-where"></div>
+    </label>
+    <div class="browser">
+      <div class="crumbs"><input type="text" id="dlg-path" aria-label="Folder path"><button type="button" class="btn ghost small" id="dlg-go">Go</button><button type="button" class="btn ghost small" id="dlg-up">Up</button></div>
+      <div class="roots" id="dlg-roots"></div>
+      <ul class="dirs" id="dlg-dirs"></ul>
+      <p class="hint" id="dlg-info"></p>
+    </div>
+    <label class="field">Name<input type="text" id="dlg-name" placeholder="e.g. NAS models"></label>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" id="dlg-cancel">Cancel</button>
+      <button type="button" class="btn" id="dlg-ok">Add this folder</button>
+    </div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status"></div>
+<script>window.RB = {token: "__TOKEN__"};</script>
+<script src="/static/app.js"></script>
+</body>
+</html>

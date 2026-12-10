@@ -1,20 +1,24 @@
-"""The app: a small web page served on 127.0.0.1 only, opened in the default browser (macOS and Windows alike)."""
+"""The app: a web page served on 127.0.0.1 only and opened in the default browser (macOS and Windows alike)."""
 from __future__ import annotations
 
 import json
 import secrets
 import threading
+import time
 import types
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, cli, config, report, runner
+from . import __version__, cli, config, models, report, runner
+from .remote import Remote
 
 TOKEN = secrets.token_urlsafe(24)
+WEB = Path(__file__).with_name("web")
 TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json", ".csv": "text/csv; charset=utf-8",
-         ".md": "text/markdown; charset=utf-8", ".txt": "text/plain; charset=utf-8"}
+         ".md": "text/plain; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".css": "text/css; charset=utf-8",
+         ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml"}
 
 
 class Job:
@@ -23,8 +27,8 @@ class Job:
         self.thread = None
         self.lines: list[str] = []
         self.stop = threading.Event()
-        self.result = None
         self.kind = ""
+        self.state: dict = {}
 
     def busy(self):
         return bool(self.thread and self.thread.is_alive())
@@ -32,118 +36,55 @@ class Job:
     def log(self, msg):
         with self.lock:
             self.lines.append(str(msg))
-            del self.lines[:-2000]
+            del self.lines[:-3000]
 
-    def start(self, kind, fn):
+    def status(self, upd: dict):
+        with self.lock:
+            self.state.update(upd)
+
+    def start(self, kind, fn, **state):
         if self.busy():
             return False
-        self.lines, self.result, self.kind = [], None, kind
+        self.lines, self.kind, self.state = [], kind, {"phase": "begin", "progress": None, **state}
         self.stop.clear()
 
         def body():
             try:
-                self.result = fn()
+                fn()
+                self.status({"ok": True})
             except SystemExit as e:
                 self.log(f"error: {e}")
+                self.status({"ok": False, "error": str(e)})
             except Exception as e:  # noqa: BLE001
-                self.log(f"error: {type(e).__name__}: {e}")
-            self.log("— finished —")
+                self.log(f"error: {e}")
+                self.status({"ok": False, "error": str(e)})
+            self.status({"phase": "done", "progress": None, "finished": time.time()})
 
         self.thread = threading.Thread(target=body, daemon=True)
         self.thread.start()
         return True
 
+    def view(self, since: int = 0) -> dict:
+        with self.lock:
+            return {"busy": self.busy(), "kind": self.kind, "state": self.state, "count": len(self.lines),
+                    "lines": self.lines[since:] if since <= len(self.lines) else self.lines[-500:]}
+
 
 JOB = Job()
+GPU_CACHE: dict = {}
 
-PAGE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>RigBench</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"><style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#191919;--mut:#666;--line:#e4e4e4;--card:#f6f6f4;--acc:#257de0}
-@media (prefers-color-scheme:dark){:root{--bg:#191919;--fg:#efefef;--mut:#9c9c9c;--line:#333;--card:#222;--acc:#338ced}}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{padding:14px 24px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline}
-header h1{font-size:18px;margin:0}header span{color:var(--mut)}
-main{display:grid;grid-template-columns:380px 1fr;gap:20px;padding:20px 24px}
-section{background:var(--card);border-radius:8px;padding:14px 16px;margin-bottom:16px}
-h2{font-size:14px;margin:0 0 10px}label{display:block;margin:6px 0 2px;color:var(--mut);font-size:12px}
-select,input[type=text],input[type=number],textarea{width:100%;box-sizing:border-box;padding:6px 8px;
-border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
-textarea{font:12px ui-monospace,Menlo,Consolas,monospace;height:380px}
-.row{display:flex;gap:8px}.row>*{flex:1}.checks label{display:inline-block;margin-right:12px;color:var(--fg);font-size:13px}
-button{padding:7px 14px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg);
-cursor:pointer;font:inherit;margin:8px 6px 0 0}button.go{background:var(--acc);color:#fff;border-color:var(--acc)}
-button:disabled{opacity:.5;cursor:default}
-pre#log{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;height:300px;overflow:auto;
-font:12px ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;margin:0}
-table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
-td,th{border-bottom:1px solid var(--line);padding:4px 8px;text-align:left}th{color:var(--mut);font-weight:600}
-a{color:var(--acc)}.mut{color:var(--mut);font-size:12px}
-</style></head><body>
-<header><h1>RigBench</h1><span>LLM server benchmarks over SSH · VERSION</span></header>
-<main><div>
-<section><h2>Run</h2>
-<label>Machine</label><select id="profile"></select>
-<label>Server</label><select id="server"></select>
-<label>Label</label><input type="text" id="label" placeholder="e.g. qwen q2_0 both GPUs">
-<label>Tests</label><div class="checks" id="suites"></div>
-<div class="checks"><label><input type="checkbox" id="quick"> quick (a few minutes)</label>
-<label><input type="checkbox" id="start"> start server first</label>
-<label><input type="checkbox" id="stop_after"> stop server after</label>
-<label><input type="checkbox" id="allow_code_exec"> run model code here</label></div>
-<div class="row"><div><label>Prompt lengths</label><input type="text" id="lengths" placeholder="512,2k,8k,16k,32k"></div>
-<div><label>Parallel</label><input type="text" id="levels" placeholder="1,2,4,8"></div></div>
-<div class="row"><div><label>Recall lengths</label><input type="text" id="needle_lengths" placeholder="4k,16k,32k"></div>
-<div><label>Runs per length</label><input type="number" id="repeats" placeholder="3" min="1"></div></div>
-<div class="row"><div><label>Thinking</label><select id="thinking"><option>default</option><option>on</option><option>off</option></select></div>
-<div><label>Model id</label><input type="text" id="model" placeholder="first listed"></div></div>
-<button class="go" id="run">Start run</button><button id="check">Test connection</button><button id="stop">Stop</button>
-</section>
-<section><h2>Settings file</h2><p class="mut" id="cfgpath"></p>
-<textarea id="cfg" spellcheck="false"></textarea><button id="save">Save</button></section>
-</div><div>
-<section><h2>Progress</h2><pre id="log"></pre></section>
-<section><h2>Results</h2><table><thead><tr><th></th><th>run</th><th>model</th><th>decode tok/s</th>
-<th>peak total tok/s</th><th>capability</th><th>recall</th><th></th></tr></thead><tbody id="runs"></tbody></table>
-<button id="compare">Compare selected</button></section>
-</div></main>
-<script>
-const T="TOKEN";let cfg={};
-const $=id=>document.getElementById(id);
-async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
- headers:{"X-Token":T,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
- const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
-function fill(sel,items,keep){const v=sel.value;sel.innerHTML="";for(const i of items){const o=document.createElement("option");
- o.textContent=i;sel.appendChild(o)}if(keep&&items.includes(v))sel.value=v}
-function servers(){const p=(cfg.profiles||{})[$("profile").value]||{};fill($("server"),Object.keys(p.servers||{}),true)}
-async function load(){const s=await api("/api/state");cfg=s.config;$("cfgpath").textContent=s.config_path;
- if(!$("cfg").dataset.dirty)$("cfg").value=JSON.stringify(cfg,null,2);
- fill($("profile"),Object.keys(cfg.profiles||{}),true);servers();
- if(!$("suites").children.length)for(const n of s.suites){const l=document.createElement("label");
-  l.innerHTML=`<input type="checkbox" value="${n}" ${s.default_suites.includes(n)?"checked":""}> ${n}`;$("suites").appendChild(l)}
- const tb=$("runs");tb.innerHTML="";for(const r of s.runs){const tr=document.createElement("tr");
-  const c=(v)=>{const td=document.createElement("td");td.textContent=v??"–";return td};
-  const cb=document.createElement("td");cb.innerHTML=`<input type="checkbox" value="${r.name}">`;tr.appendChild(cb);
-  const a=document.createElement("td");a.innerHTML=`<a target="_blank" href="/runs/${encodeURIComponent(r.name)}/report.html"></a>`;
-  a.firstChild.textContent=r.name;tr.appendChild(a);
-  for(const v of [r.model,r.h.decode_short,r.h.peak_aggregate,r.h.capability,r.h.needle])tr.appendChild(c(v));
-  const f=document.createElement("td");f.innerHTML=`<a target="_blank" href="/runs/${encodeURIComponent(r.name)}/README.md">md</a> · <a href="/runs/${encodeURIComponent(r.name)}/requests.csv">csv</a>`;
-  tr.appendChild(f);tb.appendChild(tr)}}
-async function poll(){try{const s=await api("/api/job");const l=$("log");const end=l.scrollTop+l.clientHeight>=l.scrollHeight-5;
- l.textContent=s.lines.join("\n");if(end)l.scrollTop=l.scrollHeight;$("run").disabled=$("check").disabled=s.busy;
- if(poll.was&&!s.busy)load();poll.was=s.busy}catch(e){}setTimeout(poll,1000)}
-function opts(){const o={profile:$("profile").value,server:$("server").value,
- suites:[...$("suites").querySelectorAll("input:checked")].map(i=>i.value)};
- for(const k of["label","lengths","levels","needle_lengths","repeats","thinking","model"])o[k]=$(k).value;
- for(const k of["quick","start","stop_after","allow_code_exec"])o[k]=$(k).checked;return o}
-$("profile").onchange=servers;$("cfg").oninput=()=>$("cfg").dataset.dirty=1;
-$("run").onclick=()=>api("/api/run",opts()).catch(e=>alert(e.message));
-$("check").onclick=()=>api("/api/check",opts()).catch(e=>alert(e.message));
-$("stop").onclick=()=>api("/api/stop",{});
-$("save").onclick=async()=>{try{await api("/api/config",{text:$("cfg").value});delete $("cfg").dataset.dirty;load()}catch(e){alert(e.message)}};
-$("compare").onclick=async()=>{const names=[...$("runs").querySelectorAll("input:checked")].map(i=>i.value);
- if(names.length<2)return alert("Select two or more runs.");const r=await api("/api/compare",{names});window.open(r.url,"_blank")};
-load();poll();
-</script></body></html>"""
+
+def run_summary(d: Path) -> dict | None:
+    try:
+        run = json.loads((d / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    mf = run.get("model_file") or {}
+    return {"name": d.name, "label": run.get("label"), "started": run.get("started_utc"),
+            "model": mf.get("name") or (run.get("model") or {}).get("id"), "quant": mf.get("quant"),
+            "server": (run.get("server") or {}).get("name"), "engine": (run.get("server") or {}).get("engine"),
+            "errors": len(run.get("errors") or []), "suites": list(run.get("suites") or {}),
+            "h": report.headline(run)}
 
 
 def make_handler(config_path, port):
@@ -159,6 +100,7 @@ def make_handler(config_path, port):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
 
@@ -175,12 +117,24 @@ def make_handler(config_path, port):
         def cfg(self):
             return config.load(config_path)
 
+        def prof(self, name):
+            return config.profile(self.cfg(), name or None)
+
+        # ---------------------------------------------------------------------------------------- GET
         def do_GET(self):
-            path = unquote(urlparse(self.path).path)
-            if path == "/":
-                if self.guard(api=False):
-                    self.send(200, PAGE.replace("TOKEN", TOKEN).replace("VERSION", __version__), TYPES[".html"])
-                return
+            url = urlparse(self.path)
+            path, qs = unquote(url.path), {k: v[0] for k, v in parse_qs(url.query).items()}
+            if path == "/" or path.startswith("/static/"):
+                if not self.guard(api=False):
+                    return
+                f = WEB / ("index.html" if path == "/" else path[len("/static/"):])
+                f = f.resolve()
+                if WEB.resolve() not in f.parents or not f.is_file():
+                    return self.send(404, {"error": "not found"})
+                body = f.read_bytes()
+                if f.name == "index.html":
+                    body = body.replace(b"__TOKEN__", TOKEN.encode()).replace(b"__VERSION__", __version__.encode())
+                return self.send(200, body, TYPES.get(f.suffix, "application/octet-stream"))
             if path.startswith("/runs/"):
                 if not self.guard(api=False):
                     return
@@ -191,24 +145,54 @@ def make_handler(config_path, port):
                 return self.send(200, f.read_bytes(), TYPES[f.suffix])
             if not self.guard():
                 return
-            if path == "/api/state":
-                cfg = self.cfg()
-                runs = []
-                for d in sorted(config.runs_dir(cfg).iterdir(), reverse=True):
+            try:
+                if path == "/api/state":
+                    cfg = self.cfg()
+                    runs = [r for r in (run_summary(d) for d in sorted(config.runs_dir(cfg).iterdir(), reverse=True)
+                                        if d.is_dir()) if r]
+                    return self.send(200, {"config": cfg, "config_path": str(config_path or config.CONFIG),
+                                           "suites": runner.ALL_SUITES, "default_suites": runner.DEFAULT_SUITES,
+                                           "runs": runs, "version": __version__})
+                if path == "/api/job":
+                    return self.send(200, JOB.view(int(qs.get("since", 0))))
+                if path == "/api/library":
+                    cfg = self.cfg()
+                    _, prof = config.profile(cfg, qs.get("profile") or None)
+                    lib = models.library(prof)
+                    there = {}
+                    if qs.get("check") and lib:
+                        try:
+                            there = models.on_server(cfg, prof, lib)
+                        except Exception as e:  # noqa: BLE001
+                            return self.send(200, {"models": lib, "on_server": {}, "error": str(e),
+                                                   "scans": self.scans(prof)})
+                    return self.send(200, {"models": lib, "on_server": there, "scans": self.scans(prof),
+                                           "checked": bool(qs.get("check"))})
+                if path == "/api/gpus":
+                    name, prof = self.prof(qs.get("profile"))
+                    hit = GPU_CACHE.get(name)
+                    if hit and time.time() - hit[0] < 4:
+                        return self.send(200, hit[1])
                     try:
-                        run = json.loads((d / "run.json").read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    runs.append({"name": d.name, "model": (run.get("model") or {}).get("id"),
-                                 "h": report.headline(run)})
-                return self.send(200, {"config": cfg, "config_path": str(config_path or config.CONFIG),
-                                       "suites": runner.ALL_SUITES, "default_suites": runner.DEFAULT_SUITES,
-                                       "runs": runs})
-            if path == "/api/job":
-                with JOB.lock:
-                    return self.send(200, {"busy": JOB.busy(), "kind": JOB.kind, "lines": JOB.lines[-600:]})
+                        res = {"ok": True, "gpus": Remote(prof.get("ssh")).gpu_snapshot()}
+                    except Exception as e:  # noqa: BLE001
+                        res = {"ok": False, "gpus": [], "error": str(e)}
+                    GPU_CACHE[name] = (time.time(), res)
+                    return self.send(200, res)
+            except SystemExit as e:
+                return self.send(400, {"error": str(e)})
             self.send(404, {"error": "not found"})
 
+        def scans(self, prof):
+            lib = models.load_library()
+            out = {}
+            for src in prof.get("model_sources") or []:
+                e = lib.get(models.source_id(src)) or {}
+                out[models.source_id(src)] = {"scanned": e.get("scanned"), "error": e.get("error"),
+                                              "count": len(e.get("models") or [])}
+            return out
+
+        # ---------------------------------------------------------------------------------------- POST
         def do_POST(self):
             if not self.guard():
                 return
@@ -218,25 +202,56 @@ def make_handler(config_path, port):
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self.send(400, {"error": "bad JSON"})
+            try:
+                return self.post(path, body)
+            except SystemExit as e:
+                return self.send(400, {"error": str(e)})
+            except models.ModelError as e:
+                return self.send(400, {"error": str(e)})
+
+        def post(self, path, body):
             if path == "/api/config":
-                try:
-                    new = json.loads(body.get("text", ""))
-                    assert isinstance(new.get("profiles"), dict), "the file needs a 'profiles' object"
-                except (ValueError, AssertionError) as e:
-                    return self.send(400, {"error": f"not saved: {e}"})
-                config.save(new, config_path)
+                new = body.get("config")
+                if new is None:
+                    try:
+                        new = json.loads(body.get("text", ""))
+                    except ValueError as e:
+                        return self.send(400, {"error": f"Not saved: the JSON is not valid ({e})."})
+                if not isinstance(new, dict) or not isinstance(new.get("profiles"), dict) or not new["profiles"]:
+                    return self.send(400, {"error": "Not saved: the settings need at least one machine."})
+                config.save(config.normalize(new), config_path)
+                GPU_CACHE.clear()
                 return self.send(200, {"ok": True})
             if path == "/api/stop":
                 JOB.stop.set()
-                JOB.log("stop requested; the current test finishes first")
+                JOB.log("stop requested: the current step finishes first")
                 return self.send(200, {"ok": True})
-            if path == "/api/compare":
+            if path == "/api/browse":
                 cfg = self.cfg()
-                base = config.runs_dir(cfg)
+                _, prof = config.profile(cfg, body.get("profile") or None)
+                mode = "roots" if body.get("roots") else "browse"
+                return self.send(200, models.walker(cfg, prof, body.get("where", "this"), mode,
+                                                    body.get("path") or "~", timeout=30))
+            if path == "/api/scan":
+                cfg = self.cfg()
+                _, prof = config.profile(cfg, body.get("profile") or None)
+                srcs = prof.get("model_sources") or []
+                wanted = [s for s in srcs if body.get("source") in (None, models.source_id(s))]
+                res = {models.source_id(s): models.scan(cfg, prof, s) for s in wanted}
+                return self.send(200, {k: {"count": len(v["models"]), "error": v["error"]} for k, v in res.items()})
+            if path == "/api/compare":
+                base = config.runs_dir(self.cfg())
                 folders = [base / Path(x).name for x in body.get("names", [])]
-                out = base / "compare.html"
-                report.compare(folders, out)
+                report.compare(folders, base / "compare.html")
                 return self.send(200, {"url": "/runs/compare.html"})
+            if path == "/api/copy":
+                cfg = self.cfg()
+                pname, prof = config.profile(cfg, body.get("profile") or None)
+                mid = body.get("model_id")
+                ok = JOB.start("copy", lambda: runner.prepare_model(
+                    cfg, prof, mid, log=JOB.log, progress=lambda p: JOB.status({"progress": p}),
+                    stop_flag=JOB.stop), model_id=mid)
+                return self.send(200 if ok else 409, {"ok": ok} if ok else {"error": "Something is already running."})
             if path in ("/api/check", "/api/run"):
                 cfg = self.cfg()
                 prof, srv = body.get("profile") or None, body.get("server") or None
@@ -246,20 +261,23 @@ def make_handler(config_path, port):
                     a = types.SimpleNamespace(
                         thinking=body.get("thinking") or "default", timeout=900, quick=bool(body.get("quick")),
                         allow_code_exec=bool(body.get("allow_code_exec")), cap_tokens=4096,
-                        lengths=body.get("lengths") or None, repeats=int(body["repeats"]) if body.get("repeats") else None,
+                        lengths=body.get("lengths") or None,
+                        repeats=int(body["repeats"]) if body.get("repeats") else None,
                         gen=None, levels=body.get("levels") or None, needle_lengths=body.get("needle_lengths") or None,
                         max_context=None)
                     try:
                         settings = cli.build_settings(a)
                     except ValueError as e:
-                        return self.send(400, {"error": f"check the number lists: {e}"})
+                        return self.send(400, {"error": f"Check the number lists: {e}"})
                     suites = [s for s in body.get("suites") or [] if s in runner.ALL_SUITES]
                     if not suites:
-                        return self.send(400, {"error": "pick at least one test"})
+                        return self.send(400, {"error": "Pick at least one test."})
                     ok = JOB.start("run", lambda: runner.run(
                         cfg, prof, srv, suites, settings, body.get("label") or "", bool(body.get("start")),
-                        bool(body.get("stop_after")), body.get("model") or None, log=JOB.log, stop_flag=JOB.stop))
-                return self.send(200 if ok else 409, {"ok": ok} if ok else {"error": "a job is already running"})
+                        bool(body.get("stop_after")), body.get("model") or None, log=JOB.log, stop_flag=JOB.stop,
+                        model_id=body.get("model_id") or None, status=JOB.status),
+                        suites=suites, model_id=body.get("model_id"))
+                return self.send(200 if ok else 409, {"ok": ok} if ok else {"error": "Something is already running."})
             self.send(404, {"error": "not found"})
 
     return H

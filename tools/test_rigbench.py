@@ -138,7 +138,7 @@ def test_ui_guard(tmp_path):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{port}"
     page = urllib.request.urlopen(base + "/").read().decode()
-    assert ui.TOKEN in page
+    assert ui.TOKEN in page and "__TOKEN__" not in page
     try:
         urllib.request.urlopen(base + "/api/state")
         raise AssertionError("no token accepted")
@@ -152,4 +152,70 @@ def test_ui_guard(tmp_path):
         raise AssertionError("path escaped")
     except urllib.error.HTTPError as e:
         assert e.code in (403, 404)
+    httpd.shutdown()
+
+
+def test_models_scan_copy_and_run(tmp_path, monkeypatch):
+    from rigbench import models
+    monkeypatch.setattr(models, "LIBRARY", tmp_path / "library.json")
+    share = tmp_path / "share"
+    (share / "qwen").mkdir(parents=True)
+    for i in (1, 2):
+        (share / "qwen" / f"Qwen-Test-UD-Q4_K_XL-0000{i}-of-00002.gguf").write_bytes(b"x" * 5000)
+    (share / "qwen" / "mmproj-F16.gguf").write_bytes(b"m" * 100)
+    (share / "hf" / "Small-Model-FP8").mkdir(parents=True)
+    (share / "hf" / "Small-Model-FP8" / "config.json").write_text("{}")
+    (share / "hf" / "Small-Model-FP8" / "model.safetensors").write_bytes(b"s" * 3000)
+    store = tmp_path / "server-models"
+    httpd = fake_server()
+    started = tmp_path / "started.txt"
+    prof = {"ssh": None, "model_store": str(store),
+            "model_sources": [{"name": "share", "where": "this", "path": str(share)}],
+            "servers": {"fake": {"engine": "other", "port": httpd.server_port,
+                                 "start": f"echo {{model}} > {started}", "stop": "true"}}}
+    cfg = config.normalize({"runs_dir": str(tmp_path / "runs"), "profiles": {"here": prof}})
+    entry = models.scan(cfg, prof, prof["model_sources"][0])
+    assert entry["error"] is None
+    byname = {m["name"]: m for m in models.library(prof)}
+    gguf, hf = byname["Qwen-Test-UD-Q4_K_XL"], byname["Small-Model-FP8"]
+    assert gguf["parts"] == 2 and gguf["vision"] and gguf["size"] == 10100 and gguf["quant"] == "UD-Q4_K_XL"
+    assert hf["format"] == "Safetensors" and hf["quant"] == "FP8"
+    assert models.on_server(cfg, prof, [gguf, hf]) == {}
+    progress = []
+    path = models.copy_to_server(cfg, prof, gguf, log=lambda m: None, progress=progress.append)
+    assert path == f"{store}/Qwen-Test-UD-Q4_K_XL/Qwen-Test-UD-Q4_K_XL-00001-of-00002.gguf"
+    assert sorted(p.name for p in (store / "Qwen-Test-UD-Q4_K_XL").iterdir()) == [
+        "Qwen-Test-UD-Q4_K_XL-00001-of-00002.gguf", "Qwen-Test-UD-Q4_K_XL-00002-of-00002.gguf", "mmproj-F16.gguf"]
+    assert not any(p.name.endswith(".partial") for p in store.iterdir())
+    assert gguf["id"] in models.on_server(cfg, prof, [gguf, hf])
+    # a run with a library model that is not on the server yet: copied, then the start command gets its path
+    out = runner.run(cfg, "here", "fake", ["capability"], {"capability": {"max_tokens": 64}}, "lib", start=True,
+                     model_id=hf["id"], log=lambda m: None)
+    run = json.loads((out / "run.json").read_text())
+    assert run["model_file"]["server_path"] == f"{store}/Small-Model-FP8"
+    assert (store / "Small-Model-FP8" / "model.safetensors").stat().st_size == 3000
+    assert started.read_text().strip() == f"{store}/Small-Model-FP8"
+    httpd.shutdown()
+
+
+def test_browse_and_static(tmp_path):
+    from rigbench import models, ui
+    (tmp_path / "a").mkdir()
+    (tmp_path / "x.gguf").write_bytes(b"1")
+    res = models.walker({}, {"ssh": None}, "this", "browse", str(tmp_path))
+    assert res["dirs"] == ["a"] and res["model_files"] == 1
+    assert models.walker({}, {"ssh": None}, "this", "roots", "")["roots"]
+    cfgp = tmp_path / "config.json"
+    config.save({"runs_dir": str(tmp_path / "runs"), "profiles": {"x": {"ssh": None, "servers": {}}}}, cfgp)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ui.make_handler(cfgp, 0))
+    httpd.RequestHandlerClass = ui.make_handler(cfgp, httpd.server_port)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_port}"
+    assert b"function renderLib" in urllib.request.urlopen(base + "/static/app.js").read()
+    for bad in ("/static/../ui.py", "/static/%2e%2e/ui.py"):
+        try:
+            urllib.request.urlopen(base + bad)
+            raise AssertionError("escaped the web folder")
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
     httpd.shutdown()
