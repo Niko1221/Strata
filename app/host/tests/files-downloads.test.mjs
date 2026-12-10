@@ -106,7 +106,9 @@ test('without Control (a source checkout) the files screens say they are part of
 
 test('a model set up from the own folder of the person remembers that folder and its files, so a later load or setting change uses them again', () => {
   const source = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(source, /cfg\.own_gguf_dir/);                                  // read from the run config (the model view is in Strata's folder, not beside the files)
+  const folders = readFileSync(new URL('../server/run-config-folders.mjs', import.meta.url), 'utf8');
+  assert.match(folders, /cfg\?\.own_gguf_dir/);                               // read from the run config (the model view is in Strata's folder, not beside the files): run-config-folders.mjs (#7981)
+  assert.match(source, /const ownGgufDir=folders\.ownFolder;/);
   assert.match(source, /cfg\.own_gguf_files/);
   assert.match(source, /gguf_files:existing\.ownGgufFiles/);                   // handed to setup again
   assert.match(source, /'gguf_dir','gguf_files','prepared_beside'/);           // and allowed through installArgs
