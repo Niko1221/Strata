@@ -99,6 +99,8 @@ class ListenAddress(unittest.TestCase):
             try:
                 try:
                     c.connect()
+                except PermissionError as e:
+                    self.skipTest(f"the OS refuses a connection to IPv6 loopback (::1) on this computer: {e}")
                 except OSError as e:
                     # a box whose loopback has no ::1 (IPv6 off for lo: Boston) can listen on :: but not reach ::1
                     if e.errno in (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EAFNOSUPPORT):
@@ -113,6 +115,14 @@ class ListenAddress(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_ipv6_loopback_denied_connect_skips(self):
+        """The bind works and the OS then refuses the connect to ::1 with PermissionError (Windows WinError 10013). That skips, as a refused bind does."""
+        result = unittest.TestResult()
+        with mock.patch.object(http.client.HTTPConnection, "connect", side_effect=PermissionError(errno.EACCES, "denied")):
+            ListenAddress("test_ipv6_loopback").run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.skipped), 1)
 
 
 class HostCheck(unittest.TestCase):
