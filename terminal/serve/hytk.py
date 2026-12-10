@@ -249,6 +249,10 @@ class HyOutputParser(OutputParser):
         super().__init__(*args, **kwargs)
         self.hy = HyTranslator(type(self).markers)
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # this pack's configured opener markers
+        return (cls.markers.calls_open, cls.markers.call_open)
+
     def feed(self, delta: str):
         return super().feed(self.hy.feed(delta))
 
