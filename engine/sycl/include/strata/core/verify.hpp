@@ -20,6 +20,8 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+
+#include "strata/core/tap_plan.hpp"
 #include <functional>
 
 #include <sycl/sycl.hpp>
@@ -101,6 +103,10 @@ public:
     /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+
+    /// Prepare the resident Qwen4 shared expert Q8_0 projections before graph capture.
+    void pack_qwen4_decode_weights(size_t reserve_bytes);
+    bool qwen4_merged_down() const { return qwen4_shared_packed_; }
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -478,6 +484,8 @@ private:
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
 
+    std::vector<std::pair<const void*, uint8_t*>> qwen4_decode_packed_;
+    bool qwen4_shared_packed_ = false;
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;

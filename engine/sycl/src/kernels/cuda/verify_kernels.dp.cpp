@@ -1,9 +1,9 @@
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 // src/kernels/cuda/verify_kernels.cu - see include/strata/kernels/verify_kernels.hpp.
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #define DPCT_PROFILING_ENABLED
+#include "../../qwen4_bmg.hpp"
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -2799,6 +2799,9 @@ uint32_t* g_stats = nullptr;
 long long g_stats_layers = 0;
 long long g_stats_expert = 0;
 }
+bool resident_plan_has_aux(const int32_t* residency) {
+    return (g_mirror_table || g_usage) && in_mirror_table(residency);
+}
 void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mirror_table, int32_t* usage, long long entries) {
     g_mirror_entries = entries;
     g_usage = usage;
@@ -2818,7 +2821,15 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     int32_t* use = nullptr;                    // the layer's slice of the device routing counts, if on
     if (g_mirror_table != nullptr && in_mirror_table(res_layer)) mir = g_mirror_table + (res_layer - g_mirror_res);
     if (g_usage != nullptr && in_mirror_table(res_layer)) use = g_usage + (res_layer - g_mirror_res);
-    static const bool compact = strata::bm_default_on("STRATA_RESIDENT_PLAN_COMPACT", strata::q_of(stream)->get_device(), false);
+    auto* queue = strata::q_of(stream);
+    static const int compact_override = [] {
+        const char* value = std::getenv("STRATA_RESIDENT_PLAN_COMPACT");
+        return value && value[0] ? int(value[0] != '0') : -1;
+    }();
+    const bool compact = compact_override >= 0 ? compact_override != 0 :
+        skip == nullptr && plan_err != nullptr && mir == nullptr && use == nullptr &&
+        k == 8 && n_expert == 256 && strata::qwen4_bmg::moe() &&
+        strata::qwen4_bmg::verify(queue->get_device());
     const int threads = compact ? std::max(32, ((n_entries + 31) / 32) * 32) : kResidentPlanMax;
     uint32_t* stats = nullptr;   // STRATA_MIRROR_STATS: this layer's four counters (a fixed address, so baked at capture)
     if (g_stats != nullptr && g_stats_res != nullptr && g_stats_expert > 0 && res_layer >= g_stats_res) {
@@ -2828,7 +2839,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        strata::kprof::kp(queue, __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class resident_plan_kernel_db6b7a>>(
                 sycl::nd_range<3>(sycl::range(1, 1, threads),
                                   sycl::range(1, 1, threads)),
