@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-10: NVIDIA RTX A5000 Laptop 16 GB, i9-11950H, 63.2 GiB RAM, Windows 11](bench-results/2026-12-10-community-rtx-a5000-laptop-gpu-qwen4-35b-a3b-gsq-rco-iq3-xxs/README.md):
+  engine 0.1.77 (CUDA 13), `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS (`ISTA-DASLab` third-party quant) through a native-experts pack,
+  131,072-token context with `--kv k8v4`, `--spec 2` MTP, `--vram-reserve-mib 1280`; `tools/strata_bench.py --long`: chat decode
+  95.5 tok/s median (94.4-96.2), fresh-prompt prefill 2,099 / 2,382 / 2,408 tok/s at 4K / 16K / 32K, agent session decode 95.0 tok/s
+  with 71.3% conversation-cache hits. Speed only, no correctness checks; the community quick suite, not the standard protocol.
+  Related: #8059 (16 GB laptops), #8369 (ISTA-DASLab availability).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
