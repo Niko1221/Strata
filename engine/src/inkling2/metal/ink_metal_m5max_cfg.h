@@ -1,6 +1,6 @@
 // engine/src/inkling2/metal/ink_metal_m5max_cfg.h - Strict Opt-In Apple M5 Max Speed Path Configuration
 // Default OFF (STRATA_INK_M5MAX unset or != "1"): zero drift, unmodified efe32d018 baseline path.
-// STRATA_INK_M5MAX=1: hardware-gated to Apple M5 Max (Apple10 + Metal 4 + >=32 GPU cores + >=64 GiB UMA).
+// STRATA_INK_M5MAX=1: hardware-gated to Apple M5 Max or M5 Ultra (Apple10 + Metal 4 + >=32 GPU cores + >=64 GiB UMA).
 //   - STRATA_INK_M5MAX_EXACT=1 -> EXACT mode (lossless speedups only; 100% greedy temp=0 bit-identical to OFF)
 //   - STRATA_INK_M5MAX_EXACT=0/unset -> FAST mode (adds INT8 Q8_ROW NAX trunk, FP8_E4M3 KV, TM=8/16 NAX MoE)
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors
@@ -58,7 +58,8 @@ struct M5MaxCfg {
     }
 
     static bool hardware_matches(const std::string& name, bool apple10, bool metal4, int cores, uint64_t phys_bytes) {
-        if (name.find("Apple M5 Max") == std::string::npos) return false;
+        // M5 Ultra reports the same Apple10 / Metal 4 family as M5 Max (measured on a 64-core, 96 GiB M5 Ultra)
+        if (name.find("Apple M5 Max") == std::string::npos && name.find("Apple M5 Ultra") == std::string::npos) return false;
         if (!apple10 || !metal4) return false;
         if (cores > 0 && cores < 32) return false;
         if (phys_bytes < (64ull << 30)) return false;
@@ -79,7 +80,7 @@ struct M5MaxCfg {
         if (!hardware_matches(name, apple10, metal4, cores, phys_bytes)) {
             c.refused = true;
             std::fprintf(stderr,
-                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M5 Max (>=64 GiB); running baseline path\n",
+                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M5 Max / M5 Ultra (>=64 GiB); running baseline path\n",
                          name.c_str(), (int)apple10, (int)metal4, cores, phys_bytes / (1024.0 * 1024.0 * 1024.0));
             return c;
         }
