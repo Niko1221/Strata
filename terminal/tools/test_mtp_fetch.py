@@ -255,6 +255,24 @@ class Ranges(FetchCase):
         self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
         self.assertEqual(M.verify(str(self.out / "nothing")), [])
 
+    def test_verify_reuses_the_qwen4_source_of_the_fetched_tensors(self):
+        repo = "https://huggingface.co/%s/resolve/%s/" % (M.QWEN4_REPO, M.QWEN4_REVISION)
+        with mock.patch.object(M, "SHA256_QWEN4", HASHES):
+            with mock.patch.object(M, "REPO", repo):
+                self.fetch(Mirror())
+            # An inventory command can replace this file without fetching any tensors.
+            (self.out / "mtp-inventory.json").write_text(json.dumps({"repo": M.PINNED, "tensors": []}))
+            with mock.patch.object(M, "SHA256", {"mtp.flash_only": "0" * 64}), \
+                    mock.patch.object(sys, "argv", ["mtp_fetch.py", "verify", "--out", str(self.out)]), \
+                    mock.patch.object(M, "resolve_repo", side_effect=AssertionError("verify must be offline")):
+                with self.assertRaises(SystemExit) as clean:
+                    M.main()
+                self.assertEqual(clean.exception.code, 0)
+                (self.out / "tensors" / "mtp.a.bin").write_bytes(b"corrupt")
+                with self.assertRaises(SystemExit) as corrupt:
+                    M.main()
+                self.assertEqual(corrupt.exception.code, M.BAD)
+
 
 class Pinned(unittest.TestCase):
     def test_every_tensor_has_a_hash(self):
