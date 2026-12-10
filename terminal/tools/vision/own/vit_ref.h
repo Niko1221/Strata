@@ -39,6 +39,7 @@ private:
     // and CUDA backends do; it shows how much of a difference to mtmd is that rounding and how much is the maths.  0: no rounding (the reference).
     int act_round_ = 0;               // 0 none, 1 BF16, 2 F16
     std::vector<float> patch_w_;      // [width][3 * patch * patch], the taps summed
+    std::vector<float> patch_w2_;     // [width][2 * 3 * patch * patch], tap 0 then tap 1 (a video's frame pair; empty with one tap)
     std::vector<float> patch_b_, pos_, post_w_, post_b_, mm0_w_, mm0_b_, mm2_w_, mm2_b_;
     std::vector<Layer> layers_;
 };
