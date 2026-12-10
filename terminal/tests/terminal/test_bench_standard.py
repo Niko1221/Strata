@@ -419,6 +419,16 @@ class RunTests(StandardBase):
         self.assertIn("12 of 12", readme)
         self.assertNotIn(str(self.root), readme)
 
+    def test_a_native_strata_model_path_is_hashed(self):
+        """Hash the native model file reported by the serving runtime (#8822)."""
+        native = self.root / "Qwen4-35B-A3B-Compact.strata"
+        native.write_bytes(b"native model bytes")
+        self.server.model_file = native
+        doc, _ = self.run_standard()
+        self.assertEqual(doc["model"]["files"], [{"path": native.name, "sha256": bench_facts.sha256_file(native)}])
+        self.assertEqual(doc["run"]["status"], "complete")
+        self.assertNotIn("/model/files", doc["missing"])
+
     def test_every_null_has_a_reason_and_the_request_shape_is_complete(self):
         doc, _ = self.run_standard()
         self.assertEqual(set(doc["missing"]), set(bs.scan_nulls(doc)))

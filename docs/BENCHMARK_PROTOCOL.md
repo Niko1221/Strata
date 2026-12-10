@@ -226,8 +226,9 @@ reading needs a new protocol ID.
   stream and a long queue both count.
 - **Duration.** `required_duration_s` runs from the warm-up's dispatch to the end of the last sanity request. Hashing
   the model files and probing the machine come before it.
-- **Model files.** The runner hashes the GGUF files it can find (the server's `model_path`, every shard of a split file, and
-  files named in the profile's engine arguments). Without a file there is no hash and the run is `nonconforming`.
+- **Model files.** The runner hashes local model files it can find (the server's `model_path`, every shard of a split GGUF,
+  and model or companion files named in the profile's engine arguments). This includes native `.strata` models. Without a
+  file there is no hash and the run is `nonconforming`.
 - **Remote servers.** A server that is not on loopback gives a `nonconforming` result, because standard latency is a loopback measurement.
 
 ## Measurements
