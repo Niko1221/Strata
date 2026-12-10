@@ -212,7 +212,7 @@ inline const BwDeviceProfile& device_profile(int dev) {
                             matched = BwSku::Rtx3070Class;
                         }
                     } else if (is_sm75 && !is_laptop) {
-                        if ((str_icontains(dp.name, "2080 Ti") && sms >= 64 && sms <= 72 && vram >= 10ULL * kGiB && vram <= 13ULL * kGiB) ||
+                        if ((str_icontains(dp.name, "2080 Ti") && sms >= 64 && sms <= 72 && vram >= 10ULL * kGiB && vram <= 24ULL * kGiB) ||
                             (str_icontains(dp.name, "2080") && sms >= 44 && sms <= 52 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) ||
                             (str_icontains(dp.name, "2070") && sms >= 34 && sms <= 44 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) ||
                             (str_icontains(dp.name, "2060") && sms >= 28 && sms <= 38 && vram >= 5ULL * kGiB && vram <= 13ULL * kGiB) ||
