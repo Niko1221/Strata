@@ -77542,6 +77542,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_DEVICE_EXPERTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 133,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:444"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl/prefill",
+   "note": "Group resident Qwen4 experts on the device and submit one indexed gate/up and one down projection per layer. Supports IQ4_XS with Q4_K down and mixed Q4_K or Q5_K gate/up with Q5_K or Q6_K down.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_EXPERTS",
    "backends": [
     "sycl"

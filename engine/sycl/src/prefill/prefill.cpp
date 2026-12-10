@@ -122,6 +122,34 @@ void qsa_prompt_attn_percell(const float* q, const QsaAttnPools& pools, const in
 
 #ifndef STRATA_PREFILL_MMQ
 // A build without the llama.cpp sources (no STRATA_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.
+namespace strata::qwen4_bmg {
+bool grouped_prefill() {
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+    if (!resident() || !strata::bmg::experts_enabled() || strata::prefill::xmx::mode() != 0 ||
+        strata::bmg::env_tri("STRATA_SYCL_QWEN4_EXPERTS") == strata::bmg::Mode::Disabled ||
+        std::getenv("STRATA_DBG_NAN"))
+        return false;
+    static const bool eligible = [] {
+        const char* selected = std::getenv("STRATA_SYCL_QWEN4_DEVICE_EXPERTS");
+        if (!selected || selected[0] != '1') return false;
+        const char* mmq = std::getenv("STRATA_PREFILL_MMQ");
+        if (mmq && std::atoi(mmq) != 0) return false;
+        const auto& layout = kernels::cpu::expert_layout();
+        return layout.native && !layout.fmt.empty() &&
+               std::all_of(layout.fmt.begin(), layout.fmt.end(), [](const auto& f) {
+            const bool iq4 = f.gu_type == 23 && f.d_type == 12;
+            const bool mixed_k = (f.gu_type == 12 || f.gu_type == 13) && (f.d_type == 13 || f.d_type == 14);
+            return (iq4 || mixed_k) && !f.had_gu && !f.had_d && f.n_embd == 2048 && f.n_ff == 512 &&
+                   !f.tail_off && (f.up_off | f.down_off) % 64 == 0;
+        });
+    }();
+    return eligible;
+#else
+    return false;
+#endif
+}
+} // namespace strata::qwen4_bmg
+
 namespace strata::prefill::mmq {
 bool built() { return false; }
 bool supported(int) { return false; }
@@ -946,6 +974,7 @@ struct Prefill::Impl {
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them, ~70 us each), and the GPU idles meanwhile - measured 4.2 s of a 128K prompt's
     // 70 s at the default ring, 0.7 s with a 16-slot one.  STRATA_GROUP_COPY=1: the copies (the A/B arm).
+    int64_t* resident_groups = nullptr;   // pinned completion counter for device-grouped prefill
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
@@ -1381,6 +1410,10 @@ struct MmqPlan {
     size_t gu_max = 0, d_max = 0;
 };
 const MmqPlan& mmq_plan() {
+    if (qwen4_bmg::grouped_prefill()) {
+        static const MmqPlan grouped;  // FP16 fallback when a chunk cannot use device grouping
+        return grouped;
+    }
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -3007,6 +3040,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+    bool device_groups_used = false;
+#endif
     const auto t_start = Clock::now();
     // The prompt projections can change the floating-point path. Keep
     // the existing projection schedule unless these variants are requested.
@@ -4394,6 +4430,62 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                    const auto device_experts = [&] {
+                        if constexpr (N != 2048 || kFF != 512 || K != 8) return false;
+                        if (!qwen4_bmg::grouped_prefill() || !all_cached || m.borrowed || m.pp || m.pair_live || !m.host_res ||
+                            !m.cs->is_in_order() || std::getenv("STRATA_DBG_NAN") || !qwen4_bmg::supported(m.cs->get_device()) ||
+                            !strata::bmg::experts_enabled() || strata::prefill::xmx::mode() != 0 ||
+                            strata::bmg::env_tri("STRATA_SYCL_QWEN4_EXPERTS") == strata::bmg::Mode::Disabled ||
+                            !lay.native || use_mmq || fused_l || had_gu || had_d || m.g->n_expert != 256 ||
+                            !m.Xs || m.Xs == reinterpret_cast<uint16_t*>(m.Dm) || !m.Hh || m.Hh == m.mixed_bf)
+                            return false;
+                        const auto& f = lay.fmt[size_t(l)];
+                        const bool iq4 = f.gu_type == 23 && f.d_type == 12;
+                        const bool mixed_k = (f.gu_type == 12 || f.gu_type == 13) && (f.d_type == 13 || f.d_type == 14);
+                        if ((!iq4 && !mixed_k) || f.tail_off || (f.up_off | f.down_off) % 64) return false;
+                        bmg_direct::Qwen4Blobs blobs{m.cache->device_slot(0), {}};
+                        for (int e = 0; e < 256; ++e) {
+                            const int slot = m.host_res[l * 256 + e];
+                            if (slot < 0) return false;
+                            const auto* ptr = m.cache->device_slot(slot);
+                            if (!ptr || reinterpret_cast<uintptr_t>(ptr) % 64) return false;
+                            const size_t offset = size_t(ptr - blobs.cache);
+                            if (offset / 64 > UINT32_MAX) return false;
+                            blobs.cache_lines[e] = uint32_t(offset / 64);
+                        }
+                        if (!m.resident_groups) {
+                            m.resident_groups = sycl::malloc_host<int64_t>(1, *m.cs);
+                            if (!m.resident_groups) return false;
+                            m.owned.push_back(m.resident_groups);
+                        }
+                        if (!device_groups_used) m.cs->fill(m.resident_groups, int64_t{0}, 1);
+                        pt.mark(kPfGather, cs);
+                        const auto plan = bmg_direct::group_qwen4(*m.cs, blobs, f.up_off, f.down_off, m.ids, m.mixed_h,
+                            m.Xs, m.Hh, m.Dm, m.slot_dev, int(T), m.gemm.scratch(),
+                            size_t(m.gemm.scratch_elems()) * sizeof(uint16_t), m.resident_groups);
+                        if (!plan.experts) return false;
+                        if (mixed_k) {
+                            static std::once_flag first_k;
+                            std::call_once(first_k, [] { std::fputs("strata: Qwen4 device-grouped K-quant expert prefill\n", stderr); });
+                        }
+                        device_groups_used = true;
+                        pt.mark(kPfGemmGU, cs);
+                        if (mixed_k) bmg_direct::gate_qwen4_k(*m.cs, plan, f.gu_type);
+                        else bmg_direct::gate_qwen4(*m.cs, plan);
+                        pt.mark(kPfGemmD, cs);
+                        if (mixed_k) bmg_direct::down_qwen4_k(*m.cs, plan, f.d_type);
+                        else bmg_direct::down_qwen4(*m.cs, plan);
+                        return true;
+                    };
+                    const bool device_projected=device_experts();
+                    if (device_projected) {
+                        static std::once_flag first;
+                        std::call_once(first, [] {
+                            std::fprintf(stderr, "strata: Qwen4 device-grouped resident expert prefill\n");
+                        });
+                    } else
+#endif
                     if (fused_l) {
                         if (static bool said = false; !said) {
                             said = true;
@@ -4947,7 +5039,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 auto* starts = reinterpret_cast<int32_t*>(m.logits);
                                 m.cs->memcpy(starts, m.off.data(), (m.g->n_expert + 1) * sizeof(int32_t));
                                 bmg_rows::copy_expert_rows<true>(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, m.ids, starts);
-                            } else if (m.pp || !bmg_rows::scatter_expert_rows(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, K, N)) {
+                            } else if (m.pp || !bmg_rows::scatter_expert_rows(*m.cs, m.mixed_h, m.slot_dev, m.Xs, T, K, N,
+                                                                           N == 2048 && qwen4_bmg::grouped_prefill())) {
                                 gather_rows16(m.mixed_h, m.src_dev, m.Xs, rows_local, N, m.cs);   // the peer gathers its own rows
                             }
                             // APR: Xs is this layer's private gathered copy (rotated in fp16 storage, fp32 arithmetic)
@@ -5617,6 +5710,96 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const int next = int(qwen4_bmg::next_prompt_panel(src_h[start], first_panel));
                             return int(std::lower_bound(src_h + start + 1, src_h + end, next) - src_h);
                         };
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                        const auto* format = lay.native ? &lay.fmt[(size_t)l] : nullptr;
+                        const bool qwen4_direct = bmg_pipeline && format && !m.pp &&
+                            (!stream_all || seq_start[(size_t)l] == seq_start[(size_t)l + 1]) && !use_mmq &&
+                            !xmx2 && !f16_pairs && !compact_input && !local_hidden && !had_gu && !had_d &&
+                            N == 2048 && kFF == 512 && format->gu_type == 23 && format->d_type == 12 && !format->tail_off &&
+                            !strata::intel_gpu_xe3(m.cs->get_device()) && qwen4_bmg::grouped_prefill();
+                        bmg_direct::Batch qwen4_batches[3]{};
+                        const auto row_class = [](int rows) { return rows <= 32 ? 0 : rows <= 64 ? 1 : 2; };
+                        auto flush_qwen4 = [&](int cls) {
+                            auto& qwen4_batch = qwen4_batches[cls];
+                            if (!qwen4_batch.count) return;
+                            static std::once_flag announce_qwen4;
+                            std::call_once(announce_qwen4, [] {
+                                if (std::getenv("STRATA_TRACE"))
+                                    std::fputs("strata trace: Qwen4 resident IQ4_XS/Q4_K grouped TLA experts\n", stderr);
+                            });
+                            pt.mark(kPfGemmGU, cs);
+                            bmg_direct::gate_qwen4(*m.cs, qwen4_batch, 32 << cls);
+                            pt.mark(kPfGemmD, cs);
+                            bmg_direct::down_qwen4(*m.cs, qwen4_batch, 32 << cls);
+                            qwen4_batch.count = 0;
+                        };
+                        // The wider oneMKL panels use 1, 4 and 2 gate/up K partitions
+                        // at 129–192, 193–256 and 257–512 rows, and one down partition.
+                        const auto aligned_expert = [&](const uint8_t* blob) {
+                            const auto pointers = reinterpret_cast<uintptr_t>(blob) |
+                                reinterpret_cast<uintptr_t>(blob + format->up_off) |
+                                reinterpret_cast<uintptr_t>(blob + format->down_off);
+                            return (pointers & 63) == 0;
+                        };
+                        struct WideBatch {
+                            bmg_direct::Batch batch{};
+                            int remaining = 0;
+                            int target = 0;
+                            bool enabled = false;
+                        };
+                        WideBatch wide[2];
+                        bool use_wide = false;
+#ifndef STRATA_SYCL_NO_ONEMKL
+                        // This row class reproduces oneMKL's K order.
+                        static const bool own_dense_gemm = [] {
+                            const char* value = std::getenv("STRATA_DENSE_XMX");
+                            return value && value[0] == '1';
+                        }();
+                        use_wide = qwen4_direct && !own_dense_gemm && T >= 2048 && m.host_res && m.cache;
+                        if (use_wide) {
+                            const auto* residents = m.host_res + size_t(l) * m.g->n_expert;
+                            for (int e : order) {
+                                if (m.cnt[e] < 129 || residents[e] < 0 || !aligned_expert(m.cache->device_slot(residents[e])))
+                                    continue;
+                                const int end = m.off[e] + m.cnt[e];
+                                for (int row = m.off[e]; row < end;) {
+                                    const int next = expert_panel_end(row, end);
+                                    const int rows = next - row;
+                                    if (rows >= 129 && rows <= 256)
+                                        ++wide[rows > 192].remaining;
+                                    row = next;
+                                }
+                            }
+                        }
+#endif
+                        // Keep the final group at eight or more descriptors.
+                        const auto wide_group_size = [](int count) {
+                            return count <= 16 ? count : std::min(16, count - 8);
+                        };
+                        for (auto& group : wide) {
+                            group.enabled = group.remaining >= 8;
+                            if (group.enabled) group.target = wide_group_size(group.remaining);
+                        }
+                        auto flush_wide = [&](int family) {
+                            auto& group = wide[family];
+                            if (!group.batch.count) return;
+                            static std::once_flag announce_wide[2];
+                            std::call_once(announce_wide[family], [family] {
+                                if (std::getenv("STRATA_TRACE")) {
+                                    const char* rows = family == 0 ? "129-192" : "193-256";
+                                    std::fprintf(stderr, "strata trace: Qwen4 resident %s-row grouped TLA experts\n", rows);
+                                }
+                            });
+                            pt.mark(kPfGemmGU, cs);
+                            if (family == 0) bmg_direct::gate_qwen4_wide(*m.cs, group.batch);
+                            else bmg_direct::gate_qwen4(*m.cs, group.batch, 64);
+                            pt.mark(kPfGemmD, cs);
+                            bmg_direct::down_qwen4(*m.cs, group.batch, 128);
+                            group.remaining -= group.batch.count;
+                            group.target = wide_group_size(group.remaining);
+                            group.batch.count = 0;
+                        };
+#endif
                         auto xflush = [&]() {
                             // The copy queue submitted these slots in expert order. Waiting for the last DMA
                             // covers all staged weights in this held FP16 group.
@@ -5850,6 +6033,60 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             try {
                         const int32_t e = order[j];
                             pt.mark(kPfDequant, cs);
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                            const bool group_wide = use_wide && slot < 0 && aligned_expert(blob_dev);
+                            auto direct_class = [&](int rows) {
+                                if (rows <= 128) return row_class(rows);
+                                if (!group_wide) return -1;
+                                if (rows <= 192) return wide[0].enabled ? 3 : -1;
+                                if (rows <= 256) return wide[1].enabled ? 4 : -1;
+                                // The 257–512 and 65–128 reference panels have
+                                // the same gate/up and down K partition counts.
+                                return all_cached && rows <= 512 ? 2 : -1;
+                            };
+                            if (qwen4_direct) {
+                                if (slot < 0) {
+                                    const int end = m.off[(size_t)e] + m.cnt[(size_t)e];
+                                    bool needs_expanded = false;
+                                    for (int row = m.off[(size_t)e]; row < end;) {
+                                        int next = expert_panel_end(row, end);
+                                        const int cls = direct_class(next - row);
+                                        if (cls >= 0 && cls < 3) {
+                                            if (next - row > 256) {
+                                                static std::once_flag announce_long;
+                                                std::call_once(announce_long, [] {
+                                                    if (std::getenv("STRATA_TRACE"))
+                                                        std::fputs("strata trace: Qwen4 resident 257-512-row TLA experts share the 65-128-row batch\n", stderr);
+                                                });
+                                            }
+                                            // Consecutive pieces of this expert can share weights when
+                                            // their original GEMMs used the same K reduction.
+                                            while (next < end) {
+                                                const int after = expert_panel_end(next, end);
+                                                if (direct_class(after - next) != cls) break;
+                                                next = after;
+                                            }
+                                            auto& batch = qwen4_batches[cls];
+                                            batch.experts[batch.count++] = {
+                                                input_rows(row), blob_dev, blob_dev + format->up_off, blob_dev + format->down_off,
+                                                hidden_rows(row), m.Dm + int64_t(row) * N, next - row};
+                                            if (batch.count == 16) flush_qwen4(cls);
+                                        } else if (cls >= 3) {
+                                            const int family = cls - 3;
+                                            auto& group = wide[family];
+                                            group.batch.experts[group.batch.count++] = {
+                                                input_rows(row), blob_dev, blob_dev + format->up_off, blob_dev + format->down_off,
+                                                hidden_rows(row), m.Dm + int64_t(row) * N, next - row};
+                                            if (group.batch.count == group.target) flush_wide(family);
+                                        } else {
+                                            needs_expanded = true;
+                                        }
+                                        row = next;
+                                    }
+                                    if (!needs_expanded) return true;
+                                }
+                            }
+#endif
                             if (use_mmq) {
                                 // gather the expert into its group slot (GGUF blocks, unchanged or converted)
                                 const size_t q = j % MMQ_GROUP;
@@ -5994,6 +6231,12 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const int end = m.off[(size_t)e] + m.cnt[(size_t)e];
                             for (int row = m.off[(size_t)e]; row < end;) {
                                 const int next = expert_panel_end(row, end), rows = next - row;
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                                if (qwen4_direct && slot < 0 && direct_class(rows) >= 0) {
+                                    row = next;
+                                    continue;
+                                }
+#endif
                                 pt.mark(kPfGemmGU, cs);
                                 expert_gate_up(row, rows, m.dq_gu[q]);
                                 had_h(row, rows);
@@ -6096,6 +6339,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                         flush_f16();
                         if (stream_all && f16_pairs) give_back(consumed);
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+                        // Resident experts have disjoint input, hidden and output rows, and their
+                        // blobs stay pinned through this layer. Intervening staged work can run first.
+                        for (int cls = 0; cls < 3; ++cls) flush_qwen4(cls);
+                        flush_wide(0);
+                        flush_wide(1);
+#endif
 #if defined(STRATA_HAVE_Q4S)
                         }
 #endif
@@ -6542,6 +6792,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         std::fprintf(stderr, "strata KV prefetch: %lld layer prefixes, single existing staging pool\n",
                      (long long) kv_prefetches);
     }
+#ifdef STRATA_HAS_TLA_EXPERT_GU
+    if (device_groups_used) stats_.experts_resident += *m.resident_groups;
+#endif
     stats_.ms_total += ms_since(t_start);
     strata::kprof::window_end("prompt");   // STRATA_KPROF=1: the per-kernel table of this prompt
     if (pt.on) {

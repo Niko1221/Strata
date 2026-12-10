@@ -441,6 +441,8 @@ Qwen4 resident MoE defaults to quantize once and use compact resident plans. `ST
 
 On qualifying Battlemage GGUF builds, Control's named DFlash 2 launch uses linear verification with a six-row window. Explicit draft models and window sizes are preserved. Auto retains its plain plus lookup policy for Unsloth builds.
 
+`STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` opts in to grouped Qwen4 expert prefill on eligible Battlemage source builds with sycl-tla. Grouping changes FP32 accumulation order.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.

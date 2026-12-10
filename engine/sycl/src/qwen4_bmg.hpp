@@ -95,6 +95,7 @@ inline bool iq4() {
     }();
     return enabled && resident();
 }
+bool grouped_prefill();
 
 inline bool verify(const sycl::device& device) {
     static const bool enabled = [] {
