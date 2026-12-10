@@ -7125,6 +7125,10 @@ textarea {
 .version-row__size { font-size: var(--st-fs-sm); line-height: 20px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .version-row__fit { font-size: var(--st-fs-sm); line-height: 1.4; color: var(--st-ink-muted); }
 .version-row__fit[data-fit='ssd'], .version-row__fit[data-fit='no'] { color: var(--st-warn-text); }
+/* #8779: with details on, the version's Hugging Face repository under its row, its text in line with the row's (10px padding + 16px check + 8px gap, less its own 4px padding) */
+.version-row__source { display: inline-block; max-width: calc(100% - 30px); margin: -4px 0 4px 30px; padding: 2px 4px; border-radius: var(--st-r-sm); font-size: var(--st-fs-sm); color: var(--st-accent-text); text-decoration: none; overflow-wrap: anywhere; }
+.version-row__source:hover, .version-row__source:focus-visible { background: var(--st-surface-2); text-decoration: underline; }
+.version-row__source svg { margin-left: 4px; vertical-align: -1px; }
 .version-more { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--st-r-sm); background: transparent; color: var(--st-ink-soft); font: inherit; font-size: var(--st-fs-sm); font-weight: 600; cursor: pointer; text-align: left; }
 .version-more:hover, .version-more:focus-visible { background: var(--st-surface-2); color: var(--st-ink); }
 .version-more__chev { transition: transform var(--st-t-local) var(--st-ease-standard); }

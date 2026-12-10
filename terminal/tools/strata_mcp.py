@@ -2217,6 +2217,11 @@ class Strata:
             if not any(r["family"] == fid for r in out):
                 out.append({"family": fid, "title": u["title"], "about": u["reason"], "experimental": False, "images": False, "sizes": [], "feed": True,
                             "available": False, "unavailable_reason": u["reason"]})
+        try:                                               # #8779: who published each version and its Hugging Face repository (strata_control/publisher.py)
+            from strata_control import publisher
+            publisher.annotate(out, S)
+        except Exception:                                  # noqa: BLE001 - a name in a list: never break the model table
+            pass
         return out
 
     @staticmethod
