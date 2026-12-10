@@ -595,6 +595,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
+  # #7754: the help text is a format string with no arguments, so one unescaped % in it made `strata --help` read a
+  # string argument that was never passed and die partway through.  This runs the built binary's --help and checks it
+  # exits 0 and prints that line intact.  Only under STRATA_BUILD_TESTS: the strata executable is a GPU-build target
+  # (the cpu-check preset does not build it), and the help path needs no GPU to run.
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME strata_help COMMAND ${CMAKE_COMMAND} "-DSTRATA_EXECUTABLE=$<TARGET_FILE:strata>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/engine_help_test.cmake")
+  endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
