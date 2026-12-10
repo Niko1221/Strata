@@ -1,0 +1,68 @@
+using the server that is already running at this profile's address; it will not be stopped
+hashing model file 1/5: Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+hashing model file 2/5: Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
+hashing model file 3/5: Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf
+hashing model file 4/5: Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf
+hashing model file 5/5: expert-profile.bin
+[1/22] warmup (up to 128 tokens)
+    truncated: prompt 3.431411 tok/s, decode 10.096867 tok/s, first token 23.917342 s
+[2/22] performance-short-r1 (up to 512 tokens)
+    completed: prompt 8.440946 tok/s, decode 16.504252 tok/s, first token 9.199308 s
+[3/22] performance-prompt-4k-r1 (up to 512 tokens)
+    truncated: prompt 127.866292 tok/s, decode 15.044178 tok/s, first token 32.102153 s
+[4/22] performance-prompt-16k-r1 (up to 512 tokens)
+    truncated: prompt 165.380419 tok/s, decode 14.714039 tok/s, first token 99.191632 s
+[5/22] performance-short-r2 (up to 512 tokens)
+    completed: prompt 8.43549 tok/s, decode 17.724571 tok/s, first token 9.20532 s
+[6/22] performance-prompt-4k-r2 (up to 512 tokens)
+    truncated: prompt 147.290616 tok/s, decode 14.50277 tok/s, first token 27.879278 s
+[7/22] performance-prompt-16k-r2 (up to 512 tokens)
+    truncated: prompt 185.310205 tok/s, decode 13.949053 tok/s, first token 88.535774 s
+[8/22] performance-short-r3 (up to 512 tokens)
+    completed: prompt 8.632384 tok/s, decode 16.990419 tok/s, first token 8.995909 s
+[9/22] performance-prompt-4k-r3 (up to 512 tokens)
+    truncated: prompt 158.557372 tok/s, decode 14.444385 tok/s, first token 25.901169 s
+[10/22] performance-prompt-16k-r3 (up to 512 tokens)
+    truncated: prompt 186.593974 tok/s, decode 13.70523 tok/s, first token 87.922179 s
+[11/22] sanity-I1 (up to 2048 tokens)
+    completed: prompt 9.066584 tok/s, decode 19.712033 tok/s, first token 9.123012 s
+[12/22] sanity-I2 (up to 2048 tokens)
+    completed: prompt 9.642478 tok/s, decode 20.932378 tok/s, first token 9.410729 s
+[13/22] sanity-I3 (up to 2048 tokens)
+    completed: prompt 9.027092 tok/s, decode 9.500197 tok/s, first token 9.494604 s
+[14/22] sanity-I4 (up to 2048 tokens)
+    completed: prompt 8.793876 tok/s, decode 9.719246 tok/s, first token 8.150844 s
+[15/22] sanity-R1 (up to 2048 tokens)
+    completed: prompt 161.450807 tok/s, decode 18.52587 tok/s, first token 25.416321 s
+[16/22] sanity-R2 (up to 2048 tokens)
+    completed: prompt 162.766999 tok/s, decode 19.972918 tok/s, first token 25.209805 s
+[17/22] sanity-R3 (up to 2048 tokens)
+    completed: prompt 174.737606 tok/s, decode 15.674473 tok/s, first token 93.849743 s
+[18/22] sanity-R4 (up to 2048 tokens)
+    completed: prompt 173.462649 tok/s, decode 17.729208 tok/s, first token 94.590869 s
+[19/22] sanity-T1 (up to 2048 tokens)
+    completed: prompt 17.285855 tok/s, decode 21.404584 tok/s, first token 18.886015 s
+[20/22] sanity-T2 (up to 2048 tokens)
+    completed: prompt 17.833568 tok/s, decode 18.071045 tok/s, first token 18.862695 s
+[21/22] sanity-T3 (up to 2048 tokens)
+    completed: prompt 18.752531 tok/s, decode 20.053992 tok/s, first token 18.848174 s
+[22/22] sanity-T4 (up to 2048 tokens)
+    completed: prompt 18.136974 tok/s, decode 24.133904 tok/s, first token 18.76883 s
+Strata standard benchmark (strata-qwen38-thinking-v1-draft.1)
+Status: complete. 21 of 21 required requests finished, 0 failed, 0 skipped. Time after the model loaded: 18 min 22 s.
+Machine: Intel Arc GPU; Intel(R) Xeon(R) 6781P; 220 GB RAM; Ubuntu 24.04.5 LTS 7.0.0-44-generic.
+Model: qwen3.8-flash-next-coder-q4kxl, Q4_K_XL, context 131072; engine 0.1.59; track custom.
+
+Speed (median, min-max, n; the engine's own prompt and decode timings, the client's first-token time):
+  Case        Prompt tok/s             Decode tok/s          TTFT s                   Total s                  Capped
+  short       n/a                      17.0 (16.5-17.7) n=3  9.20 (9.00-9.21) n=3     29.4 (26.1-32.8) n=3     0/3
+  prompt-4k   147.3 (127.9-158.6) n=3  14.5 (14.4-15.0) n=3  27.88 (25.90-32.10) n=3  63.1 (61.3-66.1) n=3     3/3
+  prompt-16k  185.3 (165.4-186.6) n=3  13.9 (13.7-14.7) n=3  88.54 (87.92-99.19) n=3  125.2 (125.2-133.9) n=3  3/3
+  short is a prompt of about 80 tokens: its prompt rate is dominated by the fixed cost of a request, so it is not shown; read prompt speed from prompt-4k and prompt-16k.
+  Capped = requests that reached the 512-token cap, reasoning and answer together. A capped request's total time is the time to the cap, not to an answer, and it has no first-answer time when it was still reasoning.
+
+Sanity checks: 12 of 12 passed (instruction 4/4, retrieval 4/4, tool calls 4/4).
+
+Report: C1-bench/bench-results/2026-12-09-standard-arc-gpu-7084551e/README.md
+Result: C1-bench/bench-results/2026-12-09-standard-arc-gpu-7084551e/results.json
+BENCH-EXIT=0

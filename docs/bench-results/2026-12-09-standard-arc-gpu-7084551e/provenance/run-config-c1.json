@@ -1,0 +1,52 @@
+{
+  "exe": "C1-bench/tools/strata-sycl-c1.sh",
+  "args": [
+    "--pack",
+    "<repo>/Strata-data/packs/coder-q4kxl",
+    "--native",
+    "<model-store>/unsloth-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--ple-gguf",
+    "<model-store>/unsloth-UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf",
+    "--expert-profile",
+    "<repo>/terminal/data/expert-profile.bin",
+    "--expert-cache",
+    "auto",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp",
+    "<repo>/Strata-data/mtp/rt",
+    "--max-context",
+    "131072",
+    "--kv",
+    "int8",
+    "--ple-io",
+    "ram",
+    "--kv-resident",
+    "32768",
+    "--vram-reserve-mib",
+    "300",
+    "--prefill",
+    "4096",
+    "--resident-budget-gib",
+    "70"
+  ],
+  "cwd": "<repo>/terminal",
+  "tokenizer": "<repo>/Strata-data/packs/coder-q4kxl/tokenizer",
+  "model_name": "qwen3.8-flash-next-coder-q4kxl",
+  "log": "C1-bench/q4kxl-engine.log",
+  "port": 8080,
+  "backend": "sycl",
+  "draft_vocab": "en",
+  "user_args": [
+    "--vram-reserve-mib",
+    "300"
+  ],
+  "state_epoch": 1,
+  "sycl_root": "<repo>",
+  "env": {
+    "STRATA_VERIFY_NO_HOST": "0",
+    "STRATA_SYCL_BIN": "build-sycl-stock/strata"
+  }
+}
