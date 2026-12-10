@@ -253,7 +253,9 @@ def app_offers(root: Path | None = None) -> dict:
 
 def _cached_shape_offers(last: dict, base: Path) -> dict:
     """The engines of model shapes (Inkling-2-Mini's) the last check found newer: {shape: {"version", "title", "installed"}}.  Same rules as the Strata engine's: a shape
-    engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered."""
+    engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered. The check is per card make
+    (`backend`, the make the offer was for): an installed CUDA engine neither cancels nor stands for a HIP offer (#8194). A cached row from before this carries no
+    `backend` and is judged across the makes as before."""
     out: dict = {}
     shapes = last.get("shapes")
     if not isinstance(shapes, dict):
@@ -265,7 +267,7 @@ def _cached_shape_offers(last: dict, base: Path) -> dict:
     for shape, row in shapes.items():
         if not isinstance(row, dict) or not shape_engine.valid(shape) or not row.get("version"):
             continue
-        have = shape_engine.newest_version(shape, base)
+        have = shape_engine.newest_version(shape, base, backend=row.get("backend"))
         if not have or have != row.get("installed") or _version_key(str(row["version"])) <= _version_key(have):
             continue
         out[shape] = {"version": str(row["version"]), "title": str(row.get("title") or shape), "installed": have, "bytes": int(row.get("bytes") or 0)}
@@ -1501,7 +1503,7 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
         report["notice"] = getattr(exc, "driver_notice", None) or getattr(exc, "plain_notice", None) or str(exc)
     try:                                              # the engines of model shapes (strata_control/shape_engine.py): reported only when this PC has one
         from strata_control import shape_engine
-        shapes = shape_engine.status(root)
+        shapes = shape_engine.status(root, backend=backend or None)      # `--backend amd` reports the shape's HIP choice, not its installed CUDA engine (#8194)
         if shapes:
             report["shapes"] = shapes
     except Exception:                                 # noqa: BLE001 - informational only
