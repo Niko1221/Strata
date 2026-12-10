@@ -51,6 +51,12 @@ export function SettingsModels() {
         if (patch.provider !== undefined || patch.baseUrl !== undefined || patch.protocol !== undefined || patch.apiKey !== undefined)
             setAvailable([]);
     }
+    function setModelContext(id: string, value: string) {
+        const contextMax = value === '' ? null : Number(value);
+        if (contextMax !== null && (!Number.isSafeInteger(contextMax) || contextMax < 1))
+            return;
+        setDraft(d => d ? { ...d, models: d.models.map(model => model.id === id ? { ...model, contextMax } : model) } : null);
+    }
     useEffect(() => {
         if (draft)
             editor.current?.querySelector<HTMLElement>('input:not(:disabled),button:not(:disabled)')?.focus();
@@ -132,7 +138,20 @@ export function SettingsModels() {
           <div className="provider-models__head"><h3 className="h4">{tr("Models in chat")}</h3><Btn size="sm" icon="refresh" disabled={fetching || !draft.baseUrl.trim() || (draft.kind === 'provider' && !draft.apiKey.trim() && (!saved?.apiKeySet || !!draft.clearKey))} onClick={() => void fetchModels()}>{tr(fetching ? 'Fetching…' : 'Fetch available models')}</Btn></div>
           {tr(notice ? <p className="small muted" role="status">{tr(notice)}</p> : null)}
           {tr(available.length ? <><input className="st-input" type="search" aria-label={tr("Filter available models")} placeholder={tr("Filter models…")} value={filter} onChange={e => setFilter(e.target.value)}/><div className="provider-model-list">{tr(available.filter(m => `${m.name} ${m.id}`.toLowerCase().includes(filter.toLowerCase())).map(m => <label className="provider-model-row" key={m.id}><input type="checkbox" checked={draft.models.some(v => v.id === m.id)} onChange={e => update({ models: e.target.checked ? [...draft.models, m] : draft.models.filter(v => v.id !== m.id) })}/><span><strong>{m.name}</strong><small className="muted">{m.id}</small></span></label>))}</div></> : null)}
-          {tr(draft.models.length ? <div className="stack stack--sm">{tr(draft.models.map(m => <div className="provider-selected" key={m.id}><Icon name="check" size={15}/><span><strong>{m.name}</strong><small className="muted">{m.id}</small>{tr(draft.protocol === 'openai-chat' ? <label className="row xs"><input type="checkbox" checked={m.vision ?? m.reads ?? true} onChange={e => update({ models: draft.models.map(v => v.id === m.id ? { ...v, vision: e.target.checked } : v) })}/>{tr("Read pictures with this model")}{tr(m.vision != null ? null : <span className="muted"> {tr(m.reads === false ? "(its server says it cannot)" : "(on by default)")}</span>)}</label> : null)}</span><IconBtn name="x" size={16} title={tr("Remove {0} from chat picker", [m.name])} onClick={() => update({ models: draft.models.filter(v => v.id !== m.id) })}/></div>))}</div> : <p className="small muted">{tr("No models selected yet. Fetch the list or add a model ID.")}</p>)}
+          {tr(draft.models.length ? <div className="stack stack--sm">{tr(draft.models.map(m => <div className="provider-selected" key={m.id}>
+            <Icon name="check" size={15}/>
+            <div className="provider-selected__model">
+              <strong>{m.name}</strong><small className="muted">{m.id}</small>
+              {tr(draft.protocol === 'openai-chat' ? <label className="row xs"><input type="checkbox" checked={m.vision ?? m.reads ?? true} onChange={e => update({ models: draft.models.map(v => v.id === m.id ? { ...v, vision: e.target.checked } : v) })}/>{tr("Read pictures with this model")}{tr(m.vision != null ? null : <span className="muted"> {tr(m.reads === false ? "(its server says it cannot)" : "(on by default)")}</span>)}</label> : null)}
+              {tr(draft.kind === 'custom' ? <label className="row xs provider-selected__context">
+                <span>{tr("Context window (tokens)")}</span>
+                <input className="st-input" type="number" aria-label={tr("Context window in tokens for {0}", [m.name])}
+                  min="1" step="1" placeholder={tr("Not set")} value={m.contextMax ?? ''}
+                  onChange={e => { if (!e.currentTarget.validity.badInput) setModelContext(m.id, e.currentTarget.value); }}/>
+              </label> : null)}
+            </div>
+            <IconBtn name="x" size={16} title={tr("Remove {0} from chat picker", [m.name])} onClick={() => update({ models: draft.models.filter(v => v.id !== m.id) })}/>
+          </div>))}</div> : <p className="small muted">{tr("No models selected yet. Fetch the list or add a model ID.")}</p>)}
           <div className="provider-manual"><label className="input-field"><span>{tr("Model ID")}</span><input className="st-input" value={modelId} placeholder={tr("Model ID from your provider or server")} spellCheck={false} onChange={e => setModelId(e.target.value)} {...ime.events} onKeyDown={e => {
                 if (ime.owns(e))
                     return;
