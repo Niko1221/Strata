@@ -8998,8 +8998,15 @@ int main(int argc, char** argv) {
                     if (cudaGetDeviceProperties(&dp, df2.device()) == cudaSuccess) {
 #if defined(STRATA_USE_HIP)
                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
+#if !defined(_WIN32)
+                        const bool g12_df2 = strata::core::dflash2_gfx12_auto_enabled(
+                            strata::kernels::gfx_arch_is_gfx12(dp.gcnArchName), strata::qwen_defaults_026());
+#else
+                        const bool g12_df2 = false;
+#endif
 #else
                         const bool uma = false;
+                        const bool g12_df2 = false;
 #endif
 #if defined(STRATA_USE_HIP)
                         const int cc_major = 0;
@@ -9021,7 +9028,12 @@ int main(int argc, char** argv) {
                             o.draft_conf = 0.35;
                         }
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes);
+#if defined(STRATA_USE_HIP)
+                        if (!o.draft_conf_set && g12_df2) {
+                            o.draft_conf = strata::core::dflash2_gfx12_auto_conf(true, false);
+                        }
+#endif
+                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes, g12_df2);
                         if (cap > 0 && o.spec > cap) {
                             std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
