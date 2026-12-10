@@ -1,0 +1,19 @@
+{
+  "pic01": "Laddar ner bildfilerna (0,9 GB, en gång)...",
+  "pic02": "Kontrollerar bildfilerna...",
+  "pic03": "Ingen internetanslutning: modellen laddas utan bildläsning. Ladda den igen när du är online.",
+  "pic04": "Det finns inte tillräckligt med ledigt diskutrymme för bildfilerna, så modellen laddas utan bildläsning.",
+  "pic05": "Bildfilerna kunde inte laddas ner, så modellen laddas utan bildläsning. Försök igen senare.",
+  "pic06": "Bildfilerna saknas, så modellen laddas utan bildläsning.",
+  "pic07": "Ladda ner bildfilerna",
+  "pic08": "Bildfilerna är klara.",
+  "pic09": "Det finns ingen internetanslutning, så bildfilerna kan inte laddas ner nu.",
+  "pic10": "Det finns inte tillräckligt med ledigt diskutrymme för bildfilerna (cirka 1 GB).",
+  "pic11": "Bildfilerna kunde inte laddas ner. Försök igen; den fortsätter där den stannade.",
+  "pic12": "De nedladdade bildfilerna klarade inte säkerhetskontrollen, så de raderades. Försök igen.",
+  "pic13": "Bildfilerna kunde inte laddas ner. Försök igen.",
+  "pic14": "Bildfiler redo",
+  "pic15": "Ladda modellen igen för att läsa bilder.",
+  "pic16": "Bildläsning är klar.",
+  "pic17": "Modellen startades utan bildläsning på den här datorn eftersom minnet inte räckte till. Bilder förblir avstängda tills du läser in modellen igen med mer ledigt minne."
+}

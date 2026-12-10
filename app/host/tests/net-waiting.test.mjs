@@ -1,4 +1,4 @@
-/** The line shown while a download server has not answered yet (lane NET, W14): in all nine languages, the host and the seconds filled in from
+/** The line shown while a download server has not answered yet (lane NET, W14): in all supported languages, the host and the seconds filled in from
  *  setup's English label (strata_control/netpolicy.py WORDS["waiting"], handed over as the install step's label). */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,8 +17,8 @@ async function bundle(entry) {
 
 const LINE = 'Waiting for {0} to answer ({1} s so far)';
 
-test('the waiting line exists in all nine languages with both placeholders', () => {
-  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+test('the waiting line exists in all supported languages with both placeholders', () => {
+  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const file = JSON.parse(readFileSync(here(`../src/locales/net-${lang}.json`), 'utf8'));
     assert.deepEqual(Object.keys(file), ['net01'], lang);
     assert.ok(/\{0\}/.test(file.net01) && /\{1\}/.test(file.net01), `${lang} keeps {0} and {1}`);
