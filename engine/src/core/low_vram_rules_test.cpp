@@ -58,6 +58,11 @@ int main() {
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16));    // >= 50% VRAM resident: OFF
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, "0"));  // opt out of auto-arm via static slices
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, "1"));   // explicit static on keeps auto-arm
+    CHECK(l3_pf_auto_default("1", 12 * GiB, 2560, kTotal, 9, "0"));     // explicit prefetch still wins
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, ""));    // empty is not an explicit opt-out
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, "off")); // other spellings keep the previous behavior
 
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));
