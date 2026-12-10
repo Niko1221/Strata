@@ -23,6 +23,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -404,8 +405,11 @@ public:
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
     /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
+    /// failed): the file is intact and reads back once RAM allows.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error) {
+                     std::string& error, bool* ram_short = nullptr) {
+        if (ram_short) *ram_short = false;
         std::filesystem::path f;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -424,12 +428,21 @@ public:
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus st;
+        bool ok = false;
+        try {
+            ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+        } catch (const std::bad_alloc&) {
+            st.error = SessionError::memory;
+            error = "not enough RAM to read it";
+        }
+        const bool short_of_ram = !ok && st.error == SessionError::memory;
+        if (ram_short) *ram_short = short_of_ram;
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && !short_of_ram) {
+            drop_serial(serial);   // (a file that does not read back is not tried again; one refused for RAM is)
         }
         if (ok) out = std::move(image);
         return ok;

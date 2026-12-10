@@ -89,6 +89,15 @@ int main() {
             auto m = s.best(std::vector<int32_t>{1, 2, 3, 4, 9}, {}, true);
             check(m.tokens == 4 && m.live, "restart: found by token prefix");
             SavedConversation back;
+            {   // a read refused for RAM (limits.admit says no) leaves the entry in place: it reads back once RAM allows
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                bool ram_short = false;
+                std::string e3;
+                check(!s.take_serial(m.serial, A, tight, back, e3, &ram_short) && ram_short && back.live.ids.empty(),
+                      "RAM refusal: no read, reported as short of RAM");
+                check(s.size() == 3 && s.find(m.serial), "RAM refusal: the entry stays");
+            }
             check(s.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({1, 2, 3, 4}) &&
                   back.live.gdn == std::vector<uint8_t>(1 << 20, 7), "restart: read back byte for byte");
             check(s.size() == 3 && s.find(m.serial), "a read leaves the entry in place");
