@@ -9,7 +9,7 @@ const load = async name => {
   const { code } = await transform(src(name), { loader: 'ts', format: 'esm' });
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 };
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const STRINGS = ['Reply width', 'How wide the text of an answer can be. Tables and code always use the whole width.', 'Wide', 'Full width'];
 
 test('the choice is one of three words; anything else is the default (today\'s width)', async () => {
@@ -45,7 +45,7 @@ test('Settings > Reading & focus has the row with the three options', () => {
   assert.ok(settings.includes("options={[{ value: 'comfortable', label: 'Comfortable' }, { value: 'wide', label: 'Wide' }, { value: 'full', label: 'Full width' }]} onChange={setReplyWidth}"));
 });
 
-test('the four strings are in the catalog in all ten languages', () => {
+test('the four strings are in the catalog in all supported languages', () => {
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
   for (const text of STRINGS) {
     const key = Object.keys(cat.en).find(k => cat.en[k] === text);

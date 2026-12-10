@@ -85,9 +85,9 @@ test('the host sets up a GGUF build with the engine step, no drafting plan, and 
   assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/, 'the Qwen environment switches do not apply to it');
 });
 
-test('the strings of the GGUF versions are in all ten languages with the same placeholders', () => {
+test('the strings of the GGUF versions are in all supported languages with the same placeholders', () => {
   const dir = join(root, 'src', 'locales');
-  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
+  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
   const keys = ['hg01', 'hg02', 'hg03', 'hg04', 'hg05', 'hg06'];
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);

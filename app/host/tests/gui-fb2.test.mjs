@@ -13,7 +13,7 @@ async function bundle(file) {
 }
 globalThis.window ??= globalThis; globalThis.localStorage ??= { getItem: () => null, setItem: () => {} };
 const { COMPACT_FILES_FROM, deliveryFolder, dirOf, rootOf } = await bundle('deliverables.ts');
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 
 test('1: Read pictures is a plain checkmark: no explanation, no download button; Load does the rest', () => {
   const models = src('src/components/NativeModels.tsx');
@@ -143,7 +143,7 @@ test('8: a few files keep their cards; many are one compact block with an access
   assert.match(css, /prefers-reduced-motion: reduce\) \{\s*\.fsum__chev/);
 });
 
-test('"Leave room for my work" everywhere the old name was, and the new words in nine languages', () => {
+test('"Leave room for my work" everywhere the old name was, and the new words in all supported languages', () => {
   for (const file of ['src/components/NativeModels.tsx', 'src/components/GuidedSetup.tsx', 'src/lib/plain-errors.ts']) assert.ok(!src(file).includes('Leave 20%'), file);
   assert.match(src('src/components/NativeModels.tsx'), /Leave room for my work/);
   assert.match(src('src/components/GuidedSetup.tsx'), /title: 'Leave room for my work', hint: 'Keeps 5-8 GB of memory free for other programs\.'/);

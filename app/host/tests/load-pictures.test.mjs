@@ -405,8 +405,8 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   assert.match(host, /if\(data&&packaged&&!args\.data_dir&&!own\)rememberDataFolder\(/, 'a model\'s own folder is never written to the settings');
 });
 
-test('every sentence the Load of the picture files can say is in the catalog in all nine languages', async () => {
-  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+test('every sentence the Load of the picture files can say is in the catalog in all supported languages', async () => {
+  const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(read(`../src/locales/pic-${l}.json`))]));
   const english = Object.values(catalogs.en);
   const host = read('../server/native-control.mjs');

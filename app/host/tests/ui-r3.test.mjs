@@ -155,10 +155,10 @@ test('10 (visual): the reply stays still while it streams, one live cue per step
   assert.match(read('src/components/ArtifactPanel.tsx'), /setTimeout\(\(\) => setLeaving\(false\), 520\)/, 'the leaving shell stays for the whole 460 ms');
 });
 
-test('the new words are in all nine languages with the same slots', () => {
+test('the new words are in all supported languages with the same slots', () => {
   const en = JSON.parse(read('src/locales/r3-en.json'));
   assert.ok(Object.keys(en).length >= 5);
-  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const cat = JSON.parse(read(`src/locales/r3-${lang}.json`));
     assert.deepEqual(Object.keys(cat), Object.keys(en), lang);
     for (const [id, text] of Object.entries(en)) {

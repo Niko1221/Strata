@@ -62,9 +62,9 @@ test('the numbers come from the host\'s readings, polled while the page is open 
   assert.match(wrapper, /useStore\(s => tenth\(s\.monitor\?\.hardware\?\.ramUsedGb\)\)/);
 });
 
-test('the new words are in all nine languages', () => {
+test('the new words are in all supported languages', () => {
   const en = JSON.parse(readFileSync(fileURLToPath(new URL('../src/locales/pick-en.json', import.meta.url)), 'utf8'));
-  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const cat = JSON.parse(readFileSync(fileURLToPath(new URL(`../src/locales/pick-${lang}.json`, import.meta.url)), 'utf8'));
     for (const id of Object.keys(en)) {
       assert.ok(cat[id], `${lang} ${id}`);

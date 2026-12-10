@@ -1,0 +1,16 @@
+{
+  "fixa01": "Kontrollerar vad din dator kan köra...",
+  "fixa02": "Detta tar några sekunder.",
+  "fixa03": "Vänster att ladda ner",
+  "fixa04": "Laddar ner en liten hjälpare som gör svaren snabbare. Detta händer en gång.",
+  "fixa05": "Kontrollerar fortfarande. Vid första starten kan detta ta upp till en minut.",
+  "contextOptimizerHint": "Låt en liten lokal modell välja utdrag från äldre assistentmeddelanden och verktygsresultat när kodningsassistenten får plats. Av som standard. Standardsammanfattning tar över om urvalet misslyckas.",
+  "contextOptimizerConfigure": "Konfigurera lokal modell",
+  "contextOptimizerEnable": "Aktivera kontextoptimeraren",
+  "contextOptimizerTimeout": "Timeout i sekunder",
+  "contextOptimizerUnavailable": "Context Optimizer-inställningar är inte tillgängliga.",
+  "contextOptimizerTest": "Testmodell",
+  "contextOptimizerTestSuccess": "Modelltest godkänt ({0} ms).",
+  "contextOptimizerTestFailure": "Den lokala modellen returnerade inte ett användbart val. Kontrollera servern, modell-ID och timeout.",
+  "contextOptimizerSaved": "Sparad. Nästa assistentbegäran tillämpar detta efter att aktiva chattar avslutats."
+}

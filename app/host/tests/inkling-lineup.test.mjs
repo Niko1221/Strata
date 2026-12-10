@@ -86,7 +86,7 @@ test('DFlash 2 is the one drafting choice of Inkling-2-Mini; the old word is sti
 });
 
 test('every locale has the new tag, so no language shows it in English', () => {
-  for (const lang of ['en', 'de', 'es', 'fr', 'he', 'ja', 'ko', 'pt', 'ru', 'zh']) {
+  for (const lang of ['en', 'de', 'es', 'fr', 'he', 'sv', 'ja', 'ko', 'pt', 'ru', 'zh']) {
     const data = JSON.parse(read(`../src/locales/${lang}.json`));
     assert.ok(data.s9160 && data.s9161, `${lang} has s9160 and s9161`);
     if (lang !== 'en') assert.notEqual(data.s9160, 'No longer offered', lang);
