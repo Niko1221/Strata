@@ -5496,7 +5496,6 @@ int main(int argc, char** argv) {
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
     // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
     // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep the old windows.
-    const bool lookup_given = o.lookup_max_t >= 0;
     if (o.lookup_max_t < 0) {
         const char* lme = std::getenv("STRATA_LOOKUP_MAX_T");
         const bool env_off = lme != nullptr && lme[0] == '0';
@@ -8638,49 +8637,6 @@ int main(int argc, char** argv) {
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: %s is off: %s\n", batch_df2_wanted ? "STRATA_BATCH_DF2 (the slots' DFlash2 drafts)" : "--batch-mtp", why);
             batch_mtp = false;
-        }
-    }
-    // --kv-pool: raise solo lookup_max_t only after effective batch_mtp (including STRATA_BATCH_MTP / batch_df2_wanted)
-    // is finalized, so batch MTP / DFlash2 drafters never receive a wide window past kVerifyNarrowT.
-    if (kv_pool_mgr.initialized() && !lookup_given && o.batch > 1 && !batch_mtp) {
-        const char* lme = std::getenv("STRATA_LOOKUP_MAX_T");
-        const bool env_off = lme != nullptr && lme[0] == '0';
-        const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
-        strata::core::LookupDefaultIn ld;
-        ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
-        ld.layer_split = !o.layer_split.empty(), ld.batch = false, ld.dflash2 = o.draft == "dflash2";
-        ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
-        o.lookup_max_t = strata::core::default_lookup_max_t(ld);
-        if (o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
-            const char* gs = std::getenv("STRATA_GDN_SPLIT");
-            const auto fix = strata::core::gdn_split_window_fix(
-                gs != nullptr && gs[0] == '1', strata::core::gdn_split_is_default(),
-                o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
-            if (fix.drop_default_split) {
-#if defined(_WIN32)
-                _putenv_s("STRATA_GDN_SPLIT", "");
-#else
-                unsetenv("STRATA_GDN_SPLIT");
-#endif
-                strata::core::gdn_split_default_flag() = false;
-                std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 (the sm_70 default) is dropped: a --lookup-max-t %d window is wider than this build's %d rows "
-                                     "and needs the batched GDN commit (STRATA_GDN_SPLIT=1 with --lookup-max-t %d, or a -DSTRATA_WINDOW_MAX_T=16 build, keeps the switch)\n",
-                             o.lookup_max_t, (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kVerifyMaxT);
-            } else if (fix.lookup_max_t != o.lookup_max_t) {
-                std::fprintf(stderr, "strata generate: STRATA_GDN_SPLIT=1 holds %d rows per window: --lookup-max-t %d is clamped to %d (unset STRATA_GDN_SPLIT for the wide window)\n",
-                             (int) strata::kernels::kVerifyMaxT, o.lookup_max_t, fix.lookup_max_t);
-                o.lookup_max_t = fix.lookup_max_t;
-            }
-        }
-        if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
-            if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-            o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
-        }
-        const int spec_cap = o.lookup_max_t > 0 && o.suffix_draft > 0 ? (int) strata::kernels::kVerifyLongT
-                                                                      : (int) strata::kernels::kVerifyNarrowT;
-        if (o.spec > spec_cap) {
-            std::fprintf(stderr, "strata generate: --spec %d: a speculative window holds 2..%d tokens\n", o.spec, spec_cap);
-            return 1;
         }
     }
     // STRATA_PIPED_MTP (opt-in): --batch-mtp's proposals in the pipelined groups of a layer split, one slot per group;
@@ -23375,7 +23331,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
-                                        !o.prefill_head_alias && (o.batch <= 1 || (kv_pool_mgr.initialized() && !batch_on() && admit_slot < 0));
+                                        !o.prefill_head_alias && o.batch <= 1;
                 int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
                 // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
