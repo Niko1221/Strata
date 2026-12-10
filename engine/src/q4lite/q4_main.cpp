@@ -17,6 +17,8 @@
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
+#include "strata_route_recorder.hpp"
+#include <filesystem>
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
@@ -63,7 +65,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
-    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts, route_selection_out;
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
@@ -229,6 +231,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
             else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4, q4_0, seal4 or seal2\n"); return false; }
         }
         else if (a == "--top") o.top = std::atoi(next());
+        else if (a == "--route-selection-out") { o.route_selection_out = next(); if (o.route_selection_out.empty()) return false; }
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
@@ -355,6 +358,7 @@ int main(int argc, char** argv) {
 #endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
+    if (!o.route_selection_out.empty() && (o.serve || o.parallel != 1 || o.ids_csv.empty() || !o.ids_file.empty() || !o.prompts.empty() || !o.jobs.empty() || !o.mtp.empty() || !o.loop_file.empty() || o.loop_passes || o.par_test || !o.bench_win.empty() || o.info || o.capture || o.gen < 0 || o.gen > 256 || std::filesystem::exists(o.route_selection_out))) { std::fprintf(stderr, "route selection: single --ids development run only, new output path required\n"); return 2; }
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     // STRATA_HALO_Q4=1 (q4_halo.hpp: off by default; only on a real Strix Halo - gfx1151, 40 CUs, integrated - anything else refuses with one line and runs the stock paths).
     // 1 = exact form (greedy ids identical to the switch off), 2 = fast form (STRATA_HALO_Q4_EXACT unset).  Every decision below that reads `halo` is the stock one when it is 0.
@@ -585,6 +589,7 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     eo.warm_df2_windows = want_df2;
+    eo.route_capture = !o.route_selection_out.empty();
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
@@ -926,11 +931,35 @@ int main(int argc, char** argv) {
             auto t0 = std::chrono::steady_clock::now();
             int cur = -1;
             size_t done = 0;
+            std::unique_ptr<research::RouteRecorder> recorder;
+            uint32_t route_forward = 0;
+            if (eo.route_capture) {
+                const uint64_t count = uint64_t(ids.size() + std::max(0, o.gen - 1)) * model.cfg.n_layers * model.cfg.top_k;
+                if (ids.empty() || count == 0 || count > 2000000) { std::fprintf(stderr, "route selection budget exceeded\n"); return 2; }
+                recorder = std::make_unique<research::RouteRecorder>(count, model.cfg.n_layers, model.cfg.n_exp, model.cfg.top_k);
+            }
+            auto record_routes = [&](int n) {
+                if (!recorder) return true;
+                for (int l = 0; l < model.cfg.n_layers; ++l) {
+                    auto it = eng.captures().find("L" + std::to_string(l) + ".route_idx");
+                    if (it == eng.captures().end() || it->second.size() != size_t(n) * model.cfg.top_k) return false;
+                    std::vector<int> ri;
+                    ri.reserve(it->second.size());
+                    for (float x : it->second) {
+                        if (!std::isfinite(x) || x < 0 || x >= model.cfg.n_exp || x != std::floor(x)) return false;
+                        ri.push_back(static_cast<int>(x));
+                    }
+                    if (!recorder->append(route_forward, l, n, ri.data(), ri.size())) return false;
+                }
+                ++route_forward;
+                return true;
+            };
             while (done < ids.size()) {
                 const int n = static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done));
                 const bool last = done + n == ids.size();
                 if (!last) eng.hint_next(ids.data() + done + n, static_cast<int>(std::min<size_t>(o.max_tokens, ids.size() - done - n)));
                 if (!eng.forward(ids.data() + done, n, last ? 1 : 0, nullptr, err, last ? &cur : nullptr)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (!record_routes(n)) { std::fprintf(stderr, "route selection capture incomplete\n"); return 1; }
                 done += n;
             }
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -940,6 +969,7 @@ int main(int argc, char** argv) {
                 out.push_back(cur);
                 int nxt = -1;   // not &cur: forward() reads ids[] after it has written argmax_out
                 if (g + 1 < o.gen && !eng.forward(&cur, 1, 1, nullptr, err, &nxt)) { std::fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
+                if (g + 1 < o.gen && !record_routes(1)) { std::fprintf(stderr, "route selection capture incomplete\n"); return 1; }
                 cur = nxt;
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -989,6 +1019,13 @@ int main(int argc, char** argv) {
                 tot.emitted += dst.tokens - 1;
                 std::fflush(stdout);
                 continue;
+            }
+            if (recorder) {
+                if (!recorder->complete() || std::filesystem::exists(o.route_selection_out)) return 1;
+                std::ofstream trace(o.route_selection_out, std::ios::binary);
+                if (!trace || !recorder->write(trace)) return 1;
+                trace.close();
+                if (!trace) return 1;
             }
             if (!use_mtp) continue;
             SpecStats st;

@@ -1604,7 +1604,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
+    const bool ple_split = ple_overlap && !(I.halo == 2 && m_->ple_seed_rows > 0) && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.route_capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
     bool ple_collected = !ple_split;
     if (I.ple && I.has_ple && !(I.tree_req && !I.tree_h_ids)) {
         bool pok = true;
@@ -1894,7 +1894,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
-    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.route_capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -2138,16 +2138,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
-        if (opt.capture) {
-            capture(il, "moe_y", I.y, D);
-            cudaStreamSynchronize(s);
+        if (opt.capture || opt.route_capture) {
+            if (opt.capture) capture(il, "moe_y", I.y, D);
+            if (!cu_ok(cudaStreamSynchronize(s), "route capture sync", err)) return false;
             std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
-            std::vector<float> rwv(ri.size());
-            cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost);
-            cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            if (!cu_ok(cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost), "route capture D2H", err)) return false;
             std::vector<float> rf(ri.begin(), ri.end());
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
-            cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
+            if (opt.capture) {
+                std::vector<float> rwv(ri.size());
+                if (!cu_ok(cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost), "route weights D2H", err)) return false;
+                cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
+            }
         }
         if (!fuse_pf_mi) f_inject(s);
         capture(il, "h_out", I.h, HD);

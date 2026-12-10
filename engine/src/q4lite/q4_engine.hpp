@@ -29,6 +29,7 @@ struct EngineOptions {
     int max_ctx = 8192;          // KV rows per attention layer
     int logits_rows = 0;         // rows of the logits buffer: 0 = max_tokens
     bool act_q8 = false;         // trunk projections on Q8_1 activations (the fast path); false = float activations (accuracy reference)
+    bool route_capture = false; // isolated selection-only diagnostic
     bool capture = false;        // keep named intermediates on the host (tests): captures()
     int device = 0;
     bool profile = false;        // STRATA_Q4_PROFILE=1 or --profile: per-section GPU time (syncs between sections: relative numbers only)
