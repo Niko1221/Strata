@@ -28,6 +28,21 @@ struct GpuExpertStats {
     double gpu_gemm1_ms = 0, gpu_gemm2_ms = 0, gpu_other_ms = 0, gpu_h2d_ms = 0;
 };
 
+struct PeerXmxItem {
+    const uint8_t* body_ptr;
+    uint32_t dn_off;
+    uint32_t pbase;
+    uint32_t ntok;
+    int32_t gu, dn;
+    int32_t pad0;
+};
+
+// Opt-in peer-GPU grouped XMX prefill batch (STRATA_HY4_PEER_XMX=1, #6923): reuses the primary SG8/SG16 XMX grouped
+// GEMMs and ascending reduction on a peer device's in-order queue so GPU 0 and GPU 1 prefill experts overlap.
+void run_peer_xmx_batch(sycl::queue& q, const float* d_z, const int32_t* d_ptok, half* d_zg,
+                        const PeerXmxItem* d_items, int nitems, int P, half* d_hb, float* d_ye,
+                        const int32_t* d_red, const float* d_pw, float* d_zout, int T);
+
 class GpuExperts {
 public:
     GpuExperts();

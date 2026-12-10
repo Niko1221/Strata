@@ -80,14 +80,36 @@ target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   if(Q4LITE_RDNA23_AVX512)
     # #795: only the kernel file gets the AVX-512 flags (no STL, no shared inline code in it); the pool, the CPU check and the self-test
-    # (q4_moe_cpu_rdna23.cpp) stay on the baseline ISA, because every q4lite build reaches them, CUDA included.
+    # (q4_moe_cpu_rdna23.cpp, q4_moe_cpu.cpp) stay on the baseline ISA, because every q4lite build reaches them, CUDA included.
     target_sources(q4lite_core PRIVATE q4_moe_cpu_rdna23_avx512.cpp)
     set_source_files_properties(q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
       COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
       COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
-    set_source_files_properties(q4_moe_cpu_rdna23.cpp PROPERTIES COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+    set_source_files_properties(q4_moe_cpu_rdna23.cpp q4_moe_cpu.cpp PROPERTIES COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND MSVC)
+  # cl.exe / clang-cl / icx: no target attribute, so the SpecMoEOff++ pool's AVX2 kernels are their own file (/arch:AVX2) and the AVX-512
+  # kernels the same file as above (/arch:AVX512).  The pool and the CPU checks (cpuid) stay on the baseline ISA (#795).  Contraction off
+  # on all of them (clang-cl / icx: /fp:precise alone allows it), so every tier is the scalar expert bit for bit.
+  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+    set(_q4_fp "/fp:precise;/clang:-ffp-contract=off")
+    set(_q4_avx512_defs "Q4LITE_HAVE_RDNA23_AVX512=1")
+  else()
+    set(_q4_fp "/fp:precise")
+    set(_q4_avx512_defs "Q4LITE_HAVE_RDNA23_AVX512=1;__restrict__=__restrict")   # (cl.exe: that file spells restrict the GCC way)
+  endif()
+  target_sources(q4lite_core PRIVATE q4_moe_cpu_avx2.cpp)
+  set_source_files_properties(q4_moe_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_q4_fp}")
+  set_source_files_properties(q4_moe_cpu.cpp q4_moe_cpu_rdna23.cpp PROPERTIES COMPILE_OPTIONS "${_q4_fp}")
+  set_property(SOURCE q4_moe_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_SPEC_AVX2_TU=1)
+  if(Q4LITE_RDNA23_AVX512)
+    target_sources(q4lite_core PRIVATE q4_moe_cpu_rdna23_avx512.cpp)
+    set_source_files_properties(q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX512;${_q4_fp}" COMPILE_DEFINITIONS "${_q4_avx512_defs}")
+    set_property(SOURCE q4_moe_cpu_rdna23.cpp q4_moe_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
   endif()
 endif()
 
@@ -123,7 +145,7 @@ add_library(q4lite_gpu STATIC
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   ${engine_root}/src/kernels/cuda/dflash2.cu
   # Qwen4
-  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu q4_rdna23.cu
+  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu q4_rdna23.cu q4_specmoeoff.cu
   q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
   q4_verify_bw.cu q4_dflash2_bw.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
@@ -208,6 +230,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   endif()
 endif()
 
+# the SpecMoEOff++ CPU expert pool: every SIMD tier of this CPU and build against its scalar tier, 0 ULP, codes 1..8 (no GPU)
+add_executable(q4_specmoeoff_cpu_test ${engine_root}/tests/q4lite/q4_specmoeoff_cpu_test.cpp)
+target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_core)
+add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
+
 # the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
 add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
 target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -217,3 +245,23 @@ add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
 add_executable(q4_mtp_q4math_test ${engine_root}/tests/q4lite/q4_mtp_q4math_test.cpp)
 target_include_directories(q4_mtp_q4math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
+
+# Phase 2 PR 2.3: SpecMoEOff++ CPU SIMD parity (all 8 S_K codecs), PLE hash (EOS + image_tok), 72-B IQ4_NL GPU dequant, k(s) solver
+add_executable(q4_specmoeoff_test ${engine_root}/tests/q4lite/q4_specmoeoff_test.cpp)
+target_link_libraries(q4_specmoeoff_test PRIVATE q4lite_gpu)
+if(NOT Q4LITE_HIP)
+  set_target_properties(q4_specmoeoff_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()
+add_test(NAME q4_specmoeoff_test COMMAND q4_specmoeoff_test)
+
+if(NOT Q4LITE_HIP)
+  add_executable(test_monomoe_swapab ${engine_root}/tests/q4lite/test_monomoe_swapab.cu)
+  target_link_libraries(test_monomoe_swapab PRIVATE q4lite_gpu)
+  set_target_properties(test_monomoe_swapab PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_test(NAME test_monomoe_swapab COMMAND test_monomoe_swapab)
+
+  add_executable(test_pr24_prefill ${engine_root}/tests/q4lite/test_pr24_prefill.cu)
+  target_link_libraries(test_pr24_prefill PRIVATE q4lite_gpu)
+  set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
+endif()

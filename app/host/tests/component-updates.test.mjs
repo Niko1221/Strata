@@ -124,6 +124,23 @@ test('the Settings check says so, in plain words, when the own update check of t
   assert.equal(fine.strata.details, undefined);
 });
 
+test('a signed feed with no app for this platform leaves Control updates available', async () => {
+  let shellChecks = 0;
+  const appUpdater = { check: async () => { shellChecks++; throw new Error('No matching updater target'); } };
+  const make = controlStatus => ({ async updateCheck() {
+    return { app: { status: 'none-for-this-pc' }, control: { status: controlStatus, installed: '0.1.75', offered: '0.1.77' } };
+  } });
+  const held = await checkComponentUpdates({ control: make('current'), appUpdater, appVersion: '0.2.28' });
+  assert.equal(held.strata.status, 'no-releases');
+  assert.equal(held.strata.canInstall, false);
+  assert.match(held.strata.message, /no Strata app update/i);
+  const withControl = await checkComponentUpdates({ control: make('available'), appUpdater, appVersion: '0.2.28' });
+  assert.equal(withControl.strata.status, 'available');
+  assert.equal(withControl.strata.latestVersion, '0.1.77');
+  assert.equal(withControl.strata.canInstall, true);
+  assert.equal(shellChecks, 0);
+});
+
 test('the Settings update check maps the feed to the existing result shape', async () => {
   const report = overrides => ({ ok: true, feed: { sequence: 3 }, engine: { installed: { version: '0.1.45' }, offered: { version: '0.1.46' }, status: 'available', download_bytes: 505_000_000 }, control: { installed: '0.1.45', offered: '0.1.45', status: 'current' }, app: { status: 'not-in-feed' }, ...overrides });
   const make = value => ({ version: '0.1.45', async updateCheck() { if (value instanceof Error) throw value; return value; } });

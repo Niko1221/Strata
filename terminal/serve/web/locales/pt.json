@@ -239,6 +239,7 @@
   "toast.keyFrom": "É a chave com a qual o servidor foi iniciado: --api-key, STRATA_API_KEY, api_key da configuração de execução ou a chave sk-strata- que o strata launch criou ao compartilhar além deste computador.",
   "toast.keyNeeded": "Este servidor precisa de uma chave de API: adicione-a em Sobre > Configurações.",
   "toast.requestFailed": "A solicitação falhou",
+  "toast.pictureDraft": "Remova a imagem ilegível da caixa de mensagem e envie novamente.",
   "tool.arguments": "Argumentos",
   "tool.beingWritten": "(sendo escrito)",
   "tool.chars": "{n} caracteres",

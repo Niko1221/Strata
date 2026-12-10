@@ -208,10 +208,13 @@ test('#4802 the progress card has no new sentence of its own: Stop and Stopping 
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4798
-test('#4798 while sharing is on, Serving shows the address on this computer and the one for other devices, with one sentence', () => {
+test('#4798 Serving shows the local address and copyable addresses for other devices', () => {
   const page = src('screens/Serving.tsx');
-  assert.match(page, /const twoAddresses = !!serving\.sharing\?\.active && !!serving\.sharing\.url && !!serving\.localUrl && serving\.localUrl !== serving\.sharing\.url;/);
+  assert.match(page, /serving\.sharing\?\.active \? serving\.sharing\.url : null/);
+  assert.match(page, /API base URL on this computer/);
   assert.match(page, /Address for other devices/);
+  assert.match(page, /shareUrls\.map\(\(\{ interfaceName, url \}\)[\s\S]*?<CopyBtn text=\{url\}/);
+  assert.equal((page.match(/\bshareRows\(\)/g) ?? []).length, 2);
   assert.equal((page.match(/Other devices use this address\./g) ?? []).length, 1);
   const host = readFileSync(new URL('../server/serving.mjs', import.meta.url), 'utf8');
   assert.match(host, /localUrl: baseUrl\(\),/);

@@ -152,6 +152,20 @@ class MonitorViews(unittest.TestCase):
         self.assertEqual(seen["info"]["url"], "http://127.0.0.1:18765")      # the Connect view's address is the --url server
         self.assertIn("seven views", " ".join(monitor_commands.parser().format_help().split()))
 
+    def test_strata_monitor_keeps_the_lan_address_of_a_running_launch(self):
+        from strata_cli import monitor_commands
+        from strata_cli.launch import cmd
+
+        bound = {"name": "demo", "url": INFO["url"], "host": "0.0.0.0", "port": 8080}
+        with Home(), mock.patch.object(cmd, "running_launches", return_value=[bound]), \
+             mock.patch("strata_cli.launch.access.lan_ips", return_value=["192.168.1.5"]), \
+             mock.patch("strata_cli.launch.monitor_ext.LaunchMonitor") as app, \
+             mock.patch("sys.stdout.isatty", return_value=True):
+            self.assertEqual(monitor_commands.main(["monitor"]), 0)
+        self.assertEqual(app.call_args.args[0].base_url, INFO["url"])
+        self.assertEqual(app.call_args.kwargs["info"]["urls"], INFO["urls"])
+        self.assertEqual(app.call_args.kwargs["info"]["lan_url"], INFO["urls"][1])
+
     def test_the_monitor_strata_monitor_opens_has_seven_views_and_connect_shows_the_server(self):
         async def case(app, pilot):
             shown = text_of(app)
