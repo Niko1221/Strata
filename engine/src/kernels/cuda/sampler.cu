@@ -1403,6 +1403,36 @@ bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow*
 #endif
 }
 
+namespace {
+
+__global__ void apply_token_mask_kernel(float* __restrict__ logits, int n_vocab,
+                                        const uint32_t* __restrict__ d_words, int64_t n_words,
+                                        float masked_val) {
+    const int t = (int) blockIdx.y;
+    const int v = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (v >= n_vocab) return;
+    const int64_t w = (int64_t) v >> 5;
+    const bool allowed = (w < n_words) && (((d_words[(int64_t) t * n_words + w] >> (v & 31)) & 1u) != 0u);
+    if (!allowed) logits[(size_t) t * (size_t) n_vocab + (size_t) v] = masked_val;
+}
+
+}  // namespace
+
+void apply_token_mask(float* logits, int n_rows, int n_vocab, const uint32_t* d_words, int64_t n_words,
+                      float masked_val, void* stream) {
+    if (logits == nullptr || d_words == nullptr || n_rows <= 0 || n_vocab <= 0) return;
+    constexpr int kThreads = 256;
+    const dim3 grid((unsigned) ((n_vocab + kThreads - 1) / kThreads), (unsigned) n_rows);
+    apply_token_mask_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, d_words, n_words, masked_val);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "apply_token_mask launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p_in, int* out, void* stream) {
     SamplerParams p = p_in;

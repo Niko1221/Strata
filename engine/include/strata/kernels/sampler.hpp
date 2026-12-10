@@ -44,6 +44,11 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// Device-side token mask application: sets logits[t * n_vocab + v] = masked_val for every token v whose bit in
+// row t of d_words (d_words + t * n_words) is 0 (or past 32 * n_words). Device pointers throughout.
+void apply_token_mask(float* logits, int n_rows, int n_vocab, const uint32_t* d_words, int64_t n_words,
+                      float masked_val, void* stream);
+
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.
 struct SamplerSlotRow {
