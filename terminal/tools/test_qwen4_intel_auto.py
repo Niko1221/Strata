@@ -233,7 +233,7 @@ class WhatTheLinesSay(unittest.TestCase):
         d = drafting.decide("auto", model_name=name("Ultra"), family="qwen4-35b-a3b", backend="cuda", archs=["sm_89"], vram_mib=24 * 1024.0)
         self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_PLAIN))
 
-    def plan_line(self, build, mode, vram_mib):
+    def plan_line(self, build, mode, vram_mib, mtp=None):
         import tempfile
         from unittest import mock
         from strata_cli.launch import settings as S
@@ -241,7 +241,7 @@ class WhatTheLinesSay(unittest.TestCase):
         from tests.terminal.launch_support import HW_12, Home, catalog
         cfg = {"model_name": name(build), "backend": "sycl", "args": ["--native", "x.gguf"], "drafting": mode}
         with Home():
-            runner = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model=build, context=131072, vision="off", drafting=mode), catalog=catalog(HW_12))
+            runner = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model=build, context=131072, vision="off", drafting=mode, mtp=mtp), catalog=catalog(HW_12))
             runner._split_expected = False
             with mock.patch.object(Runner, "installed_state", return_value=(None, cfg)), mock.patch.object(drafting, "detect_hardware", return_value=("sycl", [])), \
                     mock.patch.object(drafting, "card_vram_mib", return_value=vram_mib), mock.patch.object(Runner, "is_qwen4", return_value=True):
@@ -255,7 +255,16 @@ class WhatTheLinesSay(unittest.TestCase):
         self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")        # it fits: the draft layer stays
         self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")
 
-    def test_the_cuda_plan_line_is_the_old_one(self):
+    def test_explicit_mtp_overrides_the_intel_plan_choice(self):
+        self.assertEqual(self.plan_line("UD-Q4_K_XL", "auto", self.B70, mtp="off"), "Drafting: off")
+        self.assertEqual(self.plan_line("UD-Q4_K_XL", "auto", self.B70, mtp="on"),
+                         self.plan_line("UD-Q4_K_XL", "mtp", self.B70))
+        self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70, mtp="auto"),
+                         self.plan_line("UD-Q4_K_XL", "auto", self.B70))
+        self.assertEqual(self.plan_line("UD-Q6_K_XL", "auto", self.B70, mtp="on"),
+                         self.plan_line("UD-Q6_K_XL", "mtp", self.B70))
+
+    def test_the_cuda_plan_reports_conditional_mtp(self):
         from unittest import mock
         from strata_cli.launch import settings as S
         from strata_cli.launch.runner import Runner
@@ -264,7 +273,7 @@ class WhatTheLinesSay(unittest.TestCase):
             runner = Runner(S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", context=131072, vision="off"), catalog=catalog(HW_12))
             with mock.patch.object(Runner, "installed_state", return_value=(None, {"model_name": name("UD-Q4_K_XL"), "backend": "cuda", "args": []})), \
                     mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_89"])), mock.patch.object(Runner, "is_qwen4", return_value=True):
-                self.assertEqual(runner.drafting_plan_line(), "Drafting: MTP sidecar (on; --mtp off turns it off)")
+                self.assertIn("off if the draft layer is unavailable", runner.drafting_plan_line())
 
     def test_the_note_is_printed_once_in_a_start(self):
         import io
