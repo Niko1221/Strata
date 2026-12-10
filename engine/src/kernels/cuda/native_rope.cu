@@ -162,6 +162,7 @@ bool rope_table_enabled() {
     return on;
 }
 }  // namespace
+bool rope_table_opted_in() { return rope_table_enabled(); }
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }

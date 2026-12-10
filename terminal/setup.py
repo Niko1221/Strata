@@ -3935,7 +3935,7 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, also: tuple = (), also_note: str | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
     `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
@@ -4032,7 +4032,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     again = (lambda: repair_download(url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
     if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
         if fixed:                                      # a file that has a fixed hash is checked, not just marked
-            verify_sha256(dst, *fixed, repair=again)
+            verify_sha256(dst, *fixed, repair=again, also=also, also_note=also_note)
             drop_bad(dst)
         else:
             mark(dst)
@@ -4052,7 +4052,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     for side in (".chunks", ".src"):
         part.with_name(part.name + side).unlink(missing_ok=True)
     if pin:
-        verify_sha256(dst, *pin, repair=again)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+        verify_sha256(dst, *pin, repair=again, also=also, also_note=also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
         drop_bad(dst)
     elif meta is not None and meta[1]:
         verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
@@ -4259,7 +4259,7 @@ def drop_bad(dst: Path) -> None:
         pass
 
 
-def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = ()) -> None:
+def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = (), also_note: str | None = None) -> None:
     """A shard's size and SHA-256 against the pinned values (the Unsloth file); the result is kept in its finish mark,
     so the ~5 minutes of hashing 111 GB happen once.  A wrong file is deleted, so the next run downloads it again.
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
@@ -4283,7 +4283,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     say(f"  checking {s.name} (SHA-256, {size / 1e9:.1f} GB) ...")
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs
-    if digest != sha and repair is not None and not own:
+    if digest != sha and digest not in also and repair is not None and not own:
         say(f"  Some parts of {s.name} were damaged; downloading only those parts again.")
         res = repair()
         server_same = res is not None and res[0] == 0
@@ -4293,7 +4293,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         else:
             say("  The damaged parts could not be found this way.")
     if digest != sha and digest in also:
-        say(f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
+        say(also_note or f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
         mark(s, f"sha256 {digest}")
         return
     if digest != sha:
@@ -8150,7 +8150,7 @@ def _drop_flags(cfg: dict, flags) -> list[str]:
     return gone
 
 
-def qwen4_off_cleaner(a, loop_on: bool):
+def qwen4_off_cleaner(a, loop_on: bool, *, sidecar_used: bool = False):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
     keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
@@ -8166,12 +8166,15 @@ def qwen4_off_cleaner(a, loop_on: bool):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
         if said_mtp == "off":
-            for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY):
+            for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY, qwen4_family.MTP_SIDECAR_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(draft_layer.MTP_FLAGS))
             cfg["mtp"] = False
-        elif said_mtp != "off" and cfg.get("mtp") is False:
-            cfg.pop("mtp", None)                                   # Auto (nothing said, the app sends no word for Auto) or asked for again: the old Off must not hold it off
+        else:
+            if cfg.get("mtp") is False:
+                cfg.pop("mtp", None)                               # Auto (nothing said, the app sends no word for Auto) or asked for again: the old Off must not hold it off
+            if not sidecar_used:
+                cfg.pop(qwen4_family.MTP_SIDECAR_CONFIG_KEY, None) # returning to the pinned drafter clears any previous explicit sidecar marker so refresh_needed works again
     return clean
 
 
@@ -11797,7 +11800,9 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
         order, alt = head + [hf, ms], pick["ms"]
     first = pick["ms"] if pick["choice"] == "modelscope" else pick["hf"]
     switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
-    return order, (hf, ms), switch
+    # HF (252c8a4e) and ModelScope (0cf55b45) differ in blk.40 on Unsloth shard 1, so only byte-identical shared roles (shard2, mmproj) stitch .part chunks across mirrors.
+    mirrors = () if qwen4_family.gguf_earlier_shas(build, role) else (hf, ms)
+    return order, mirrors, switch
 
 
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
@@ -11851,7 +11856,9 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
+    earlier = qwen4_family.gguf_earlier_shas(build, role)
     base = name.rsplit("/", 1)[-1]
+    also_note = f"  {base} is Unsloth's earlier 2026-12-04 revision (identical blk.0..39 trunk); it is used as it is" if earlier else None
     dst = folder / base
     mapped = own_file_map(a).get(role) if own else None        # strata scan found this file by its content: it may have any name
     if mapped is not None:
@@ -11880,14 +11887,15 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
         urls = qwen4_gguf_urls(role, build)
         urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size)
-        if not mirrors and any("modelscope" in u for u in urls):
+        if not mirrors and any("modelscope" in u for u in urls) and not earlier:
             mirrors = (urls[-1], next(u for u in urls if "modelscope" in u))          # an explicit ModelScope choice: a download that fell back to Hugging Face keeps what came
         elif not mirrors and source_setting()[0] == "huggingface":
             say(f"  Download source: Hugging Face (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}).")
         last = None
         for i, url in enumerate(urls):
             try:
-                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None)
+                dl_kw = {"also": earlier, "also_note": also_note} if earlier else {}
+                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept
@@ -11903,7 +11911,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if last is not None:
             raise last
     if size is not None and sha:
-        verify_sha256(dst, size, sha, own=own)
+        verify_sha256(dst, size, sha, own=own, also=earlier, also_note=also_note)
     elif size is not None and dst.stat().st_size != size and not own:
         fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
     else:
@@ -12310,12 +12318,47 @@ def _shard_is_pinned(shard1: Path, build: str) -> bool:
     return kept is not None and f"sha256 {qwen4_family.GGUF_QUANTS[build]['shard1'][2]}" in kept
 
 
-def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool) -> Path | None:
+def qwen4_mtp_sidecar(a, own: bool = False) -> tuple[Path | None, str | None]:
+    """Explicit standalone Qwen4 MTP sidecar requested via --mtp-sidecar, STRATA_QWEN4_MTP_SIDECAR, or --gguf-file mtp=PATH."""
+    own_mtp = own_file_map(a).get("mtp") if own else None
+    return qwen4_family.mtp_sidecar_choice(getattr(a, "mtp_sidecar", None), own_mtp=own_mtp)
+
+
+def qwen4_gguf_sidecar_mtp_rt(prep: Path, sidecar: Path, kind: str) -> Path:
+    """Prepare or resolve an explicit standalone MTP sidecar for a Qwen4 GGUF build (non-Metal):
+    - `kind == "rt"`: already-packed runtime folder holding dense.bin, returned as-is (never modified).
+    - `kind in ("gguf", "safetensors")`: packed into `<prep>/mtp-rt-sidecar` via tools/qwen4_mtp_rt.py and given draft_vocab.bin."""
+    if kind == "rt":
+        return sidecar
+    rt = prep / qwen4_family.GGUF_MTP_RT_SIDECAR
+    tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
+    if not tool.is_file():
+        fail(f"the tool that prepares the standalone MTP sidecar ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet",
+             "update Strata, or pass a pre-built runtime directory holding dense.bin")
+    st = sidecar.stat()
+    stamp_args = [kind, str(sidecar.resolve()), str(st.st_mtime_ns)]
+    prepared_again(rt, "qwen4_mtp_rt")
+    if not ((rt / "dense.bin").is_file() and prepared_files.source_state(rt, sidecar, stamp_args) == "same"):
+        shutil.rmtree(rt, ignore_errors=True)
+        say(f"  packing standalone MTP sidecar ({sidecar.name}) ...")
+        pack_args = qwen4_family.mtp_sidecar_pack_args(sidecar, rt, kind)
+        run([sys.executable, str(tool), *pack_args])
+        if not (rt / "dense.bin").is_file():
+            fail(f"packing the standalone MTP sidecar ({sidecar.name}) did not produce dense.bin",
+                 "check that the sidecar is a Qwen4-35B-A3B MTP checkpoint")
+        prepared_files.stamp(rt, "qwen4_mtp_rt", source=prepared_files.source_identity(sidecar, stamp_args))
+    refresh_draft_vocab(rt)
+    return rt
+
+
+def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool, *, strata_override: Path | None = None) -> Path | None:
     """The draft layer of a UD build on a Mac (Q4-METAL2, M5 Max, released engine 0.1.74: greedy-identical to no drafting, 1.45-1.8x faster): the .strata tiers' Metal layout.  MTP.strata (0.38 GB, fetched with
     a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> qwen4_mtp_strata_to_gguf.py -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
     draft vocab; the start passes `--mtp <prep>/mtp/rt --spec 3`.  The GGUF reads the MTP experts from the .strata it was made from, so the path is recorded beside it (mtp-source.txt) and the start
     checks it.  None (one plain line) when it cannot be made: the model runs without drafting."""
-    if defer:
+    if strata_override is not None:
+        strata = strata_override
+    elif defer:
         strata = qwen4_family.find_file(qwen4_family.MTP_FILE, trunk, [folder, *extra_dirs])
         if strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
@@ -12371,7 +12414,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             p = qwen4_gguf_own_file(r, folder, model) or p
         main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
     mac_gguf = str(backend or "").lower() == "metal"                                # the Metal engine reads the draft layer as mtp-q2_0.gguf beside a runtime folder, not the CUDA-style mtp-rt: qwen4_gguf_metal_mtp
-    defer_mtp = mtp_mode != "off" and not qwen4_family.gguf_mtp_in_file(model) and qwen4_defer_drafter(a, mtp_mode, main_here)          # (a draft layer that is in the model file is never fetched, so never deferred)
+    sidecar_path, _sidecar_src = qwen4_mtp_sidecar(a, own=own)
+    sidecar_kind = None
+    if mtp_mode != "off" and sidecar_path is not None:
+        sidecar_kind, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=True, metal=mac_gguf)
+        if sidecar_err:
+            fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
+    defer_mtp = mtp_mode != "off" and sidecar_path is None and not qwen4_family.gguf_mtp_in_file(model) and qwen4_defer_drafter(a, mtp_mode, main_here)          # (a draft layer that is in the model file or supplied as an explicit sidecar is never fetched, so never deferred)
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
@@ -12387,6 +12436,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
     if mtp_mode != "off" and not defer_mtp and mac_gguf:
         prep_need += 0.2                                             # the Metal draft layer: the converted GGUF (0.1 GB) and the vocab; MTP.strata (0.38 GB) is fetched with the model files
+    elif mtp_mode != "off" and sidecar_path is not None:
+        if sidecar_kind in ("gguf", "safetensors"):
+            prep_need += qwen4_fit.gguf_mtp_bytes(model) / 1e9       # packed locally from the explicit standalone sidecar (no remote BF16 tensor fetch)
     elif mtp_mode != "off" and not defer_mtp and drafter_source.state(rt_home / mtp_rt_name, model) in ("missing", "old"):
         prep_need += (qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9      # the draft layer is built at install: the fetched tensors (temporary; none for a build with its draft layer in its file) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
@@ -12421,7 +12473,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     shard1_was = folder / qwen4_family.gguf_files(model)["shard1"][0].rsplit("/", 1)[-1]
     split_was = qwen4_family.gguf_split_args(model)
     tied = shard1_was.is_file() and trunk_was.is_file() and prepared_files.source_state(trunk_was, shard1_was, split_was) == "same"      # the trunk view was cut from this file as it is now
-    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off")
+    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off" and sidecar_path is None)
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
@@ -12452,7 +12504,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     if mac_gguf:
-        mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
+        if mtp_mode == "off":
+            mtp_rt = None
+        elif sidecar_path is not None:
+            mtp_rt = sidecar_path if sidecar_kind == "rt" else qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], False, strata_override=sidecar_path)
+        else:
+            mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp)
     else:
         if defer_mtp and (rt_home / mtp_rt_name / "dense.bin").is_file():
             defer_mtp = False                                                       # the runtime is already here: nothing to fetch, it is used
@@ -12460,6 +12517,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             qwen4_drafter_deferred_line((qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9)
         if mtp_mode == "off" or defer_mtp:
             mtp_rt = None
+        elif sidecar_path is not None:
+            mtp_rt = qwen4_gguf_sidecar_mtp_rt(prep, sidecar_path, sidecar_kind)
         elif qwen4_family.gguf_mtp_in_file(model):
             mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own)
         else:
@@ -12500,6 +12559,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = spec_k
+        if sidecar_path is not None:
+            cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
@@ -12515,7 +12576,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_rt is not None))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -12734,9 +12795,15 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         own_strata_check(local_native)
     model_name = qwen4_family.build_file(model)
     files = [n for n in (model_name, qwen4_family.ple_file(ple)) if not (local_native is not None and n == model_name)]
+    sidecar_path, _sidecar_src = qwen4_mtp_sidecar(a, own=own)
+    sidecar_kind = None
+    if mtp_mode != "off" and sidecar_path is not None:
+        sidecar_kind, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=False, metal=True)
+        if sidecar_err:
+            fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
-    want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not defer_mtp and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
+    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here)
+    want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and sidecar_path is None and not defer_mtp and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
     left = 0.0
     for n in want:
         p = folder / n
@@ -12767,7 +12834,9 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     ple_path = paths_dl[qwen4_family.ple_file(ple)]
     ok(f"model file: {strata}")
     data, _ = data_folder_for(a)
-    if defer_mtp:
+    if mtp_mode != "off" and sidecar_path is not None:
+        mtp_strata = sidecar_path if sidecar_kind == "strata" else None
+    elif defer_mtp:
         mtp_strata = qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, data / "models" / qwen4_family.FAMILY])      # an existing sidecar is used, none is fetched
         if mtp_strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
@@ -12781,6 +12850,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     if tok is None:
         fail("the tokenizer files (tokenizer.json and three small ones) were not found beside the model and no source could give them", f"put them in {folder / qwen4_family.TOKENIZER_DIR} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds them) and run this again")
     mtp_ok = qwen4_metal_prepare(mp, strata, ple_path, tok, mtp_strata)
+    mtp_rt_out = sidecar_path if (mtp_mode != "off" and sidecar_kind == "rt") else (mp["mtp_rt"] if mtp_ok else None)
+    mtp_ok = mtp_rt_out is not None
     vision_ok = qwen4_metal_vision(mp, vision_strata) if vision else False
     reader = Path(eng) / VEXE
     if vision_ok and not reader.is_file():
@@ -12800,9 +12871,11 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
            "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
            **qwen4_family.effort_keys(effort)}
     if mtp_ok:
-        cfg[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
+        cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt_out)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"), model, "metal")
+        if sidecar_path is not None:
+            cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
@@ -12815,7 +12888,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_ok))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -13205,7 +13278,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
     if kv_note:
         warn(kv_note)
-    if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
+    sidecar_path, _sidecar_src = qwen4_mtp_sidecar(a, own=bool(getattr(a, "gguf_dir", None)))
+    if mtp_mode == "auto" and sidecar_path is None and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*); an explicit sidecar keeps MTP enabled unless --mtp off
         mtp_mode = "off"
         say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name"), model, backend))
     elif mtp_mode == "on" and backend == "sycl" and not unified and qwen4_fit.sycl_drafter_unfit(model, vram_gib, "mtp"):          # Intel Arc: a draft layer asked for by name that does not fit the card changes the answers: off
@@ -13261,9 +13335,13 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if local_native is not None:
         files = [n for n in files if n != qwen4_family.build_file(model)]
     left = 0.0
+    if mtp_mode != "off" and sidecar_path is not None:
+        _skind, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=False, metal=False)
+        if sidecar_err:
+            fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
-    want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and not defer_mtp and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
+    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here)
+    want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and sidecar_path is None and not defer_mtp and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
     for n in want:
         p = folder / n
         if not qwen4_have(a, p) and not (n in (qwen4_family.VISION_FILE, qwen4_family.MTP_FILE, qwen4_family.LOOP_FILE) and qwen4_family.find_file(n, None, [folder])):
@@ -13313,13 +13391,15 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     vis_file = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, model_path, extra, "pictures")          # always downloaded with the model (owner): the Read pictures box only decides USE
     vis_path = vis_file if vision else None                                                                      # (and the flag only where the engine reads pictures: `vision` is False for a tier that cannot yet)
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
-    if defer_mtp:
+    if mtp_mode != "off" and sidecar_path is not None:
+        mtp_path = sidecar_path
+    elif defer_mtp:
         mtp_path = qwen4_family.find_file(qwen4_family.MTP_FILE, model_path, [folder, *extra])                     # an existing sidecar is used, none is fetched
         if mtp_path is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
     else:
         mtp_path = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, model_path, extra, "MTP") if mtp_mode != "off" else None
-    if mtp_path is not None and mtp_mode != "off" and not own:
+    if mtp_path is not None and mtp_mode != "off" and not own and sidecar_path is None:
         mtp_path = qwen4_refresh_sidecar(a, mtp_path)                                   # the sidecar of 2026-12-04 is fetched again once (the new one; the old one stays if that fails)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name})" if mtp_path is not None else "MTP: off")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
@@ -13336,6 +13416,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_path is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"        # "on" forces it, "auto" lets the engine decide
+        if sidecar_path is not None:
+            cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
@@ -13351,7 +13433,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_path is not None))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -15033,6 +15115,11 @@ def main() -> int:
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
+    ap.add_argument("--mtp-sidecar", metavar="PATH",
+                    help="Qwen4-35B-A3B only: use an explicit standalone MTP sidecar instead of the pinned default "
+                         "(a .gguf or .safetensors sidecar packed via tools/qwen4_mtp_rt.py, an already-packed runtime "
+                         "folder holding dense.bin, or a .strata sidecar for .strata builds). Overrides "
+                         "STRATA_QWEN4_MTP_SIDECAR and --gguf-file mtp=PATH; ignored when --mtp off")
     ap.add_argument("--drafter", choices=["mtp", "dflash2", "dfly2", "dspark", "off"],
                     help="which drafter this model will use. dflash2: the MTP draft layer's ~5 GB are not downloaded (the DFlash2 drafter is fetched by `strata drafting fetch`); "
                          "the arguments keep the --mtp folder so a later switch to the MTP works. mtp (the default): the draft layer is fetched as before. Nothing is written about it "

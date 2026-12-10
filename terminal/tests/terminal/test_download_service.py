@@ -246,6 +246,30 @@ class RealChild(Base):
         self.assertEqual([(e["name"], e["state"]) for e in events if e.get("event") == "file"], [("mine.gguf", "downloading"), ("mine.gguf", "done")])
         self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ["mine.gguf"])        # no .done mark, no .part beside the file
 
+    def test_the_real_downloader_accepts_alt_sha256(self):
+        import hashlib
+        import subprocess
+        payload = b"earlier unsloth bytes " * 500
+        src = self.root / "source_old.gguf"
+        src.write_bytes(payload)
+        primary_sha = hashlib.sha256(b"new" + payload[3:]).hexdigest()
+        alt_sha = hashlib.sha256(payload).hexdigest()
+        spec = {"files": [{"name": "mine.gguf", "to": str(self.dest / "mine.gguf"), "bytes": len(payload),
+                           "sha256": primary_sha, "alt_sha256": [alt_sha],
+                           "key": "x|y|shard1|mine.gguf", "role": "shard1"}]}
+        spec_file = self.root / "spec_alt.json"
+        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        runner = self.root / "runner_alt.py"
+        runner.write_text(
+            "import sys\nsys.path.insert(0, sys.argv[1])\n"
+            "from strata_control import download_files\n"
+            f"download_files.urls_for = lambda setup, spec, f: [{str(src)!r}]\n"
+            "sys.exit(download_files.main(sys.argv[2]))\n", encoding="utf-8")
+        done = subprocess.run([sys.executable, "-I", "-B", str(runner), str(ROOT), str(spec_file)], capture_output=True, text=True, timeout=120,
+                              env=dict(os.environ, STRATA_HOME=str(self.root / "home")))
+        self.assertEqual(done.returncode, 0, done.stderr[-800:])
+        self.assertEqual((self.dest / "mine.gguf").read_bytes(), payload)
+
     def test_a_file_with_no_source_is_said_not_guessed(self):
         import subprocess
         spec = {"files": [{"name": "nowhere.gguf", "to": str(self.dest / "nowhere.gguf"), "bytes": 5, "key": "nobody|m|model|nowhere.gguf"}]}
