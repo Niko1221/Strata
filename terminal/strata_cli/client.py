@@ -462,8 +462,9 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                      "replica_devices": replica_devices, "replica_stages": replica_stages,
                      "resolved": placement_resolved,
                      "stages": stages, "source": _short(topology.get("source"), 40)},
-        "devices": _rows(raw.get("devices"), ("index", "name", "mem_used", "mem_total", "util", "temp", "power",
-                                              "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max"),
+        "devices": _rows(raw.get("devices"), ("index", "name", "mem_used", "mem_total", "util", "temp", "temp_limit",
+                                              "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
+                                              "pcie_width_max"),
                          16),
         "ram": {"used": _number(ram.get("used")), "total": _number(ram.get("total"))},
         "recent": _rows(raw.get("recent"), ("id", "time", "duration_s", "finish", "prompt_tokens",
@@ -520,6 +521,7 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                                  "mem_used": _number(row.get("mem_used")),
                                  "mem_total": _number(row.get("mem_total")),
                                  "util": _number(row.get("util")), "temp": _number(row.get("temp")),
+                                 "temp_limit": _number(row.get("temp_limit")),
                                  "power": _number(row.get("power")), "power_limit": _number(row.get("power_limit")),
                                  # each card trains its own PCIe link: dropping these left the detail page with no
                                  # way to say that one card runs at x8 and the other at x4, or that one of them is
@@ -535,6 +537,7 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                          "mem_used": _number(hardware.get("gpu_mem_used")),
                          "mem_total": _number(hardware.get("gpu_mem_total")),
                          "util": _number(hardware.get("gpu_util")), "temp": _number(hardware.get("gpu_temp")),
+                         "temp_limit": _number(hardware.get("gpu_temp_limit")),
                          "power": _number(hardware.get("gpu_power")), "power_limit": _number(hardware.get("gpu_power_limit")),
                          "pcie_gen": _number(hardware.get("gpu_pcie_gen")),
                          "pcie_gen_max": _number(hardware.get("gpu_pcie_gen_max")),
