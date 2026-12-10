@@ -823,7 +823,7 @@ struct Options {
     double rope_scale = 0;              ///< --rope-scale F: the extension factor; 0 = the flag is absent (the model file's, else 1 = off)
     double rope_freq_base = 0;          ///< --rope-freq-base N: 0 = the model's (1e7)
     double rope_freq_scale = 0;         ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
-    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model's, else 262144
+    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model file's original_context_length, else its context_length, else 262144
     double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
     double yarn_attn_factor = 1.0;      ///< --yarn-attn-factor F
     double yarn_beta_fast = 32.0;       ///< --yarn-beta-fast F
@@ -1332,7 +1332,8 @@ void usage() {
                  "                       factor, else 1 = off)\n"
                  "  --rope-freq-base N   the raw ggml knobs: the frequency base (0 = the model's 1e7) and\n"
                  "  --rope-freq-scale F  the angle shrink (0 = 1/--rope-scale)\n"
-                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = 262144)\n"
+                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = the model file's\n"
+                 "                       original_context_length, else its context_length, else 262144)\n"
                  "  --yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F\n"
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
@@ -6119,7 +6120,7 @@ int main(int argc, char** argv) {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_train = 0;
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -6142,6 +6143,9 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
+                // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_train = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -6189,6 +6193,7 @@ int main(int argc, char** argv) {
         else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
         if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
         else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        else if (gguf_ctx_train >= 1) rope_cfg.orig_ctx = gguf_ctx_train;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
                                                      : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
