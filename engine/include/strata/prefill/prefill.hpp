@@ -225,7 +225,7 @@ public:
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images = true);
     /// SYCL: run eligible neighboring chunks together within this request's checkpoint bounds.
     bool run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
@@ -378,8 +378,8 @@ private:
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
-    int64_t lm_prepare(int64_t n, std::string& why, int64_t cap = 0);
-    int64_t lm_prepare_chain(int64_t n, std::string& why);
+    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
+    int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk
