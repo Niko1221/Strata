@@ -347,7 +347,7 @@ class Q2KXLisIntelOnly(unittest.TestCase):
             row = F.GGUF_QUANTS[b]
             self.assertEqual(row["revision"], "57c1c9fe6aeb68330d48cbe970f17e514896ba88")
             self.assertIn("offset", row["mtp_patch"])
-            self.assertEqual(row["backends"], ("cuda", "hip", "sycl"))
+            self.assertEqual(row["backends"], ("cuda", "hip", "sycl", "metal") if b == "GSQ-RCO-IQ3_XXS" else ("cuda", "hip", "sycl"))
         self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("sycl",))
 
