@@ -5769,6 +5769,21 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def _replica_live(self, view, many):
+        """/metrics live.replicas: each replica's view with what it is doing now.  A request's replica is the one the
+        router chose for it (st["replica"]).  tok_s: the sum of its writing requests' rates (None while none writes);
+        state, generated and max_tokens: its newest writing request, else its newest reading one (None when idle)."""
+        out = []
+        for row in view:
+            mine = [(st, rt) for st, rt in many if st.get("busy") and st.get("replica") == row.get("replica")]
+            writes = [(st, rt) for st, rt in mine if st.get("first_token")]
+            lead = (writes or mine or [(None, None)])[-1][0]
+            out.append({**row, "state": "idle" if lead is None else "generating" if writes else "reading",
+                        "tok_s": round(sum(self._rate_of(st, rt) for st, rt in writes), 1) if writes else None,
+                        "generated": lead.get("generated") if lead else None,
+                        "max_tokens": lead.get("max_tokens") if lead else None})
+        return out
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -5778,8 +5793,12 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
+            many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]     # the running requests, oldest first
         now = time.time()
         progress = getattr(self.engine, "progress", None)
+        replicas = hasattr(self.engine, "replica_view")
+        # replicas: the requests' summed rate whenever one of them writes, also while the newest one still reads its prompt
+        writing = replicas and any(st.get("busy") and st.get("first_token") for st, _ in many)
         if s.get("busy") and s.get("first_token") is None:
             state = "reading"
         elif s.get("busy"):
@@ -5793,12 +5812,12 @@ class Service:
                 "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
-                "tok_s": round(self._tok_s(), 1) if state == "generating" else None,
+                "tok_s": round(self._tok_s(), 1) if state == "generating" or writing else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
-                "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+                "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -5815,8 +5834,8 @@ class Service:
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
-        if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
-            live["replicas"] = self.engine.replica_view()
+        if replicas:                                    # opt-in replicas: each one's state and requests routed to it
+            live["replicas"] = self._replica_live(self.engine.replica_view(), many)
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
             live["split_serve"] = self.engine.split_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.has_vision(),
@@ -6620,6 +6639,7 @@ class Service:
                 row = self.terminal_requests.get(request_id)
                 if row is not None:
                     row["replica"] = index
+                st["replica"] = index           # /metrics: the replica this request runs on (live and in its history record)
         setattr(cancel, "_strata_replica_selected", replica_selected)
         with self.status_lock:
             self.status["queued"] += 1
@@ -7101,7 +7121,9 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                # replicas: the one this request ran on (no key without replicas)
+                                **({"replica": st["replica"]} if "replica" in st else {})})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
