@@ -195,7 +195,7 @@ def build(metrics: dict | None) -> dict | None:
         # serve/telemetry.py pcie_bottleneck: lane rate x width, every field from that card, never a link made of two cards' numbers;
         # a card with no reading never wins); the Cards strip under it names every card's own.
         from serve.telemetry import pcie_bottleneck
-        slow = pcie_bottleneck([(c["index"], c) for c in cards])
+        slow = pcie_bottleneck([(c.get("backend"), c["index"], c) for c in cards])
         if slow is not None:
             g["pcie_gen"] = slow["gen"] if slow["gen"] is not None else slow["gen_max"]
             g["pcie_gen_max"] = slow["gen_max"]

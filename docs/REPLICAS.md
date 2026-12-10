@@ -124,8 +124,8 @@ CPU cores: on Linux the replicas get disjoint physical cores, so the engines' ho
 
 - The desktop app has no replica picker.
 - The Monitor, the web page, the stall detector and the free-VRAM guard read each replica's card with its own engine
-  family, and label cards with their family when a run spans families (GPU 0 CUDA, GPU 0 HIP). Known limit: the
-  PCIe-bottleneck note is still keyed by the bare index, so on a mixed run it may attribute a reading to the wrong card.
+  family, and label cards with their family when a run spans families (GPU 0 CUDA, GPU 0 HIP). The PCIe-bottleneck
+  note names the slowest-link card by family and index, so on a mixed run it never points at an index two cards share.
 - The image reader (`strata-vision`) is the server's own one process, whatever the number of replicas; it follows the
   FIRST replica entry's engine family and card, so order the entries so the family that can read pictures for the model
   comes first. A request with pictures goes through the same router as any other.

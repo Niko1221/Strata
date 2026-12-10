@@ -30,15 +30,15 @@ class PcieLinkCard(unittest.TestCase):
 
     def test_several_cards_show_the_slowest_link_from_one_card(self):
         hw = {"gpu_pcie_gen": 4, "gpu_pcie_gen_max": 4, "gpu_pcie_width": 16,                                   # card 0's, kept top level
-              "gpu_pcie_bottleneck": {"card": 1, "gen": 1, "gen_max": 3, "width": 8, "width_max": 16}}         # card 1, idle at Gen1
-        self.assertEqual(self.link(hw), {"gen": 3, "cur": 1, "width": 8, "card": 1})
+              "gpu_pcie_bottleneck": {"card": 1, "backend": "hip", "gen": 1, "gen_max": 3, "width": 8, "width_max": 16}}   # card 1, idle at Gen1
+        self.assertEqual(self.link(hw), {"gen": 3, "cur": 1, "width": 8, "card": 1, "backend": "hip"})
 
     def test_one_card_or_an_older_server_shows_the_top_level_fields(self):
-        self.assertEqual(self.link({"gpu_pcie_gen": 2, "gpu_pcie_gen_max": 4, "gpu_pcie_width": 16}), {"gen": 4, "cur": 2, "width": 16, "card": None})
-        self.assertEqual(self.link({"gpu_pcie_gen": 4, "gpu_pcie_width": 16, "gpu_pcie_bottleneck": None}), {"gen": 4, "cur": 4, "width": 16, "card": None})
+        self.assertEqual(self.link({"gpu_pcie_gen": 2, "gpu_pcie_gen_max": 4, "gpu_pcie_width": 16}), {"gen": 4, "cur": 2, "width": 16, "card": None, "backend": None})
+        self.assertEqual(self.link({"gpu_pcie_gen": 4, "gpu_pcie_width": 16, "gpu_pcie_bottleneck": None}), {"gen": 4, "cur": 4, "width": 16, "card": None, "backend": None})
 
     def test_a_bottleneck_without_a_width_or_generation_is_not_used(self):
-        hw = {"gpu_pcie_gen": 4, "gpu_pcie_width": 16, "gpu_pcie_bottleneck": {"card": 1, "gen": None, "gen_max": None, "width": 8}}
+        hw = {"gpu_pcie_gen": 4, "gpu_pcie_width": 16, "gpu_pcie_bottleneck": {"card": 1, "backend": "hip", "gen": None, "gen_max": None, "width": 8}}
         self.assertEqual(self.link(hw)["width"], 16)
 
 

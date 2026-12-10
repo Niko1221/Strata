@@ -457,9 +457,9 @@ function renderTotals(t) {
    gen is the generation the link can reach (NVML reports a lower one while a card is idle), cur the one it runs at now. */
 function pcieLink(hw) {
   const b = hw && hw.gpu_pcie_bottleneck;
-  if (b && (b.gen || b.gen_max) && b.width) return { gen: b.gen_max || b.gen, cur: b.gen || null, width: b.width, card: b.card };
-  if (!hw) return { gen: null, cur: null, width: null, card: null };
-  return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null };
+  if (b && (b.gen || b.gen_max) && b.width) return { gen: b.gen_max || b.gen, cur: b.gen || null, width: b.width, card: b.card, backend: b.backend || null };
+  if (!hw) return { gen: null, cur: null, width: null, card: null, backend: null };
+  return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null, backend: null };
 }
 
 // The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT requests, the same

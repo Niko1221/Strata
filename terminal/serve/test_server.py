@@ -6010,7 +6010,7 @@ class AmdTelemetry(unittest.TestCase):
                 s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_gen"], c["pcie_width"]) for c in s["gpus"]], [(4, 8), (4, 4)])
                 self.assertEqual((s["gpu_pcie_gen"], s["gpu_pcie_width"]), (4, 8))   # card 0's, as before
-                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "gen": 4, "gen_max": 4, "width": 4, "width_max": None})
+                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "backend": "hip", "gen": 4, "gen_max": 4, "width": 4, "width_max": None})
 
     def test_the_bottleneck_is_one_real_card_never_a_mix(self):
         """Gen3 x16 beside Gen5 x4: separate minima would make up "Gen3 x4", a link neither card has.  The bottleneck is the card
@@ -6030,9 +6030,19 @@ class AmdTelemetry(unittest.TestCase):
 
     def test_one_card_its_bottleneck_is_that_card_and_none_without_a_reading(self):
         from serve import telemetry
-        self.assertEqual(telemetry.pcie_bottleneck([(0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16})]),
-                         {"card": 0, "gen": 4, "gen_max": 4, "width": 16, "width_max": 16})
-        self.assertIsNone(telemetry.pcie_bottleneck([(0, {"pcie_gen": None, "pcie_width": 16}), (1, {"pcie_gen": 4, "pcie_width": None})]))
+        self.assertEqual(telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16})]),
+                         {"card": 0, "backend": "cuda", "gen": 4, "gen_max": 4, "width": 16, "width_max": 16})
+        self.assertIsNone(telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": None, "pcie_width": 16}), ("cuda", 1, {"pcie_gen": 4, "pcie_width": None})]))
+
+    def test_the_bottleneck_names_the_family_when_two_cards_share_a_number(self):
+        """cuda:0 and hip:0 are two cards that share the number 0 (docs/REPLICAS.md): the slower link is named with the
+        family it belongs to, so the note never points at an index two cards share."""
+        from serve import telemetry
+        b = telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16}),
+                                       ("hip", 0, {"pcie_gen": 3, "pcie_gen_max": 3, "pcie_width": 8, "pcie_width_max": 16})])
+        self.assertEqual(b["card"], 0)
+        self.assertEqual(b["backend"], "hip")                       # the Gen3 x8 card is the HIP one, and both cards are card 0
+        self.assertEqual((b["gen"], b["width"]), (3, 8))
 
     def test_a_card_with_no_link_reading_stays_missing(self):
         """A card whose sysfs hides its link (the fake tree has no PCIe files) reports nothing: no 0, no invented
@@ -6047,7 +6057,7 @@ class AmdTelemetry(unittest.TestCase):
                 s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_gen"], c["pcie_width"]) for c in s["gpus"]], [(None, None), (3, 16)])
                 self.assertEqual((s["gpu_pcie_gen"], s["gpu_pcie_width"]), (None, None))
-                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "gen": 3, "gen_max": 3, "width": 16, "width_max": None})
+                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "backend": "hip", "gen": 3, "gen_max": 3, "width": 16, "width_max": None})
 
     def test_a_card_narrower_than_it_could_be_shows_the_gap(self):
         """A card the board trained down to x4 in a slot the card could do x16, beside a card that is x8 by nature:

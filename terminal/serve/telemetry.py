@@ -1843,24 +1843,26 @@ PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 
 
 def pcie_bottleneck(reads) -> dict | None:
-    """The card whose PCIe link carries the least: lane rate of its generation x its width, all five fields from that ONE card (#5801 #5981),
-    never a link put together from two cards.  The generation is the one the link can reach (pcie_gen_max; the current one when that is
+    """The card whose PCIe link carries the least: lane rate of its generation x its width, every field from that ONE card (#5801 #5981),
+    never a link put together from two cards.  `reads` is one (family, index, reading) per card: a card's number is its engine family's
+    own, so ("cuda", 0) and ("hip", 0) are two cards, and the card it names carries its family, so the note never points at an index two
+    cards share (docs/REPLICAS.md).  The generation is the one the link can reach (pcie_gen_max; the current one when that is
     not reported), since NVML reports a lower one while a card is idle; the width is the negotiated one.  A card whose generation or
     width is unknown never wins.  None when no card reports both.  One card: that card."""
     best = None
-    for index, r in reads:
+    for fam, index, r in reads:
         gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
         width = r.get("pcie_width")
         if gen not in PCIE_LANE_GBS or not isinstance(width, (int, float)) or width <= 0:
             continue
         rate = PCIE_LANE_GBS[gen] * width
         if best is None or rate < best[0]:
-            best = (rate, index, r)
+            best = (rate, fam, index, r)
     if best is None:
         return None
-    _, index, r = best
-    return {"card": index, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"), "width": r.get("pcie_width"),
-            "width_max": r.get("pcie_width_max")}
+    _, fam, index, r = best
+    return {"card": index, "backend": fam, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"),
+            "width": r.get("pcie_width"), "width_max": r.get("pcie_width_max")}
 
 
 class Telemetry:
@@ -1873,7 +1875,7 @@ class Telemetry:
         and ("hip", 0) are two different cards on a PC that has both (docs/REPLICAS.md); one pair for a run on one
         card, every card of a layer split (issue #112) or of a replica run.  The gpu_* readings are the cards' total
         (memory, power, PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay the first
-        card's, gpu_pcie_bottleneck names the card with the slowest link (pcie_bottleneck), and "gpus" has each
+        card's, gpu_pcie_bottleneck names the slowest-link card by family and index (pcie_bottleneck), and "gpus" has each
         card's own, its family, its link and its power limit included.  `family` None reads the card as the
         platform's default does (NVML; Metal on macOS; Intel sysfs on Linux without NVML); "hip" reads the AMD
         cards' sysfs files (#301)."""
@@ -1956,12 +1958,12 @@ class Telemetry:
     def sample(self):
         s = {}
         if self.gpu.ok():
-            reads = [(i, g.read()) for _, i, g in self.gpus]
-            self._card_util = {(fam, i): r.get("util") for (fam, i, _), (_, r) in zip(self.gpus, reads)}
-            g = dict(reads[0][1])
+            reads = [(fam, i, g.read()) for fam, i, g in self.gpus]
+            self._card_util = {(fam, i): r.get("util") for fam, i, r in reads}
+            g = dict(reads[0][2])
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
+                    return [r[k] for _, _, r in reads if r.get(k) is not None]
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
@@ -1980,7 +1982,7 @@ class Telemetry:
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
-                             for (fam, i, reader), (_, r) in zip(self.gpus, reads)]
+                             for (fam, i, reader), (_, _, r) in zip(self.gpus, reads)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         else:
