@@ -14,14 +14,14 @@
       <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="6" width="26" height="8" rx="2"/><rect x="3" y="18" width="26" height="8" rx="2" class="b2"/></svg>
       <span>RigBench</span>
     </div>
-    <label class="side-label" for="profile">Machine</label>
+    <label class="side-label" for="profile">Server</label>
     <select id="profile" class="side-select"></select>
     <div class="rig" id="rig" aria-live="polite"></div>
     <nav class="nav" aria-label="Pages">
       <a href="#run" data-page="run">Test a model</a>
       <a href="#models" data-page="models">Models</a>
       <a href="#results" data-page="results">Results</a>
-      <a href="#machines" data-page="machines">Machines</a>
+      <a href="#server" data-page="server">Server</a>
     </nav>
     <div class="side-foot">RigBench __VERSION__</div>
   </aside>
@@ -129,22 +129,16 @@
       <div class="table-wrap"><table class="table" id="runs"></table></div>
     </section>
 
-    <!-- ======================================================== machines -->
-    <section class="page" id="page-machines" hidden>
+    <!-- ======================================================== server -->
+    <section class="page" id="page-server" hidden>
       <header class="head row">
         <div>
-          <h1>Machines</h1>
-          <p class="lede">How RigBench reaches the server, where copied models go, and how each server program starts. RigBench logs in with your SSH key, so <code>ssh</code> to the server must work without a password.</p>
+          <h1 id="server-title">Your server</h1>
+          <p class="lede" id="server-lede"></p>
         </div>
-        <div class="head-actions"><button class="btn ghost" id="add-profile">Add a server machine</button><button class="btn" id="save">Save changes</button></div>
+        <div class="head-actions"><button class="btn ghost" id="add-server">Add another server</button></div>
       </header>
-      <form id="machine-form" class="cards" autocomplete="off"></form>
-      <details class="more raw">
-        <summary>Edit the settings file directly</summary>
-        <p class="hint" id="cfg-path"></p>
-        <textarea id="cfg-raw" spellcheck="false"></textarea>
-        <button class="btn ghost" id="save-raw">Save the file</button>
-      </details>
+      <div class="cards" id="server-body"></div>
     </section>
   </main>
 </div>
@@ -155,13 +149,22 @@
     <label class="field">Where is it?
       <div class="seg" id="dlg-where"></div>
     </label>
-    <div class="browser">
+    <div class="browser" id="dlg-browser">
       <div class="crumbs"><input type="text" id="dlg-path" aria-label="Folder path"><button type="button" class="btn ghost small" id="dlg-go">Go</button><button type="button" class="btn ghost small" id="dlg-up">Up</button></div>
       <div class="roots" id="dlg-roots"></div>
       <ul class="dirs" id="dlg-dirs"></ul>
       <p class="hint" id="dlg-info"></p>
     </div>
-    <label class="field">Name<input type="text" id="dlg-name" placeholder="e.g. NAS models"></label>
+    <div class="mini" id="dlg-machine" hidden>
+      <p class="hint">A Mac or Linux computer you reach over SSH. For a Windows PC, share its model folder and connect to the share from this computer instead (Finder: Go, Connect to Server), then pick it under This computer.</p>
+      <div class="form-grid">
+        <label>Address<input type="text" id="m-host" placeholder="192.168.1.60 or nas.local"></label>
+        <label>User name<input type="text" id="m-user"></label>
+        <label>Password (leave empty to use your SSH keys)<input type="password" id="m-pass" autocomplete="off"></label>
+      </div>
+      <button type="button" class="btn small" id="m-connect">Connect</button> <span class="hint" id="m-info"></span>
+    </div>
+    <label class="field" id="dlg-name-field">Name<input type="text" id="dlg-name" placeholder="e.g. NAS models"></label>
     <div class="dlg-actions">
       <button type="button" class="btn ghost" id="dlg-cancel">Cancel</button>
       <button type="button" class="btn" id="dlg-ok">Add this folder</button>

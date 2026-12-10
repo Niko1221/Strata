@@ -87,6 +87,7 @@ def main(argv=None) -> int:
     p.add_argument("action", choices=["list", "scan", "copy"])
     p.add_argument("model_id", nargs="?")
     p.add_argument("--profile", "-p")
+    sub.add_parser("app", help="open the desktop app (needs: pip install pywebview keyring)")
     p = sub.add_parser("ui", help="open the app in the browser")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
@@ -147,6 +148,9 @@ def main(argv=None) -> int:
                 print(f"{m['id']}  {m['name']:<48} {m['format']:<12} {m['size'] / 2**30:7.1f} GiB  "
                       f"{'on server' if m['id'] in there else m['source']}")
         return 0
+    if a.cmd == "app":
+        from . import desktop
+        return desktop.main(["--config", str(a.config)] if a.config else [])
     if a.cmd == "ui":
         from . import ui
         ui.serve(a.config, a.port, open_browser=not a.no_browser)

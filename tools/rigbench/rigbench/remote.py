@@ -6,13 +6,50 @@ import os
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+
+from . import vault
 
 GPU_FIELDS = ["index", "name", "utilization.gpu", "memory.used", "memory.total", "power.draw", "temperature.gpu",
               "clocks.sm", "pcie.link.gen.current", "pcie.link.width.current"]
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+WIN = os.name == "nt"
+_MASTERS: dict[str, float] = {}
+_MASTER_LOCK = threading.Lock()
+_ASKPASS: list[str] = []
+
+
+def askpass_program() -> str:
+    """A tiny program ssh runs to read the password (or key passphrase) from the RIGBENCH_PW variable: a .cmd file on
+    Windows, the desktop app itself on macOS, a shell script otherwise. Nothing secret is written to disk."""
+    if getattr(sys, "frozen", False) and not WIN:
+        return sys.executable
+    if _ASKPASS and os.path.exists(_ASKPASS[0]):
+        return _ASKPASS[0]
+    d = tempfile.mkdtemp(prefix="rigbench-")
+    if WIN:
+        path = os.path.join(d, "askpass.cmd")
+        body = "@echo off\r\nsetlocal EnableDelayedExpansion\r\necho(!RIGBENCH_PW!\r\n"
+    else:
+        path = os.path.join(d, "askpass.sh")
+        body = '#!/bin/sh\nprintf \'%s\\n\' "$RIGBENCH_PW"\n'
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(body)
+    os.chmod(path, stat.S_IRWXU)
+    _ASKPASS[:] = [path]
+    return path
+
+
+def askpass_env(secret: str) -> dict:
+    env = dict(os.environ)
+    env.update({"SSH_ASKPASS": askpass_program(), "SSH_ASKPASS_REQUIRE": "force", "RIGBENCH_PW": secret,
+                "RIGBENCH_ASKPASS": "1", "DISPLAY": env.get("DISPLAY", ":0")})
+    return env
 
 INFO_SCRIPT = r"""
 echo '@@gpus'; nvidia-smi --query-gpu=index,name,memory.total,driver_version,power.limit,pcie.link.gen.max,pcie.link.width.max,vbios_version --format=csv,noheader 2>&1
@@ -34,24 +71,76 @@ class RemoteError(RuntimeError):
     pass
 
 
+def auth_of(ssh: dict) -> str:
+    """password | key (a key file, maybe with a passphrase) | default (whatever ~/.ssh/config and the agent give)."""
+    return ssh.get("auth") or ("key" if ssh.get("identity") else "default")
+
+
 class Remote:
     def __init__(self, ssh: dict | None):
         self.ssh = ssh or None
         self.local = self.ssh is None
-        if not self.local and not shutil.which("ssh"):
+        self.env = None
+        self.missing_secret = False
+        if self.local:
+            return
+        if not shutil.which("ssh"):
             raise RemoteError("the ssh command is missing; on Windows add the optional feature 'OpenSSH Client'")
+        if not self.ssh.get("host"):
+            raise RemoteError("no server address yet; add it on the Server page")
+        auth = auth_of(self.ssh)
+        if auth in ("password", "key"):
+            secret = vault.get(self.ssh)
+            if secret:
+                self.env = askpass_env(secret)
+            elif auth == "password":
+                self.missing_secret = True
 
     # ---- commands -------------------------------------------------------------------------------
-    def base(self, extra: list[str] | None = None) -> list[str]:
-        s = self.ssh
-        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ConnectTimeout=15"]
+    def _opts(self, mux: bool = True) -> list[str]:
+        s, auth = self.ssh, auth_of(self.ssh)
+        cmd = ["-o", "ServerAliveInterval=15", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new"]
+        # with a stored secret ssh may ask (through askpass); without one it must never wait for a prompt
+        cmd += ["-o", "BatchMode=no" if self.env else "BatchMode=yes"]
+        if auth == "password":
+            cmd += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no",
+                    "-o", "NumberOfPasswordPrompts=1"]
         if s.get("port"):
             cmd += ["-p", str(s["port"])]
-        if s.get("identity"):
-            cmd += ["-i", os.path.expanduser(s["identity"])]
-        cmd += list(s.get("options") or []) + list(extra or [])
-        cmd.append(f"{s['user']}@{s['host']}" if s.get("user") else s["host"])
-        return cmd
+        if s.get("identity") and auth != "password":
+            cmd += ["-i", os.path.expanduser(s["identity"]), "-o", "IdentitiesOnly=yes"]
+        if not WIN and mux:
+            # one shared connection per server: no new login (or password) for every command
+            cmd += ["-o", f"ControlPath={os.path.expanduser('~')}/.ssh/rigbench-%C", "-o", "ControlMaster=no"]
+        return cmd + list(s.get("options") or [])
+
+    def target(self) -> str:
+        s = self.ssh
+        return f"{s['user']}@{s['host']}" if s.get("user") else s["host"]
+
+    def _master(self):
+        """Start (once a minute at most) a background master connection that later commands reuse."""
+        if WIN or self.local or self.missing_secret:
+            return
+        k = f"{vault.key(self.ssh)}|{auth_of(self.ssh)}|{self.ssh.get('identity')}"
+        with _MASTER_LOCK:
+            if time.time() - _MASTERS.get(k, 0) < 60:
+                return
+            _MASTERS[k] = time.time()
+        os.makedirs(os.path.expanduser("~/.ssh"), mode=0o700, exist_ok=True)
+        opts = [o if o != "ControlMaster=no" else "ControlMaster=auto" for o in self._opts()]
+        try:
+            subprocess.run(["ssh"] + opts + ["-o", "ControlPersist=600", "-N", "-f", self.target()],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=self.env, timeout=40)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def base(self, extra: list[str] | None = None, mux: bool = True) -> list[str]:
+        """mux=False: a connection of its own (the port forward), not the shared one."""
+        if mux:
+            self._master()
+        return ["ssh"] + self._opts(mux) + list(extra or []) + [self.target()]
 
     def argv(self, command: str, login: bool = True) -> list[str]:
         """A login shell so that PATH holds ~/.local/bin and the venv tools set up in .profile."""
@@ -62,9 +151,12 @@ class Remote:
         return self.base() + [f"bash -lc {shlex.quote(command)}" if login else command]
 
     def run(self, command: str, timeout: float = 60, login: bool = True) -> tuple[int, str, str]:
+        if self.missing_secret:
+            return 255, "", "Permission denied: no password saved for this server; enter it on the Server page"
         try:
             p = subprocess.run(self.argv(command, login), capture_output=True, text=True, timeout=timeout,
-                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, encoding="utf-8", errors="replace")
+                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, encoding="utf-8", errors="replace",
+                               env=self.env)
         except subprocess.TimeoutExpired:
             return 124, "", f"timed out after {timeout:.0f} s"
         except FileNotFoundError as e:
@@ -155,9 +247,9 @@ class Tunnel:
         if self.remote.local:
             return self
         argv = self.remote.base(["-N", "-o", "ExitOnForwardFailure=yes",
-                                 "-L", f"127.0.0.1:{self.port}:{self.remote_host}:{self.remote_port}"])
+                                 "-L", f"127.0.0.1:{self.port}:{self.remote_host}:{self.remote_port}"], mux=False)
         self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+                                     stderr=subprocess.PIPE, creationflags=NO_WINDOW, env=self.remote.env)
         deadline = time.time() + 30
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -203,7 +295,7 @@ class Telemetry:
         try:
             p = subprocess.Popen(self.remote.argv(command, login=False), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-                                 creationflags=NO_WINDOW, encoding="utf-8", errors="replace")
+                                 creationflags=NO_WINDOW, encoding="utf-8", errors="replace", env=self.remote.env)
         except OSError:
             return
         self.procs.append(p)

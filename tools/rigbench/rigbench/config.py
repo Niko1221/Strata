@@ -55,10 +55,13 @@ EXAMPLE = {
 }
 
 
+BLANK = {"runs_dir": str(HOME / "runs"), "machines": {}, "profiles": {}}
+
+
 def load(path: Path | None = None) -> dict:
     p = Path(path or CONFIG)
     if not p.exists():
-        return normalize(json.loads(json.dumps(EXAMPLE)))
+        return normalize(json.loads(json.dumps(BLANK)))
     return normalize(json.loads(p.read_text(encoding="utf-8")))
 
 
@@ -92,8 +95,10 @@ def runs_dir(cfg: dict) -> Path:
 
 def profile(cfg: dict, name: str | None) -> tuple[str, dict]:
     name = name or cfg.get("default_profile") or next(iter(cfg.get("profiles", {})), None)
+    if not cfg.get("profiles"):
+        raise SystemExit("no server yet: add one on the Server page (or run: rigbench init)")
     if not name or name not in cfg.get("profiles", {}):
-        raise SystemExit(f"no profile named {name!r} in the settings file ({CONFIG})")
+        raise SystemExit(f"no server named {name!r} in the settings file ({CONFIG})")
     return name, cfg["profiles"][name]
 
 

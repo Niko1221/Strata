@@ -308,13 +308,28 @@ def capability_tasks() -> list[dict]:
     return t
 
 
+def python_exe() -> str | None:
+    """A Python to run model code in. Inside the desktop app that is the system's Python, not the app."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    import shutil
+    for name in ("python3", "python", "py"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def run_code(code: str, tests: str, timeout: float = 10) -> tuple[bool, str]:
     """Runs model-written code in a separate, isolated Python process in an empty folder with a time limit."""
+    exe = python_exe()
+    if not exe:
+        return False, "no Python found on this computer to run the code"
     with tempfile.TemporaryDirectory() as d:
         f = Path(d) / "solution_test.py"
         f.write_text(code + "\n\n" + tests + "\nprint('ALL PASSED')\n", encoding="utf-8")
         try:
-            p = subprocess.run([sys.executable, "-I", "-S", str(f)], cwd=d, capture_output=True, text=True,
+            p = subprocess.run([exe, "-I", "-S", str(f)], cwd=d, capture_output=True, text=True,
                                timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return False, "timed out"

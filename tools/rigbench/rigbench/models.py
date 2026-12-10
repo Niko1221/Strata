@@ -21,7 +21,8 @@ LIBRARY = config.HOME / "library.json"
 # folders under PATH ("browse") or every model-related file under PATH with its size ("scan"). Output: one JSON line.
 WALKER = r'''
 import json, os, sys, string
-mode, path = sys.argv[1], os.path.expanduser(sys.argv[2] or "~")
+mode, path = (ARGS if "ARGS" in globals() else sys.argv[1:3])
+path = os.path.expanduser(path or "~")
 out = {"path": os.path.abspath(path)}
 if mode == "roots":
     roots = [("Home", os.path.expanduser("~"))]
@@ -64,7 +65,10 @@ else:
         if len(files) > 20000:
             break
     out["files"] = files
-print(json.dumps(out))
+if "ARGS" in globals():
+    RESULT = out
+else:
+    print(json.dumps(out))
 '''
 
 
@@ -90,10 +94,9 @@ def location(cfg: dict, prof: dict, where: str) -> Remote | None:
 def walker(cfg: dict, prof: dict, where: str, mode: str, path: str, timeout: float = 180) -> dict:
     rem = location(cfg, prof, where)
     if rem is None or rem.local:
-        argv = [sys.executable, "-I", "-c", WALKER, mode, path]
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
-                           encoding="utf-8", errors="replace")
-        rc, out, err = p.returncode, p.stdout, p.stderr
+        scope = {"ARGS": [mode, path], "__name__": "rigbench_walker"}
+        exec(WALKER, scope)  # noqa: S102 - our own constant script
+        return scope["RESULT"]
     else:
         rc, out, err = rem.run(f"python3 -c {shlex.quote(WALKER)} {mode} {shlex.quote(path)}", timeout=timeout,
                                login=False)
@@ -289,9 +292,9 @@ def copy_to_server(cfg: dict, prof: dict, m: dict, log=print, progress=None, sto
     dst_argv = server.argv(f"tar -C {shlex.quote(partial)} -xf -", login=False)
     log(f"copying {m['name']} ({m['size'] / 2**30:.1f} GiB) from {m['source']} to {final}")
     p_src = subprocess.Popen(src_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                             creationflags=NO_WINDOW)
+                             creationflags=NO_WINDOW, env=src.env if src is not None else None)
     p_dst = subprocess.Popen(dst_argv, stdin=p_src.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                             creationflags=NO_WINDOW)
+                             creationflags=NO_WINDOW, env=server.env)
     p_src.stdout.close()
     t0, last_log = time.time(), 0.0
     cancelled = False

@@ -37,10 +37,15 @@ const prof = () => S.cfg.profiles[S.profile];
 // ------------------------------------------------------------------ state and routing
 async function loadState() {
   const s = await api("/api/state");
+  S.platform = s.platform;
   S.cfg = s.config; S.runs = s.runs; S.cfgPath = s.config_path; S.defaults = s.default_suites;
+  S.vault = s.vault; S.desktop = s.desktop;
+  document.body.classList.toggle("desktop", !!s.desktop);
   const names = Object.keys(S.cfg.profiles);
-  if (!S.profile || !names.includes(S.profile)) S.profile = localStorage.rbProfile in S.cfg.profiles ? localStorage.rbProfile : (S.cfg.default_profile in S.cfg.profiles ? S.cfg.default_profile : names[0]);
+  if (!S.profile || !names.includes(S.profile)) S.profile = names.includes(localStorage.rbProfile) ? localStorage.rbProfile : (names.includes(S.cfg.default_profile) ? S.cfg.default_profile : names[0] || null);
   $("profile").innerHTML = names.map((n) => `<option ${n === S.profile ? "selected" : ""}>${h(n)}</option>`).join("");
+  $("profile").hidden = $("profile").previousElementSibling.hidden = !names.length;
+  if (!S.profile) return;
   const servers = Object.keys(prof().servers || {});
   if (!servers.includes(S.server)) S.server = servers[0] || null;
 }
@@ -56,6 +61,7 @@ async function loadLibrary(check) {
 function route() {
   S.page = (location.hash || "#run").slice(1);
   if (!$("page-" + S.page)) S.page = "run";
+  if (S.cfg && !S.profile) S.page = "server";
   document.querySelectorAll(".page").forEach((p) => (p.hidden = p.id !== "page-" + S.page));
   document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.page === S.page));
   render();
@@ -65,7 +71,7 @@ function render() {
   if (S.page === "run") { renderModelPick(); renderServers(); renderSuites(); }
   if (S.page === "models") { renderSources(); renderLib(); }
   if (S.page === "results") renderRuns();
-  if (S.page === "machines") renderMachines();
+  if (S.page === "server") renderServer();
 }
 
 // ------------------------------------------------------------------ the rig (sidebar)
@@ -73,14 +79,16 @@ let gpuTimer;
 async function pollGpus() {
   clearTimeout(gpuTimer);
   const rig = $("rig");
+  if (!S.profile) { rig.innerHTML = `<div class="rig-empty">No server yet.</div><a class="btn small" href="#server">Connect a server</a>`; return; }
   let r;
   try { r = await api(`/api/gpus?profile=${encodeURIComponent(S.profile)}`); } catch (e) { r = { ok: false, error: e.message, gpus: [] }; }
   const busy = S.job && S.job.busy;
-  const state = r.gpus.length ? (busy ? "busy" : "ok") : "bad";
+  S.gpuState = r; connState();
+  const state = r.ok && r.gpus.length ? (busy ? "busy" : "ok") : r.ok ? "" : "bad";
   const where = prof().ssh ? h(prof().ssh.host) : "this computer";
   let html = `<div class="rig-head"><span><i class="dot ${state}"></i>${where}</span><button type="button" id="rig-refresh">Refresh</button></div>`;
   if (!r.gpus.length) {
-    html += `<div class="rig-empty">${r.ok ? "No NVIDIA GPU answered." : "Cannot reach the server. Check the address on the Machines page, and that <code>ssh</code> works without a password."}</div>`;
+    html += `<div class="rig-empty">${r.ok ? "No NVIDIA card answered." : `Cannot reach the server. <a href="#server">Check the connection</a>.`}</div>`;
   }
   for (const g of r.gpus) {
     const used = g.mem_used || 0, total = g.mem_total || 1, pct = Math.round((100 * used) / total);
@@ -133,13 +141,14 @@ function renderServers() {
   const servers = prof().servers || {};
   $("server-pick").innerHTML = Object.entries(servers).map(([n, s]) =>
     `<button type="button" role="radio" aria-checked="${n === S.server}" data-n="${h(n)}">${h(n)}</button>`).join("") ||
-    `<span class="muted" style="padding:6px 10px">No servers yet. Add one on the Machines page.</span>`;
+    `<span class="muted" style="padding:6px 10px">No programs yet. <a href="#server">Look for them on the Server page.</a></span>`;
   $("server-pick").querySelectorAll("button").forEach((b) => (b.onclick = () => { S.server = b.dataset.n; renderServers(); }));
   const s = servers[S.server];
   let cmd = s ? (s.start || "No start command: RigBench tests whatever is already serving on port " + s.port + ".") : "";
   if (s && s.start) {
     const m = S.lib.find((x) => x.id === S.model);
     cmd = cmd.replaceAll("{port}", s.port);
+    if (!m && cmd.includes("{model}")) cmd = "Pick a model above. " + cmd;
     if (m) cmd = cmd.replaceAll("{model}", modelPath(m));
   }
   $("server-cmd").textContent = cmd;
@@ -170,7 +179,7 @@ async function startJob(path, body) {
 $("run").onclick = () => {
   const o = runOptions();
   if (!o.suites.length) return toast("Pick at least one test.", true);
-  if (!S.server) return toast("Add a server on the Machines page first.", true);
+  if (!S.server) return toast("No program to start: look for programs on the Server page.", true);
   startJob("/api/run", o);
 };
 $("check").onclick = () => startJob("/api/check", { profile: S.profile, server: S.server });
@@ -305,6 +314,7 @@ $("scan-all").onclick = (e) => scan(null, e.target);
 function dlgWheres() {
   const w = [["this", "This computer"], ["server", "The server"]];
   for (const m of Object.keys(S.cfg.machines || {})) w.push(["machine:" + m, m]);
+  w.push(["new", "Another computer"]);
   return w;
 }
 async function dlgBrowse(path) {
@@ -327,6 +337,10 @@ async function dlgWhere(w) {
   S.dlg.where = w;
   $("dlg-where").innerHTML = dlgWheres().map(([k, t]) => `<button type="button" role="radio" aria-checked="${k === w}" data-w="${h(k)}">${h(t)}</button>`).join("");
   $("dlg-where").querySelectorAll("button").forEach((b) => (b.onclick = () => dlgWhere(b.dataset.w)));
+  const isNew = w === "new";
+  $("dlg-machine").hidden = !isNew;
+  $("dlg-browser").hidden = $("dlg-name-field").hidden = $("dlg-ok").hidden = isNew;
+  if (isNew) { $("m-info").textContent = ""; $("m-host").focus(); return; }
   $("dlg-roots").innerHTML = ""; $("dlg-dirs").innerHTML = "";
   try {
     const r = await api("/api/browse", { profile: S.profile, where: w, roots: true });
@@ -341,6 +355,17 @@ $("add-source").onclick = () => {
   $("dlg").showModal(); dlgWhere(prof().ssh ? "server" : "this");
 };
 $("dlg-name").oninput = () => ($("dlg-name").dataset.touched = "1");
+$("m-connect").onclick = async () => {
+  const host = $("m-host").value.trim(), user = $("m-user").value.trim(), pw = $("m-pass").value;
+  if (!host) return toast("Enter the computer's address.", true);
+  $("m-info").textContent = "Connecting";
+  try {
+    const r = await api("/api/machine/add", { name: host, ssh: { host, user, auth: pw ? "password" : "default" }, password: pw, remember: true });
+    await loadState();
+    $("m-pass").value = "";
+    dlgWhere(r.where);
+  } catch (e) { $("m-info").textContent = e.message; }
+};
 $("dlg-go").onclick = () => dlgBrowse($("dlg-path").value);
 $("dlg-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); dlgBrowse($("dlg-path").value); } };
 $("dlg-up").onclick = () => S.dlg.parent && dlgBrowse(S.dlg.parent);
@@ -371,104 +396,237 @@ function renderRuns() {
       <td>${h(r.server)}<div class="sub">${h(r.engine || "")}</div></td><td>${h((r.started || "").replace("T", " ").slice(0, 16))}</td>
       <td class="num">${num(r.h.decode_short)}</td><td class="num">${num(r.h.peak_aggregate)}</td><td class="num">${h(r.h.capability || "–")}</td>
       <td class="num">${h(r.h.needle || "–")}</td>
-      <td class="acts"><a class="btn small" target="_blank" href="${u}report.html">Report</a><a class="btn ghost small" target="_blank" href="${u}README.md">Markdown</a>
-      <a class="btn ghost small" href="${u}requests.csv" download>CSV</a></td></tr>`;
+      <td class="acts"><a class="btn small" target="_blank" data-title="${h(r.label)}" href="${u}report.html">Report</a><a class="btn ghost small" target="_blank" data-title="${h(r.label)} summary" href="${u}README.md">Summary</a>
+      <button class="btn ghost small" data-reveal="${h(r.name)}">${S.platform === "darwin" ? "Show in Finder" : "Show files"}</button></td></tr>`;
   }).join("") + "</tbody>";
+  t.querySelectorAll("[data-reveal]").forEach((b) => (b.onclick = () => api("/api/reveal", { name: b.dataset.reveal }).catch((e) => toast(e.message, true))));
   t.querySelectorAll("[data-run]").forEach((c) => (c.onchange = () => { c.checked ? S.selRuns.add(c.dataset.run) : S.selRuns.delete(c.dataset.run); renderRuns(); }));
   $("compare").disabled = S.selRuns.size < 2;
 }
 $("compare").onclick = async () => {
-  try { const r = await api("/api/compare", { names: [...S.selRuns] }); window.open(r.url, "_blank"); } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/compare", { names: [...S.selRuns] }); openWin(r.url, "Comparison"); } catch (e) { toast(e.message, true); }
 };
 
-// ------------------------------------------------------------------ machines
-function field(label, key, value, ph, type = "text") {
-  return `<label>${label}<input type="${type}" data-k="${key}" value="${h(value ?? "")}" placeholder="${h(ph || "")}"></label>`;
+// ------------------------------------------------------------------ server page: connect, sign-in, programs
+const AUTH = [["password", "Password"], ["key", "Key file"], ["default", "This computer's SSH settings"]];
+function blankForm(previous) {
+  const p = previous ? S.cfg.profiles[previous] : null, ssh = (p && p.ssh) || {};
+  return { previous: previous || null, host: ssh.host || "", user: ssh.user || "", port: ssh.port || 22,
+    auth: ssh.auth || (ssh.identity ? "key" : "password"), identity: ssh.identity || "", password: "", passphrase: "",
+    remember: true, useKey: true, info: null, busy: false, error: null, name: previous || "", store: p ? p.model_store : "" };
 }
-function renderMachines() {
-  const p = prof(), ssh = p.ssh || {};
+function formSsh(f) { return { host: f.host.trim(), user: f.user.trim(), port: +f.port || 22, auth: f.auth, identity: f.identity.trim() }; }
+function signinLabel(ssh) {
+  if (!ssh) return "This computer";
+  const a = ssh.auth || (ssh.identity ? "key" : "default");
+  if (a === "password") return "Password" + (S.vault ? ` (in ${S.vault} if you chose to remember it)` : "");
+  if (a === "key") return `Key file ${ssh.identity || ""}`;
+  return "This computer's SSH settings";
+}
+function renderServer() {
+  const has = Object.keys(S.cfg.profiles).length > 0;
+  if (!has && !S.form) S.form = blankForm(null);
+  $("add-server").hidden = !has || (S.form && !S.form.previous);
+  if (S.form) return renderConnect();
+  const p = prof(), ssh = p.ssh;
+  $("server-title").textContent = S.profile;
+  $("server-lede").textContent = p.description || "";
   const servers = Object.entries(p.servers || {});
-  const machines = Object.entries(S.cfg.machines || {});
-  const kinds = ["strata", "vllm", "llama.cpp", "sglang", "other"];
-  $("machine-form").innerHTML = `
-  <section class="card"><h2>Connection to ${h(S.profile)}</h2>
-    <p class="hint">Leave the address empty when the server is this computer.</p>
-    <div class="form-grid">${field("Address or SSH alias", "host", ssh.host, "gpu-server.local")}${field("User", "user", ssh.user, "your login on the server")}
-    ${field("SSH port", "port", ssh.port || 22, "22", "number")}${field("Key file (optional)", "identity", ssh.identity, "~/.ssh/id_ed25519")}
-    ${field("Description", "description", p.description, "2x RTX 5070 Ti, Ryzen 5 9600X, 64 GB")}${field("API key variable (optional)", "api_key_env", p.api_key_env, "RIGBENCH_API_KEY")}</div></section>
-  <section class="card"><h2>Model storage on the server</h2>
-    <p class="hint">Models that are not on the server are copied here before a test. Put it on the fast M.2 drive.</p>
-    <div class="form-grid one">${field("Folder", "model_store", p.model_store, "~/models")}</div></section>
-  <section class="card"><h2>Server programs</h2>
-    <p class="hint">In the start command, <code>{model}</code> becomes the model's path on the server and <code>{port}</code> the port. Leave the start command empty for a server you start yourself.</p>
-    ${servers.map(([n, s], i) => `<div class="srv" data-srv="${i}">
-      <label>Name<input type="text" data-s="name" value="${h(n)}"></label>
-      <label>Program<select data-s="engine">${kinds.map((k) => `<option ${k === (s.engine || "other") ? "selected" : ""}>${k}</option>`).join("")}</select></label>
-      <label>Port<input type="number" data-s="port" value="${h(s.port || 8080)}"></label>
-      <button type="button" class="btn ghost small danger" data-rmsrv="${i}">Remove</button>
-      <label class="wide">Start command<textarea data-s="start" spellcheck="false">${h(s.start || "")}</textarea></label>
-      <label class="wide">Stop command<input type="text" data-s="stop" value="${h(s.stop || "")}" placeholder="e.g. pkill -f '[v]llm serve'"></label></div>`).join("")}
-    <p><button type="button" class="btn ghost small" id="add-srv">Add a server program</button></p></section>
-  <section class="card"><h2>Other machines on your network</h2>
-    <p class="hint">Machines that hold model folders, reached over SSH (macOS or Linux). A shared folder you mount on this computer, for example with Finder's Go, Connect to Server, needs no entry here: add it as a folder on this computer.</p>
-    ${machines.map(([n, m], i) => `<div class="srv" data-mach="${i}">
-      <label>Name<input type="text" data-m="name" value="${h(n)}"></label><label>Address<input type="text" data-m="host" value="${h(m.host)}"></label>
-      <label>Port<input type="number" data-m="port" value="${h(m.port || 22)}"></label><button type="button" class="btn ghost small danger" data-rmm="${i}">Remove</button>
-      <label>User<input type="text" data-m="user" value="${h(m.user || "")}"></label></div>`).join("")}
-    <p><button type="button" class="btn ghost small" id="add-mach">Add a machine</button></p></section>`;
-  $("cfg-path").textContent = `The file: ${S.cfgPath}`;
-  $("cfg-raw").value = JSON.stringify(S.cfg, null, 2);
-  $("add-srv").onclick = () => { collectMachines(); prof().servers["server " + (servers.length + 1)] = { engine: "other", port: 8080, start: "", stop: "" }; renderMachines(); };
-  $("add-mach").onclick = () => { collectMachines(); S.cfg.machines["machine " + (machines.length + 1)] = { host: "", user: null, port: 22 }; renderMachines(); };
-  document.querySelectorAll("[data-rmsrv]").forEach((b) => (b.onclick = () => { collectMachines(); delete prof().servers[servers[+b.dataset.rmsrv][0]]; renderMachines(); }));
-  document.querySelectorAll("[data-rmm]").forEach((b) => (b.onclick = () => { collectMachines(); delete S.cfg.machines[machines[+b.dataset.rmm][0]]; renderMachines(); }));
+  $("server-body").innerHTML = `
+  <section class="card">
+    <div class="card-top"><h2>Connection</h2><span id="conn-state" class="state"><i class="dot"></i>Checking</span></div>
+    <dl class="facts"><dt>Address</dt><dd>${ssh ? h(`${ssh.user ? ssh.user + "@" : ""}${ssh.host}${ssh.port && ssh.port != 22 ? ":" + ssh.port : ""}`) : "This computer"}</dd>
+    <dt>Signs in with</dt><dd>${h(signinLabel(ssh))}</dd>${p.description ? `<dt>Hardware</dt><dd>${h(p.description)}</dd>` : ""}</dl>
+    <div class="row-actions"><button class="btn ghost small" id="srv-change">Change address or sign-in</button>
+    <button class="btn ghost small" id="srv-recheck">Look for programs again</button>
+    <button class="btn ghost small danger" id="srv-remove">Remove this server</button></div>
+  </section>
+  <section class="card">
+    <h2>Where copied models go</h2>
+    <p class="hint">A model that is not on the server yet is copied into this folder on the server before it is tested. Put it on the fast M.2 drive.</p>
+    <div class="inline"><input type="text" id="store" value="${h(p.model_store || "~/models")}" aria-label="Folder on the server"><button class="btn ghost" id="store-save">Save</button></div>
+  </section>
+  <section class="card">
+    <h2>Programs that run models</h2>
+    <p class="hint">RigBench starts one of these with the model you pick, then tests it.</p>
+    <div class="progs">${servers.map(([n, s], i) => `<div class="prog">
+      <div class="prog-top"><div><b>${h(n)}</b><span class="sub">${s.start ? "Started by RigBench" : "You start it yourself"}, port ${h(s.port)}</span></div>
+      <button class="btn ghost small" data-edit="${i}">Edit</button></div>
+      <div class="prog-edit" id="pe-${i}" hidden>
+        <label>Start command<textarea data-pe="start" spellcheck="false">${h(s.start || "")}</textarea></label>
+        <p class="hint"><code>{model}</code> becomes the model's path on the server and <code>{port}</code> the port.</p>
+        <div class="form-grid"><label>Stop command<input type="text" data-pe="stop" value="${h(s.stop || "")}"></label>
+        <label>Port<input type="number" data-pe="port" value="${h(s.port)}"></label></div>
+        <div class="row-actions"><button class="btn small" data-psave="${i}">Save</button><button class="btn ghost small danger" data-pdel="${i}">Remove</button></div>
+      </div></div>`).join("") || `<p class="muted">None yet. Press <b>Look for programs again</b> after installing vLLM, llama.cpp or Strata on the server, or add one below.</p>`}</div>
+    <details class="more"><summary>Add a program yourself</summary>
+      <div class="form-grid"><label>Name<input type="text" id="np-name" placeholder="e.g. SGLang"></label><label>Port<input type="number" id="np-port" value="8000"></label></div>
+      <label class="field">Start command<textarea id="np-start" spellcheck="false" placeholder="python -m sglang.launch_server --model-path {model} --port {port} --tp 2"></textarea></label>
+      <label class="field">Stop command<input type="text" id="np-stop" placeholder="pkill -f '[s]glang.launch_server'"></label>
+      <p><button class="btn small" id="np-add">Add the program</button></p>
+    </details>
+  </section>
+  <details class="more raw"><summary>Edit the settings file (advanced)</summary>
+    <p class="hint">${h(S.cfgPath)}</p><textarea id="cfg-raw" spellcheck="false">${h(JSON.stringify(S.cfg, null, 2))}</textarea>
+    <button class="btn ghost" id="save-raw">Save the file</button></details>`;
+  connState();
+  $("srv-change").onclick = () => { S.form = blankForm(S.profile); renderServer(); };
+  $("srv-recheck").onclick = recheck;
+  $("srv-remove").onclick = async () => {
+    if (!confirm(`Remove ${S.profile} from RigBench? Nothing on the server changes, and saved results stay.`)) return;
+    try { await api("/api/profile/remove", { profile: S.profile }); S.profile = null; toast("Removed."); await loadState(); render(); pollGpus(); } catch (e) { toast(e.message, true); }
+  };
+  $("store-save").onclick = async () => { prof().model_store = $("store").value.trim() || "~/models"; await saveConfig(S.cfg); };
+  document.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => { const e = $("pe-" + b.dataset.edit); e.hidden = !e.hidden; }));
+  document.querySelectorAll("[data-psave]").forEach((b) => (b.onclick = async () => {
+    const i = +b.dataset.psave, [n, s] = servers[i], box = $("pe-" + i), g = (k) => box.querySelector(`[data-pe="${k}"]`).value.trim();
+    prof().servers[n] = { ...s, start: g("start") || null, stop: g("stop") || null, port: +g("port") || s.port };
+    await saveConfig(S.cfg); renderServer();
+  }));
+  document.querySelectorAll("[data-pdel]").forEach((b) => (b.onclick = async () => {
+    const [n] = servers[+b.dataset.pdel];
+    if (!confirm(`Remove ${n} from this list? Nothing is uninstalled.`)) return;
+    delete prof().servers[n]; await saveConfig(S.cfg); renderServer();
+  }));
+  $("np-add").onclick = async () => {
+    const n = $("np-name").value.trim();
+    if (!n) return toast("Give the program a name.", true);
+    prof().servers[n] = { engine: "other", port: +$("np-port").value || 8000, start: $("np-start").value.trim() || null, stop: $("np-stop").value.trim() || null };
+    await saveConfig(S.cfg); renderServer();
+  };
+  $("save-raw").onclick = async () => {
+    try { await api("/api/config", { text: $("cfg-raw").value }); toast("Saved."); await loadState(); render(); } catch (e) { toast(e.message, true); }
+  };
 }
-function collectMachines() {
-  const p = prof(), v = (k) => { const e = document.querySelector(`#machine-form [data-k="${k}"]`); return e ? e.value.trim() : ""; };
-  const host = v("host");
-  p.ssh = host ? { ...(p.ssh || {}), host, user: v("user") || null, port: +v("port") || 22, identity: v("identity") || null } : null;
-  p.description = v("description"); p.api_key_env = v("api_key_env") || null; p.model_store = v("model_store") || "~/models";
-  const servers = {};
-  document.querySelectorAll("#machine-form [data-srv]").forEach((row) => {
-    const g = (k) => row.querySelector(`[data-s="${k}"]`).value.trim();
-    const old = Object.values(p.servers)[+row.dataset.srv] || {};
-    if (g("name")) servers[g("name")] = { ...old, engine: g("engine"), port: +g("port") || 8080, start: g("start") || null, stop: g("stop") || null };
-  });
-  p.servers = servers;
-  const machines = {};
-  document.querySelectorAll("#machine-form [data-mach]").forEach((row) => {
-    const g = (k) => row.querySelector(`[data-m="${k}"]`).value.trim();
-    if (g("name")) machines[g("name")] = { host: g("host"), user: g("user") || null, port: +g("port") || 22 };
-  });
-  S.cfg.machines = machines;
+function connState() {
+  const el = $("conn-state");
+  if (!el || !S.gpuState) return;
+  const ok = S.gpuState.ok;
+  el.innerHTML = `<i class="dot ${ok ? "ok" : "bad"}"></i>${ok ? "Connected" : "Cannot connect"}`;
+  if (!ok && S.gpuState.error) el.title = S.gpuState.error;
 }
+async function recheck(e) {
+  const btn = e && e.target; if (btn) { btn.disabled = true; btn.textContent = "Looking"; }
+  try {
+    const ssh = prof().ssh;
+    const info = await api("/api/connect/test", { ssh: ssh || {} });
+    if (!info.ok) throw new Error(info.message);
+    await api("/api/connect/save", { name: S.profile, previous: S.profile, ssh, info });
+    toast("Updated."); await loadState(); render();
+  } catch (err) { toast(err.message, true); if (btn) { btn.disabled = false; btn.textContent = "Look for programs again"; } }
+}
+function renderConnect() {
+  const f = S.form, editing = !!f.previous;
+  $("server-title").textContent = editing ? `Change how RigBench reaches ${f.previous}` : Object.keys(S.cfg.profiles).length ? "Add a server" : "Connect your server";
+  $("server-lede").textContent = "RigBench signs in to the server over SSH, the same way Terminal's ssh command does. Your password or key never leaves this computer.";
+  const info = f.info;
+  const auth = f.auth;
+  let signin = "";
+  if (auth === "password") signin = `<div class="form-grid"><label>Password<input type="password" id="f-password" autocomplete="off" value="${h(f.password)}"></label></div>` +
+    (S.vault ? `<label class="switch"><input type="checkbox" id="f-remember" ${f.remember ? "checked" : ""}><span></span>Remember the password in ${h(S.vault)}</label>` :
+      `<p class="hint">RigBench keeps the password only while it is open.</p>`);
+  if (auth === "key") signin = `<div class="form-grid"><label>Key file<span class="inline"><input type="text" id="f-identity" value="${h(f.identity)}" placeholder="~/.ssh/id_ed25519">${S.desktop ? `<button type="button" class="btn ghost small" id="f-choose">Choose</button>` : ""}</span></label>
+    <label>Passphrase, if the key has one<input type="password" id="f-passphrase" autocomplete="off" value="${h(f.passphrase)}"></label></div>` +
+    (S.vault ? `<label class="switch"><input type="checkbox" id="f-remember" ${f.remember ? "checked" : ""}><span></span>Remember the passphrase in ${h(S.vault)}</label>` : "");
+  if (auth === "default") signin = `<p class="hint">Uses your keys in ~/.ssh and your ~/.ssh/config. Choose this if <code>ssh</code> in Terminal already signs in without a password.</p>`;
+  let result = "";
+  if (f.busy) result = `<div class="note"><i class="dot busy"></i>${h(f.busy)}</div>`;
+  else if (f.error) result = `<div class="note bad"><b>${h(f.error.message)}</b>${f.error.detail ? `<details><summary>Details</summary><pre class="log">${h(f.error.detail)}</pre></details>` : ""}</div>`;
+  $("server-body").innerHTML = `
+  <section class="card">
+    <h2>Server</h2>
+    <div class="form-grid"><label>Address<input type="text" id="f-host" value="${h(f.host)}" placeholder="192.168.1.50 or rb-home.local" autocapitalize="off" spellcheck="false"></label>
+    <label>User name<input type="text" id="f-user" value="${h(f.user)}" placeholder="your login on the server" autocapitalize="off" spellcheck="false"></label></div>
+    <label class="field">Sign in with<div class="seg" id="f-auth">${AUTH.map(([k, t]) => `<button type="button" role="radio" aria-checked="${k === auth}" data-a="${k}">${t}</button>`).join("")}</div></label>
+    ${signin}
+    <details class="more"><summary>More options</summary><div class="form-grid"><label>SSH port<input type="number" id="f-port" value="${h(f.port)}"></label></div></details>
+    <div class="row-actions"><button class="btn" id="f-connect" ${f.busy ? "disabled" : ""}>Connect</button>
+    ${Object.keys(S.cfg.profiles).length ? `<button class="btn ghost" id="f-cancel">Cancel</button>` : ""}</div>
+    ${result}
+  </section>` + (info ? foundCard(info) : "");
+  const keep = () => {
+    for (const k of ["host", "user", "port", "password", "identity", "passphrase"]) { const e = $("f-" + k); if (e) f[k] = e.value; }
+    const r = $("f-remember"); if (r) f.remember = r.checked;
+    const u = $("f-usekey"); if (u) f.useKey = u.checked;
+    const n = $("f-name"); if (n) f.name = n.value;
+    const st = $("f-store"); if (st) f.store = st.value;
+  };
+  $("f-auth").querySelectorAll("button").forEach((b) => (b.onclick = () => { keep(); f.auth = b.dataset.a; f.info = null; f.error = null; renderConnect(); }));
+  if ($("f-choose")) $("f-choose").onclick = async () => { keep(); const p = await desk().choose_file(f.identity); if (p) { f.identity = p; renderConnect(); } };
+  if ($("f-cancel")) $("f-cancel").onclick = () => { S.form = null; renderServer(); };
+  $("f-connect").onclick = async () => {
+    keep();
+    if (!f.host.trim()) return toast("Enter the server's address.", true);
+    if (f.auth === "password" && !f.password) return toast("Enter the password.", true);
+    f.busy = "Connecting"; f.error = null; f.info = null; renderConnect();
+    try {
+      const info = await api("/api/connect/test", { ssh: formSsh(f), password: f.password, passphrase: f.passphrase, remember: f.remember });
+      f.busy = null;
+      if (info.ok) { f.info = info; if (!f.name) f.name = info.hostname || f.host; if (!f.store) f.store = info.store; }
+      else f.error = info;
+    } catch (e) { f.busy = null; f.error = { message: e.message }; }
+    renderConnect();
+  };
+  if ($("f-save")) $("f-save").onclick = async () => {
+    keep();
+    f.busy = "Saving"; renderConnect();
+    try {
+      let ssh = formSsh(f);
+      if (f.auth === "password" && f.useKey) {
+        f.busy = "Setting up key sign-in"; renderConnect();
+        const r = await api("/api/connect/key", { ssh, password: f.password });
+        ssh = r.ssh;
+        if (!r.info.ok) throw new Error(r.info.message);
+      }
+      const r = await api("/api/connect/save", { name: f.name.trim(), previous: f.previous, ssh, info: f.info, store: f.store.trim() });
+      S.form = null; S.profile = r.profile; localStorage.rbProfile = r.profile;
+      await loadState(); render(); pollGpus(); loadLibrary(true);
+      toast(f.previous ? "Saved." : "Server added. Next, link the folders that hold your models.");
+      if (!f.previous) location.hash = "#models";
+    } catch (e) { f.busy = null; f.error = { message: e.message }; renderConnect(); }
+  };
+}
+function foundCard(info) {
+  const f = S.form;
+  const gpus = info.gpus.map((g) => `<li><b>GPU ${g.index}</b> ${h(g.name.replace(/NVIDIA |GeForce /g, ""))}${g.memory_gb ? `, ${g.memory_gb} GB` : ""}${g.pcie ? `, ${h(g.pcie)}` : ""}</li>`).join("");
+  const progs = Object.entries(info.programs).map(([k, v]) => `<li>${v ? `<span class="chip ok">Found</span> ${h(k)} <span class="sub">${h(v)}</span>` : `<span class="chip">Not found</span> ${h(k)}`}</li>`).join("");
+  const drives = (info.disks || []).slice(0, 4).map((d) => `${h(d.mount)}${d.nvme ? " (NVMe)" : ""}: ${d.free_gb.toLocaleString()} GB free`).join(", ");
+  return `<section class="card found">
+    <h2>Connected to ${h(info.hostname || f.host)}</h2>
+    <p class="muted">${h([info.os, info.cpu, info.ram_gb ? info.ram_gb + " GB memory" : ""].filter(Boolean).join(". "))}</p>
+    <div class="cols"><div><h3>Graphics cards</h3><ul class="plain">${gpus || "<li>No NVIDIA card answered.</li>"}</ul></div>
+    <div><h3>Programs that run models</h3><ul class="plain">${progs}</ul></div></div>
+    <div class="form-grid"><label>Name for this server<input type="text" id="f-name" value="${h(f.name)}"></label>
+    ${f.previous ? "" : `<label>Where copied models go<input type="text" id="f-store" value="${h(f.store)}"></label>`}</div>
+    ${f.previous ? "" : `<p class="hint">Drives: ${drives || "not read"}.</p>`}
+    ${f.auth === "password" ? `<label class="switch"><input type="checkbox" id="f-usekey" ${f.useKey ? "checked" : ""}><span></span>Sign in with a key from now on (recommended)</label>
+      <p class="hint">RigBench makes a key for this computer and adds it to the server with your password, once. After that no password is needed or kept.</p>` : ""}
+    <div class="row-actions"><button class="btn" id="f-save">${f.previous ? "Save changes" : "Add this server"}</button></div>
+  </section>`;
+}
+$("add-server").onclick = () => { S.form = blankForm(null); renderServer(); };
 async function saveConfig(cfg) {
   try { await api("/api/config", { config: cfg }); toast("Saved."); await loadState(); pollGpus(); return true; } catch (e) { toast(e.message, true); return false; }
 }
-$("save").onclick = async () => { collectMachines(); if (await saveConfig(S.cfg)) render(); };
-$("save-raw").onclick = async () => {
-  try { await api("/api/config", { text: $("cfg-raw").value }); toast("Saved."); await loadState(); render(); } catch (e) { toast(e.message, true); }
-};
-$("add-profile").onclick = async () => {
-  const name = (prompt("A name for the new server machine:") || "").trim();
-  if (!name) return;
-  if (S.cfg.profiles[name]) return toast("A machine with that name exists.", true);
-  collectMachines();
-  S.cfg.profiles[name] = { description: "", ssh: { host: "", user: null, port: 22 }, model_store: "~/models", model_sources: [], servers: {} };
-  S.profile = name; localStorage.rbProfile = name;
-  renderMachines();
-  toast("Fill in the address, then save.");
-};
+
+// ------------------------------------------------------------------ desktop window helpers
+const desk = () => window.pywebview && window.pywebview.api;
+function openWin(path, title) { if (desk()) desk().open_window(path, title || "RigBench"); else window.open(path, "_blank"); }
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[target=_blank]");
+  if (a && desk() && (a.getAttribute("href") || "").startsWith("/")) { e.preventDefault(); openWin(a.getAttribute("href"), a.dataset.title); }
+});
 
 // ------------------------------------------------------------------ start
 $("profile").onchange = async () => {
   S.profile = $("profile").value; localStorage.rbProfile = S.profile;
-  S.onServer = {}; S.checked = false; S.model = "";
+  S.onServer = {}; S.checked = false; S.model = ""; S.form = null; S.gpuState = null;
   const servers = Object.keys(prof().servers || {}); S.server = servers[0] || null;
   render(); pollGpus(); loadLibrary(true);
 };
 window.addEventListener("hashchange", route);
 (async function init() {
   try { await loadState(); } catch (e) { toast(e.message, true); return; }
-  route(); pollGpus(); pollJob(); loadLibrary(true);
+  if (!S.profile) location.hash = "#server";
+  route(); pollGpus(); pollJob(); if (S.profile) loadLibrary(true);
 })();

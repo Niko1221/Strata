@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rigbench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Benchmark and capability tests for an LLM server reached over SSH, with HTML reports"
 requires-python = ">=3.9"
 dependencies = []
 
+[project.optional-dependencies]
+desktop = ["pywebview>=5", "keyring>=24"]
+
 [project.scripts]
 rigbench = "rigbench.cli:main"
+
+[project.gui-scripts]
+rigbench-app = "rigbench.desktop:main"
 
 [tool.setuptools]
 packages = ["rigbench"]

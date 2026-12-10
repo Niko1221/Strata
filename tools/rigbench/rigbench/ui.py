@@ -11,8 +11,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, cli, config, models, report, runner
-from .remote import Remote
+import os
+import subprocess
+import sys
+
+from . import __version__, cli, config, connect, models, report, runner, vault
+from .remote import Remote, RemoteError
 
 TOKEN = secrets.token_urlsafe(24)
 WEB = Path(__file__).with_name("web")
@@ -72,6 +76,25 @@ class Job:
 
 JOB = Job()
 GPU_CACHE: dict = {}
+DESKTOP = {"on": False}
+
+
+def reveal(path: Path) -> None:
+    """Show a folder in Finder / Explorer / the file manager."""
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    elif os.name == "nt":
+        os.startfile(str(path))  # noqa: S606
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def clean_ssh(ssh: dict) -> dict:
+    out = {"host": (ssh.get("host") or "").strip(), "user": (ssh.get("user") or "").strip() or None,
+           "port": int(ssh.get("port") or 22), "auth": ssh.get("auth") or "default"}
+    if out["auth"] == "key":
+        out["identity"] = (ssh.get("identity") or "").strip() or None
+    return out
 
 
 def run_summary(d: Path) -> dict | None:
@@ -152,7 +175,8 @@ def make_handler(config_path, port):
                                         if d.is_dir()) if r]
                     return self.send(200, {"config": cfg, "config_path": str(config_path or config.CONFIG),
                                            "suites": runner.ALL_SUITES, "default_suites": runner.DEFAULT_SUITES,
-                                           "runs": runs, "version": __version__})
+                                           "runs": runs, "version": __version__, "vault": vault.store_name(),
+                                           "desktop": DESKTOP["on"], "platform": sys.platform})
                 if path == "/api/job":
                     return self.send(200, JOB.view(int(qs.get("since", 0))))
                 if path == "/api/library":
@@ -210,6 +234,8 @@ def make_handler(config_path, port):
                 return self.send(400, {"error": str(e)})
 
         def post(self, path, body):
+            if path.startswith("/api/connect/") or path in ("/api/profile/remove", "/api/machine/add", "/api/reveal"):
+                return self.post_connect(path, body)
             if path == "/api/config":
                 new = body.get("config")
                 if new is None:
@@ -280,14 +306,104 @@ def make_handler(config_path, port):
                 return self.send(200 if ok else 409, {"ok": ok} if ok else {"error": "Something is already running."})
             self.send(404, {"error": "not found"})
 
+        def post_connect(self, path, body):
+            cfg = self.cfg()
+            if path == "/api/reveal":
+                base = config.runs_dir(cfg)
+                target = base / Path(body.get("name") or "").name if body.get("name") else base
+                if not target.is_dir():
+                    return self.send(404, {"error": "That run folder is gone."})
+                reveal(target)
+                return self.send(200, {"ok": True})
+            if path == "/api/profile/remove":
+                name = body.get("profile")
+                prof = cfg["profiles"].pop(name, None)
+                if prof is None:
+                    return self.send(404, {"error": "No such server."})
+                if prof.get("ssh"):
+                    vault.forget(prof["ssh"])
+                if cfg.get("default_profile") == name:
+                    cfg["default_profile"] = next(iter(cfg["profiles"]), None)
+                config.save(cfg, config_path)
+                return self.send(200, {"ok": True})
+            ssh = clean_ssh(body.get("ssh") or {})
+            if not ssh["host"]:
+                return self.send(400, {"error": "Enter the server's address."})
+            secret = body.get("password") if ssh["auth"] == "password" else body.get("passphrase")
+            if ssh["auth"] in ("password", "key") and secret:
+                vault.put(ssh, secret, remember=bool(body.get("remember")))
+            if path == "/api/machine/add":
+                name = (body.get("name") or ssh["host"]).strip()
+                rc, out, err = Remote(ssh).run("echo ok", timeout=30, login=False)
+                if "ok" not in out:
+                    return self.send(400, {"error": connect.explain(err)[1]})
+                cfg.setdefault("machines", {})[name] = ssh
+                config.save(cfg, config_path)
+                return self.send(200, {"ok": True, "where": "machine:" + name})
+            if path == "/api/connect/test":
+                info = connect.test(ssh)
+                if info.get("ok"):
+                    info["description"] = connect.describe(info)
+                    info["suggested_programs"] = connect.programs(info)
+                return self.send(200, info)
+            if path == "/api/connect/key":
+                if not body.get("password"):
+                    return self.send(400, {"error": "Enter the password once to set up key sign-in."})
+                try:
+                    new = connect.install_key(ssh, body["password"])
+                except RemoteError as e:
+                    return self.send(400, {"error": str(e)})
+                vault.forget(ssh)
+                info = connect.test(new)
+                if info.get("ok"):
+                    info["description"] = connect.describe(info)
+                    info["suggested_programs"] = connect.programs(info)
+                return self.send(200, {"ssh": new, "info": info})
+            if path == "/api/connect/save":
+                info = body.get("info") or {}
+                name = (body.get("name") or info.get("hostname") or ssh["host"]).strip()
+                previous = body.get("previous")
+                prof = cfg["profiles"].pop(previous, None) if previous else None
+                if prof is None and name in cfg["profiles"]:
+                    return self.send(400, {"error": f"A server named {name} exists already. Pick another name."})
+                if prof is None:
+                    store = body.get("store") or info.get("store") or "~/models"
+                    prof = {"description": info.get("description") or "", "model_store": store,
+                            "model_sources": [{"name": "Models on the server", "where": "server", "path": store}],
+                            "servers": info.get("suggested_programs") or {}}
+                else:
+                    if prof.get("ssh") and vault.key(prof["ssh"]) != vault.key(ssh):
+                        vault.forget(prof["ssh"])
+                    if body.get("store"):
+                        prof["model_store"] = body["store"]
+                    if info.get("description"):
+                        prof["description"] = info["description"]
+                    for k, v in (info.get("suggested_programs") or {}).items():
+                        if k != "Already running" and not any(s.get("engine") == v["engine"] for s in prof["servers"].values()):
+                            prof["servers"][k] = v
+                prof["ssh"] = ssh
+                cfg["profiles"][name] = prof
+                cfg["default_profile"] = name
+                config.save(config.normalize(cfg), config_path)
+                GPU_CACHE.clear()
+                return self.send(200, {"ok": True, "profile": name})
+            return self.send(404, {"error": "not found"})
+
     return H
 
 
-def serve(config_path=None, port=8765, open_browser=True):
+def make_server(config_path=None, port=8765):
+    """The app's HTTP server on 127.0.0.1 (port 0 picks a free port). Returns (server, url)."""
     if not Path(config_path or config.CONFIG).exists():
-        config.save(config.EXAMPLE, config_path)
+        config.save(config.BLANK, config_path)
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(config_path, port))
-    url = f"http://127.0.0.1:{port}/"
+    if port == 0:
+        httpd.RequestHandlerClass = make_handler(config_path, httpd.server_port)
+    return httpd, f"http://127.0.0.1:{httpd.server_port}/"
+
+
+def serve(config_path=None, port=8765, open_browser=True):
+    httpd, url = make_server(config_path, port)
     print(f"RigBench is open at {url}  (Ctrl+C to quit)")
     if open_browser:
         webbrowser.open(url)

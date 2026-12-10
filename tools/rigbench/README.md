@@ -4,7 +4,6 @@ RigBench runs speed and capability tests against an LLM server on another machin
 charts and reports you can share. It runs on your Mac or Windows laptop and reaches the server over SSH. It works
 with any server that speaks the OpenAI chat API: Strata, vLLM, llama.cpp, SGLang and others.
 
-It needs Python 3.9 or newer and nothing else. No packages to install.
 
 ## What it measures
 
@@ -21,54 +20,50 @@ temperature of each GPU, the PCIe link each card actually runs at, CPU load and 
 
 Every prompt starts with a unique line, so no prefix or conversation cache can make a run look faster than it is.
 
-## Set up once
+## Get the app
 
-1. **An SSH key**, so RigBench can log in without a password.
+RigBench is a desktop app for macOS (Apple silicon) and Windows. It opens in its own window; no browser.
 
-   Mac (Terminal):
+- **Download** (once these changes are on `main`): the
+  [rigbench-latest](https://github.com/ReckingBallResearch/Strata/releases/tag/rigbench-latest) release has
+  `RigBench-macos-arm64.zip` and `RigBench-windows-x64.zip`. Unzip, then:
+  - macOS: move `RigBench.app` to Applications. The app is not signed by Apple, so the first time, right-click it
+    and choose **Open**, then **Open** again (or System Settings, Privacy & Security, **Open Anyway**).
+  - Windows: open the `RigBench` folder and run `RigBench.exe`. If SmartScreen warns, choose **More info**, **Run anyway**.
+- **From this folder** (needs Python 3.9 or newer): double-click `RigBench.command` (macOS) or `RigBench.bat`
+  (Windows). The first start sets up a private Python environment in `~/RigBench/venv` with the window component
+  (pywebview) and Keychain support (keyring), which takes about a minute.
 
-   ```bash
-   ssh-keygen -t ed25519
-   ```
+`python3 -m rigbench ui` opens the same pages in the browser instead, and `python3 -m rigbench` alone lists the
+terminal commands.
 
-   ```bash
-   ssh-copy-id you@server-address
-   ```
+## Connect your server
 
-   Windows (PowerShell; OpenSSH is part of Windows 10 and 11):
+The first start opens the **Server** page. Enter the server's address (for example `192.168.1.50` or
+`rb-home.local`) and your user name on it, choose how to sign in, and press **Connect**:
 
-   ```powershell
-   ssh-keygen -t ed25519
-   type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh you@server-address "cat >> ~/.ssh/authorized_keys"
-   ```
+- **Password**: the server's password. Tick *Remember the password* to keep it in the macOS Keychain or Windows
+  Credential Manager; otherwise RigBench keeps it only while it is open. It is never written to a file.
+- **Key file**: choose your private key (for example `~/.ssh/id_ed25519`) and give its passphrase if it has one.
+- **This computer's SSH settings**: uses your keys and `~/.ssh/config`, the same as `ssh` in Terminal.
 
-   Then `ssh you@server-address` should log in without asking for a password.
+RigBench signs in, then shows what it found: the graphics cards, the CPU and memory, the drives with their free
+space, and which programs that serve models are installed (vLLM, llama.cpp, Strata, also inside a Python
+environment in your home folder). Give the server a name, check where copied models should go (RigBench suggests a
+folder on the drive with the most free space, NVMe first), and press **Add this server**.
 
-2. **Get RigBench**: copy this `tools/rigbench` folder to the laptop, or clone the repository.
+With a password, **Sign in with a key from now on** is on by default: RigBench makes a key for this computer
+(`~/.ssh/rigbench_ed25519`), adds it to the server's `~/.ssh/authorized_keys` with your password once, and from
+then on signs in with the key. No password is kept.
 
-3. **Open it.** Mac: double-click `RigBench.command`. Windows: double-click `RigBench.bat`. The app opens in your
-   browser at `http://127.0.0.1:8765`. It only listens on your own computer.
+Later, the **Server** page shows the connection, where copied models go, and the programs RigBench can start. **Look
+for programs again** finds programs installed since. **Edit** on a program shows its start command, where `{model}`
+becomes the model's path on the server and `{port}` the port. **Add another server** adds a second machine; the
+sidebar switches between them.
 
-   Or from a terminal in this folder:
-
-   ```bash
-   python3 -m rigbench ui
-   ```
-
-4. **Machines page**: fill in the server's address and your user name, the folder on the server where copied
-   models go (put it on the fast M.2 drive, for example `~/models`), and the start and stop command of each
-   server program. In a start command, `{model}` becomes the model's path on the server and `{port}` the port:
-
-   ```text
-   vllm serve {model} --tensor-parallel-size 2 --port {port} --max-model-len 32768
-   llama-server -m {model} --port {port} -ngl 999 --split-mode layer
-   strata launch --model-path {model} --gpu 0,1 --port {port} --yes --no-tui
-   ```
-
-   The settings live in `~/RigBench/config.json`, and the page can edit that file directly too.
-
-5. Press **Test connection** on the **Test a model** page. The sidebar shows each GPU live: memory, load,
-   temperature, power and the PCIe link.
+RigBench keeps one SSH connection open per server (macOS and Linux) and reuses it, so the live GPU panel and the
+tests do not sign in again for every command. A new server's identity is added to `~/.ssh/known_hosts` on the first
+connection; a changed identity is refused.
 
 ## Models
 
@@ -77,8 +72,8 @@ The **Models** page links the folders that hold models. A folder can be:
 - **on the server**: models there are used where they are. Nothing is copied.
 - **on this computer**, including a network share you have mounted (in Finder: Go, Connect to Server, then
   `smb://nas/models`; it appears under `/Volumes`).
-- **on another machine** you reach over SSH (macOS or Linux), added under *Other machines on your network* on the
-  Machines page.
+- **on another computer** you reach over SSH (macOS or Linux): choose **Another computer** in the folder window and
+  enter its address. For a Windows PC, share the folder and connect to the share from this computer instead.
 
 **Add a folder** opens a folder browser for the chosen place, so you can find the folder without typing its path.
 RigBench searches it up to five levels deep for GGUF files (split files are joined, a vision projector `mmproj` file
