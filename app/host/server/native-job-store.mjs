@@ -61,7 +61,10 @@ export function createJobStore(path, {
         return;
       }
       pending = text; // Retries always write the newest state, never an older snapshot.
-      if (timer === null && now() >= retryAfter) attempt();
+      if (timer === null) {
+        if (now() >= retryAfter) attempt();
+        else { timer = setTimer(attempt, retryAfter - now()); timer.unref?.(); }   // a save during the backoff window still goes out when the window ends
+      }
     },
     close() {
       if (closed) return;
