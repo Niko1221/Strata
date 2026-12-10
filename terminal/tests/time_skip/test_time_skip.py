@@ -69,6 +69,18 @@ class TimeSkipCase(unittest.TestCase):
 class TestCandidateImproves(TimeSkipCase):
     """A candidate that fixes a failing check is kept."""
 
+    def test_revision_note_survives_the_decision_in_saved_reports(self):
+        note = "the revision command's summary"
+        run, result = self.start(lambda *_: note, max_attempts=1)
+
+        for report in (result, ts.TimeSkipRun.load(self.tmp / "runs", run.id)):
+            attempt = report["attempts"][0]
+            decision = report["decision"]["attempts"][0]
+            self.assertEqual(attempt["note"], note)
+            self.assertEqual(decision["note"], note)
+            self.assertEqual(decision["reason"], attempt["reason"])
+            self.assertIn("every deterministic check already passed", decision["reason"])
+
     def test_improvement_is_retained(self):
         # `third` is missing, so the baseline fails; the revision adds it.
         def revise(candidate: Path, prompt: str, index: int) -> str:
