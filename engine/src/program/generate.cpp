@@ -9167,6 +9167,7 @@ int main(int argc, char** argv) {
     bool prefill_head_alias_df2_bound = false;
     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
+    uint64_t prefill_head_alias_bp_gen = 0;        // bit-plane head allocation generation (rebuilt in VRAM on reload)
     if (o.prefill_head_alias) {
         const bool df2_alias_ok =
 #if defined(STRATA_HAVE_DFLASH2)
@@ -21092,8 +21093,10 @@ int main(int argc, char** argv) {
                 if (prefill_head_alias_at == nullptr) {
                     prefill_head_alias_at = native_head.weights();
                     prefill_head_alias_scratch = native_head.scratch();
+                    prefill_head_alias_bp_gen = native_head.bitplane_gen();
                 }
-                if (native_head.weights() != prefill_head_alias_at || native_head.scratch() != prefill_head_alias_scratch) {
+                if (native_head.weights() != prefill_head_alias_at || native_head.scratch() != prefill_head_alias_scratch ||
+                    native_head.bitplane_gen() != prefill_head_alias_bp_gen) {
                     int dropped = 0;
                     if (!ver.drop_window_graphs(dropped, err)) {
                         std::printf("ERR --prefill-head-alias: the output head came back at another address and the "
@@ -21102,6 +21105,7 @@ int main(int argc, char** argv) {
                     }
                     prefill_head_alias_at = native_head.weights();
                     prefill_head_alias_scratch = native_head.scratch();
+                    prefill_head_alias_bp_gen = native_head.bitplane_gen();
                     std::fprintf(stderr, "strata serve: --prefill-head-alias: the output head came back at another address: "
                                          "%d window graphs dropped, each is captured again at its next window\n", dropped);
                 }
