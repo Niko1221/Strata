@@ -18,6 +18,7 @@ from dataclasses import dataclass
 STEP_RE = re.compile(r"=== Step (\d+): (.+?) ===")
 CHECKING_RE = re.compile(r"^\s*checking\b.*\bSHA-256\b", re.I)
 PROGRESS_RE = re.compile(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)")
+ENGINE_PACKAGE = "Engine package"
 try:                                                     # the network rule's own line and words (one place for them)
     from strata_control.netpolicy import WAITING_RE, WORDS as _NET_WORDS
     WAITING_WORDS = _NET_WORDS["waiting"]
@@ -68,6 +69,8 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
     if step == 3:
         return Words("helpers", "Getting the helper packages ready")
     if step == 4:
+        if dl_file == ENGINE_PACKAGE.lower() and download.get("percent") == 100:
+            return Words("engine", "Checking the engine for this PC")
         if "engine" in dl_file:
             return Words("engine", "Downloading the engine for this PC")
         if "source" in dl_file or "llama.cpp" in dl_file:
