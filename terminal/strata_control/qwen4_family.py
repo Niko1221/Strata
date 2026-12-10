@@ -823,7 +823,7 @@ STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "-
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
+STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p",
                                   "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
