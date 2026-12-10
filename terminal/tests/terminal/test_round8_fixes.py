@@ -153,6 +153,49 @@ class SetupArguments(unittest.TestCase):
             self.assertEqual(a[a.index("--gpu") + 1], "0")
             self.assertNotIn("--gpu-roles", a)
 
+    @unittest.skipIf(sys.platform == "darwin", "a Mac's setup takes no discrete GPU options")
+    def test_setup_uses_selected_backend_and_only_its_saved_cards(self):
+        from strata_control import engine_component
+
+        with Home() as h:
+            cuda_config = self.installed(h, gpu=[0, 2, 1], gpus_asked=True,
+                                         gpu_roles={"0": "helper", "1": "main", "2": "helper"})
+            with mock.patch.object(Runner, "installed_state", return_value=(cuda_config, None)):
+                engine_component.save_backend("hip")
+                args = runner_for().setup_args()
+                self.assertEqual(args[args.index("--backend") + 1], "hip")
+                self.assertTrue({"--gpu", "--gpus", "--gpu-roles"}.isdisjoint(args))
+
+                args = runner_for(gpus=[0, 1]).setup_args()
+                self.assertEqual(args[args.index("--gpus") + 1], "0,1")
+
+                engine_component.save_backend("cuda")
+                args = runner_for().setup_args()
+                self.assertEqual(args[args.index("--backend") + 1], "cuda")
+                self.assertEqual(args[args.index("--gpu-roles") + 1], "0=helper,1=main,2=helper")
+
+    def test_backend_switch_prepares_an_otherwise_ready_install(self):
+        with Home() as h:
+            path = self.installed(h)
+            runner = runner_for()
+            with (
+                mock.patch.object(runner, "installed_state", return_value=(path, {})),
+                mock.patch.object(R, "desc_matches", return_value=True),
+                mock.patch.object(runner, "layer_back", return_value=False),
+                mock.patch.object(runner, "installed_serves_request", return_value=True),
+                mock.patch.object(runner, "refresh_old_drafter"),
+                mock.patch.object(runner, "beside_refused", return_value=None),
+                mock.patch.object(runner, "_spawn", side_effect=RuntimeError("setup reached")) as spawn,
+            ):
+                with mock.patch.object(R, "engine_backend", return_value="hip"):
+                    with self.assertRaisesRegex(RuntimeError, "setup reached"):
+                        runner.ensure_model()
+                    argv = spawn.call_args.args[0]
+                    self.assertEqual(argv[argv.index("--backend") + 1], "hip")
+                with mock.patch.object(R, "engine_backend", return_value="cuda"):
+                    self.assertEqual(runner.ensure_model(), path)
+                spawn.assert_called_once()
+
     def test_a_remembered_single_card_is_said_when_the_pc_has_more(self):
         # NVIDIA: after `--gpu 0` the next launch with nothing named stayed on one card without a word (boston, 2x A6000)
         base = {"exe": "x", "args": [], "gpu": 0, "gpus_asked": True}

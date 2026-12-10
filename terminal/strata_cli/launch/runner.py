@@ -1657,7 +1657,10 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
+        backend = engine_backend()
+        if backend in ("cuda", "hip"):
+            args += ["--backend", backend]
+        elif self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
@@ -1737,6 +1740,9 @@ class Runner:
             base = read_config(path) if path is not None else None
             if not isinstance(base, dict):
                 return []
+            backend = engine_backend()
+            if backend in ("cuda", "hip") and backend != (base.get("backend") or "cuda"):
+                return []  # GPU ordinals are local to the backend.
             roles = base.get("gpu_roles")
             if isinstance(roles, dict) and roles:
                 return ["--gpu-roles", ",".join(f"{k}={v}" for k, v in sorted(roles.items(), key=lambda kv: int(kv[0])))]
@@ -2030,12 +2036,16 @@ class Runner:
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
                 and not getattr(self, "_layer_fetch", False):
-            if self.installed_serves_request(path):
+            backend = engine_backend()
+            if backend in ("cuda", "hip") and backend != (read_config(path).get("backend") or "cuda"):
+                self.emit("model", f"Preparing the installed model for the {backend.upper()} backend.", 0)
+            elif self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
-            self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
-                               "and points this launch at it.", 0)
+            else:
+                self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
+                                   "and points this launch at it.", 0)
         title = f"{s.family} {s.model}"
         try:                                                 # the name on screen
             title = getattr(pick_row(self.catalog.rows(), s), "title", title)
