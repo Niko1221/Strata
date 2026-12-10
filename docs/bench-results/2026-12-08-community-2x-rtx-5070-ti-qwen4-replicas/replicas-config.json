@@ -1,0 +1,86 @@
+{
+  "exe": "<strata-install>\\components\\shapes\\q4_lite\\engine\\0.1.77-windows-x86_64-cuda-cuda13\\strata.exe",
+  "args": [
+    "--pack",
+    "<strata-data>\\packs\\qwen4-35b-a3b-ud-iq4_xs",
+    "--native",
+    "<models>\\qwen4-35b-a3b\\UD-IQ4_XS\\trunk40-UD-IQ4_XS.gguf",
+    "--native-dense-gguf",
+    "<models>\\qwen4-35b-a3b\\UD-IQ4_XS\\trunk40-UD-IQ4_XS.gguf",
+    "--ple-gguf",
+    "<models>\\qwen4-35b-a3b\\UD-IQ4_XS\\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "--expert-profile",
+    "<models>\\qwen4-35b-a3b\\UD-IQ4_XS\\expert-profile-40x256.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "auto",
+    "--vram-reserve-mib",
+    "200",
+    "--kv",
+    "int8",
+    "--max-context",
+    "262144",
+    "--resident-experts",
+    "--prompt-cache-tail",
+    "--prompt-cache-every",
+    "4096",
+    "--adapt-async",
+    "1",
+    "--kv-resident",
+    "20480",
+    "--ple-io",
+    "mmap"
+  ],
+  "cwd": "<strata>\\terminal",
+  "tokenizer": "<strata-data>\\packs\\qwen4-35b-a3b-ud-iq4_xs\\tokenizer",
+  "model_name": "qwen4-35b-a3b-ud-iq4_xs",
+  "arch": "qwen4exp_q4_lite",
+  "log": "<log file>",
+  "lib_dirs": [],
+  "port": 8090,
+  "drafting": "off",
+  "reasoning_close_retry": true,
+  "reasoning_loop_recovery": "recover",
+  "qwen4_mtp": "<models>\\qwen4-35b-a3b\\UD-IQ4_XS\\mtp-rt-1207",
+  "qwen4_mtp_mode": "on",
+  "qwen4_mtp_spec": 4,
+  "effort": "xhigh",
+  "thinking": "on",
+  "shape_title": "Qwen Qwen4-35B-A3B",
+  "gpu": [
+    1,
+    0
+  ],
+  "replicas": [
+    {
+      "gpus": [
+        1
+      ],
+      "args": [
+        "--pool-cores",
+        "2-14:2"
+      ]
+    },
+    {
+      "gpus": [
+        0
+      ],
+      "args": [
+        "--host-core",
+        "last",
+        "--pool-cores",
+        "16-28:2"
+      ]
+    }
+  ],
+  "replica_shared_arena": false,
+  "gpus_asked": true,
+  "conversation_cache_gb": 0,
+  "api_monitor": true,
+  "env": {
+    "STRATA_ROUTE_TAIL_SKIP": "0",
+    "STRATA_EXCHANGE_ROTATE": "1"
+  },
+  "replica_load_tokens": 1000000
+}
