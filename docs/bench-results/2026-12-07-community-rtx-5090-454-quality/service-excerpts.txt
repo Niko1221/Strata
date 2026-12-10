@@ -1,0 +1,26 @@
+quality-0-A1 / engine.log
+strata generate: GPU 0: NVIDIA GeForce RTX 5090, compute capability 12.0
+strata generate: CPU pool: 15 workers by default (16 physical cores, 32 logical processors; bounded by every physical core but the host's)
+strata generate: expert cache auto: 26.56 GiB free, 512 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 10240 slots
+strata serve: conversation cache: no SSD tier: no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)
+First two measured requests, after the two warmups:
+strata serve: prompt 174 tokens = 0 reused + 174 read in 6936 ms (25.1 tok/s), 270 generated in 1056 ms (255.7 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 166 tokens = 0 reused + 166 read in 3261 ms (50.9 tok/s), 385 generated in 1535 ms (250.9 tok/s), drafts accepted 0 of 0, 1 checkpoints
+
+quality-0-A2 / engine.log
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 929 MiB of VRAM (experts 816, dense 66), files read in 0.99 s (893 MiB/s)
+strata generate: GPU 0: NVIDIA GeForce RTX 5090, compute capability 12.0
+strata generate: CPU pool: 15 workers by default (16 physical cores, 32 logical processors; bounded by every physical core but the host's)
+strata generate: expert cache auto: 25.65 GiB free, 512 MiB reserved (+2 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 10240 slots
+strata serve: conversation cache: no SSD tier: no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)
+First two measured requests, after the two warmups:
+strata serve: prompt 174 tokens = 0 reused + 174 read in 3196 ms (54.4 tok/s), 270 generated in 619 ms (436.1 tok/s), drafts accepted 164 of 178, 1 checkpoints
+strata serve: prompt 166 tokens = 0 reused + 166 read in 2364 ms (70.2 tok/s), 385 generated in 887 ms (434.1 tok/s), drafts accepted 234 of 255, 1 checkpoints
+
+quality-0-A3 / service.log
+(EngineCore pid=160690) INFO 12-08 00:53:48 [__init__.py:1305] Using FlashInferCutlassNvFp4LinearKernel for NVFP4 GEMM
+(EngineCore pid=160690) INFO 12-08 00:53:48 [cuda.py:549] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'FLASHINFER', 'TRITON_ATTN', 'FLEX_ATTENTION'].
+(EngineCore pid=160690) INFO 12-08 00:54:37 [kv_cache_utils.py:1168] GPU KV cache size: 87,604 tokens, Maximum concurrency for 32,768 tokens per request: 2.67x
+
+pilot-0-A3-startup-failed / service.log
+/usr/include/python3.12/pyconfig.h:3:12: fatal error: x86_64-linux-gnu/python3.12/pyconfig.h: No such file or directory
