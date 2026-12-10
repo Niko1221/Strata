@@ -1,0 +1,3706 @@
+[
+ {
+  "round": 1,
+  "server": "v0.2.10",
+  "load_s": 74.8,
+  "samples_every_s": 5,
+  "during_suite": [
+   {
+    "t_offset_s": 2.2,
+    "cpu_percent": 35.8,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 7.3,
+    "cpu_percent": 24.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 12.4,
+    "cpu_percent": 21.7,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 17.5,
+    "cpu_percent": 21.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 22.6,
+    "cpu_percent": 26.0,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 27.7,
+    "cpu_percent": 17.8,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 32.8,
+    "cpu_percent": 19.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 37.9,
+    "cpu_percent": 23.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 43.0,
+    "cpu_percent": 20.7,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 48.1,
+    "cpu_percent": 16.1,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 53.2,
+    "cpu_percent": 24.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6270
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 58.3,
+    "cpu_percent": 20.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 63.4,
+    "cpu_percent": 19.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 68.6,
+    "cpu_percent": 34.7,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 25,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 96,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 73.7,
+    "cpu_percent": 64.5,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 46,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 57,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 78.8,
+    "cpu_percent": 33.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6267
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 83.9,
+    "cpu_percent": 40.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6267
+     },
+     "1": {
+      "util_percent": 40,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 89.0,
+    "cpu_percent": 50.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 94.2,
+    "cpu_percent": 46.4,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 99.3,
+    "cpu_percent": 35.9,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 104.4,
+    "cpu_percent": 31.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 46,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 50,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 109.5,
+    "cpu_percent": 50.3,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 49,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 90,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 114.6,
+    "cpu_percent": 51.2,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6276
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 119.7,
+    "cpu_percent": 29.4,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 94,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 124.9,
+    "cpu_percent": 51.7,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 57,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 130.0,
+    "cpu_percent": 49.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 135.1,
+    "cpu_percent": 34.9,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 140.2,
+    "cpu_percent": 25.0,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 145.3,
+    "cpu_percent": 49.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 43,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 42,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 150.4,
+    "cpu_percent": 52.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 44,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 155.5,
+    "cpu_percent": 33.6,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 160.6,
+    "cpu_percent": 31.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 42,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 165.8,
+    "cpu_percent": 49.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 170.9,
+    "cpu_percent": 43.4,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6275
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 87,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 176.0,
+    "cpu_percent": 35.8,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6273
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 181.1,
+    "cpu_percent": 32.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 47,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 53,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 186.2,
+    "cpu_percent": 45.6,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 94,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 94,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 191.4,
+    "cpu_percent": 36.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 196.5,
+    "cpu_percent": 33.1,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 201.6,
+    "cpu_percent": 33.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 206.7,
+    "cpu_percent": 35.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 96,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 211.8,
+    "cpu_percent": 40.2,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 217.0,
+    "cpu_percent": 36.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 222.1,
+    "cpu_percent": 35.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 98,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 227.2,
+    "cpu_percent": 31.1,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 99,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 232.3,
+    "cpu_percent": 43.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6275
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 237.4,
+    "cpu_percent": 38.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 242.5,
+    "cpu_percent": 36.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6277
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 247.6,
+    "cpu_percent": 37.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 38,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 1,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 252.7,
+    "cpu_percent": 35.6,
+    "gpu": {
+     "0": {
+      "util_percent": 15,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 257.9,
+    "cpu_percent": 36.2,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 23575
+     }
+    }
+   }
+  ]
+ },
+ {
+  "round": 2,
+  "server": "v0.2.29",
+  "load_s": 65.2,
+  "samples_every_s": 5,
+  "during_suite": [
+   {
+    "t_offset_s": 0.8,
+    "cpu_percent": 45.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 6268
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 5.9,
+    "cpu_percent": 29.1,
+    "gpu": {
+     "0": {
+      "util_percent": 4,
+      "mem_mib": 10533
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 11.0,
+    "cpu_percent": 24.1,
+    "gpu": {
+     "0": {
+      "util_percent": 10,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 16.1,
+    "cpu_percent": 20.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11305
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 21.3,
+    "cpu_percent": 27.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 26.4,
+    "cpu_percent": 23.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 31.5,
+    "cpu_percent": 20.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 36.6,
+    "cpu_percent": 24.8,
+    "gpu": {
+     "0": {
+      "util_percent": 20,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 41.7,
+    "cpu_percent": 21.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 46.8,
+    "cpu_percent": 16.7,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 51.9,
+    "cpu_percent": 21.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 57.0,
+    "cpu_percent": 18.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 62.1,
+    "cpu_percent": 16.2,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 67.2,
+    "cpu_percent": 33.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 40,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 68,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 72.4,
+    "cpu_percent": 61.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11305
+     },
+     "1": {
+      "util_percent": 47,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 58,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 77.5,
+    "cpu_percent": 37.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11302
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 82.6,
+    "cpu_percent": 41.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 60,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 87.7,
+    "cpu_percent": 56.7,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 92.8,
+    "cpu_percent": 48.3,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 97.9,
+    "cpu_percent": 30.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 103.0,
+    "cpu_percent": 26.2,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 108.1,
+    "cpu_percent": 64.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 113.3,
+    "cpu_percent": 47.6,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 118.4,
+    "cpu_percent": 31.0,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 91,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 123.5,
+    "cpu_percent": 57.4,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 40,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 58,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 128.6,
+    "cpu_percent": 43.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 133.7,
+    "cpu_percent": 37.9,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11305
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 138.8,
+    "cpu_percent": 33.7,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11311
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 90,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 144.0,
+    "cpu_percent": 47.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 42,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 50,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 149.1,
+    "cpu_percent": 57.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 56,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 154.2,
+    "cpu_percent": 37.9,
+    "gpu": {
+     "0": {
+      "util_percent": 14,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 159.3,
+    "cpu_percent": 38.3,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 164.4,
+    "cpu_percent": 48.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 169.5,
+    "cpu_percent": 45.6,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 174.7,
+    "cpu_percent": 33.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 179.8,
+    "cpu_percent": 29.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 44,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 184.9,
+    "cpu_percent": 57.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 10,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 43,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 190.0,
+    "cpu_percent": 41.6,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 99,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 195.1,
+    "cpu_percent": 36.2,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 11300
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 200.2,
+    "cpu_percent": 33.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 205.3,
+    "cpu_percent": 38.6,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 51,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 210.5,
+    "cpu_percent": 44.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 98,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 215.6,
+    "cpu_percent": 41.0,
+    "gpu": {
+     "0": {
+      "util_percent": 14,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 220.7,
+    "cpu_percent": 31.5,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 225.8,
+    "cpu_percent": 30.0,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 230.9,
+    "cpu_percent": 47.0,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 236.0,
+    "cpu_percent": 34.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 241.1,
+    "cpu_percent": 28.4,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 95,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 246.2,
+    "cpu_percent": 50.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 76,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 251.4,
+    "cpu_percent": 50.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11303
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 58,
+      "mem_mib": 22102
+     }
+    }
+   }
+  ]
+ },
+ {
+  "round": 3,
+  "server": "v0.2.10",
+  "load_s": 72.9,
+  "samples_every_s": 5,
+  "during_suite": [
+   {
+    "t_offset_s": 3.0,
+    "cpu_percent": 25.2,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 8.1,
+    "cpu_percent": 20.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 13.2,
+    "cpu_percent": 23.7,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 18.3,
+    "cpu_percent": 21.2,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 23.4,
+    "cpu_percent": 17.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11297
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 28.5,
+    "cpu_percent": 22.0,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11305
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 33.6,
+    "cpu_percent": 24.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11302
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 38.7,
+    "cpu_percent": 18.8,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 43.8,
+    "cpu_percent": 22.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11306
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 48.9,
+    "cpu_percent": 23.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 54.0,
+    "cpu_percent": 18.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 59.1,
+    "cpu_percent": 15.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 64.2,
+    "cpu_percent": 20.5,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11298
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 69.4,
+    "cpu_percent": 44.2,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11296
+     },
+     "1": {
+      "util_percent": 38,
+      "mem_mib": 23441
+     },
+     "2": {
+      "util_percent": 58,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 74.5,
+    "cpu_percent": 55.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11353
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23569
+     }
+    }
+   },
+   {
+    "t_offset_s": 79.6,
+    "cpu_percent": 35.3,
+    "gpu": {
+     "0": {
+      "util_percent": 10,
+      "mem_mib": 11335
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 90,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 84.7,
+    "cpu_percent": 52.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 48,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 55,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 89.8,
+    "cpu_percent": 47.2,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 94.9,
+    "cpu_percent": 34.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11261
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 100.0,
+    "cpu_percent": 39.5,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11256
+     },
+     "1": {
+      "util_percent": 91,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 105.2,
+    "cpu_percent": 44.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11247
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 110.2,
+    "cpu_percent": 49.3,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11247
+     },
+     "1": {
+      "util_percent": 46,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 30,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 115.3,
+    "cpu_percent": 35.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11247
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 120.5,
+    "cpu_percent": 39.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 47,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 58,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 125.6,
+    "cpu_percent": 48.2,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 130.7,
+    "cpu_percent": 34.7,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 135.8,
+    "cpu_percent": 36.1,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 90,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 140.9,
+    "cpu_percent": 35.9,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 42,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 55,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 146.0,
+    "cpu_percent": 42.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 53,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 151.1,
+    "cpu_percent": 43.3,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 156.2,
+    "cpu_percent": 40.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11256
+     },
+     "1": {
+      "util_percent": 37,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 59,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 161.3,
+    "cpu_percent": 50.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 166.5,
+    "cpu_percent": 43.5,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11249
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 171.5,
+    "cpu_percent": 38.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 176.7,
+    "cpu_percent": 27.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11248
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 22,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 181.8,
+    "cpu_percent": 46.5,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11249
+     },
+     "1": {
+      "util_percent": 43,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 186.9,
+    "cpu_percent": 35.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11249
+     },
+     "1": {
+      "util_percent": 69,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 97,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 192.0,
+    "cpu_percent": 40.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11254
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 197.1,
+    "cpu_percent": 28.4,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 11261
+     },
+     "1": {
+      "util_percent": 48,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 96,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 202.2,
+    "cpu_percent": 38.3,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11267
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 207.3,
+    "cpu_percent": 36.9,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11266
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 212.4,
+    "cpu_percent": 42.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11258
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 217.5,
+    "cpu_percent": 39.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11267
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 222.6,
+    "cpu_percent": 36.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11262
+     },
+     "1": {
+      "util_percent": 33,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 13,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 227.7,
+    "cpu_percent": 46.0,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11257
+     },
+     "1": {
+      "util_percent": 81,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 232.8,
+    "cpu_percent": 32.1,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11257
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 238.0,
+    "cpu_percent": 35.1,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11261
+     },
+     "1": {
+      "util_percent": 87,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 66,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 243.1,
+    "cpu_percent": 36.8,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11257
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 248.2,
+    "cpu_percent": 36.5,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11339
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 80,
+      "mem_mib": 23575
+     }
+    }
+   },
+   {
+    "t_offset_s": 253.3,
+    "cpu_percent": 41.1,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11259
+     },
+     "1": {
+      "util_percent": 72,
+      "mem_mib": 23453
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 23575
+     }
+    }
+   }
+  ]
+ },
+ {
+  "round": 4,
+  "server": "v0.2.29",
+  "load_s": 70.2,
+  "samples_every_s": 5,
+  "during_suite": [
+   {
+    "t_offset_s": 0.1,
+    "cpu_percent": 65.1,
+    "gpu": {
+     "0": {
+      "util_percent": 30,
+      "mem_mib": 11327
+     },
+     "1": {
+      "util_percent": 29,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 61,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 5.2,
+    "cpu_percent": 40.3,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11335
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 10.3,
+    "cpu_percent": 35.3,
+    "gpu": {
+     "0": {
+      "util_percent": 4,
+      "mem_mib": 11322
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 15.4,
+    "cpu_percent": 38.0,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11729
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 20.6,
+    "cpu_percent": 32.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11454
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 25.7,
+    "cpu_percent": 29.9,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11435
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 30.8,
+    "cpu_percent": 29.1,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11431
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 35.9,
+    "cpu_percent": 32.6,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11430
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 41.1,
+    "cpu_percent": 33.2,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11430
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 46.2,
+    "cpu_percent": 23.4,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 11396
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 51.3,
+    "cpu_percent": 26.4,
+    "gpu": {
+     "0": {
+      "util_percent": 11,
+      "mem_mib": 11403
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 56.4,
+    "cpu_percent": 31.7,
+    "gpu": {
+     "0": {
+      "util_percent": 29,
+      "mem_mib": 11419
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 61.5,
+    "cpu_percent": 24.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11404
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 66.6,
+    "cpu_percent": 36.4,
+    "gpu": {
+     "0": {
+      "util_percent": 5,
+      "mem_mib": 11429
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 71.7,
+    "cpu_percent": 30.1,
+    "gpu": {
+     "0": {
+      "util_percent": 13,
+      "mem_mib": 11420
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 76.8,
+    "cpu_percent": 44.3,
+    "gpu": {
+     "0": {
+      "util_percent": 85,
+      "mem_mib": 11662
+     },
+     "1": {
+      "util_percent": 46,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 82.0,
+    "cpu_percent": 66.5,
+    "gpu": {
+     "0": {
+      "util_percent": 13,
+      "mem_mib": 11642
+     },
+     "1": {
+      "util_percent": 36,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 87.1,
+    "cpu_percent": 54.4,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11616
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 92.2,
+    "cpu_percent": 40.8,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11627
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 94,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 97.3,
+    "cpu_percent": 63.5,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11620
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 14,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 102.4,
+    "cpu_percent": 49.1,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11582
+     },
+     "1": {
+      "util_percent": 72,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 107.5,
+    "cpu_percent": 42.2,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 11595
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 112.6,
+    "cpu_percent": 39.0,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11603
+     },
+     "1": {
+      "util_percent": 88,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 117.7,
+    "cpu_percent": 57.9,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 11579
+     },
+     "1": {
+      "util_percent": 46,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 55,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 122.8,
+    "cpu_percent": 65.1,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 9377
+     },
+     "1": {
+      "util_percent": 40,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 52,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 127.9,
+    "cpu_percent": 58.3,
+    "gpu": {
+     "0": {
+      "util_percent": 13,
+      "mem_mib": 9369
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 133.0,
+    "cpu_percent": 31.9,
+    "gpu": {
+     "0": {
+      "util_percent": 12,
+      "mem_mib": 9351
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 96,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 138.1,
+    "cpu_percent": 64.4,
+    "gpu": {
+     "0": {
+      "util_percent": 21,
+      "mem_mib": 9353
+     },
+     "1": {
+      "util_percent": 42,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 143.3,
+    "cpu_percent": 50.8,
+    "gpu": {
+     "0": {
+      "util_percent": 25,
+      "mem_mib": 9353
+     },
+     "1": {
+      "util_percent": 99,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 148.4,
+    "cpu_percent": 39.8,
+    "gpu": {
+     "0": {
+      "util_percent": 24,
+      "mem_mib": 9351
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 153.5,
+    "cpu_percent": 37.8,
+    "gpu": {
+     "0": {
+      "util_percent": 17,
+      "mem_mib": 9352
+     },
+     "1": {
+      "util_percent": 66,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 158.6,
+    "cpu_percent": 56.2,
+    "gpu": {
+     "0": {
+      "util_percent": 59,
+      "mem_mib": 12953
+     },
+     "1": {
+      "util_percent": 44,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 163.7,
+    "cpu_percent": 89.4,
+    "gpu": {
+     "0": {
+      "util_percent": 4,
+      "mem_mib": 12796
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 93,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 168.8,
+    "cpu_percent": 57.1,
+    "gpu": {
+     "0": {
+      "util_percent": 61,
+      "mem_mib": 12795
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 173.9,
+    "cpu_percent": 44.3,
+    "gpu": {
+     "0": {
+      "util_percent": 7,
+      "mem_mib": 12803
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 98,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 179.0,
+    "cpu_percent": 68.7,
+    "gpu": {
+     "0": {
+      "util_percent": 20,
+      "mem_mib": 12803
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 184.2,
+    "cpu_percent": 64.4,
+    "gpu": {
+     "0": {
+      "util_percent": 28,
+      "mem_mib": 12795
+     },
+     "1": {
+      "util_percent": 65,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 189.3,
+    "cpu_percent": 50.5,
+    "gpu": {
+     "0": {
+      "util_percent": 10,
+      "mem_mib": 9240
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 194.4,
+    "cpu_percent": 58.8,
+    "gpu": {
+     "0": {
+      "util_percent": 28,
+      "mem_mib": 11251
+     },
+     "1": {
+      "util_percent": 54,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 199.5,
+    "cpu_percent": 71.0,
+    "gpu": {
+     "0": {
+      "util_percent": 26,
+      "mem_mib": 11251
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 43,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 204.6,
+    "cpu_percent": 63.4,
+    "gpu": {
+     "0": {
+      "util_percent": 15,
+      "mem_mib": 11251
+     },
+     "1": {
+      "util_percent": 44,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 65,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 209.7,
+    "cpu_percent": 39.8,
+    "gpu": {
+     "0": {
+      "util_percent": 15,
+      "mem_mib": 11209
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 214.8,
+    "cpu_percent": 35.9,
+    "gpu": {
+     "0": {
+      "util_percent": 17,
+      "mem_mib": 11218
+     },
+     "1": {
+      "util_percent": 32,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 95,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 220.0,
+    "cpu_percent": 44.4,
+    "gpu": {
+     "0": {
+      "util_percent": 5,
+      "mem_mib": 11265
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 225.1,
+    "cpu_percent": 43.1,
+    "gpu": {
+     "0": {
+      "util_percent": 17,
+      "mem_mib": 11256
+     },
+     "1": {
+      "util_percent": 100,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 230.2,
+    "cpu_percent": 49.1,
+    "gpu": {
+     "0": {
+      "util_percent": 15,
+      "mem_mib": 11260
+     },
+     "1": {
+      "util_percent": 82,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 235.3,
+    "cpu_percent": 45.9,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11244
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 100,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 240.4,
+    "cpu_percent": 44.5,
+    "gpu": {
+     "0": {
+      "util_percent": 57,
+      "mem_mib": 11253
+     },
+     "1": {
+      "util_percent": 25,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 245.5,
+    "cpu_percent": 42.0,
+    "gpu": {
+     "0": {
+      "util_percent": 99,
+      "mem_mib": 11236
+     },
+     "1": {
+      "util_percent": 99,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 0,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 250.6,
+    "cpu_percent": 44.9,
+    "gpu": {
+     "0": {
+      "util_percent": 11,
+      "mem_mib": 11239
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 255.7,
+    "cpu_percent": 43.4,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11220
+     },
+     "1": {
+      "util_percent": 0,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 99,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 260.8,
+    "cpu_percent": 30.8,
+    "gpu": {
+     "0": {
+      "util_percent": 22,
+      "mem_mib": 11216
+     },
+     "1": {
+      "util_percent": 39,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 56,
+      "mem_mib": 22102
+     }
+    }
+   },
+   {
+    "t_offset_s": 265.9,
+    "cpu_percent": 55.4,
+    "gpu": {
+     "0": {
+      "util_percent": 23,
+      "mem_mib": 11220
+     },
+     "1": {
+      "util_percent": 41,
+      "mem_mib": 22429
+     },
+     "2": {
+      "util_percent": 54,
+      "mem_mib": 22102
+     }
+    }
+   }
+  ]
+ }
+]
