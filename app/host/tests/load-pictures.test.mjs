@@ -544,28 +544,43 @@ test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older eng
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); Intel Arc (sycl) is the other table (qwen4-intel-tiers.test.mjs)', async () => {
-  /* AMD-CHECK, RX 7900 XT 20 GB, Ultra, rx7900 0.1.76: with --vision the engine reserves card memory for the reader at START (no --vision-reserve-mib on hip): experts on the card 97.3% -> 78.8%, decode 70.3 -> 22.9 tok/s, before any picture is sent. HIP stays as in 0.2.28. */
-  for (const backend of ['hip']) {
-    for (const ask of [{ vision: 'yes' }, { vision: 'cpu' }, {}, { vision: 'no' }]) {
-      const f = fixture({ q4: { backend, images: true } });          // the saved run config of this fixture holds --vision <Vision.strata>, as 0.2.28 wrote it when the person ticked Read pictures
-      try {
-        assert.ok(f.config().args.includes('--vision'), 'the saved config has the reader');
-        const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
-        assert.equal(row.images, false, `${backend}: the page does not offer Read pictures`);
-        assert.equal(row.imagesCapable, true);
-        const job = await finish(f.native, loadOp(f, ask).id);
-        assert.equal(job.state, 'done', `${backend} ${JSON.stringify(ask)}: ${job.error}`);
-        assert.equal(f.saved.length, 1, 'one start');
-        assert.ok(!f.saved[0].args.includes('--vision'), `${backend} ${JSON.stringify(ask)}: the engine arguments carry no --vision: ${JSON.stringify(f.saved[0].args)}`);
-        assert.ok(!f.saved[0].args.includes('--vision-device') && !f.saved[0].args.includes('--vision-reserve-mib'));
-        assert.equal(f.fetches().length, 0, 'nothing is fetched for pictures');
-        const instance = f.native.state().instances[0];
-        assert.equal(instance.vision, false);
-        assert.equal(instance.visionReady, false);
-      } finally { await f.native.close(); f.cleanup(); }
-    }
+test('Qwen4 Compact on AMD (hip), Control says the engine reads pictures: Read pictures is offered and the start keeps --vision; "no" leaves it out; the reader choice is Control\'s (serve/qwen4_kind._with_hip_vision_reader); Intel Arc (sycl) is the other table (qwen4-intel-tiers.test.mjs)', async () => {
+  /* HIP was off in 0.2.28 / 0.2.29 (RX 7900 XT 20 GB: the reader's memory kept free at start cost 70.3 -> 22.9 tok/s). Control now passes --vision-device cpu below 24 GB; measured on an R9700 32 GB, see the Python docstring. */
+  for (const ask of [{ vision: 'yes' }, {}]) {
+    const f = fixture({ q4: { backend: 'hip', images: true } });
+    try {
+      const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
+      assert.equal(row.images, true, 'the page offers Read pictures');
+      const job = await finish(f.native, loadOp(f, ask).id);
+      assert.equal(job.state, 'done', `${JSON.stringify(ask)}: ${job.error}`);
+      assert.ok(f.saved[0].args.includes('--vision'), `${JSON.stringify(ask)}: ${JSON.stringify(f.saved[0].args)}`);
+      assert.ok(!f.saved[0].args.includes('--vision-reserve-mib'), 'the app writes no reserve flag: Control decides the reader at the start');
+      assert.equal(f.fetches().length, 0, 'nothing is fetched for pictures');
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.vision, true);
+      assert.equal(instance.visionReady, true);
+    } finally { await f.native.close(); f.cleanup(); }
   }
+  const off = fixture({ q4: { backend: 'hip', images: true } });
+  try {
+    await off.native.refresh(true);
+    const job = await finish(off.native, loadOp(off, { vision: 'no' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(!off.saved[0].args.includes('--vision'), 'pictures off: no --vision: ' + JSON.stringify(off.saved[0].args));
+    assert.equal(off.native.state().instances[0].vision, false);
+  } finally { await off.native.close(); off.cleanup(); }
+});
+
+test('Qwen4 Compact on AMD (hip), Control says the engine has no reader (an older engine): Read pictures is not offered and --vision is dropped, as on CUDA', async () => {
+  const f = fixture({ q4: { backend: 'hip', images: false } });
+  try {
+    const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
+    assert.equal(row.images, false);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes', visionUnavailable: true }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(!f.saved[0].args.includes('--vision'));
+    assert.equal(f.native.state().instances[0].vision, false);
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 test('a start with the picture reader that the engine stops on is tried once more without it, in plain words, and never fails the load', async () => {
