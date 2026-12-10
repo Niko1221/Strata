@@ -174,5 +174,28 @@ class RequestKeys(unittest.TestCase):
         self.assertNotIn("image=", server.StrataEngine.sampling_keys({"temperature": 0.7}, q4s=True))
 
 
+class HasVision(unittest.TestCase):
+    @staticmethod
+    def _service(*, q4s: bool, info: dict) -> server.Service:
+        svc = object.__new__(server.Service)
+        svc.vision = None
+        svc.hy4 = False
+        svc.inkling = False
+        svc.ling32 = False
+        svc.q4s = q4s
+        svc.engine = mock.Mock(info=info)
+        return svc
+
+    def test_q4s_with_images_1_reports_vision(self):
+        self.assertTrue(self._service(q4s=True, info={"images": 1}).has_vision())
+
+    def test_q4s_without_images_1_reports_no_vision(self):
+        self.assertFalse(self._service(q4s=True, info={"images": 0}).has_vision())
+        self.assertFalse(self._service(q4s=True, info={}).has_vision())
+
+    def test_non_q4s_with_images_1_reports_no_vision(self):
+        self.assertFalse(self._service(q4s=False, info={"images": 1}).has_vision())
+
+
 if __name__ == "__main__":
     unittest.main()
