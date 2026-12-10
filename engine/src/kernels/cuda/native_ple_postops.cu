@@ -19,9 +19,11 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -209,6 +211,120 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
+__device__ __forceinline__ void ple_tree_anc_table(const int32_t* __restrict__ d_parent, int T,
+                                                   int s_anc[kTreeMaxT][kTreeMaxT],
+                                                   int s_depth[kTreeMaxT]) {
+    __shared__ int s_par[kTreeMaxT];
+    __shared__ int s_rev[kTreeMaxT];
+    if (threadIdx.x == 0) {
+        for (int u = 0; u < T; ++u) s_par[u] = d_parent[u];
+        for (int u = 0; u < T; ++u) {
+            int len = 0;
+            int cur = u;
+            while (cur >= 0 && len < kTreeMaxT) {
+                s_rev[len++] = cur;
+                cur = s_par[cur];
+            }
+            s_depth[u] = len - 1;
+            for (int k = 0; k < len; ++k) s_anc[u][k] = s_rev[len - 1 - k];
+        }
+    }
+    __syncthreads();
+}
+
+__global__ void conv_residual_tree_kernel(const float* __restrict__ history,
+                                          const float* __restrict__ normalized,
+                                          const uint16_t* __restrict__ weights,
+                                          float* __restrict__ hidden,
+                                          const float* __restrict__ gated, int T,
+                                          const int32_t* __restrict__ d_parent) {
+    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
+    __shared__ int s_depth[kTreeMaxT];
+    ple_tree_anc_table(d_parent, T, s_anc, s_depth);
+
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(T) * D) return;
+    const int u = int(i / D), c = int(i % D);
+    const int depth = s_depth[u];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int p = depth - HISTORY + 3 * k;
+        const float x = (p >= 0) ? normalized[size_t(s_anc[u][p]) * D + c]
+                                 : history[size_t(c) * HISTORY + (HISTORY + p)];
+        const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float term = __fmul_rn(x, wk);
+        sum = (k == 0) ? term : __fadd_rn(sum, term);
+    }
+    const float activation = sum / (1.0f + expf(-sum));
+    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
+}
+
+__global__ void history_tree_snap_kernel(const float* __restrict__ history,
+                                         const float* __restrict__ normalized, int T,
+                                         const int32_t* __restrict__ d_parent,
+                                         float* __restrict__ snap) {
+    __shared__ int s_anc[kTreeMaxT][kTreeMaxT];
+    __shared__ int s_depth[kTreeMaxT];
+    ple_tree_anc_table(d_parent, T, s_anc, s_depth);
+
+    const int c = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (c >= D) return;
+    const float* h_c = history + size_t(c) * HISTORY;
+    for (int u = 0; u < T; ++u) {
+        const int depth = s_depth[u];
+        float* out = snap + size_t(u) * HISTORY * D + size_t(c) * HISTORY;
+#pragma unroll
+        for (int r = 0; r < HISTORY; ++r) {
+            const int p = r + depth + 1 - HISTORY;
+            out[r] = (p >= 0) ? normalized[size_t(s_anc[u][p]) * D + c] : h_c[r + depth + 1];
+        }
+    }
+}
+
+struct PleSlotHistories { float* p[kWindowMaxT]; int group[kWindowMaxT]; };
+
+#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 1))
+#define STRATA_PLE_GRID_CONSTANT const __grid_constant__
+#else
+#define STRATA_PLE_GRID_CONSTANT const
+#endif
+
+// One thread owns one channel of a slot. Proposals of the same slot advance its history in row order;
+// different slots and channels are independent. This also avoids a device-side pointer-array upload.
+__global__ void postops_slots_kernel(STRATA_PLE_GRID_CONSTANT PleSlotHistories histories, const float* normalized, const uint16_t* weights,
+                                     float* hidden, const float* gated, int T, int groups, float* snap) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= size_t(groups) * D) return;
+    const int group = int(i / D), c = int(i % D);
+    float* h = histories.p[group] + size_t(c) * HISTORY;
+    const int first = groups == T ? group : 0;
+    const int end = groups == T ? group + 1 : T;
+    for (int t = first; t < end; ++t) {
+        if (histories.group[t] != group) continue;
+        const size_t row = size_t(t) * D + c;
+        float sum = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x = k == 3 ? normalized[row] : h[3 * k];
+            const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
+            const float term = __fmul_rn(x, w);
+            sum = k == 0 ? term : __fadd_rn(sum, term);
+        }
+        const float activation = sum / (1.0f + expf(-sum));
+        hidden[row] = __fadd_rn(hidden[row], __fadd_rn(gated[row], activation));
+#pragma unroll
+        for (int r = 0; r < HISTORY - 1; ++r) h[r] = h[r + 1];
+        h[HISTORY - 1] = normalized[row];
+        if (snap) {
+            float* out = snap + size_t(t) * HISTORY * D + size_t(c) * HISTORY;
+#pragma unroll
+            for (int r = 0; r < HISTORY; ++r) out[r] = h[r];
+        }
+    }
+}
+
 struct Span { const void* p; size_t bytes; size_t alignment; };
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
@@ -286,6 +402,54 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
+    launch_check();
+}
+
+void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
+                                  const float* history, const PleWeights& w,
+                                  float* query_norm, float* gated, float* gate,
+                                  int T, const int32_t* d_parent, float* snap, void* stream) {
+    if (!stream || T <= 0 || T > kTreeMaxT || !key || !hidden || !value || !history ||
+        !query_norm || !gated || !gate || !d_parent || !snap) {
+        throw std::invalid_argument("native PLE postops tree (snapshots): invalid arguments");
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    conv_residual_tree_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T, d_parent);
+    history_tree_snap_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(history, query_norm, T, d_parent, snap);
+    launch_check();
+}
+
+void native_ple_postops_slot_batch(float* key, float* hidden, const float* value, float* const* histories,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream) {
+    if (!stream || T <= 0 || T > kWindowMaxT || !key || !hidden || !value || !histories || !query_norm || !gated || !gate)
+        throw std::invalid_argument("native PLE slot batch: null input or invalid batch");
+    PleSlotHistories hs{};
+    int groups = 0;
+    for (int t = 0; t < T; ++t) {
+        if (!histories[t]) throw std::invalid_argument("native PLE slot batch: null history");
+        int group = 0;
+        while (group < groups && hs.p[group] != histories[t]) ++group;
+        if (group == groups) hs.p[groups++] = histories[t];
+        hs.group[t] = group;
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    const unsigned slot_blocks = unsigned((size_t(groups) * D + 255) / 256);
+    postops_slots_kernel<<<slot_blocks, 256, 0, st>>>(hs, query_norm, w.conv1d_f16, hidden, gated, T, groups, snap);
     launch_check();
 }
 } // namespace strata::kernels

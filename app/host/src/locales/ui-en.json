@@ -47,5 +47,8 @@
  "ui46": "Skip this question and let the assistant continue",
  "ui47": "Skipping…",
  "ui48": "Sending…",
- "ui49": "Answer the question above to continue…"
+ "ui49": "Answer the question above to continue…",
+ "ui50": "Question waiting for your answer",
+ "ui51": "Expand question",
+ "ui52": "Minimize question"
 }

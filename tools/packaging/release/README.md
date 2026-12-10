@@ -44,6 +44,8 @@ release grid (`docs/RELEASE_GRID.md`, `grid.py stage-feed`).
 | `feed_sequence_min` | the lowest sequence of each feed (live + 1; Control ignores a feed that does not go up). `assemble_release.py` uses exactly these |
 | `carried` | rules `{prefix, tag, version}` for packages that are not rebuilt and stay at an absolute url in an earlier release; the longest prefix wins. Entries must equal the live feed's |
 | `carried_expect` | optional: the number of carried entries over both feeds |
+| `retained_assets` | files an attach leaves on the release that no feed points at (it never deletes): they may sit in the complete folder |
+| `held_install_lines` | an attach that ships no Control for a platform (0.1.76: no Mac update): that platform's `install-manifest.txt` line of the live release, kept word for word; its archive must be in `retained_assets` with the line's sha256 and size. A package row held the same way stays flat: a `carried` rule with the release's own tag covers it, and it must equal the live row |
 | `required_packages` | packages that must be in the feeds, with `{engine_version}` and friends filled in (e.g. the Windows SYCL packages) |
 | `planned_families` | model families the release ships; each `terminal/data/<family>-sources.json` must not say `"released": false` |
 | `shipped_families` | optional: model families whose `data/<family>-sources.json` must say `"released": true` INSIDE every Control (all feeds), and the Mac app archive `Strata.app.tar.gz`: the release switch of the shipped build, not of the source tree (what Control reads at run time); `check_release.py` fails an archive that hides a family or lacks the file |

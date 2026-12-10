@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/arch_defaults.hpp"   // arena_skip_thp_request
@@ -839,7 +840,11 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes) {
         note += "; STRATA_NUMA_ARENA=1: the pack layout is not one this placement can serve (native expert blobs "
                 "required), the switch was ignored";
@@ -916,7 +921,11 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     const char* env = std::getenv("STRATA_NUMA_ARENA");
     if (env == nullptr || env[0] != '1' || base == nullptr || bytes == 0) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (!lay.native || lay.sk || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#else
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
+#endif
         lay.total > bytes)
         return;
     cpu_set_t allowed;
@@ -1031,6 +1040,53 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                          uint64_t max_pinned_bytes, const std::string& shared_file,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     if (bytes == 0) return;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (shared_file.empty() && strata::core::halo_q4_active()) {
+        const char* pin_env = std::getenv("STRATA_ARENA_PIN_GIB");
+        const bool explicit_none = pin_env != nullptr && std::string(pin_env) == "none";
+        bool fit = !explicit_none;
+        uint64_t safe_cap = max_pinned_bytes;
+        const int env_gib = arena_pin_cap_gib();
+        if (safe_cap == 0 && env_gib > 0) safe_cap = (uint64_t) env_gib << 30;
+        if (safe_cap > 0 && bytes > safe_cap) fit = false;
+#ifdef _WIN32
+        uint64_t win_lim = 0;
+        std::string win_why;
+        if (fit && sliced_pin_limit(win_lim, win_why) && bytes > win_lim) fit = false;
+#else
+        const uint64_t room = free_ram_room();
+        if (fit && room != ~uint64_t{0} && bytes + (8ull << 30) > room) fit = false;
+#endif
+        if (fit) {
+            void* hp = nullptr;
+            unsigned int hflags = hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+            hflags |= hipHostMallocCoherent;
+#endif
+            hipError_t he = hipHostMalloc(&hp, (size_t) bytes, hflags);
+            if (he != hipSuccess) {
+                (void) hipGetLastError();
+                he = hipHostMalloc(&hp, (size_t) bytes, hipHostMallocMapped);
+            }
+            if (he == hipSuccess && hp != nullptr) {
+                void* dp = nullptr;
+                if (hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess && dp != nullptr) {
+                    base = hp;
+                    mapping_base = hp;
+                    mapping_bytes = bytes;
+                    backing = PageBacking::PinnedByCuda;
+                    registered_bytes = bytes;
+                    note = "Strix Halo zero-copy coherent GTT (hipHostMallocMapped|Coherent, STRATA_HALO_Q4=1)";
+                    return;
+                }
+                (void) hipGetLastError();
+                (void) hipHostFree(hp);
+            } else {
+                (void) hipGetLastError();
+            }
+        }
+    }
+#endif
     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
                       /*numa_placeable=*/true);
     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
@@ -1323,6 +1379,13 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
+    if (base && backing == PageBacking::PinnedByCuda) {
+        (void) cudaFreeHost(base);
+        base = nullptr;
+        mapping_base = nullptr;
+        mapping_bytes = 0;
+        return;
+    }
     if (base && by_need) {
         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);

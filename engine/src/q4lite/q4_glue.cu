@@ -4,7 +4,13 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"
+#if !defined(STRATA_USE_HIP)
+#include <cuda_fp16.h>
+#else
+#include <hip/hip_fp16.h>
+#endif
 
 namespace strata::q4lite::gpu {
 
@@ -67,6 +73,37 @@ __global__ void hc_repeat_kernel(const float* __restrict__ x, int hc, int D, flo
     if (d >= D) return;
     const float v = x[static_cast<size_t>(t) * D + d];
     for (int c = 0; c < hc; ++c) h[(static_cast<size_t>(t) * hc + c) * D + d] = v;
+}
+
+// Fused S8_K embed lookup + FWHT-128 + hc_repeat: Grid (N, D / 256), Block 64 (2 warps = two 128-slices per 256-weight S8_K superblock).
+__global__ void __launch_bounds__(64)
+k_bw_embed_fwht_hc_s8k(const uint8_t* __restrict__ emb, int D, const int* __restrict__ ids, int N, int hc, float* __restrict__ h) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int sb = static_cast<int>(blockIdx.y);
+    if (t >= N) return;
+    const int warp = threadIdx.x >> 5;   // 0 or 1 (128-element slice inside the 256-element superblock)
+    const int lane = threadIdx.x & 31;
+    const int id = ids[t];
+    const int nsb = D >> 8;
+    const uint8_t* blk = emb + (static_cast<size_t>(id) * nsb + sb) * 262u;
+    const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+    const float dh = __half2float(__ushort_as_half(dh_bits));
+    const int g = warp * 2 + (lane >> 4);   // 0..3
+    const float eff = dh * (static_cast<float>(blk[2 + g]) * (1.0f / 255.0f));
+    const int off = warp * 128 + lane * 4;
+    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 6 + off);
+    float v[4] = {
+        static_cast<float>(qs[0]) * eff,
+        static_cast<float>(qs[1]) * eff,
+        static_cast<float>(qs[2]) * eff,
+        static_cast<float>(qs[3]) * eff
+    };
+    strata::ling32::gpu::dev::fwht128_warp(v, lane);
+    const int d = sb * 256 + off;
+    const float4 v4 = make_float4(v[0], v[1], v[2], v[3]);
+    for (int c = 0; c < hc; ++c) {
+        *reinterpret_cast<float4*>(h + (static_cast<size_t>(t) * hc + c) * D + d) = v4;
+    }
 }
 
 // one block per token, E <= 1024 threads (one expert per thread); the top_k rounds pick the max (lowest index on ties)
@@ -185,6 +222,10 @@ void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s) {
 void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) { hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x); }
 void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) { hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D); }
 void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) { hc_repeat_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(x, hc, D, h); }
+void embed_fwht_hc_s8k(const uint8_t* embed_s8k, int D, const int* d_ids, int N, int hc, float* h_out, cudaStream_t s) {
+    if (N <= 0 || (D & 255) != 0) return;
+    k_bw_embed_fwht_hc_s8k<<<dim3(static_cast<unsigned>(N), static_cast<unsigned>(D >> 8)), 64, 0, s>>>(embed_s8k, D, d_ids, N, hc, h_out);
+}
 void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, int* idx, float* w, cudaStream_t s) {
     const int thr = ((E + 31) / 32) * 32;
     route_topk_kernel<<<N, thr, (E + 64) * sizeof(float), s>>>(logits, E, top_k, norm_topk ? 1 : 0, idx, w);
@@ -207,9 +248,30 @@ __global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const floa
         h[static_cast<size_t>(c) * D + d] += yv * wgt;
     }
 }
+__global__ void moe_merge_inject_n_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg,
+                                          const float* __restrict__ raw, int top_k, int D, int hc, float* __restrict__ h) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d >= D) return;
+    const float* wt = w + static_cast<size_t>(t) * top_k;
+    const float* yet = ye + static_cast<size_t>(t) * top_k * D;
+    float s = 0.0f;
+    for (int k = 0; k < top_k; ++k) s += wt[k] * yet[static_cast<size_t>(k) * D + d];
+    const float yv = s + sigmoidf_(sg[t]) * sh[static_cast<size_t>(t) * D + d];
+    const float* rawt = raw + static_cast<size_t>(t) * hc;
+    float* ht = h + static_cast<size_t>(t) * hc * D;
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * sigmoidf_(rawt[c] / static_cast<float>(hc));
+        ht[static_cast<size_t>(c) * D + d] += yv * wgt;
+    }
+}
 }  // namespace
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s) {
     moe_merge_inject_kernel<<<(D + 255) / 256, 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
+}
+void moe_merge_inject_n(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
+    if (N <= 1) { moe_merge_inject(ye, w, sh, sg, raw, top_k, D, hc, h, s); return; }
+    moe_merge_inject_n_kernel<<<dim3((D + 255) / 256, static_cast<unsigned>(N)), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
 }
 
 // ---- multi-block argmax
