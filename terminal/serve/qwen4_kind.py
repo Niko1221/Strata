@@ -3,7 +3,7 @@
 
 * the sidecar keys of the run config become engine flags at the start, NOT kept in "args" (Control reads `--mtp <folder>` as Flash-Next's draft layer, and the Loop file is optional):
   `qwen4_mtp` (+ `qwen4_mtp_mode` auto | on) and `qwen4_loop` (the Loop file's path, present only when Loop is on) -> qwen4_family.engine_args / mtp_engine_args;
-* pictures: `--vision FILE` stays in the arguments only when the engine says it reads them (`--info FILE --kv`: images=1); an engine that does not starts without, with one log line;
+* pictures: `--vision FILE` stays in the arguments only when the engine says it reads them (`--features`: vision=1, and an engine older than that question: `--info FILE --kv`: images=1); an engine that does not starts without, with one log line;
 * the thinking effort (off | low | high | xhigh, the run config's `effort`, `strata launch --effort`) becomes the config's `reasoning_effort` for requests that name none.  A request's
   own level wins; what each level is in the template's words is qwen4_family.EFFORT_TEMPLATE_VALUE (Q4-INTAKE's answer).
 
@@ -94,7 +94,14 @@ def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) ->
 
 def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
     """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
-    return str((features(_resolve_exe_path(exe, cfg), cfg) or {}).get("vision")) == "1"       # #8834: a "component:..." engine (or none given: the config's) is resolved to its file first
+    return engine_reads_pictures_says(exe, cfg) is True       # #8834: a "component:..." engine (or none given: the config's) is resolved to its file first
+
+
+def engine_reads_pictures_says(exe: str | None, cfg: dict | None = None) -> bool | None:
+    """The engine's own answer about pictures, unanswered kept apart: True or False from its `--features` line, None when it cannot be asked (an engine older than the question, no file)."""
+    resolved = _resolve_exe_path(exe, cfg)
+    feats = features(resolved, cfg) if resolved else None
+    return None if feats is None else str(feats.get("vision")) == "1"
 
 
 def _resolve_exe_path(exe: str | None, cfg: dict | None = None) -> str | None:
@@ -269,15 +276,16 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     main_conv = qwen4_family.is_main_converted_config(cfg, args) or qwen4_family.uses_main_converter(build, be)
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
-    if on_strata and "--vision" in args:
-        args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
+    if on_strata and has_vision_block(cfg) and "--vision" in args:
+        args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument".  Only where the config carries the reader itself: without a "vision" section the file after `--vision` IS the reader (a .strata engine that reads pictures takes it, #8834), and a bare switch is one the engine accepts and ignores
     if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         cfg = {**cfg, "vision": None}
     block = on_strata and has_vision_block(cfg)                           # a valid reader (exe + mmproj) keeps the switch whatever the quant is called (Q8_0, a custom name); the engine's own answer below still decides
-    if "--vision" in args and ((not (main_conv or qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), be)) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    says = engine_reads_pictures_says(exe, cfg) if "--vision" in args else None      # #8834: the engine's own answer, asked before the table and the --info line: it knows whether it reads pictures whatever the model is called
+    if "--vision" in args and (says is False or (says is None and ((not (main_conv or qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), be)) and not block) or (info is not None and info.get("images") != "1")))):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)

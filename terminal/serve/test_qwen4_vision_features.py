@@ -165,6 +165,59 @@ class ComponentReference(unittest.TestCase):
             self.assertIn("--vision", got)
 
 
+class ANameOfThePersonsOwn(unittest.TestCase):
+    """#8834 as it was reported: a copy of the model named by the person (not one of the three builds, so the table has no word on it), the engine named as a component, the reader written as
+    `--vision <Vision.strata>` and no "vision" section.  Every start was told "no pictures" whatever the engine said: the table had no word, the `--info` line never says images=1, and the
+    bare switch the program `strata` takes is one this engine accepts and ignores."""
+
+    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-custom-qwen4-compact-abliterated",
+           "display_name": "Qwen4 Compact abliterated", "drafting": "off", "backend": "cuda",
+           "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact-abliterated.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf",
+                    "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--vision-device", "cpu"]}
+
+    def setUp(self):
+        K._FEATURES.clear()
+        self.addCleanup(K._FEATURES.clear)
+        patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})       # a Control whose version gate says pictures are ready: the table's word on the three builds is what the fallback tests
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.exe = str(Path(self.dir.name) / "strata-q4-lite")
+        Path(self.exe).write_bytes(b"x")
+
+    def args(self, features_rc, features_out="", info_out="", cfg=None):
+        def run(argv, **kw):
+            return done(features_rc, features_out) if "--features" in argv else done(0, info_out)
+        with mock.patch("subprocess.run", side_effect=run), mock.patch("builtins.print") as pr:
+            got = server.engine_args(cfg or self.CFG, self.exe, announce=True)
+        return got, " ".join(str(c) for c in pr.call_args_list)
+
+    def test_an_engine_that_reads_pictures_keeps_the_reader_it_is_given(self):
+        got, said = self.args(0, "features vision=1 mtp=1 dflash2=1\n")
+        self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")       # the file is the reader: no "vision" section supplies it
+        self.assertEqual(got[got.index("--vision-device") + 1], "cpu")
+        self.assertNotIn(K.NO_IMAGES_NOTE, said)
+
+    def test_an_engine_that_says_vision_0_starts_without_the_reader(self):
+        got, said = self.args(0, "features vision=0 mtp=1\n")
+        self.assertNotIn("--vision", got)
+        self.assertIn(K.NO_IMAGES_NOTE, said)
+
+    def test_an_engine_too_old_to_answer_still_uses_the_info_line(self):
+        def run(argv, **kw):
+            return done(2) if "--features" in argv else done(0, "arch=qwen4exp_q4_lite images=1 ctx=32768\n")
+        with mock.patch("subprocess.run", side_effect=run), mock.patch("builtins.print") as pr:
+            got = K.extra_args(CFG, list(CFG["args"]), self.exe, announce=True)       # a build the table knows, an engine that rejects `--features`: the --info line still decides
+        self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
+        self.assertNotIn(K.NO_IMAGES_NOTE, " ".join(str(c) for c in pr.call_args_list))
+
+    def test_a_name_of_the_persons_own_with_no_answer_from_the_engine_starts_without_pictures(self):
+        got, said = self.args(2, info_out="arch=qwen4exp_q4_lite images=1 ctx=32768\n")       # nothing to go on: no word from the table, none from the engine (the fallback's limit)
+        self.assertNotIn("--vision", got)
+        self.assertIn(K.NO_IMAGES_NOTE, said)
+
+
 class RequestKeys(unittest.TestCase):
     def test_one_image_key_per_picture_in_order(self):
         keys = server.StrataEngine.sampling_keys({"temperature": 0.7, "strata_hy4_images": ["/tmp/a b.png", "/tmp/c%d.jpg"]}, q4s=True)
