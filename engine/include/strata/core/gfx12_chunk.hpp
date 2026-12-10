@@ -44,4 +44,20 @@ inline uint64_t prefill_loan_ram_mib(uint64_t extra_mib, bool resident_cpu_exper
     return resident_cpu_experts ? extra_mib : extra_mib / 2;
 }
 
+/// The RAM (MiB) the #2090 guard compares its estimate with.  What a bigger chunk adds is pinned (the stages' hand-off and PLE row
+/// buffers are cudaHostAlloc'd, the lent slots' experts sit in pinned RAM), and a long-term pin never stays on a CMA page (the kernel
+/// moves the page out first), but MemAvailable counts the CMA pages that are free and the page cache that sits in them.  Kexec
+/// HandOver's scratch memory comes back to the kernel as such pages without any CMA area (CmaTotal 0, on by default in Ubuntu's 7.0
+/// kernels; /proc/zoneinfo's per-zone `cma` counts them): 17.4 GiB of a 121 GiB PC, where the guard saw 18 GiB available after the
+/// expert arena and a 32768 chunk on a three-card split ran the rest out (a global OOM with 15 GiB of CMA pages free).  So the figure
+/// is `avail_mib` (the sample's smallest term: MemAvailable, a cgroup's room or the operator's cap), at most MemAvailable less every
+/// CMA page: a floor where other programs' anonymous memory sits in CMA pages, the side to err on for a guard that only decides
+/// whether to go above 8192.  No CMA pages: `avail_mib` as before.  `mem_available_mib` 0 (unknown) stands for `avail_mib`.
+inline uint64_t prefill_pinnable_mib(uint64_t avail_mib, uint64_t mem_available_mib, uint64_t cma_mib) noexcept {
+    if (cma_mib == 0) return avail_mib;
+    const uint64_t base = mem_available_mib > 0 ? mem_available_mib : avail_mib;
+    const uint64_t pinnable = base > cma_mib ? base - cma_mib : 0;
+    return pinnable < avail_mib ? pinnable : avail_mib;
+}
+
 }  // namespace strata::core
