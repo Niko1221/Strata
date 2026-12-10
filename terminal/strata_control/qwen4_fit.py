@@ -50,7 +50,7 @@ COMPACT_COMFORT_GIB = 11.5
 # ---- memory terms (ESTIMATE; engine lanes refine) ----
 DEFAULT_CONTEXT = 131072
 #: The model is natively 1,048,576 tokens (Q4-1M proved it on UD-Q4_K_XL: needles at 256K, 512K and 1M, no crash, no cap): NO YaRN and no rope flags are ever added.  The default stays 128K.
-CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+CONTEXTS = [8192, 32768, 65536, 131072, 262144, 393216, 524288, 1048576]
 MAX_CONTEXT = 1048576
 #: ONE per-source maximum, in one place (0.2.27): the three UD GGUF builds and the .strata builds both go up to 1M now (kvgrow, the engine's elastic K/V, ran Compact and Ultra at 1M 3/3 on strata-q4-lite; in 0.2.26
 #: the .strata builds stopped at 512K).  Setup, `strata launch`, the catalog row, the MCP row and the app's menu read these; app/host/src/lib/qwen4.ts mirrors them once and the host test pins it.

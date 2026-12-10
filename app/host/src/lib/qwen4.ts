@@ -42,7 +42,7 @@ export const QWEN4_KV_LABELS: Readonly<Record<string, string>> = Object.freeze({
 /** What each format is for, in one line (qwen4_family.KV_WORDS): the strings q427 to q430. */
 export const QWEN4_KV_HINTS: Readonly<Record<string, string>> = Object.freeze({ int8: 'int8: same quality as fp16, faster prompt reading.', k8v4: 'k8v4 and q4_0: less memory for long context.', q4_0: 'k8v4 and q4_0: less memory for long context.', fp16: 'fp16: the reference, most memory.', fp8: 'fp8: like int8, slightly less exact; NVIDIA first.' });
 /** The model's own context menu (qwen4_fit.py CONTEXTS: 8K to 1M, the model is natively 1,048,576 tokens; the host test pins this to the Python list): the app's table offers it for every Qwen4 build, the global list stops at 512K. */
-export const QWEN4_CONTEXTS: readonly number[] = Object.freeze([8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+export const QWEN4_CONTEXTS: readonly number[] = Object.freeze([8192, 32768, 65536, 131072, 262144, 393216, 524288, 1048576]);
 /** One maximum per source (qwen4_fit.py CONTEXTS_STRATA, contexts_for): both sources go up to 1M since 0.2.27 (in 0.2.26 the .strata builds stopped at 512K). The host test pins both lists to Python. */
 export const QWEN4_CONTEXTS_STRATA: readonly number[] = Object.freeze(QWEN4_CONTEXTS.slice(0, -1));   // the released .strata engines take up to 512K; the Control's list (q4.contexts) follows the installed engine
 export const qwen4Contexts = (build?: string | null): number[] => [...(isQwen4GgufBuild(build) ? QWEN4_CONTEXTS : QWEN4_CONTEXTS_STRATA)];
