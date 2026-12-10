@@ -21,6 +21,10 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#endif
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/ep_mem.hpp"
 #include "strata/kernels/ep_kernels.hpp"
@@ -770,9 +774,24 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     // APR: the rotated copy of the expert input (nat_xr_, T x N floats) only where a layer's gate/up is
     // Hadamard-folded; its one reader is that layer's f.had_gu branch in the expert-input step below
     bool had_gu_any = false;
+#if defined(STRATA_HAVE_Q4S)
+    bool q4s_any = false;
+    {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        q4s_any = lay.sk;
+        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) {
+            had_gu_any = had_gu_any || lay.fmt[l].had_gu;
+            q4s_any = q4s_any || (lay.fmt[l].gu_type == strata::core::kNativeTypeQ4s);
+        }
+    }
+    if (q4s_any && !strata::kernels::q4s_init(dpct::get_in_order_queue())) {
+        err = "verify: q4s_init failed";
+        return false;
+#else
     {
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
+#endif
     }
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
@@ -802,6 +821,11 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
+#if defined(STRATA_HAVE_Q4S)
+        q4s_xr_ = q4s_any ? b.take<float>(T * N) : nullptr;
+        q4s_gu_ = q4s_any ? b.take<float>(T * K * (uint64_t) (2 * g.n_ff)) : nullptr;
+        q4s_act_ = q4s_any ? b.take<float>(T * K * (uint64_t) g.n_ff) : nullptr;
+#endif
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
@@ -1726,7 +1750,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
+#if defined(STRATA_HAVE_Q4S)
+            const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
+                                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                                strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
+            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+#else
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+#endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
@@ -1750,7 +1781,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+#if defined(STRATA_HAVE_Q4S)
+            if (f.gu_type == strata::core::kNativeTypeQ4s) {
+                strata::kernels::q4s_fwht128(xm, q4s_xr_ + (size_t) tb * N, n, (int) N, cs);
+            } else if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+#else
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
+#endif
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             } else if (!qdedup && !q8_ffn) {
@@ -1821,8 +1858,23 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
             if (lay.native) {
+#if defined(STRATA_HAVE_Q4S)
+                // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down) or Q4S (.strata S_K)
+                const auto& f = lay.fmt[(size_t) l];
+                if (f.gu_type == strata::core::kNativeTypeQ4s) {
+                    strata::kernels::q4s_expert_grouped(
+                        gp, gs, gn, p_dst, p_tok,
+                        gy > 0 ? gy : cap, cap,
+                        q4s_xr_ + (size_t) tb * N,
+                        q4s_gu_ + (size_t) tb * K * (size_t) (2 * g.n_ff),
+                        q4s_act_ + (size_t) tb * K * (size_t) g.n_ff,
+                        dst_buf, N, g.n_ff, cs);
+                    return;
+                }
+#else
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
+#endif
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 if(b60_single_actor_requested()&&b60_layout_requested()){

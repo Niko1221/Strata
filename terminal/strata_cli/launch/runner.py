@@ -3072,6 +3072,20 @@ class Runner:
             out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
         return out
 
+    def engine_alive(self, row: dict) -> bool:
+        """Best effort, #7586: True unless the running server itself says its engine is not loaded. A crash can leave the
+        server process up with the engine gone (`/health` `loaded: false`); a launch that reuses that row would print
+        "Already serving" while no model can answer. Anything unreadable counts as alive: only a clear `loaded: false`
+        says otherwise."""
+        try:
+            import urllib.request
+            headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{row['port']}/health", headers=headers),
+                                        timeout=4) as resp:
+                return bool(json.loads(resp.read().decode("utf-8", "replace")).get("loaded", True))
+        except Exception:                                    # noqa: BLE001 - the reuse question stays as it was
+            return True
+
     def running_phrase(self, row: dict) -> str:
         """`Gyro-S is running on port 8080 with 32K` for the restart question."""
         c = row.get("choices") or {}
@@ -3106,7 +3120,9 @@ class Runner:
         own = next((r for r in running if r["profile"] == self.profile), None)
         same_port = [r for r in running if r["profile"] != self.profile and r["port"] == int(self.s.port)]
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
-        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port):
+        own_alive = self.engine_alive(own) if own else True        # #7586: a server whose engine crashed is not one to reuse
+        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port) \
+                and own_alive:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
@@ -3122,8 +3138,15 @@ class Runner:
         what = "; ".join(self.describe_running(r) for r in blocking)
         if not self.restart:
             if self.confirm_restart is not None:
-                if not self.confirm_restart(f"{self.running_phrase(blocking[0])}. Restart it with these settings?", "Answers in progress stop."):
+                if own and not own_alive and blocking[0] is own:
+                    asked = f"{self.running_phrase(own)}, but its engine is not running. Restart it with these settings?"
+                else:
+                    asked = f"{self.running_phrase(blocking[0])}. Restart it with these settings?"
+                if not self.confirm_restart(asked, "Answers in progress stop."):
                     raise LaunchError("Left as it is: the running model keeps serving.", "", 130)
+            elif own and not own_alive and blocking[0] is own:
+                raise LaunchError(f"{self.running_phrase(own)}, but its engine is not running (it may have crashed).",
+                                  "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
             else:
                 raise LaunchError(f"A model is already running: {what}. These choices are different.",
                                   "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)

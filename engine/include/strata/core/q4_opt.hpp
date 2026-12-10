@@ -11,6 +11,8 @@
 #pragma once
 
 #include <cstdio>
+#include "strata/core/q4_arch_switch.hpp"
+
 #include <cstdlib>
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -55,6 +57,7 @@ inline bool q4_opt_enabled() {
     if (env_off) return false;
     if (q4_opt_hip_forced()) return true;   // opt-in STRATA_Q4_OPT=1 (wave32 HIP only)
     if (strata::core::rdna23_active()) return true;
+    if (strata::core::q4_arch_enabled()) return true;
 #if defined(STRATA_HALO_Q4_BUILD)
     return strata::core::halo_q4_active();   // the Strix Halo (STRATA_HALO_Q4=1 on a gfx1151, 40 CUs, integrated); a build without STRATA_HALO_Q4_BUILD never asks
 #else
@@ -70,11 +73,11 @@ constexpr bool q4_opt_enabled() { return false; }
 #endif
 
 /// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA whenever q4_opt_enabled() (as before); on the HIP Strix Halo build
-/// not under STRATA_HALO_Q4_EXACT=1
+/// not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact(); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #else
-inline bool q4_opt_lossy() { return q4_opt_enabled(); }
+inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
 #endif
 
 /// the 256 experts / top-8 router shape of Qwen4-35B-A3B (the fused router and plan kernels exist for this shape only).  The router on the logits

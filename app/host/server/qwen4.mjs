@@ -128,7 +128,37 @@ export function withoutQwen4Loop(args) {
 /** A model file or name that is one of the owner's .strata builds (Compact, Balanced, Ultra: they run on the standalone strata-q4-lite), not the Unsloth GGUF and not unknown. */
 export const qwen4StrataModel = model => { const b = qwen4BuildOfConfig({ args: ['--model', String(model ?? '')], model_name: String(model ?? '') }); return !!b && qwen4LoopSource(b) === 'strata'; };
 /** A .strata tier on a Mac runs the qwen4exp `strata` (the GGUF spelling with the tier's coda), not the standalone strata-q4-lite (cuda / hip: the two flags only). */
-export const qwen4StandaloneHost = (model, backend) => qwen4StrataModel(model) && String(backend ?? '').toLowerCase() !== 'metal';
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors qwen4_family.py QWEN4_ON_MAIN_ENV and ENGINE_CAPABILITY_FLAGS["strata_on_main"]). Off by default. */
+export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
+export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
+export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
+  id: 'qwen4_on_main',
+  label: 'Use main strata engine',
+  group: 'Serving',
+  hint: 'Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1).',
+  default: 'off',
+  env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
+});
+export function qwen4OnMainEnabled(env = process.env, capabilities = null) {
+  const raw = env?.[QWEN4_ON_MAIN_ENV];
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    return !['0', 'false', 'off', 'no'].includes(String(raw).trim().toLowerCase());
+  }
+  if (Array.isArray(capabilities)) return capabilities.map(String).includes(QWEN4_ON_MAIN_CAPABILITY);
+  if (capabilities && typeof capabilities === 'object') {
+    const val = capabilities[QWEN4_ON_MAIN_CAPABILITY];
+    return val !== undefined && val !== null && !['', '0', 'false', 'off', 'no'].includes(String(val).trim().toLowerCase());
+  }
+  return false;
+}
+export const qwen4OnMainChoice = config => qwen4OnMainEnabled(config?.env ?? {});
+export function qwen4OnMainPatch(on, prevEnv = {}) {
+  const next = { ...(prevEnv ?? {}) };
+  if (on) next[QWEN4_ON_MAIN_ENV] = '1';
+  else delete next[QWEN4_ON_MAIN_ENV];
+  return next;
+}
+export const qwen4StandaloneHost = (model, backend, onMain = false) => qwen4StrataModel(model) && String(backend ?? '').toLowerCase() !== 'metal' && !onMain;
 export const qwen4LoopArgs = (args, path, model, backend = undefined) => path ? [...withoutQwen4Loop(args), QWEN4_LOOP_FLAGS.file, String(path), QWEN4_LOOP_FLAGS.steps, String(QWEN4_LOOP_STEPS), ...(qwen4StandaloneHost(model, backend) ? [] : [QWEN4_LOOP_FLAGS.coda, qwen4LoopCoda(model)])] : withoutQwen4Loop(args);
 /** A run config with the Loop choice written: on = the key and the loop flags in "args" (the three with a value also in "user_args", so a later setup run or Load keeps them; never --loop-direct-t1), off = none of them. */
 export function qwen4WithLoop(config, choice, path, ready = qwen4LoopReadyFor(config)) {
