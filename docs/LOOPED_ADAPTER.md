@@ -60,6 +60,22 @@ The underlying engine stdin protocol exposes the same optional `GEN` keys (`loop
 - **Cyclic multi-GPU splits:** with `--layer-split`, a cut may land anywhere, including inside the recurrent core `(core_start, core_end)`. The core's extra passes then hop between GPUs: each decode window and each prompt chunk visits the stages in turn, and only the stages that own core layers are visited again on each extra pass. The rows (plus the `m_prev` checkpoint the next pass needs) cross over pinned host memory. Every pass keeps its own isolated GDN/QSA state, so a GPU never reads another pass's memory. `--layer-split auto` knows the core layers cost `T` times a plain layer and places the cut to balance that, e.g. `K=25` on two equal RTX 3090s with `T=2`.
 - **Full Strata stack compatibility:** works seamlessly with Strata's 8-channel resident RAM expert arena, `--ple-io ram|direct`, `--expert-cache auto`, `--kv int8`, `DFlash2` speculative drafting (`--draft dflash2 --spec 4`), and multi-GPU `--layer-split` (manual cuts and `auto`, with cuts inside or outside the core; measured on 2 GPUs).
 
+## GDN value-head order
+
+The adapters are trained on the Hugging Face checkpoint, where a GDN layer's 48 value heads are grouped by key head
+(value head `v` reads key head `v / 3`). llama.cpp's converter (`_reorder_v_heads` in `conversion/qwen.py`) stores
+them tiled in the GGUF: slot `t = r * 16 + k` holds HF head `k * 3 + r`, and Strata's GDN kernels pair value head `t`
+with key head `t % 16` ([GDN_CONTRACT.md](GDN_CONTRACT.md)). The loader therefore permutes the GDN LoRAs the same way
+when it uploads them: the rows of `qkv`'s V block, of `z`, `a` and `b`, and the input columns of `out`. The QSA, router
+and shared-expert LoRAs are already in GGUF order. The load line reports `vheads=tiled`; `STRATA_LOOP_VHEAD_ORDER=asis`
+keeps the checkpoint's order, for A/B checks only.
+
+Before this, the LoRAs were uploaded unpermuted, so in every looped GDN layer 46 of the 48 value heads got another
+head's adapter weights. `tools/loop_vhead_check.py --cache DIR` (numpy; fetches about 200 MB by HTTP range) shows
+this on layer 16 for both published adapters: one GDN layer over 12 random tokens, against the HF math with the LoRA
+as trained, has a relative error of 3e-15 with the permutation and 3.3e-2 without it. The LoRA's whole effect on that
+layer's output is 3.2e-2.
+
 ## Example (Single GPU + RAM Expert Arena + DFlash2)
 
 ```bash
