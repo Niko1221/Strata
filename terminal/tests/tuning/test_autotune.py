@@ -294,6 +294,29 @@ class TunerTest(unittest.TestCase):
         t.run()
         self.assertLess(clock() - before, 600.0, "waited for the whole ten minutes per candidate")
 
+    def test_measurement_progress_resumes_before_the_engine_starts(self):
+        clock = FakeClock()
+        events = []
+        observed = []
+
+        def speed(args, env, tune=None):
+            observed.append(events[-1])
+            return 60.0
+
+        session = StubSession(model=speed, clock=clock)
+        busy = iter(["the CPU is 95% busy", None])
+        tuner = autotune.Tuner(session, BASE, {}, make_ctx(), autotune.Options(), clock=clock,
+                               sleep=clock.sleep, system=session.system, total_ram_mib=64000,
+                               quiet=lambda: next(busy, None), progress=events.append)
+        tuner.started = clock()
+        tuner._say("rounds", "Trying: test arm", arm="test")
+        tuner._run(BASE, {}, autotune.RequestSet(), "test")
+
+        self.assertEqual([event["stage"] for event in events], ["rounds", "waiting", "rounds"])
+        self.assertEqual(observed[0]["message"], "Trying: test arm")
+        self.assertEqual(observed[0]["arm"], "test")
+        self.assertEqual(observed[0]["elapsed_s"], 0)
+
     def test_a_wait_that_found_nothing_freed_is_not_repeated_for_a_candidate_that_needs_less(self):
         # #4895: "Waiting for memory to be freed ..." came up again and again: each later candidate waited its own minute, although the minute before had shown
         # that nothing is freed (29.0 GiB free, 30.0 needed; the next candidate needed 29.5)
