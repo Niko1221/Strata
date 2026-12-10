@@ -28,6 +28,10 @@ class ConfigureLine(unittest.TestCase):
         saved = os.environ.pop("STRATA_KEEP_SYMBOLS", None)
         if saved is not None:
             self.addCleanup(os.environ.__setitem__, "STRATA_KEEP_SYMBOLS", saved)
+        # an older-CPU floor in the environment of the run must not change the release line this class checks
+        saved = os.environ.pop("STRATA_ISA_FLOOR", None)
+        if saved is not None:
+            self.addCleanup(os.environ.__setitem__, "STRATA_ISA_FLOOR", saved)
 
     def test_cuda13_is_the_release_line(self):
         # the 0.1.59 zips' line: 75;86;89;120 real + 120 PTX, portable, native experts, no tests (the K-quant and Q6_K options at their defaults)
@@ -72,6 +76,26 @@ class ConfigureLine(unittest.TestCase):
         for bad in ("", "sm_120", "120;x"):
             with self.assertRaises(SystemExit):
                 B.parse_archs(bad)
+
+    def test_an_older_cpu_floor_replaces_the_portable_baseline(self):
+        # STRATA_ISA_FLOOR: the engine's experimental older-CPU build. "avx" is Sandy / Ivy Bridge (no AVX2 / FMA / F16C),
+        # "none" is SSE4.2 + POPCNT (Nehalem / Westmere). CMakeLists.txt refuses it beside STRATA_PORTABLE, so the floor
+        # takes that flag's place, and the Pascal paths of the cuda12 variant stay.
+        os.environ["STRATA_ISA_FLOOR"] = "none"
+        got = B.configure_args(Path("S"), Path("Bd"), "cuda12", CUDA12, [])
+        self.assertIn("-DSTRATA_ISA_FLOOR=none", got)
+        self.assertNotIn("-DSTRATA_PORTABLE=ON", got)
+        self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", got)
+        for bad in ("avx2", "sse4.2"):
+            os.environ["STRATA_ISA_FLOOR"] = bad
+            with self.assertRaises(SystemExit):
+                B.configure_args(Path("S"), Path("Bd"), "cuda12", CUDA12, [])
+
+    def test_the_linux_recipe_passes_the_floor_to_the_engine_and_the_reader(self):
+        linux = (ROOT.parent / "tools" / "packaging" / "build_cuda_linux.sh").read_text(encoding="utf-8")
+        self.assertIn('engine_cpu_flags="-DSTRATA_ISA_FLOOR=$floor"', linux)
+        self.assertIn('vision_cpu_flags="-DSTRATA_PORTABLE=OFF -DSTRATA_ISA_FLOOR=$floor"', linux)
+        self.assertIn('floor=${STRATA_ISA_FLOOR:-}', linux)
 
     def test_it_refuses_to_run_off_windows(self):
         if os.name == "nt":
