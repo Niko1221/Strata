@@ -10920,15 +10920,17 @@ bool Prefill::photon_prefill(const int64_t* tokens, int64_t n, int64_t pos0, std
         }
     }
 
-    // The split: the last 1024 tokens stay exact (decode's starting point); the compressed prefix
-    // is a multiple of 8 -- the chunker's requirement -- and every window stays inside the chunk.
+    // The split: the compressed prefix is a multiple of 8 -- the chunker's requirement --
+    // and every window stays inside the init chunk; the exact tail starts where the prefix
+    // ends and ABSORBS the alignment remainder (>= the 1024-token minimum), so no token of
+    // the prompt is ever skipped.
     constexpr int64_t kTail = 1024;
-    const int64_t n_tail = std::min(kTail, n);
-    int64_t n_pre = n - n_tail;
+    int64_t n_pre = n - kTail;
     n_pre -= n_pre % 8;
     if (n_pre < 8) {   // degenerate: everything exact
         return run_impl(tokens, n, pos0, err);
     }
+    const int64_t n_tail = n - n_pre;   // >= kTail by construction
 
     const int64_t save_lb = stage_lb_, save_le = stage_le_;
     auto restore = [&] { stage_lb_ = save_lb; stage_le_ = save_le; photon_phase_ = PhotonPhase::Off; };
