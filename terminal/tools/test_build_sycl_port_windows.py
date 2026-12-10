@@ -53,10 +53,24 @@ class Forwarding(unittest.TestCase):
         self.strata.write_bytes(b"engine-binary-" * 40)
         self.port.write_bytes(b"port-binary-" * 40)
         self.out = self.root / "out"
+        self.build = self.root / "build"
         self.captured = []
+        self.cmake_lines = []
 
     def fake_run(self, cmd, **kw):
-        if isinstance(cmd, str):                       # the cmd /c probes (--geometry / --version / --features)
+        if isinstance(cmd, str):                       # the cmd /c lines: cmake and the probes (--geometry / --version / --features)
+            if "cmake" in cmd:
+                self.cmake_lines.append(cmd)
+                if "--build" in cmd:                   # the fake build "produces" the exe the real one would
+                    if "b-strata" in cmd:
+                        d = self.build / "b-strata"
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / "strata.exe").write_bytes(b"engine-binary-" * 40)
+                    if "b-port" in cmd:
+                        d = self.build / "b-port"
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / "strata-q4-lite.exe").write_bytes(b"port-binary-" * 40)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
             out = ""
             code = 1
             if "--geometry" in cmd:
@@ -91,6 +105,37 @@ class Forwarding(unittest.TestCase):
             if any(c.endswith("package_engine.py") for c in cmd) and "--src" in cmd:
                 return cmd
         self.fail(f"package_engine.py was never invoked: {self.captured}")
+
+    def run_main_build(self, *extra):
+        argv = ["--oneapi", str(self.oneapi), "--vcvars", str(self.vcvars),
+                "--build-dir", str(self.build), "--out", str(self.out), *extra]
+        with mock.patch.object(B.subprocess, "run", side_effect=self.fake_run), \
+             mock.patch.dict("os.environ", {"STRATA_KEEP_SYMBOLS": "0"}):
+            return B.main(argv)
+
+    def configure_line(self, marker):
+        for line in self.cmake_lines:
+            if "--build" not in line and marker in line:
+                return line
+        self.fail(f"no cmake configure line with {marker}: {self.cmake_lines}")
+
+    def test_both_cmake_paths_get_both_architectures(self):
+        # no --strata-exe / --port-exe: the builder's own two compile paths (still no GPU: the compile is faked,
+        # what is asserted is the real configure lines each path makes)
+        self.assertEqual(self.run_main_build("--aot", "bmg-g31,bmg-g21"), 0)
+        engine = self.configure_line("b-strata")
+        self.assertIn("-DSTRATA_SYCL_AOT=bmg-g31,bmg-g21", engine)        # the GGUF engine: the raw --aot list
+        self.assertIn("-DSTRATA_GEOMETRY=q4_lite", engine)
+        port = self.configure_line("b-port")
+        self.assertIn("-DQ4LITE_SYCL_TARGETS=intel_gpu_bmg_g31,intel_gpu_bmg_g21", port)   # the port: intel_gpu_* tokens of the same devices
+        self.assertIn("-DQ4LITE_SYCL=ON", port)
+        builds = [c for c in self.cmake_lines if "--build" in c]
+        self.assertEqual(len(builds), 2)                                   # one compile per program, after its configure
+
+    def test_a_default_build_configures_both_paths_dual_arch(self):
+        self.assertEqual(self.run_main_build(), 0)
+        self.assertIn("-DSTRATA_SYCL_AOT=bmg-g31,bmg-g21", self.configure_line("b-strata"))
+        self.assertIn("-DQ4LITE_SYCL_TARGETS=intel_gpu_bmg_g31,intel_gpu_bmg_g21", self.configure_line("b-port"))
 
     def test_both_arc_targets_reach_package_engine(self):
         self.assertEqual(self.run_main("--aot", "bmg-g31,bmg-g21"), 0)
