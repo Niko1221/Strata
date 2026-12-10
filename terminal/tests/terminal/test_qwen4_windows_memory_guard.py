@@ -231,6 +231,31 @@ class StrataBuildsOnWindows(unittest.TestCase):
         with mock.patch.object(F, "ram_reserve_flag_ready", lambda: True):
             self.assertEqual(K._with_windows_ram_reserve(["--native", "t.gguf"], gguf_cfg(), None, windows=True, discrete=True, ram_gib=31.1, announce=False), ["--native", "t.gguf"])
 
+    def test_ram_budget_mib_survives_strata_engine_args_and_suppresses_auto_reserve(self):
+        cfg = dict(self.CFG, args=["--model", "m.strata", "--ple-gguf", "p.gguf", "--ram-budget-mib", "7168"])
+        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: True), \
+                mock.patch.object(K, "_is_windows", lambda: True), \
+                mock.patch.object(K, "windows_discrete_card", lambda c: True), \
+                mock.patch("strata_control.conversation_cache_size.host_ram_mib", lambda: (31.1 * 1024, 20 * 1024.0)), \
+                mock.patch.object(F, "vram_reserve_args", lambda *a, **k: []):
+            out = K.strata_engine_args(cfg, announce=False)
+        self.assertEqual(value(out, "--ram-budget-mib"), "7168")
+        self.assertNotIn("--ram-reserve-mib", out)
+
+    def test_ram_budget_mib_stripped_when_engine_not_ready_or_sycl(self):
+        cfg = dict(self.CFG, args=["--model", "m.strata", "--ple-gguf", "p.gguf", "--ram-budget-mib", "7168"])
+        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: False), \
+                mock.patch.object(F, "vram_reserve_args", lambda *a, **k: []):
+            out_old = K.strata_engine_args(cfg, announce=False)
+        self.assertNotIn("--ram-budget-mib", out_old)
+        self.assertNotIn("7168", out_old)
+        cfg_sycl = dict(cfg, backend="sycl")
+        with mock.patch.object(F, "ram_reserve_flag_ready", lambda: True), \
+                mock.patch.object(F, "vram_reserve_args", lambda *a, **k: []):
+            out_sycl = K.strata_engine_args(cfg_sycl, announce=False)
+        self.assertNotIn("--ram-budget-mib", out_sycl)
+        self.assertNotIn("7168", out_sycl)
+
 
 class ServerStart(unittest.TestCase):
     """The real server functions: the environment of the engine and the argument list the start builds."""

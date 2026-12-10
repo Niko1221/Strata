@@ -851,8 +851,8 @@ STRATA_SYCL_READY = {"mtp": True, "vision": True, "loop": True}
 INTEL_TIER_NOTE = "Slower prompt reading on Intel for now."
 
 
-#: The flags the Intel Arc .strata port does not take (L32-SYCL, B70: no --serve, no --parallel / --kv / --ram-reserve-mib / --vram-reserve; an unknown option ends the start): never passed for a tier on sycl, whoever wrote them.
-INTEL_TIER_WITHHELD_FLAGS = ("--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib")
+#: The flags the Intel Arc .strata port does not take (L32-SYCL, B70: no --serve, no --parallel / --kv / --ram-reserve-mib / --ram-budget-mib / --vram-reserve; an unknown option ends the start): never passed for a tier on sycl, whoever wrote them.
+INTEL_TIER_WITHHELD_FLAGS = ("--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib", "--ram-budget-mib")
 
 
 def sycl_tier(build, backend=None) -> bool:
@@ -2056,7 +2056,7 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 
 # ---- the RAM the system keeps (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM-reserve setting over both ----
 #: The engines' flag for it, by SOURCE of the build.  strata-q4-lite (the .strata builds on CUDA and HIP): `--ram-reserve-mib N` (ELASTIC, branch f-0226-q4-ramfirst-q4: the pinned-RAM budget for experts is the
-#: physical RAM minus this; `--ram-budget-mib` would override the budget directly and the app never passes it).  The qwen4exp `strata` (the UD GGUF builds and the Mac .strata tier on Metal) has NO reserve
+#: physical RAM minus this; `--ram-budget-mib` overrides the budget directly so auto-reserve never adds it, while user `--ram-budget-mib` in config `args` passes through when ready).  The qwen4exp `strata` (the UD GGUF builds and the Mac .strata tier on Metal) has NO reserve
 #: flag today (None here: filled when INT accepts one for that engine), so nothing is passed there; the person's own reserve (Settings) still reaches it as the host's STRATA_RAM_KEEP_GIB, as before.
 RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
 RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
@@ -2069,7 +2069,8 @@ RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of th
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
 STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
-STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
+STRATA_SERVE_FLAGS["--ram-budget-mib"] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib", "--ram-budget-mib")
 VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
 STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
 STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
