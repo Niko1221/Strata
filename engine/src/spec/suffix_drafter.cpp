@@ -771,9 +771,25 @@ void SuffixDrafter::observe(int proposed, int accepted) {
 }
 
 void SuffixDrafter::reset() {
+    // Only append() fills slots, one per n-gram of the history, so a short history clears just those slots: the
+    // tables are sized for the whole context (the next power of two >= 2x the capacity, 48-byte slots since #8211
+    // widened Slot to 8 ways: 48 MiB per table at a 256K context), and serve resets the drafter on every request.
+    // The slots are found first and zeroed after, because zeroing one would end the probe of a key behind it.
+    const size_t n = hist_.size();
+    if (n * 16 < table_.size()) {
+        std::vector<Slot*> used;
+        used.reserve(n * 2);
+        for (size_t end = 2; end < n; ++end) {
+            if (Slot* s = find_slot(table_, key3_at(end), false)) used.push_back(s);
+            if (v2_ && end >= 5)
+                if (Slot* s6 = find_slot(table6_, key6_at(end), false)) used.push_back(s6);
+        }
+        for (Slot* s : used) *s = Slot{};
+    } else {
+        std::fill(table_.begin(), table_.end(), Slot{});
+        std::fill(table6_.begin(), table6_.end(), Slot{});
+    }
     hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
-    std::fill(table6_.begin(), table6_.end(), Slot{});
     last_match_ = 0;
     last_source_ = 0;
     last_hit_end_ = 0;
