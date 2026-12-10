@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -452,6 +453,38 @@ class SetupArgs(unittest.TestCase):
         values.update(kw)
         with Home():
             return Runner(S.LaunchSettings(**values), catalog=catalog(HW_12)).setup_args()
+
+    def test_custom_qwen4_keeps_the_selected_trunk_and_ple_file(self):
+        inconsistent = {}
+
+        def identity(path):
+            index = 0 if "-00001-" in path.name else 1
+            names = ["per_layer_token_embd.weight"] if index else ["blk.0.attn_q.weight"]
+            return {"format": "gguf", "arch": None if index else "qwen4exp", "split_no": index, "split_count": 2,
+                    "tensor_names": names, "tensors": 1, "split_tensors_count": inconsistent.get(path, 2)}
+
+        def mappings(source):
+            args = self.args_for(family="qwen4-35b-a3b", model="UD-IQ4_XS", model_path=str(source), custom_label="Local Qwen")
+            return [args[i + 1] for i, word in enumerate(args) if word == "--gguf-file"]
+
+        with tempfile.TemporaryDirectory() as root, mock.patch("strata_control.model_scan.identity", side_effect=identity):
+            folder = Path(root)
+            first, second = (folder / f"My own build-{index:05d}-of-00002.gguf" for index in (1, 2))
+            for path in (first, second):
+                path.touch()
+            expected = [f"shard1={first}", f"shard2={second}"]
+            for source in (folder, first, second):
+                with self.subTest(source=source):
+                    self.assertEqual(mappings(source), expected)
+            for index in (1, 2):
+                (folder / f"Another build-{index:05d}-of-00002.gguf").touch()
+            self.assertEqual(mappings(folder), [])
+            self.assertEqual(mappings(second), expected)
+            different_split = folder / "My own build-00001-of-00003.gguf"
+            different_split.touch()
+            self.assertEqual(mappings(different_split), [])
+            inconsistent[second] = 3
+            self.assertEqual(mappings(first), [])
 
     def test_a_lower_case_tag_from_a_saved_preset_reaches_setup_as_its_key(self):
         """#4209: a preset keeps "model": "iq3_xxs", and setup's --model choices are the table's own keys
