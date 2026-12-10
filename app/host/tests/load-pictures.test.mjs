@@ -14,6 +14,7 @@ import { tmpdir as osTmpdir } from 'node:os';
 // the canonical scratch root: on a Mac the temp folder is /var/folders/..., which resolves to /private/var/...; the paths the host reports are the resolved ones
 const tmpdir = () => realpathSync(osTmpdir());
 import { createNativeControl } from '../server/native-control.mjs';
+import { nativeModelEntries } from '../server/native-models.mjs';
 import { ControlError } from '../server/control-runtime.mjs';
 
 const finish = async (native, id) => { for (let i = 0; i < 600; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
@@ -102,7 +103,14 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     } };
     return child;
   };
-  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher: async () => Response.json({ status: 'ok' }), requests: () => [], modelsDirectory: () => modelsDir,
+  const fetcher = async url => {
+    if (q4 && String(url).endsWith('/v1/models') && q4.modalities !== null) {
+      const input_modalities = q4.modalities ?? (saved.at(-1)?.args.includes('--vision') ? ['text', 'image'] : ['text']);
+      return Response.json({ data: [{ architecture: { input_modalities } }] });
+    }
+    return Response.json({ status: 'ok' });
+  };
+  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher, requests: () => [], modelsDirectory: () => modelsDir,
     hardwareProbe: () => [{ index: 0, vram_gb: 11.9 }] });
   const fetches = () => calls.filter(c => c[0] === 'picturesFetch').map(c => c[1]);
   const installs = () => rpc.filter(p => p.name === 'strata_install');
@@ -527,8 +535,25 @@ test('Qwen4 Compact on CUDA, Control says the engine reads pictures: the start k
     const instance = f.native.state().instances[0];
     assert.equal(instance.vision, true);
     assert.equal(instance.visionReady, true);
+    assert.deepEqual(nativeModelEntries([instance])[0].architecture.input_modalities, ['text', 'image']);
     assert.equal(instance.picturesNote, undefined);
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('Qwen4 Compact publishes text-only when the running server cannot confirm the picture reader', async () => {
+  for (const modalities of [['text'], null]) {
+    const f = fixture({ q4: { backend: 'cuda', images: true, modalities } });
+    try {
+      await f.native.refresh(true);
+      const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+      assert.equal(job.state, 'done', job.error);
+      assert.ok(f.saved[0].args.includes('--vision'));
+      const instance = f.native.state().instances[0];
+      assert.equal(instance.vision, false);
+      assert.equal(instance.visionReady, modalities === null, 'keep Control’s readiness when the server does not report it');
+      assert.deepEqual(nativeModelEntries([instance])[0].architecture.input_modalities, ['text']);
+    } finally { await f.native.close(); f.cleanup(); }
+  }
 });
 
 test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older engine): --vision is dropped and the page says it comes later, as before', async () => {
@@ -579,6 +604,7 @@ test('a start with the picture reader that the engine stops on is tried once mor
     const instance = f.native.state().instances[0];
     assert.equal(instance.status, 'ready');
     assert.equal(instance.vision, false);
+    assert.equal(instance.visionReady, true, 'the engine still supports the reader after retrying without it');
     assert.match(String(instance.picturesNote), /did not start with picture reading on this computer, so it started without it/);
     assert.ok(!JSON.stringify(f.config()).includes('"--vision",""'), 'nothing is saved about it');
     assert.ok(f.config().args.includes('--vision'), 'the saved run config still has the reader: the next Load tries it again');

@@ -4061,6 +4061,17 @@ class WebApp(unittest.TestCase):
         self.assertEqual(m["live"]["state"], "idle")
         self.assertEqual(m["requests"][0]["output_tokens"], 5)
 
+    def test_standalone_qwen4_discovery_reflects_engine_images(self):
+        svc = self.svc
+        with mock.patch.object(svc, "q4s", True):
+            for images in (0, 1):
+                with self.subTest(images=images), mock.patch.object(svc.engine, "info", {"images": images}, create=True):
+                    code, _, body = self.get("/v1/models")
+                    self.assertEqual(code, 200)
+                    model = json.loads(body)["data"][0]
+                    self.assertEqual(model["architecture"]["input_modalities"],
+                                     ["text", "image"] if images else ["text"])
+
     def test_model_discovery_and_props(self):
         svc = self.svc
         previous = svc.engine.max_context, svc.vision, svc.sampling_defaults, svc.shared
