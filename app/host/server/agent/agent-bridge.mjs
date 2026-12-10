@@ -425,6 +425,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
           // (tests) a runtime made by the caller, installed the way startRuntime installs its own
           const made = await startRuntimeImpl(profile);
           made.generation ??= ++generation; rt = made; lastError = null;
+          if (!made.events && made.gw?.openStream) made.events = made.gw.openStream('$events', {}, { onItem: value => onHostEvent(made, value), onError: () => {} });
           scheduleIdleReap();
           return made;
         } catch (e) {
@@ -2162,13 +2163,16 @@ ${note.text}
   function pendingFor(chatId) {
     const sessionId = sessionMap[chatId]?.sessionId;
     const helpers = chats.get(chatId)?.turn?.children;
-    return [...pending.values()].filter(p => p.sessionId === sessionId || helpers?.has(p.sessionId))
+    const approvals = [...pending.values()].filter(p => p.sessionId === sessionId || helpers?.has(p.sessionId))
       .map(p => (p.sessionId === sessionId ? p : { ...p, callId: `${p.sessionId}:${p.callId}` })).map(({ callId, tool, reason, at }) => ({ callId, tool, reason, at }));
+    const asks = [...questions.values()].filter(q => q.chatId === chatId)
+      .map(q => ({ callId: q.callId, tool: 'ask_user_question', reason: q.items?.[0]?.question ?? null, at: q.at, kind: 'question' }));
+    return [...approvals, ...asks];
   }
 
   /** Every chat that has an approval waiting, for the task board: the chat, its working folder and what is waiting (same items as pendingFor). */
   function pendingAll() {
-    if (!pending.size) return [];
+    if (!pending.size && !questions.size) return [];
     return Object.keys(sessionMap).map(chatId => ({ chatId, folder: sessionMap[chatId]?.cwd ?? null, pending: pendingFor(chatId) })).filter(c => c.pending.length);
   }
 
