@@ -7,7 +7,8 @@ raw inputs, so a wrong reading shows up as a failed parity case.
 ## Shapes
 
 `S = 128` (head size), `HK = 16` key heads, `HV = 48` value heads (3 per key head, `VPK = 3`), `C = 2*HK*S + HV*S = 10240`
-channels per token. Value head `vh` uses key head `qh = vh % HK` (NOT `vh / 3`; FLA groups the other way, an adapter is needed
+channels per token. These are the default (Flash-Next) geometry's; another `-DSTRATA_GEOMETRY` has its own (q4_lite: `HV = 32`,
+`VPK = 2`, `C = 8192`), and the fixture takes them from the compiled geometry, so the harness always matches the kernels it calls. Value head `vh` uses key head `qh = vh % HK` (NOT `vh / 3`; FLA groups the other way, an adapter is needed
 for any comparison with FLA). One layer's prompt call has `T` tokens (the engine's prefill chunk, not the whole prompt); the
 state and the convolution history carry from call to call.
 
