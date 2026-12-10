@@ -101,6 +101,41 @@ test('the context meter follows the turn that is running: a tool step does not r
   assert.equal(chatMetrics(session([earlier, done]), null, 65536).used, 43090, 'when the turn has ended its final figure stands');
 });
 
+test('a /compact answer on a remote model: the meter reads the figure measured after the summary, against that model\'s window and not the old one', () => {
+  // The 2026-12-10 report: the window was raised from 131,072 to 1,048,576; the answer to /compact carries the route and the measured figures.
+  const turn = reply({ id: 'a', remoteModel: true, inputTokens: 90000, tokens: 300, contextUsed: 90300, contextMax: 131072 });
+  const compacted = reply({ id: 'c', remoteModel: true, contextMax: 1048576, contextUsed: 41000 });
+  const m = chatMetrics(session([turn, compacted]), null);
+  assert.equal(m.used, 41000, 'what the chat holds now');
+  assert.equal(m.max, 1048576, 'the window the answer carried');
+  assert.ok(Math.abs(m.pct - 100 * 41000 / 1048576) < 1e-9, `pct ${m.pct}`);
+  // A command's reply with no measured figure leaves the chat's last reading in place (it is not a measurement of its own).
+  const unmeasured = reply({ id: 'c', remoteModel: true, contextMax: 1048576 });
+  assert.equal(chatMetrics(session([turn, unmeasured]), null).used, 90300, 'the last model request still stands');
+  assert.equal(chatMetrics(session([turn, unmeasured]), null).max, 1048576);
+});
+
+test('a /compact answer with no route known says nothing about the model: the window of another model is not borrowed, and a remote chat stays remote', () => {
+  const remoteTurn = reply({ id: 'a', remoteModel: true, inputTokens: 1000, tokens: 10, contextUsed: 1010, contextMax: 131072 });
+  const unknown = reply({ id: 'c' });   // the host sent no kind and no window (agent-bridge sayKey)
+  // The Monitor belongs to the chat (a local engine's window): it must not stand in for a remote chat's own.
+  const monitor = { phase: 'idle', outputTps: 0, context: { sessionId: 's', usedTokens: 5, maxTokens: 65536 } };
+  const m = chatMetrics(session([remoteTurn, unknown]), monitor, 65536);
+  assert.equal(m.max, null, 'no window is known for this answer: not the old 131,072, not the local 65,536');
+  assert.equal(m.pct, null);
+  assert.equal(m.used, 1010, 'the figure the chat had stands');
+});
+
+test('a local /compact answer keeps the local meter: the engine\'s window, and the figure after the summary', () => {
+  const localTurn = reply({ id: 'a', remoteModel: false, inputTokens: 58000, tokens: 1048, contextUsed: 59048, contextMax: 65536 });
+  const compacted = reply({ id: 'c', remoteModel: false, contextMax: 65536, contextUsed: 20000 });
+  const monitor = { phase: 'idle', outputTps: 0, context: { sessionId: 's', usedTokens: 1, maxTokens: 65536 } };
+  const m = chatMetrics(session([localTurn, compacted]), monitor, 65536);
+  assert.equal(m.used, 20000);
+  assert.equal(m.max, 65536);
+  assert.equal(Math.round(m.pct), 31);
+});
+
 test('every sentence about the context is in the catalog in all nine languages, with the same slots', () => {
   const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(read(`../src/locales/${l}.json`))]));

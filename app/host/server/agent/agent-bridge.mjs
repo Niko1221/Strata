@@ -1615,13 +1615,22 @@ ${note.text}
 
   // -- /plan -----------------------------------------------------------------------------------------------
 
-  /** A short answer in the chat that the page translates (the sentence is in the interface catalog, "values" fill its slots). */
-  function sayKey(options, template, values = []) {
+  /**
+   * A short answer in the chat that the page translates (the sentence is in the interface catalog, "values" fill its slots). `route` (when known)
+   * gives the chat's model kind and its window, so the meter reads that model's, not a local one's. `measured` is the context as the Harness counted
+   * it (what it holds, and its window): after a summary, or before a command that could not summarise. It is not a model request's usage, so no
+   * token counts go with it.
+   */
+  function sayKey(options, template, values = [], { route = null, measured = null } = {}) {
     const { onFrame } = options;
+    const limit = route?.contextWindow > 0 ? route.contextWindow : 0;
+    const windowMax = measured?.window > 0 ? measured.window : limit;
     onFrame({ type: 'queued', requestId: 'compact-' + randomUUID() });
-    onFrame({ type: 'start', model: '', contextMax: 0, demo: false, remoteModel: false, agent: true, mode: modeOf(options.mode), skills: [] });
+    // A route that is not known says nothing about the model kind: the page keeps what the chat had, rather than reading this answer as a local model.
+    onFrame({ type: 'start', model: '', contextMax: windowMax, demo: false, ...(route ? { remoteModel: route.kind === 'api' } : {}), agent: true, mode: modeOf(options.mode), skills: [] });
     onFrame({ type: 'delta', text: fill(template, values), key: template, values });
-    onFrame({ type: 'done', finishReason: 'stop', tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0 });
+    onFrame({ type: 'done', finishReason: 'stop', tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0,
+      ...(Number.isFinite(measured?.tokens) ? { contextTokens: measured.tokens } : {}), ...(windowMax > 0 ? { contextMax: windowMax } : {}) });
     return { compact: true };
   }
 
@@ -2029,16 +2038,22 @@ ${note.text}
     return { type: 'delta', own: true, text: '\n\n' + fill(template, values), key: template, values, noteReason: 'compacted' };
   }
 
+  /** The route a model choice names, read from the profile without starting the Harness (null when the choice names none). */
+  function routeNow(choice) {
+    try { return routeFor(buildProfileNow(), choice) ?? null; } catch { return null; }
+  }
+
   /** "/compact": summarise the older messages of this chat now, and say in plain words what happened. */
   async function compactCommand(options) {
     const { chatId, choice, signal } = options;
     const c = chat(chatId);
-    const say = (template, values = []) => sayKey(options, template, values);
+    let route = routeNow(choice);
+    const say = (template, values = [], measured = null) => sayKey(options, template, values, { route, measured });
     if (c.turn || c.starting) return say(FIT_TEXT.compactBusy);
     const known = sessionMap[chatId]?.sessionId;
     if (!known) return say(FIT_TEXT.noChatYet);
     let runtime;
-    try { ({ rt: runtime } = await ensureRuntime(choice, signal)); } catch { return say(FIT_TEXT.compactFailed); }
+    try { ({ rt: runtime, route } = await ensureRuntime(choice, signal)); } catch { return say(FIT_TEXT.compactFailed); }
     // The Harness runs /compact as turn events on this idle session. The watch for a turn the agent starts by itself (#6070) would take them for one,
     // follow it and keep the chat "still working" (the next message refused). It is closed for the summary and set again after it, so the summary's own events are past.
     const watched = !!c.wake;
@@ -2047,17 +2062,18 @@ ${note.text}
     c.holding = true;   // a restart of the Harness waits until the summary is done (busyChats)
     try { done = await compactChat(runtime, known); }
     finally { c.holding = false; notifyIdle(); if (watched && !c.turn && !c.starting && rt === runtime && !c.wake) armWake(c, runtime, known); }
+    // What the chat holds is measured after a summary, and before a command that did not summarise (the figure then still stands).
     if (done.ok) {
       const note = summarizedNote(done.before, done.after, 0);
-      return say(note.key, note.values);
+      return say(note.key, note.values, done.after);
     }
-    if (done.reason === 'busy') return say(FIT_TEXT.compactBusy);
+    if (done.reason === 'busy') return say(FIT_TEXT.compactBusy, [], done.before);
     if (done.reason === 'nothing') {
       const w = done.before?.window || 0;
       const pct = w > 0 && done.before ? Math.round(100 * done.before.tokens / w) : 0;
-      return say(pct >= 60 ? FIT_TEXT.nothingFull : FIT_TEXT.nothingToSummarize, pct >= 60 ? [pct] : []);
+      return say(pct >= 60 ? FIT_TEXT.nothingFull : FIT_TEXT.nothingToSummarize, pct >= 60 ? [pct] : [], done.before);
     }
-    return say(FIT_TEXT.compactFailed);
+    return say(FIT_TEXT.compactFailed, [], done.before);
   }
 
   /** Summarise the older part of a session with the Harness's own /compact. Best effort: the next message compacts again by itself when it must. */
