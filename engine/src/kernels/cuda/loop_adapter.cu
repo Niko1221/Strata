@@ -350,16 +350,19 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     float* yr = out + base;
 
     // Cache x and hoist w loads above block reduction barriers for n_embd <= 2048 (8 floats/thread at blockDim.x=256)
-    if (n_embd <= 8 * (int) blockDim.x) {
+    if (blockDim.x <= 256 && n_embd <= 8 * (int) blockDim.x) {
         float xv[8];
         float wv[8];
-        int k = 0;
         float sum = 0.0f;
-        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
-            const float v = xr[i];
-            xv[k] = v;
-            wv[k] = wr[i];
-            sum += v * v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * (int) blockDim.x;
+            if (i < n_embd) {
+                const float v = xr[i];
+                xv[k] = v;
+                wv[k] = wr[i];
+                sum += v * v;
+            }
         }
         __shared__ float smem[8];
         const int lane = tid & 31, warp = tid >> 5;
@@ -377,9 +380,12 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
         }
         __syncthreads();
         const float inv = smem[0];
-        k = 0;
-        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
-            yr[i] = xv[k] * inv * wv[k];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * (int) blockDim.x;
+            if (i < n_embd) {
+                yr[i] = xv[k] * inv * wv[k];
+            }
         }
         return;
     }

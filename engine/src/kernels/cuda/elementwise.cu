@@ -102,20 +102,26 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     if (cols <= 256) {
         float xv[8];
         float wv[8];
-        int k = 0;
         float acc = 0.0f;
-        for (int64_t c = lane; c < cols; c += 32, ++k) {
-            const float v = r[c];
-            xv[k] = v;
-            wv[k] = w ? w[c] : 1.0f;
-            acc += v * v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) {
+                const float v = r[c];
+                xv[k] = v;
+                wv[k] = w ? w[c] : 1.0f;
+                acc += v * v;
+            }
         }
         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
         float inv = 0.0f;
         if (lane == 0) inv = rsqrtf(acc / (float) cols + eps);
         inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
-        k = 0;
-        for (int64_t c = lane; c < cols; c += 32, ++k) r[c] = (w ? xv[k] * wv[k] : xv[k]) * inv;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int64_t c = lane + (int64_t) k * 32;
+            if (c < cols) r[c] = (w ? xv[k] * wv[k] : xv[k]) * inv;
+        }
         return;
     }
     float acc = 0.0f;
