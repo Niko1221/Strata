@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
-  isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
+  isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4EffortPatch, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
   QWEN4_PARALLEL_CHOICES, QWEN4_PARALLEL_MAX, QWEN4_PARALLEL_DEFAULT_CAP, QWEN4_PARALLEL_EXPERT_GIB, QWEN4_PARALLEL_FREE_BY_CARD, QWEN4_PARALLEL_ENGINE_FLOOR_GIB, QWEN4_PARALLEL_SLOT_BASE_GIB, QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, qwen4ParallelOffered, qwen4ParallelDefault, qwen4ParallelFor,
   withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
@@ -278,7 +278,9 @@ test('Loop and the Qwen4 rows are hidden for every other family and for a custom
   assert.equal(nativeFieldShown('port', who(false, false)), true);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /ownField\(f\.id\)/);
-  assert.match(settings, /!\(native\?\.catalog\?\.families \?\? \[\]\)\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
+  // the lookup is in the catalog with the custom builds merged in (the raw catalog never lists one, so the old check could not see a custom build: #8588)
+  assert.match(settings, /const withCustom = nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\], native\?\.installed\?\.models\)/);
+  assert.match(settings, /!withCustom\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Own = isQ4Selected && !selectedSize\?\.custom/);
   assert.match(models, /q4NoEngine = !!q4 && q4\.engine_exists === false/);
@@ -316,7 +318,7 @@ test('the strings of the Qwen4 panel are in all ten languages with the same plac
 
 test('Unsloth UD-Q4_K_XL (the default GGUF pick) sits after the three, is never the recommendation and keeps the same settings', async () => {
   assert.equal(QWEN4_GGUF_BUILD, 'UD-Q4_K_XL');
-  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL']);
+  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
   assert.deepEqual(QWEN4_MODELS, ['Compact', 'Balanced', 'Ultra'], 'the three of Strata\'s own quantization are unchanged');
   for (const name of ['UD-Q4_K_XL', 'ud-q4_k_xl', 'qwen4-35b-a3b-ud-q4_k_xl']) assert.equal(isQwen4GgufBuild(name), true, name);
   for (const name of ['Ultra', 'compact', '', null, 'ud-q4_k_xl-x']) assert.equal(isQwen4GgufBuild(name), false, String(name));
@@ -490,7 +492,11 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   // the server: no key, no flag where the engine takes none; the screens: disabled select, the coming label and sentence, nothing sent to Download
   const control = src('server/native-control.mjs');
   assert.match(control, /isQwen4\(cfg\)&&!qwen4MtpReadyFor\(cfg\)\)\{delete cfg\.q4_mtp;delete cfg\[QWEN4_MTP_KEY\];delete cfg\[QWEN4_MTP_MODE_KEY\];\}/);
-  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
+  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg,undefined,controlPictures\(args\.model\)\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);   // 0.2.29: the table is the default, Control's word (the catalog row's images) wins
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, true), true, 'Control says the engine reads pictures: a .strata tier on cuda reads them');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'hip' }, undefined, true), false, 'hip: the engine reserves card memory for the reader at start (RX 7900 XT: decode 70.3 -> 22.9 tok/s), so the app keeps it off');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'sycl' }, undefined, true), true, 'Intel Arc: the serving SYCL strata-q4-lite reads pictures (QWEN4_STRATA_SYCL_READY, B70 VISION-CHECK PASS); the table says it with or without the engine word');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, false), false);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4MtpReady = !!q4 && qwen4MtpReady\(selectedSize\?\.model, undefined, q4\.backend\)/);
   assert.match(models, /draftLayerLocked = !!q4 && \(!q4MtpReady \|\| q4MtpPaused\)/);
@@ -602,7 +608,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
   const family = py('qwen4_family.py'), fit = py('qwen4_fit.py');
   const screen = await bundle('./src/lib/qwen4');
   const pyBuilds = /GGUF_BUILDS = \(([^)]*)\)/.exec(family)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', ''));
-  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL']);
+  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
   assert.deepEqual([...QWEN4_GGUF_BUILDS], pyBuilds, 'server/qwen4.mjs');
   assert.deepEqual([...screen.QWEN4_GGUF_BUILDS], pyBuilds, 'src/lib/qwen4.ts');
   assert.deepEqual(/GGUF_QUANT_NAMES = \(([^)]*)\)/.exec(fit)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', '')), pyBuilds, 'qwen4_fit.GGUF_QUANT_NAMES');
@@ -643,9 +649,9 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
   const { nativeCatalogModels, catalogVersionLabel } = await bundle('./src/lib/native-catalog');
   const make = (model, extra = {}) => ({ id: `qwen4-35b-a3b-${model.toLowerCase()}`, model, about: '', download_gb: 25, ram_needed_gb: 16, experts_gb: 10, on_this_pc: null, installed: false, images: true, ...extra });
   const group = nativeCatalogModels([{ family: 'qwen4-35b-a3b', title: 'Qwen Qwen4-35B-A3B', about: '', experimental: false, images: true,
-    sizes: [make('UD-Q8_K_XL', { format: 'gguf' }), make('UD-Q6_K_XL', { format: 'gguf' }), make('UD-Q5_K_XL', { format: 'gguf' }), make('UD-IQ3_XXS', { format: 'gguf' }), make('UD-IQ4_XS', { format: 'gguf' }), make('UD-Q4_K_XL', { format: 'gguf' }), make('Ultra'), make('Compact'), make('Balanced'), make('Mine', { custom: true, displayName: 'My Qwen4' })] }]).find(g => g.family === 'qwen4-35b-a3b');
-  assert.deepEqual(group.sizes.map(x => x.model), ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'Mine']);
-  assert.deepEqual(group.sizes.slice(3, 9).map(catalogVersionLabel), ['UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL (Unsloth GGUF)']);
+    sizes: [make('UD-Q8_K_XL', { format: 'gguf' }), make('UD-Q6_K_XL', { format: 'gguf' }), make('UD-Q5_K_XL', { format: 'gguf' }), make('UD-IQ3_XXS', { format: 'gguf' }), make('UD-IQ4_XS', { format: 'gguf' }), make('UD-Q4_K_XL', { format: 'gguf' }), make('GSQ-RCO-IQ3_S', { format: 'gguf' }), make('GSQ-RCO-IQ3_XXS', { format: 'gguf' }), make('GSQ-RCO-Q2_K_XL', { format: 'gguf' }), make('GSQ-RCO-IQ2_S', { format: 'gguf' }), make('Ultra'), make('Compact'), make('Balanced'), make('Mine', { custom: true, displayName: 'My Qwen4' })] }]).find(g => g.family === 'qwen4-35b-a3b');
+  assert.deepEqual(group.sizes.map(x => x.model), ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'Mine']);
+  assert.deepEqual(group.sizes.slice(3, 13).map(catalogVersionLabel), ['UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL (Unsloth GGUF)', 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)']);
   // none of them is recommended, and none has a PLE choice of its own (shard 2 holds the table)
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /isQwen4GgufBuild/);
@@ -661,14 +667,14 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
   assert.match(fit, /^CONTEXTS_STRATA = list\(CONTEXTS\[:-1\]\)/m);
   assert.deepEqual([...screen.QWEN4_CONTEXTS_STRATA], python.slice(0, -1), 'src/lib/qwen4.ts QWEN4_CONTEXTS_STRATA is qwen4_fit.CONTEXTS_STRATA (512K: the released engines)');
   for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python.slice(0, -1), `${b}: up to 512K with the released engines`);
-  for (const b of ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
+  for (const b of ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']) assert.deepEqual(screen.qwen4Contexts(b), python, `${b}: up to 1M`);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /const contextList = \(isQ4Selected \? \(q4\?\.contexts\?\.length \? q4\.contexts : qwen4Contexts\(selectedSize\?\.model\)\) : null\)/, 'a Qwen4 build shows its own menu (the catalog row\'s, whichever build it is)');
   assert.match(models, /if \(top && context > top\) setContext\(top\)/, 'a build with a smaller maximum takes the largest context it has');
   assert.match(models, /n >= 1048576 && n % 1048576 === 0 \? `\$\{n \/ 1048576\}M`/, 'the 1M label');
   // the Loop row is shown for every build of the family that is not a person's own file (q4Own), and its ready state is the table's per build and backend
   assert.match(models, /q4Own = isQ4Selected && !selectedSize\?\.custom/);
-  for (const b of ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL']) {
+  for (const b of ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']) {
     assert.equal(screen.qwen4LoopReady(b, 'cuda'), true, `${b}: Loop (2 steps) is offered and ready on CUDA`);
     assert.equal(qwen4LoopReady(b, 'cuda'), true, `${b} (server)`);
   }
@@ -744,4 +750,42 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
     assert.ok(typeof c.q437 === 'string' && c.q437.length > 10, `${l} q437`);
   }
   assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
+});
+
+// setup and `strata launch` write `ui_thinking_written` beside effort and thinking (qwen4_family.effort_keys). The name starts with ui_ on purpose: the run-config check of a released app
+// (0.2.28 included) takes ui_* for the app's own notes and does not warn "not a setting Strata reads" about it.
+test('ui_thinking_written is a ui_* note: the run-config check says nothing about it', async () => {
+  const py = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
+  const key = /THINKING_WRITTEN_KEY = "([a-z_]+)"/.exec(py)?.[1];
+  assert.equal(key, 'ui_thinking_written');
+  const result = checkRunConfig(JSON.stringify({ effort: 'off', thinking: 'off', [key]: 'off' }));
+  assert.deepEqual(result.issues.filter(i => i.key === key), []);
+});
+
+// 0.2.28 thinking-off report: saving Effort writes the pair serve reads (serve treats `thinking: "off"` as stronger than any `effort`), so High saved after an Off is High.
+test('qwen4 Effort saved from the settings writes the level and the thinking switch together', () => {
+  assert.deepEqual(qwen4EffortPatch('off'), { effort: 'off', thinking: 'off' });
+  assert.deepEqual(qwen4EffortPatch('low'), { effort: 'low', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('high'), { effort: 'high', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('xhigh'), { effort: 'xhigh', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('X-High'), { effort: 'xhigh', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch(null), { effort: null, thinking: null });
+  for (const word of ['off', 'low', 'high', 'xhigh']) assert.equal(qwen4EffortChoice(qwen4EffortPatch(word)), word);
+});
+
+test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips cleanly', async () => {
+  const { validateNativeSettings } = await import('../server/native-settings.mjs');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2' }), 'dflash2');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2', mtp: false }), 'off', 'explicit Off still wins');
+  assert.equal(qwen4MtpChoice({ drafting: 'off' }), 'auto', 'setup default drafting:off still reads as Auto');
+  assert.deepEqual(qwen4MtpPatch('dflash2'), { drafting: 'dflash2', mtp: null, qwen4_mtp_mode: null });
+  assert.deepEqual(validateNativeSettings({ q4_mtp: 'dflash2' }), { q4_mtp: 'dflash2' });
+  assert.throws(() => validateNativeSettings({ q4_mtp: 'unknown' }));
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /q4Dflash2Ready = !!q4 && q4\.dflash2_ready === true/);
+  assert.match(models, /draftLayerChoices = q4Dflash2Ready \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
+  assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
+  assert.match(src('server/native-control.mjs'), /next\.drafting='off'/, 'switching away from DFlash2 restores setup default');
 });

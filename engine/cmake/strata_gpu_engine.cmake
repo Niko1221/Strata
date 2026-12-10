@@ -96,6 +96,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/tree_verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
@@ -106,6 +107,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -281,6 +285,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    if(STRATA_HAVE_Q4S_BUILD)   # the Q4S FWHT / dot parity relies on explicit rounding too
+      set_source_files_properties(src/kernels/cuda/q4s_expert.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
+  endif()
+
+  # Qwen4-35B-A3B One-Engine Q4S (.strata S_K) GPU operator-level parity & graph-capture test (CUDA + HIP wave32)
+  if(STRATA_BUILD_TESTS AND STRATA_HAVE_Q4S_BUILD)
+    add_executable(q4s_parity src/kernels/q4s_parity.cpp)
+    target_include_directories(q4s_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite
+      ${_strata_gpu_include_directories})
+    target_link_libraries(q4s_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_test(NAME q4s_parity COMMAND q4s_parity)
+    set_tests_properties(q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
@@ -434,6 +453,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(pending_cuda_error_test PRIVATE strata_engine)
     add_test(NAME pending_cuda_error_test COMMAND pending_cuda_error_test)
     set_tests_properties(pending_cuda_error_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # Dflash2Drafter::copy_state_from() and reset() clear stale deferred-row spans
+    add_executable(dflash2_clear_deferred_test tests/core/dflash2_clear_deferred_test.cpp)
+    target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
+    add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
+    set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
     # (no guard) sized layout unchanged
     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)
@@ -547,12 +571,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
   target_include_directories(dflash2_small_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_small_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(dflash2_q4lite_test tests/core/dflash2_q4lite_test.cpp)
+    target_include_directories(dflash2_q4lite_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(dflash2_q4lite_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+  endif()
   add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
+  if(MSVC)
+    # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
+    target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
+  endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   if(WIN32 AND STRATA_ENABLE_HIP)
@@ -961,6 +994,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(native_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
+  # native_expert_grouped (gate/up, SwiGLU, q8_1 of H, down) against ggml's own dequantization, for the IQ2_XXS / IQ2_XS / IQ2_S
+  # downs next to the down types that were already supported (GPU, synthetic, no model)
+  add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
+  target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+  add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
+  set_tests_properties(native_expert_down_ref_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
   add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
   target_include_directories(native_i8_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1138,6 +1178,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_top10_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
+  if(STRATA_ENABLE_CUDA)
+    add_executable(cuda_router_fast tests/cuda/router_fast.cpp)
+    target_include_directories(cuda_router_fast PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(cuda_router_fast PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME cuda_router_fast COMMAND cuda_router_fast)
+    set_tests_properties(cuda_router_fast PROPERTIES TIMEOUT 120)
+  endif()
   # #783 PR-c: the multi-token router and the k = 10 float4 combine, bitwise against the single-token contracts
   add_executable(native_multi_parity src/kernels/native_multi_parity.cpp)
   target_include_directories(native_multi_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1148,6 +1195,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_steps_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
+  if(STRATA_ENABLE_CUDA)
+    add_executable(qsa_append_groups_parity src/kernels/qsa_append_groups_parity.cpp)
+    target_include_directories(qsa_append_groups_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_append_groups_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME qsa_append_groups_parity COMMAND qsa_append_groups_parity)
+  endif()
   # #783 PR-e: the device-built expert plan (parallel grouping + prefix scan) against a host replay of its contract
   add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1332,7 +1385,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
     add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
     target_include_directories(pinned_shared_win_test PRIVATE include)
-    target_link_libraries(pinned_shared_win_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+    target_link_libraries(pinned_shared_win_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
     set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()

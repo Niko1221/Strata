@@ -31,6 +31,8 @@ int main() {
     check(spin_bound_for(0, "", true, true, false) == 20000u, "no driver, B-series: the host flag is not what raises it");
     check(spin_bound_for(0, "", true, false, true) == 2000000u, "no driver, B-series, --spec without MTP: 2,000,000 reads");
     check(spin_bound_for(0, "", false, false, false) == 2000000u, "no driver, not a B-series card: 2,000,000 reads");
+    check(spin_bound_for(0, "", true, true, false, true) == 2000000u, "no driver, B-series, CPU host-arena waits (#5160): 2,000,000 reads");
+    check(spin_bound_for(0, "xe", false, false, false, true) == 2000000u, "xe, 2-GPU --pipeline-windows 2 (#5219/#5370): 2,000,000 reads");
 #endif
     // the override is a positive number of reads, in every case
     check(spin_bound_for(1234, "xe", false, false, false) == 1234u, "STRATA_SPIN_MAX on xe, host never asked");

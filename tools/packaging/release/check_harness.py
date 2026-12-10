@@ -88,7 +88,9 @@ def main(argv=None) -> int:
             else:
                 one(img.name, img, "linux")
     app = a.upload / "Strata.app.tar.gz"
-    if app.is_file():
+    if "macapp" in without:
+        print("skip Strata.app.tar.gz: the plan says without: macapp (the Mac app stays on the earlier release)")
+    elif app.is_file():
         one(app.name, app, "darwin")
     else:
         bad.append("Strata.app.tar.gz: not in the upload folder")

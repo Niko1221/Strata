@@ -46,7 +46,7 @@ Strix Point (890M / 880M, gfx1150) and Krackan (860M / 840M, gfx1152) are named 
 ## Ready-made packages
 
 The Terminal one-liner and `strata update` pick the package whose GPU code covers the card. The app installer
-(`Strata-0.2.28-windows-x64-setup.exe`, `Strata-0.2.28-linux-x86_64.AppImage`) has no engine inside: on its first start the app
+(`Strata-0.2.29-windows-x64-setup.exe`, `Strata-0.2.29-linux-x86_64.AppImage`) has no engine inside: on its first start the app
 downloads the matching package for the card. You can also press **Update engine** in Settings (or run `strata update`).
 
 | Package (variant) | OS | GPU code inside | ROCm |
@@ -128,7 +128,7 @@ reused. The Monitor shows the card's load, VRAM, temperature and power from Linu
 
 ## Windows
 
-Install the [app](INSTALL.md) (`Strata-0.2.28-windows-x64-setup.exe` from the
+Install the [app](INSTALL.md) (`Strata-0.2.29-windows-x64-setup.exe` from the
 [release page](https://github.com/Niko1221/Strata/releases/latest); it downloads the engine for the card), or
 install the [Terminal](INSTALL.md#the-terminal) and run `strata launch`. You need Windows 10 or 11 (64-bit), a supported card
 and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `START-HERE.bat --backend hip` is a
@@ -158,6 +158,18 @@ source-checkout option for developers, not a way to start the released app.
   slowly but correctly. `STRATA_STACK_ISOLATE=0` runs the engine as before, without the reservation below 1 TiB.
 - **WMMA prompt attention** is opt-in on Windows (`STRATA_HIP_WMMA=1`); it is the default on gfx12 on Linux.
 
+**Memory the system keeps (Qwen4-35B-A3B UD builds, #8413).** On a Windows PC with a discrete card the Control raises setup's
+`--vram-reserve-mib 512` to the engine's own Windows floor for the card (1280 MiB on a 16 GB card, 960 on 10 to 12 GB, 640 on 6 to 8 GB):
+below it Windows pages GPU memory to RAM, and a number on the command line switches the engine's own rule off. It also sets
+`STRATA_RAM_KEEP_GIB` (a fifth of the RAM, 5 to 8 GiB: 7 on a 31 GB PC), so the engine loads its pinned expert arena only if that much RAM
+stays free after it, and raises `--conversation-cache-min-free-mib` to the same number. A `--vram-reserve-mib`, `--ram-keep-gib` or RAM
+mode in the model's own options, or `STRATA_RAM_KEEP_GIB` in its environment (0 for none), wins; `"memory_guard": false` in the run
+config or `STRATA_NO_QWEN4_MEMORY_GUARD=1` turns the three off. On Linux none of this is on by default (the freezes reported there were not RAM
+running out, and the engine already keeps its own 4 GiB and honours container limits); `"memory_guard": true` or `STRATA_QWEN4_MEMORY_GUARD=1`
+asks for the RAM part (the number above and the conversation cache floor) on a discrete card. To record memory during a freeze, start
+`typeperf "\Memory\Available MBytes" "\Memory\Pages/sec" "\GPU Process Memory(*)\Dedicated Usage" -si 2 -o C:\Strata-memory.csv` in a
+separate window before the model: the file is written as it goes and survives the reboot.
+
 **Reporting a Windows AMD run.** Give your card, the driver version (AMD Software > System), the output of the two commands
 below (from the Strata folder, after `set PATH=%CD%\engine\rocm\bin;%PATH%`), the end of `strata-<model>.log`, and the speed
 lines the server window prints for a first answer.
@@ -166,6 +178,12 @@ lines the server window prints for a first answer.
 engine\strata-device.exe --list-devices
 engine\strata-device.exe --selftest
 ```
+
+**Radeon RX 9000 on Windows: starts that hung (#7915, #7967).** A Qwen4 start on a gfx1200 / gfx1201 card now carries `STRATA_VERIFY_ASYNC_LAUNCH=1`, the
+switch the engine already sets for gfx11 and gfx1151: the first verify window is launched from a helper thread, so the thread that serves its doorbells is free.
+Before, about half the cold starts stopped after `captured the 1-token window` and `--batch` deadlocked; with it 10 of 10 starts and 40 to 50 restarts ran. A
+value of your own (`STRATA_VERIFY_ASYNC_LAUNCH=0` in the model's environment) wins, and so does `STRATA_GFX12_DEFAULTS=0`, the engine's off switch for all its gfx12
+defaults (the engine of the next round makes this launch the default itself; Strata passes the same value, so the two agree).
 
 **Building it yourself.** `terminal\tools\hip\build_windows.bat` (Visual Studio 2022 Build Tools with the C++ workload, Python, git; no
 admin, no AMD GPU) installs ROCm from AMD's TheRock wheels into `.rocm-win`, builds, and packages
@@ -300,7 +318,7 @@ them in the server config's `env`, or in the shell.
 
 | Switch | Cards | Default | Effect |
 | --- | --- | --- | --- |
-| `STRATA_HIP_WMMA` | gfx12; gfx11 on request | gfx12 Linux: on with int8 KV. Windows and gfx11: `=1` | QSA prompt attention on the matrix cores. `=0` off; `=auto` takes it only for batches of `STRATA_HIP_WMMA_MIN_Q` (64) or more queries. Not bitwise: greedy text can differ from about token 50 on. |
+| `STRATA_HIP_WMMA` | gfx12; gfx11 on request | gfx12 Linux: on with int8 KV. Windows and gfx11: `=1` | QSA prompt attention on the matrix cores. `=0` off; `=auto` takes it for batches of `STRATA_HIP_WMMA_MIN_Q` (64) or more queries, on gfx12 and now also on gfx11 (RX 7000, Strix Halo gfx1151, Radeon 780M); the 64 was measured on the R9700 only. Not bitwise: greedy text can differ from about token 50 on. |
 | `STRATA_PF_FUSED` | gfx12 native IQ packs; integrated gfx11 | gfx12 Linux: on for IQ3_S, IQ3_XXS and Q2_0 gate/up. Integrated gfx11 on Linux (Radeon 780M / 760M gfx1103, 890M / 880M gfx1150, Strix Halo gfx1151): on. IQ2 formats on gfx12, discrete gfx11 and Windows (the Strix Halo on Windows has it in its own set): `=1` | Prompt experts on int8 matrix-core kernels instead of MMQ. `=0` keeps MMQ in a build that has it (the release builds of 0.2.16 and later have none: `=0` there runs the prompt experts on the native int8 kernels, #6251); `STRATA_PF_FUSED_NATIVE=0` keeps MMQ with the flag set. Radeon 780M, Q2_0: prompt x1.30 at 2K tokens and x1.13 at 8K, no change at 300 and 1,000 tokens; forced-token KL against the FP16 path (24 prompts of 2,048 tokens, 64 tokens each) 0.0060 against 0.0054 for MMQ (ratio 1.10, 95% CI 0.93 to 1.37). The 890M / 880M and Strix Halo take it by the same rule and were not run. |
 | `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
@@ -576,6 +594,57 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 | gfx1152, Radeon 860M / 840M (#1625) | Builds with a warning; portable kernels; no report; setup does not install for it |
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
+
+## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
+
+`STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
+must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
+PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
+default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
+keeps the default CPU code.
+
+It changes the answers in the last bits. `STRATA_RDNA23_EXACT=1` (with `STRATA_RDNA23=1`) keeps the parts that are meant to give
+the same bits as the default kernels and leaves the lossy ones off: on a q4lite (`strata-q4-lite`) prompt the CPU takes no expert
+the GPU would run on its matrix cores, on `strata` the adaptive expert overlap (`STRATA_ADAPT_OVERLAP` / `_RESIDENT`) is not
+turned on, and the drafter's reduced vocabulary is off. EXACT means the same greedy answers and the golden test's top-1 and KL
+inside its band, not bit for bit. What still differs from the switch-off path:
+
+- the `strata` CPU prompt share (the AVX-512 expert rows) uses the C library's `expf` where the GPU expert uses the GPU's `__expf`,
+  so a SiLU can differ in the last bit;
+- these RDNA23 defaults are believed to give the same bits but are not gated by EXACT and have no identity gate yet:
+  `STRATA_FUSE_HITS`, `STRATA_ONE_TOKEN_COMMIT`, `STRATA_QFUSE_HC`, `STRATA_I8_DEFER`, `STRATA_GU_NT512`, `STRATA_PF_SHARE_OWN`,
+  `STRATA_KQ_SPLIT` and the tile-8 int8 kernels for K-quants.
+
+The other switches act only when `STRATA_RDNA23=1` took the card:
+
+| Switch | Engine | Default under `STRATA_RDNA23=1` | Effect |
+| --- | --- | --- | --- |
+| `STRATA_RDNA23_CPU_MOE=0` | strata-q4-lite | on | No hybrid CPU / GPU experts (the AVX-512 CPU pool takes the experts that live in RAM for short chunks) |
+| `STRATA_RDNA23_THREADS=N` | strata-q4-lite | physical cores, at most 16 | Threads of that CPU pool (1 to 64) |
+| `STRATA_RDNA23_HC=0` | strata-q4-lite | on | No fused 8-bit hyper-connection decode read |
+| `STRATA_RDNA23_MTP=0` | strata-q4-lite | on | No RDNA23 drafter settings (eager verify windows, the spec K and lookup below) |
+| `STRATA_RDNA23_SPEC_K=N` | strata-q4-lite | `--spec`, 3 when `--spec 2` and experts live in RAM | Draft length (1 to 8) |
+| `STRATA_RDNA23_LOOKUP=N` | strata-q4-lite | 3 | Lookup draft minimum match when `--lookup` was not given; `0` keeps the `--lookup` default |
+| `STRATA_RDNA23_PF_DIRECT=0` | strata-q4-lite | on (7900 XT) | No direct code-list prompt experts |
+| `STRATA_RDNA23_PF_STAGE=0` | strata-q4-lite | on | No VRAM stage buffer for prompt experts that live in RAM |
+| `STRATA_RDNA23_PF_STAGE_MB=N` | strata-q4-lite | 160 (at least 32) | Size of that stage buffer; it is added to the VRAM reserve unless `--vram-reserve` was given |
+| `STRATA_RDNA23_PF_HEADROOM_MB=N` | strata-q4-lite | 128 (at least 64) | VRAM the stage buffer leaves free when the card is short |
+| `STRATA_RDNA23_RDNA2_PF=0` | strata-q4-lite | on (6700 XT) | No RDNA2 prompt kernels for chunks of 16+ tokens (EXACT already leaves out the lossy ones: the dense matrix-core floor 16 and the 6700 XT expert rows) |
+| `STRATA_RDNA23_NO_PLE_MMAP=1` | strata-q4-lite | the n-gram table is mapped | Read the n-gram table as without the switch |
+| `STRATA_RDNA23_SELFTEST=1` | strata-q4-lite | off | Print the CPU pool's self-test (the AVX-512 pool against the scalar CPU expert, bit for bit; the GPU is not part of it) and exit; also `--rdna23-selftest` |
+| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the 6700 XT | No CPU share of the prompt experts |
+| `STRATA_RDNA23_FORCE_7900_SHARE=1` | strata | off | Arm that CPU share on the 7900 XT too |
+| `STRATA_RDNA23_NO_I8_CPU=1` | strata | on | No int8 CPU expert pairs in the CPU prompt share (under EXACT they run only for chunks of 1,536 tokens or more) |
+| `STRATA_RDNA23_KEEP_PCIE=1` | strata | `--pcie-frac 0` when not given | Keep the default `--pcie-frac` (missed experts may run on the GPU over PCIe); EXACT keeps it too |
+| `STRATA_RDNA23_SPEC=N` | strata | `--spec` | Draft length with `--mtp` (2 up to the verify width) |
+| `STRATA_RDNA23_MTP_SUB=1` | strata | on, off under EXACT | Take the drafter's reduced vocabulary under EXACT too |
+| `STRATA_RDNA23_NO_MTP_SUB=1` | strata | on | No reduced drafter vocabulary |
+| `STRATA_RDNA23_PLE_QD=N` | strata | 256 when `--ple-inflight` was not given | n-gram table reads in flight (1 to 1024) |
+
+Two existing settings change with it: `STRATA_Q4_OPT` (the qwen4-opt kernels of a HIP q4_lite build run only on these cards with
+`STRATA_RDNA23=1`; `STRATA_Q4_OPT=0` turns them off) and `STRATA_KQ512_MIN` (the token floor of the AVX-512 CPU expert rows is 1
+instead of 8).
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 

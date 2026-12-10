@@ -103,10 +103,10 @@ kernel void df2_swiglu(device const float* g [[buffer(0)]], device const float* 
     y[i] = gv / (1.0f + exp(-gv)) * u[i];
 }
 
-// ---- attention.  Grid (8 K/V heads, chunks of 64 keys), 64 threads: thread t scores key t of the chunk against the 32 queries
-// (4 heads x 8 rows) of its K/V head, the 32 threads below 32 then take each one query's softmax statistics over the chunk, and
-// thread t sums V for the dims t and t + 64.  part[chunk][kvh][qi] = (m, l, O[128]).
-struct AttnArgs { uint ring; uint window; };
+// ---- attention.  Grid (n_heads / 4 query groups, chunks of 64 keys), 64 threads: each group handles 4 Q heads x 8 rows = 32 queries
+// sharing one KV head (kvh = qgroup / (n_heads / (4 * n_kv_heads)): works for both 32Q/8KV and Qwen4 16Q/2KV!).
+// part[chunk][qgroup][qi] = (m, l, O[128]).
+struct AttnArgs { uint ring; uint window; uint n_heads; uint n_kv_heads; };
 constant int AK = 64;     // keys per chunk
 constant int AROWS = 8;   // the block's rows (and block keys)
 
@@ -118,13 +118,16 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     threadgroup float Ss[32 * AK];
     threadgroup float Mx[32];
     threadgroup float Ls[32];
-    const uint kvh = tg.x, chunk = tg.y;
+    const uint nh = a.n_heads, nkv = a.n_kv_heads;
+    const uint nqg = nh >> 2;
+    const uint qg = tg.x, chunk = tg.y;
+    const uint kvh = qg / (nqg / nkv);
     const int s = *anchor_pos;
     const int lo = max(max(0, s - (int(a.window) - 1)), anchor_pos[1]);   // anchor_pos[1]: first position whose ring slot belongs to this request's lineage
     const int nctx = s - lo;
     const int nkeys = nctx + AROWS;
     const int k_begin = int(chunk) * AK;
-    device float* pbase = part + ((chunk * 8 + kvh) * 32) * 130;
+    device float* pbase = part + ((chunk * nqg + qg) * 32) * 130;
     if (k_begin >= nkeys) {
         for (int qi = 0; qi < 32; ++qi) {
             if (tid == 0) { pbase[qi * 130] = -INFINITY; pbase[qi * 130 + 1] = 0.0f; }
@@ -137,7 +140,7 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     for (int i = tid; i < 32 * HD; i += AK) {
         const int qa = i / HD, d = i % HD;
         const int row = qa >> 2, g = qa & 3;
-        Qs[qa * HD + d] = q[(row * 32 + kvh * 4 + g) * HD + d] * scale;
+        Qs[qa * HD + d] = q[(uint(row) * nh + qg * 4 + uint(g)) * HD + d] * scale;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // phase 1: scores
@@ -146,8 +149,8 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     float sc[32];
     for (int qi = 0; qi < 32; ++qi) sc[qi] = 0.0f;
     if (valid) {
-        device const float4* kp = (device const float4*)(k < nctx ? kring + ((uint(lo + k) % a.ring) * 8 + kvh) * HD
-                                                                   : kblk + (uint(k - nctx) * 8 + kvh) * HD);
+        device const float4* kp = (device const float4*)(k < nctx ? kring + ((uint(lo + k) % a.ring) * nkv + kvh) * HD
+                                                                   : kblk + (uint(k - nctx) * nkv + kvh) * HD);
         for (int d4 = 0; d4 < HD / 4; ++d4) {
             const float4 kv = kp[d4];
             for (int qi = 0; qi < 32; ++qi) sc[qi] += dot(kv, *(threadgroup const float4*)(Qs + qi * HD + d4 * 4));
@@ -181,7 +184,7 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     const int kend = min(AK, nkeys - k_begin);
     for (int j = 0; j < kend; ++j) {
         const int kk = k_begin + j;
-        device const float* vp = kk < nctx ? vring + ((uint(lo + kk) % a.ring) * 8 + kvh) * HD : vblk + (uint(kk - nctx) * 8 + kvh) * HD;
+        device const float* vp = kk < nctx ? vring + ((uint(lo + kk) % a.ring) * nkv + kvh) * HD : vblk + (uint(kk - nctx) * nkv + kvh) * HD;
         const float v0 = vp[tid], v1 = vp[tid + 64];
         for (int qi = 0; qi < 32; ++qi) {
             const float p = Ss[qi * AK + j];
@@ -196,25 +199,26 @@ kernel void df2_attn_part(device const float* q [[buffer(0)]], device const floa
     }
 }
 
-// grid (8 * 32), 128 threads: out[row][32 heads][128]
+// grid ((n_heads / 4) * 32), 128 threads: out[row][n_heads][128]
 kernel void df2_attn_merge(device const float* part [[buffer(0)]], device const int* anchor_pos [[buffer(1)]], device float* out [[buffer(2)]],
                            constant AttnArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], ushort d [[thread_index_in_threadgroup]]) {
-    const uint kvh = tg.x >> 5, qi = tg.x & 31;
+    const uint nh = a.n_heads, nqg = nh >> 2;
+    const uint qg = tg.x >> 5, qi = tg.x & 31;
     const int s = *anchor_pos;
     const int lo = max(max(0, s - (int(a.window) - 1)), anchor_pos[1]);   // anchor_pos[1]: first position whose ring slot belongs to this request's lineage
     const int nchunks = ((s - lo) + AROWS + AK - 1) / AK;
     float M = -INFINITY;
-    for (int c = 0; c < nchunks; ++c) M = max(M, part[(((uint(c) * 8 + kvh) * 32) + qi) * 130]);
+    for (int c = 0; c < nchunks; ++c) M = max(M, part[(((uint(c) * nqg + qg) * 32) + qi) * 130]);
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < nchunks; ++c) {
-        device const float* p = part + (((uint(c) * 8 + kvh) * 32) + qi) * 130;
+        device const float* p = part + (((uint(c) * nqg + qg) * 32) + qi) * 130;
         const float mc = p[0];
         const float w = mc == -INFINITY ? 0.0f : exp(mc - M);
         L += p[1] * w;
         o = fma(p[2 + d], w, o);
     }
     const uint row = qi >> 2, g = qi & 3;
-    out[(row * 32 + kvh * 4 + g) * HD + d] = L > 0.0f ? o / L : 0.0f;
+    out[(row * nh + qg * 4 + g) * HD + d] = L > 0.0f ? o / L : 0.0f;
 }
 
 // ---- top-16
@@ -411,6 +415,16 @@ kernel void df2_tap(device const float* R [[buffer(0)]], device const float* bo 
         rs += R[r * a.R_stride + c * a.n + i];
     }
     out[r * a.out_stride + a.out_off + i] = (rs + bo[r * a.bo_stride + i] * wsum) / float(a.hc);
+}
+
+// ---- block-input tap (--draft-tap block-input): copies the next layer's post-HC-mix input [rows][n] into the tap slot.
+struct TapBlockArgs { uint n; uint in_stride; uint out_stride; uint out_off; };
+
+kernel void df2_tap_block(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                          constant TapBlockArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= a.n) return;
+    out[r * a.out_stride + a.out_off + i] = x[r * a.in_stride + i];
 }
 
 // ---- Q8_0 matrix x up to 8 float columns, for the repacked pack (dflash2.inc): qs = int8 [rows][K], sc = half [rows][K / 32].
@@ -815,15 +829,16 @@ kernel void df2_swiglu_h(device const float* g [[buffer(0)]], device const float
 kernel void df2_attn_merge_h(device const float* part [[buffer(0)]], device const int* anchor_pos [[buffer(1)]], device float* out [[buffer(2)]],
                              constant AttnArgs& a [[buffer(3)]], device half* outh [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
                              ushort d [[thread_index_in_threadgroup]]) {
-    const uint kvh = tg.x >> 5, qi = tg.x & 31;
+    const uint nh = a.n_heads, nqg = nh >> 2;
+    const uint qg = tg.x >> 5, qi = tg.x & 31;
     const int s = *anchor_pos;
     const int lo = max(max(0, s - (int(a.window) - 1)), anchor_pos[1]);
     const int nchunks = ((s - lo) + AROWS + AK - 1) / AK;
     float M = -INFINITY;
-    for (int c = 0; c < nchunks; ++c) M = max(M, part[(((uint(c) * 8 + kvh) * 32) + qi) * 130]);
+    for (int c = 0; c < nchunks; ++c) M = max(M, part[(((uint(c) * nqg + qg) * 32) + qi) * 130]);
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < nchunks; ++c) {
-        device const float* p = part + (((uint(c) * 8 + kvh) * 32) + qi) * 130;
+        device const float* p = part + (((uint(c) * nqg + qg) * 32) + qi) * 130;
         const float mc = p[0];
         const float w = mc == -INFINITY ? 0.0f : exp(mc - M);
         L += p[1] * w;
@@ -831,8 +846,8 @@ kernel void df2_attn_merge_h(device const float* part [[buffer(0)]], device cons
     }
     const uint row = qi >> 2, g = qi & 3;
     const float v = L > 0.0f ? o / L : 0.0f;
-    out[(row * 32 + kvh * 4 + g) * HD + d] = v;
-    outh[(row * 32 + kvh * 4 + g) * HD + d] = half(v);
+    out[(row * nh + qg * 4 + g) * HD + d] = v;
+    outh[(row * nh + qg * 4 + g) * HD + d] = half(v);
 }
 
 // ---- the row log (lineage rebuild): the half-rounded hidden_norm rows of the context update, kept per position, are the exact operand of every layer's

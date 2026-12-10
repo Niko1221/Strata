@@ -77,7 +77,7 @@ def cuda_pc(case):
 
 def build_package(parent: Path, version: str, *, engine_source: str = GOOD_ENGINE, key: dict | None = None,
                   backend: str | None = None, variant: str | None = None, build_id: str | None = None,
-                  archs: tuple[str, ...] | None = None, min_driver=None, padding: int = 0, shape: str = "") -> Path:
+                  archs: tuple[str, ...] | None = None, min_driver=None, padding: int = 0, shape: str = "", min_runtime: str | None = None) -> Path:
     """A schema-2 package made by the real packager (a stub engine behind a manifest-declared entrypoint). `padding` bytes of
     an incompressible 'library' make the archive big enough for a transfer to be cut part-way. The family defaults to what
     this machine takes (`local_family()`); a test that is about another family says so, and `cuda_pc` names the platform it is for."""
@@ -108,7 +108,7 @@ def build_package(parent: Path, version: str, *, engine_source: str = GOOD_ENGIN
     out.mkdir(parents=True, exist_ok=True)
     folder = package_engine.build(src, backend, version, components.host_platform(), out, entry=entry, archs=tuple(archs),
                                   min_driver=min_driver, build_id=build_id or f"stub-{version}",
-                                  variant=variant, include=["engine_main.py"], shape=shape)
+                                  variant=variant, include=["engine_main.py"], shape=shape, min_runtime=min_runtime)
     if key is not None:
         feed_tool.sign_package(folder, key)
     return folder

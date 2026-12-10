@@ -24,6 +24,8 @@ struct PleHash {
     void init(int ngram_size, int heads_per_ngram, int64_t vocab_base, int unigram_vocab, int seed, int ple_layer_index, int eos_id);
     // rows [n][n_heads] for n tokens `tok[0..n)`; `ctx` = the ngram-1 tokens before tok[0] (oldest first; eos when the sequence starts)
     void rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out) const;
+    // SpecMoEOff++: preserves EOS context-cut rules AND substitutes `image_token_id` (>= 0) for any negative/placeholder token id
+    void rows_spec(const int32_t* tok, int n, const int32_t* ctx, int32_t image_token_id, uint32_t* out) const;
 };
 
 }  // namespace strata::q4lite

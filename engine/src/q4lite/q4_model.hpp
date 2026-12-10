@@ -7,8 +7,12 @@
 #pragma once
 
 #include "ling32_model.hpp"
+#include "q4_bw.hpp"
 #include "q4_gemv.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
+#include "q4_hc.hpp"            // STRATA_HALO_Q4 fast dense Q8_1 + v_dot4 launchers
 #include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
+#include "q4_verify_bw.hpp"     // Blackwell sm_120 m16n8k32 N=2..16 verify dense & MoE kernels
+#include "q4_vhead_bw.hpp"      // Blackwell lossless kBlocks=64 bit-plane S8_K lm_head verifier
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -24,6 +28,11 @@ namespace strata::q4lite {
 using ling32::DevMat;
 using ling32::ExpertDesc;
 
+// "This matrix has data on the device".  ling32::DevMat's own conversion to bool is `p != nullptr` (the Ling engine's meaning, untouched); a Qwen4
+// stream-packed matrix (STRATA_Q4_PACK_S8) keeps only the packed copy (qp, ep) and no p, so every Qwen4 test for "is there such a matrix"
+// asks this instead.
+inline bool has_data(const DevMat& m) { return m.p != nullptr || m.qp != nullptr; }
+
 // GatedResidual (hyper-connection) of one sub-layer: hc_norm weight is the RAW checkpoint weight (the kernels apply 1 + w).
 struct HcWeights {
     const float* norm = nullptr;     // F32 [hc * D]
@@ -34,7 +43,8 @@ struct HcWeights {
 
 struct GdnLayer {
     DevMat qkv, z, out;              // S6_K [conv_dim, D], S6_K [val_dim, D], S8_K [D, val_dim]
-    const float *a = nullptr, *b = nullptr;       // fp32 [vheads, D] (BF16 on file)
+    const float *a = nullptr, *b = nullptr;          // fp32 [vheads, D] (0.2.29 default)
+    const uint16_t *a_bf16 = nullptr, *b_bf16 = nullptr; // native BF16 [vheads, D] (when STRATA_Q4_BF16_GATES / STRATA_Q4_ARCH=1)
     const float *conv = nullptr;                  // fp32 [conv_dim, conv_k]  (HF conv1d.weight [conv_dim,1,k])
     const float *A_log = nullptr, *dt_bias = nullptr, *norm = nullptr;   // [vheads], [vheads], [vdim]
 };
@@ -47,7 +57,8 @@ struct AttnLayer {
 };
 
 struct MoeLayer {
-    const float* gate = nullptr;     // fp32 [n_exp, D] (BF16 on file)
+    const float* gate = nullptr;         // fp32 [n_exp, D] (0.2.29 default)
+    const uint16_t* gate_bf16 = nullptr; // native BF16 [n_exp, D] (when STRATA_Q4_BF16_GATES / STRATA_Q4_ARCH=1)
     DevMat sh_gate, sh_up, sh_down;  // S8_K [I_shared, D] x2, [D, I_shared]
     const float* sh_gate_w = nullptr;   // fp32 [D] (BF16 [1, D] on file): sigmoid(w . x) scales the shared expert
 };
@@ -74,11 +85,29 @@ std::unordered_set<const uint8_t*>& s8f_skip();   // q4_model.cu
 inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv("STRATA_Q4_D_S8F"); return !(e && e[0] == '0'); }(); return on; }   // default ON (STRATA_Q4_D_S8F=0 off): only matrices without a packed copy use it
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
+inline int g_win_dev = -1;        // active CUDA device during verify window (used by Blackwell m16n8k32 verify dispatch)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
+// STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
+inline bool g_halo_dense_q8 = false;
+inline bool g_halo_s6_q8 = false;
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
+        gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
+    if (!m.p && m.qp && m.ep) {
+        if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
+        if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;
+        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+        return;
+    }
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    else if (g_halo_dense_q8 && d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
+    else if (g_halo_s6_q8 && N <= d_gemv_nmax() && m.code == 6 && m.p && (m.cols & 255) == 0 && gpu::halo_dense_q8_ready()) {
+        ling32::gpu::quant_q8(x, gpu::halo_dense_q8_buf(), N, m.cols, false, s);
+        ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, gpu::halo_dense_q8_buf(), true, N, out, out_stride, false, s);
+    }
+    else if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 
@@ -132,7 +161,17 @@ public:
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
+    bool build_bw_vhead(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
+    gpu::BwVheadBitplane vhead_bp;
+    // STRATA_HALO_Q4 fast form: optional Section-2 GPU hot-seed PLE (ple_hot_seed_ids_u32 + ple_hot_seed_q8_0, ~35.65 MB); returns true with ple_seed_rows == 0 if absent
+    bool load_ple_hot_seed(const Q4File& f, std::string& err);
+    const uint8_t* d_ple_seed_q8 = nullptr;
+    int ple_seed_rows = 0;
+    int ple_seed_row_bytes = 0;
+    int ple_seed_head_dim = 0;
+    std::vector<uint32_t> ple_seed_ids;     // [ple_seed_rows]
+    std::vector<uint32_t> ple_seed_order;   // sorted index into ple_seed_ids for O(log N) lookup
     void release();
 
     Q4Cfg cfg;
@@ -144,6 +183,11 @@ public:
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;
+    // STRATA_RDNA23 hybrid CPU-GPU MoE split: device table with nullptr for host experts, host table with pinned pointers for host experts (nullptr for VRAM experts)
+    std::vector<const uint8_t*> rdna23_host_slabs;
+    std::vector<const uint8_t*> rdna23_vram_slabs;
+    const uint8_t* const* d_vram_slab_ptrs = nullptr;
+    bool sync_rdna23_slab_split(std::string& err);
     int min_code = 8;                // smallest code among the experts
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
 
@@ -157,9 +201,11 @@ private:
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
+    uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
+    const uint8_t** vram_slab_tab_ = nullptr;
     friend struct LoaderImpl;
 };
 
