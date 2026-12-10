@@ -119,6 +119,9 @@ int main() {
     ts.push_back(bf16_matrix("token_embd.weight", 128, 400));                         // the big one: BF16 -> Q8_0
     check(write_gguf(path, ts), "the test file is written");
 
+#if FNX_SM75_COMPUTE
+    setenv("FNX_NATIVE_Q2_0", "0", 1);
+#endif
     setenv("STRATA_CONVERT_THREADS", "1", 1);
     fnx::Gguf serial(path);
     setenv("STRATA_CONVERT_THREADS", "8", 1);
@@ -147,6 +150,35 @@ int main() {
     }
     check(parallel.t("blk.3.ffn_down_exps.weight").type == fnx::T_Q4_0, "the routed Q2_0 tensor is Q4_0 blocks");
     check(parallel.t("blk.4.attn_v.weight").shard == 0, "a tensor already in the wanted type stays in the file");
+
+#if FNX_SM75_COMPUTE
+    {
+        // The same 64 Q2_0 values appear in a routed and a shared expert.
+        // The dense kernel needs two Q8_0 blocks; the routed kernel reads the file.
+        Spec routed = raw("blk.0.ffn_down_exps.weight", fnx::T_Q2_0, 64, 1, 64, 18);
+        routed.data.assign(18, 0xe4);  // codes 0, 1, 2, 3 repeated
+        routed.data[0] = 0;
+        routed.data[1] = 0x3c;         // FP16 1
+        Spec shared = routed;
+        shared.name = "blk.0.ffn_down_shexp.weight";
+        const std::string native_path = path + ".native";
+        check(write_gguf(native_path, {routed, shared}), "write the mixed native Q2_0 fixture");
+        setenv("FNX_NATIVE_Q2_0", "1", 1);
+        fnx::Gguf g(native_path);
+        const auto& a = g.t(routed.name);
+        check(a.type == fnx::T_Q2_0 && a.shard == 0 && a.nbytes == routed.data.size() &&
+              std::memcmp(a.data, routed.data.data(), a.nbytes) == 0, "routed Q2_0 stays in its original blocks");
+        const auto& b = g.t(shared.name);
+        check(b.type == fnx::T_Q8_0 && b.nbytes == 68 && b.shard == -1, "shared Q2_0 converts to Q8_0");
+        const int codes[] = {-64, 0, 64, 127};
+        if (b.type == fnx::T_Q8_0 && b.nbytes == 68) {
+            for (int k = 0; k < 64; ++k)
+                check(int8_t(b.data[k / 32 * 34 + 2 + k % 32]) == codes[k % 4], "shared expert Q8_0 code");
+        }
+        std::remove(native_path.c_str());
+        setenv("FNX_NATIVE_Q2_0", "0", 1);
+    }
+#endif
 
     // a tensor that cannot be converted ends the load with the error, on one thread and on eight
     ts.push_back(bf16_matrix("blk.9.attn_output.weight", 30, 4));   // 30 columns: not a whole number of Q8_0 blocks

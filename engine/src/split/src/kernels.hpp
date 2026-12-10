@@ -246,6 +246,15 @@ void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
                      void* st, const int* cells, const int* n_cells, int card);
+#if FNX_SM75_COMPUTE
+void moe_gu_sm75(const DW& w, size_t stride, const Job* jobs, const int* njobs, int cap, const void* x,
+                 float* out, void* stream, const Q8S& shared_down, int ffs, const float* shared_gu, float* shared_out);
+void moe_down_tc_sm75(const DW& w, size_t stride, const Job* jobs, const int* njobs, int cap,
+                      const float* gu, float* out, void* stream);
+void attn_warps_single(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& pages,
+                       const int* pos, int rows, float* scratch, void* stream, const int* cells,
+                       const int* n_cells, int card);
+#endif
 void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st);
 // the indexer's projection alone (qsa with wq set does it first)
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st);
