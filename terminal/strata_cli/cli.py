@@ -805,6 +805,7 @@ def _models_reset(a: argparse.Namespace) -> int:
     """`strata models reset ID`: the model goes back to Strata's current defaults (strata_control/model_reset.py).  Only its run settings go; the model files stay."""
     from strata_cli import ram_budget_move
     from strata_control import model_reset, models, presets, profiles
+    from strata_cli.launch import runner as launch_runner
     from strata_control.profiles import ProfileError
     machine = a.output == "json"
     try:
@@ -817,7 +818,7 @@ def _models_reset(a: argparse.Namespace) -> int:
         if not a.yes:
             result = model_reset.plan(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
             return _success({"applied": False, "plan": result}, machine=machine, human=model_reset.words(result, False))
-        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles, launch_dir=launch_runner.launch_dir(create=False))
     except OSError as exc:
         return _error(str(exc), 5, machine)
     return _success({"applied": True, "result": result}, machine=machine, human=model_reset.words(result, True))
@@ -1063,6 +1064,17 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
+    # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
+    from strata_control import cfg_paths
+    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    if notes and not a.quiet:
+        for note in notes:
+            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+    own = Path(plan["source_config"]).name + ":"
+    for problem in problems:
+        if problem.startswith(own):
+            return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)

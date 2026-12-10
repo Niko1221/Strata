@@ -110,6 +110,51 @@ class StartScripts(unittest.TestCase):
             self.assertTrue(other.exists())
 
 
+class ThinkingLevel(unittest.TestCase):
+    """The thinking level (effort, thinking, ui_thinking_written) and `strata launch`'s carry-over: after a reset the model must not come back with the level it ran with before."""
+
+    def test_a_reset_forgets_the_thinking_level_the_launch_configs_carry(self):
+        from serve import qwen4_kind
+        from strata_cli.launch import runner, settings as S
+        from strata_control import qwen4_family as F
+        with tempfile.TemporaryDirectory() as d:
+            root, launch = Path(d), Path(d) / "launch"
+            launch.mkdir()
+            path, cfg = make_install(root, "Qwen4-35B-A3B-Compact")
+            cfg.update({"arch": "qwen4exp_q4_lite", "exe": "component:strata-q4-lite/strata-q4-lite", **F.effort_keys("high")})
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            off = runner.derive_config(cfg, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+            self.assertEqual(qwen4_kind.effort_default(off), "none")
+            (launch / "compact-32k.json").write_text(json.dumps({**off, "reasoning_effort": "none"}), encoding="utf-8")
+            (launch / "compact-32k.choices.json").write_text(json.dumps({"effort": "off"}), encoding="utf-8")
+            other = {"model_name": "another-model", **F.effort_keys("off")}
+            (launch / "another-32k.json").write_text(json.dumps(other), encoding="utf-8")
+            # before the reset a bare launch carries the Off
+            bare = runner.derive_config(cfg, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+            self.assertEqual(qwen4_kind.effort_default(bare), "none")
+            result = model_reset.apply(path, setup_module=FakeSetup(), launch_dir=launch)
+            self.assertIn("thinking level in launch/compact-32k.json", result["removed"])
+            left = json.loads((launch / "compact-32k.json").read_text(encoding="utf-8"))
+            for key in model_reset.LAUNCH_THINKING_KEYS:
+                self.assertNotIn(key, left, key)
+            self.assertEqual(left["model_name"], cfg["model_name"])
+            self.assertEqual(json.loads((launch / "another-32k.json").read_text(encoding="utf-8")), other, "another model's launch config is not touched")
+            self.assertEqual(json.loads((launch / "compact-32k.choices.json").read_text(encoding="utf-8")), {"effort": "off"})
+            # the fresh install (setup writes the pair with its marker) + a bare launch from the cleaned launch config: the level of the install, not the old Off
+            fresh = {**cfg, **F.effort_keys(F.DEFAULT_EFFORT)}
+            again = runner.derive_config(fresh, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=left)
+            self.assertEqual(qwen4_kind.effort_default(again), F.DEFAULT_EFFORT)
+            self.assertEqual((again["effort"], again["thinking"], again[F.THINKING_WRITTEN_KEY]), (F.DEFAULT_EFFORT, "on", "on"))
+
+    def test_a_reset_without_a_launch_folder_changes_nothing_there(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, _cfg = make_install(Path(d))
+            result = model_reset.apply(path, setup_module=FakeSetup())
+            self.assertEqual(result["failed"], [])
+            self.assertEqual(model_reset.forget_launch_thinking("x", None), [])
+            self.assertEqual(model_reset.forget_launch_thinking("x", Path(d) / "nope"), [])
+
+
 class Apply(unittest.TestCase):
 
     def test_a_reset_keeps_a_copy_removes_the_settings_and_leaves_every_model_file(self):

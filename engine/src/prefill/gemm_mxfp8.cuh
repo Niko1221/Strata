@@ -6,7 +6,7 @@
 // v2 High-Throughput Edition:
 //   - Single-slab VRAM bump allocator for cached (W_fp8, SW) weights (0 cudaMalloc calls during prefill!);
 //   - Direct GGUF -> MXFP8 fused dequant kernels for Q8_0 and Q6_K (eliminates dequant_f16 intermediate write!);
-//   - Shape gate (N >= 1024) skips small-N HC-down projections where X quantization exceeds GEMM savings.
+//   - Shape gate: q4_lite can include its 256-row HC down projection; other geometries retain N >= 1024.
 #pragma once
 
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
@@ -17,7 +17,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "strata/core/emulate.hpp"
+#include "strata/core/geometry.hpp"
+
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -348,6 +352,7 @@ struct State {
     }
 
     bool find_cached(const void* src_ptr, int type, int64_t N, int64_t K, uint8_t*& out_fp8, uint8_t*& out_sf) const {
+        if (src_ptr == nullptr) return false;
         for (const auto& e : wcache) {
             if (e.src_ptr == src_ptr && e.type == type && e.n == N && e.k == K) {
                 out_fp8 = e.fp8;
@@ -436,7 +441,13 @@ struct State {
     bool run_16(const uint16_t* X, bool x_is_bf16, const void* w_key, int w_type, const uint16_t* w16_ready,
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
                 bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
-        // Gate N >= 1024 and T >= min_t (default 4096 where MXFP8 compute beats FP16+side-dequant; warm cache hits run at T >= 512).
+        // Lower the default only for the 2048/4/256 geometry; Flash-Next retains its N >= 1024 gate.
+        static const int64_t min_n = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_MIN_N");
+            const int64_t n = v ? std::atoll(v) : 0;
+            constexpr auto g = strata::core::kCompiledGeometry;
+            return n >= 128 ? n : (g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256 ? (int64_t) 256 : (int64_t) 1024);
+        }();
         static const int64_t min_t = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_MIN_T");
             return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 4096;
@@ -444,7 +455,7 @@ struct State {
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
-        if (failed || T < (hit ? 512 : min_t) || N < 1024 || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
+        if (failed || T < (hit ? 512 : min_t) || N < min_n || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
         const int64_t T_al = T & ~15ll;
         if (T_al < 256) return false;
         const int ldc = (int) (ldy > 0 ? ldy : N);
@@ -502,19 +513,25 @@ inline bool enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    static int dev_ok[64] = {};
+    static std::atomic<int> dev_ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] == 0) {
-        int ma = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 12;
+    int state = dev_ok[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
+        int ma = 0, mi = 0;
+        const bool got = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        const int em_ma = strata::cc_major_of(ma);
+        const int em_mi = strata::cc_minor_of(mi);
+        const bool ok = got && em_ma == 12 && (em_mi == 0 || em_mi == 1);
         if (!ok) (void) cudaGetLastError();
-        dev_ok[dev] = ok ? 1 : -1;
+        state = ok ? 1 : -1;
+        dev_ok[dev].store(state, std::memory_order_relaxed);
     }
-    return dev_ok[dev] > 0;
+    return state > 0;
 }
 
 }  // namespace strata::prefill::mxfp8

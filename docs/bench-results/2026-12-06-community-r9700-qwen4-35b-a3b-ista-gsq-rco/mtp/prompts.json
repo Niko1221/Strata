@@ -1,0 +1,20 @@
+{
+ "known_answer": "What is 17 + 25? Reply with the number only.",
+ "speed": {
+  "code": "Write a Python function that parses a CSV file of orders (columns: id, customer, amount, date) and returns the total amount per customer per month. Include type hints, error handling for bad rows, and a short docstring. Code only.",
+  "prose": "Explain in about 300 words how a mixture-of-experts language model decides which experts to use for each token, for a reader who knows basic programming."
+ },
+ "speed_max_tokens": 700,
+ "speed_repeats": 3,
+ "same_text": {
+  "s1-code": "Write a Python function is_prime(n) and a short test for it. Code only.",
+  "s2-prose": "Describe in about 150 words how a refrigerator keeps food cold.",
+  "s3-math": "A train leaves at 09:40 and arrives at 13:15. How long is the trip? Show the steps briefly.",
+  "s4-list": "List the first ten chemical elements with their symbols, one per line."
+ },
+ "same_text_max_tokens": 256,
+ "sampling": {
+  "temperature": 0,
+  "thinking": "off"
+ }
+}

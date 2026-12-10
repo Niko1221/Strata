@@ -2,9 +2,12 @@
 #include "q4_engine.hpp"
 
 #include "q4_glue.hpp"
+#include "q4_attn.hpp"
+#include "q4_gdn.hpp"
 #include "q4_loop.hpp"
 #include "q4_mixers.hpp"
 #include "q4_moe.hpp"
+#include "q4_stageprof.hpp"
 #include "q4_vision.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -13,7 +16,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::q4lite {
 
@@ -95,6 +103,12 @@ struct Q4Engine::Impl {
     float *loop_entry12 = nullptr, *loop_exit = nullptr, *loop_mixed = nullptr;
     float *loop_rmix = nullptr, *loop_rlora = nullptr, *loop_dy = nullptr, *d_loop_omega = nullptr;
     float* loop_omega_pinned = nullptr;
+    bool loop_bypass = false;
+
+    // Optional DFlash2 block-input tap capture
+    int tap_slot[64] = {};
+    int n_taps = 0;
+    float* d_taps = nullptr;
 
     // Pinned host staging for zero-sync async PLE H2D
     float* ple_pinned = nullptr;
@@ -218,6 +232,8 @@ void Q4Engine::destroy() {
     for (float** q : fp) if (*q) { cudaFree(*q); *q = nullptr; }
     if (I.q8_hd) { cudaFree(I.q8_hd); I.q8_hd = nullptr; }
     if (I.q8_moe) { cudaFree(I.q8_moe); I.q8_moe = nullptr; }
+    if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
+    I.n_taps = 0;
     if (I.ple_pinned) { cudaFreeHost(I.ple_pinned); I.ple_pinned = nullptr; }
     if (I.loop_omega_pinned) { cudaFreeHost(I.loop_omega_pinned); I.loop_omega_pinned = nullptr; }
     if (I.d_ids) { cudaFree(I.d_ids); I.d_ids = nullptr; }
@@ -255,6 +271,76 @@ void Q4Engine::clear_mrope_table() {
     if (!p_) return;
     strata::kernels::mrope_table_set(nullptr);
     if (p_->d_mrope) { cudaFree(p_->d_mrope); p_->d_mrope = nullptr; }
+}
+
+void Q4Engine::set_loop_bypass(bool bypass) {
+    if (p_) p_->loop_bypass = bypass;
+}
+
+bool Q4Engine::loop_bypass() const {
+    return p_ ? p_->loop_bypass : false;
+}
+
+bool Q4Engine::enable_taps(const std::vector<int>& layers, std::string& err) {
+    if (!p_ || !m_) { err = "enable_taps: engine not initialized"; return false; }
+    Impl& I = *p_;
+    if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
+    for (int i = 0; i < 64; ++i) I.tap_slot[i] = -1;
+    I.n_taps = 0;
+    if (layers.empty()) return true;
+    I.n_taps = static_cast<int>(layers.size());
+    for (int i = 0; i < I.n_taps; ++i) {
+        if (layers[i] < 0 || layers[i] >= 64) { err = "enable_taps: layer out of range"; I.n_taps = 0; return false; }
+        I.tap_slot[layers[i]] = i;
+    }
+    const size_t w = static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D);
+    if (!dalloc(&I.d_taps, static_cast<size_t>(opt.max_tokens) * w, "d_taps", err)) {
+        I.n_taps = 0;
+        return false;
+    }
+    return true;
+}
+
+const float* Q4Engine::taps_dev() const { return p_ ? p_->d_taps : nullptr; }
+int Q4Engine::taps_width() const { return (p_ && m_) ? (p_->n_taps * m_->cfg.D) : 0; }
+cudaStream_t Q4Engine::stream() const { return p_ ? p_->s : nullptr; }
+
+size_t Q4Engine::estimate_runtime_vram_bytes(const Q4Cfg& c, const EngineOptions& o) {
+    auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const int max_tokens = std::max(o.max_tokens, 16);
+    const int logits_rows = o.logits_rows > 0 ? o.logits_rows : max_tokens;
+    const int max_ctx = ((o.max_ctx + 3) / 4) * 4;
+    const size_t M = static_cast<size_t>(max_tokens), D = c.D, HD = c.hcD();
+
+    size_t eng_b = M * (8 + 4 * (4 * HD + 3 * D + 2 * c.hc_rank + c.hc + c.n_exp + c.top_k + 4 * c.I_shared + 1 +
+                                 c.top_k * (3 * c.I_moe + D) + c.ple_dim * 2 + 5 * HD + D)) +
+                   static_cast<size_t>(logits_rows) * (c.V + D) * 4 +
+                   HD * (c.ple_conv_k - 1) * c.ngram * 12 +
+                   (64ull << 20);
+    if (o.loop_passes >= 2) eng_b += M * (4 * HD + D + 256) * 4;
+
+    GdnShape gs{};
+    gs.hk = c.gdn_kheads; gs.hv = c.gdn_vheads; gs.S = c.gdn_kdim; gs.conv_k = c.conv_k;
+    AttnShape as{};
+    as.nh = c.n_head; as.nkv = c.n_kv; as.hd = c.head_dim; as.n_rot = c.rope_dim;
+    as.ixh = c.ix_heads; as.ixd = c.ix_dim; as.ixb = c.ix_group; as.ix_budget = c.ix_budget;
+
+    const int extra_passes = std::max(0, std::min(o.loop_passes - 1, 2));
+    const int total_slots = c.n_layers + extra_passes * 16;
+    int n_g = 0, n_a = 0;
+    for (int sl = 0; sl < total_slots; ++sl) {
+        const int il = sl < c.n_layers ? sl : (12 + ((sl - c.n_layers) % 16));
+        (c.is_full[il] ? n_a : n_g)++;
+    }
+    const size_t max_rot_cols = static_cast<size_t>(std::max(c.val_dim(), c.q_dim()));
+    const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs.hv * 4) + al(M * c.val_dim() * 4) +
+                        al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as.ix_width() * 4) + al(M * c.q_dim() * 4) +
+                        al(M * max_rot_cols * 4) + al(M * (max_rot_cols / 64) * 72);
+    const size_t per_gdn = al(gdn_state_bytes(gs)) + al(gdn_hist_bytes(gs)) + al(static_cast<size_t>(gs.hv) * 4) + al(gdn_verify_bytes(gs));
+    const size_t per_attn = al(attn_state_bytes(as, max_ctx)) + al(static_cast<size_t>(2 * as.hd + 2 * as.ixd) * 4) + al(attn_verify_bytes(as));
+    const size_t mix_b = proj + al(gdn_scratch_bytes(gs, max_tokens)) + al(attn_scratch_bytes(as, max_tokens, max_ctx)) +
+                         per_gdn * n_g + per_attn * n_a;
+    return eng_b + mix_b;
 }
 
 void Q4Engine::checkpoint() {
@@ -359,6 +445,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
 
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
     if (!m_->embed.p) { err = "embed_tokens is not on the device"; return false; }
+    sp_begin(N, s);
     L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, s);
     L::fwht128(I.x, I.xr, N, D, s);   // un-rotate embedding rows to plain domain
 
@@ -378,6 +465,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
     }
 
     gpu::hc_repeat(I.xr, N, c.hc, D, I.h, s);
+    sp_mark(N, s, "embed");
     capture(-1, "embed", I.x, D);
 
     // Helper running one layer `il` (optionally on loop pass `pass` with LoRA pair `lora` and per-token attenuation `d_omega`)
@@ -402,6 +490,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
             gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, s);
             gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, s);
             if (opt.capture) capture(il, "after_ple", I.h, HD);
+            sp_mark(N, s, "ple");
         }
 
         for (int sub = 0; sub < 2; ++sub) {
@@ -435,7 +524,11 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 }
                 gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
             }
+            if (pass == 0 && sub == 0 && I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
+                gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], s);
+            }
             if (pass == 0 && opt.capture) capture(il, sub == 0 ? "attn_x" : "mlp_x", I.x, D);
+            sp_mark(N, s, "hc_mix");
 
             if (sub == 0) {
                 const void* act_rot = nullptr;
@@ -451,24 +544,29 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 const bool okm = Ly.is_full ? I.mix->attn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass)
                                             : I.mix->gdn(il, I.x, act_rot, use_q8, N, pos_, I.y, s, err, pass);
                 if (!okm) return false;
+                sp_mark(N, s, Ly.is_full ? "qsa_out_proj" : "gdn_out_proj");
                 if (lora) I.loop->apply_lora_attn(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
                 if (pass == 0 && opt.capture) capture(il, "mixer_y", I.y, D);
             } else {
                 const MoeLayer& e = Ly.moe;
                 gpu::gemv2_f32(e.gate, c.n_exp, I.rlog, e.sh_gate_w, 1, I.sg, D, I.x, N, s);
                 gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, s);
+                sp_mark(N, s, "moe_router");
 
                 if (use_q8) {
                     if (!fuse_rot) L::quant_q8(I.x, I.q8_hd, N, D, true, s);
                     gemv_dense(e.sh_gate, I.q8_hd, true, N, I.sh_g, c.I_shared, s);
                     gemv_dense(e.sh_up, I.q8_hd, true, N, I.sh_u, c.I_shared, s);
                     gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
+                    sp_mark(N, s, "moe_shared_gu");
                     moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.q8_hd, true, I.gu, I.q8_moe, I.ye, s);
+                    sp_mark(N, s, "moe_experts");
                     L::quant_q8(I.sh_a, I.q8_hd, N, c.I_shared, true, s);
                     gemv_dense(e.sh_down, I.q8_hd, true, N, I.sh_y, D, s);
+                    sp_mark(N, s, "moe_shared_down");
                 } else {
                     if (!fuse_rot) L::fwht128(I.x, I.xr, N, D, s);
-                    if (opt.moe_tc_min_n > 0 && N >= opt.moe_tc_min_n) {
+                    if (!e.sh_gate.p || !e.sh_up.p || (opt.moe_tc_min_n > 0 && N >= opt.moe_tc_min_n)) {
                         gemv_dense(e.sh_gate, I.xr, false, N, I.sh_g, c.I_shared, s);
                         gemv_dense(e.sh_up, I.xr, false, N, I.sh_u, c.I_shared, s);
                         gpu::swiglu_f32(I.sh_g, I.sh_u, N * c.I_shared, I.sh_a, s);
@@ -477,9 +575,12 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                     }
                     L::fwht128(I.sh_a, I.shr, N, c.I_shared, s);
                     gemv_dense(e.sh_down, I.shr, false, N, I.sh_y, D, s);
+                    sp_mark(N, s, "moe_shared");
                     moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, false, I.gu, I.act, I.ye, s);
+                    sp_mark(N, s, "moe_experts");
                 }
                 gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, s);
+                sp_mark(N, s, "moe_merge");
                 if (lora) I.loop->apply_lora_mlp(*lora, I.x, d_omega, N, I.y, I.loop_rlora, I.loop_dy, s);
                 if (pass == 0 && opt.capture) {
                     capture(il, "moe_y", I.y, D);
@@ -494,12 +595,13 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 }
             }
             gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, s);
+            sp_mark(N, s, "hc_inject");
             if (pass == 0 && opt.capture) capture(il, sub == 0 ? "h_attn" : "h_out", I.h, HD);
         }
         return true;
     };
 
-    if (!I.loop) {
+    if (!I.loop || I.loop_bypass) {
         // Standard 40-layer pass (zero loop overhead)
         for (int il = 0; il < c.n_layers; ++il) {
             if (!run_layer(il, 0, nullptr, nullptr)) return false;
@@ -566,6 +668,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
         gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, s);
         capture(c.n_layers, "mixer_out", I.x, D);
     }
+    sp_mark(N, s, "final_mixer");
 
     if (n_logits > 0) {
         const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
@@ -590,6 +693,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
     }
 
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    sp_mark(N, s, "head_and_top1");
 
     for (int i = 0; i < N; ++i) {
         I.ple_ctx[0] = I.ple_ctx[1];

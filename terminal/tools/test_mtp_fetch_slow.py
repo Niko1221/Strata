@@ -48,6 +48,20 @@ class Pins(unittest.TestCase):
         self.assertEqual(len(mtp_fetch.SHA256_QWEN4), 31)
         self.assertTrue(all(len(v) == 64 and set(v) <= set("0123456789abcdef") for v in mtp_fetch.SHA256_QWEN4.values()))
 
+    def test_the_pins_are_the_1207_weights_and_modelscope_serves_those(self):
+        # Qwen replaced the draft layer on 2026-12-07 (revision e45bb952).  ModelScope already served the new files, so the 849378c8 pins refused every tensor there.
+        self.assertEqual(mtp_fetch.QWEN4_REVISION, "e45bb9529f2e6c3f4c2c91984926a3e1619f296d")
+        old = {"mtp.fc_embedding.weight": "70f96a0336b4c0cece6023eeb0a07f769a4d4f58cfb9382ec7e9b540067c3d6d",
+               "mtp.layers.0.mlp.experts.down_proj": "772978567a3673a27bbd0194b16c4284cfa5d0bce07a96e8b19858bd435ce587"}
+        new = {"mtp.fc_embedding.weight": "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
+               "mtp.layers.0.mlp.experts.down_proj": "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2"}
+        with mock.patch.object(mtp_fetch, "REPO", MS4):
+            for name in old:
+                self.assertEqual(mtp_fetch.pins()[name], new[name])                  # what ModelScope's copy hashes to now
+                self.assertNotEqual(mtp_fetch.pins()[name], old[name])
+        for v in old.values():
+            self.assertNotIn(v, mtp_fetch.SHA256_QWEN4.values())                     # none of the 31 earlier hashes is accepted any more
+
     def test_another_revision_of_qwen4_is_not_pinned(self):
         with mock.patch.object(mtp_fetch, "REPO", "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/"):
             self.assertEqual(mtp_fetch.pins(), {})

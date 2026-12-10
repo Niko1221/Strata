@@ -54,7 +54,7 @@ def what_was_there(cfg: dict, setup_keys: frozenset, setup_env: frozenset) -> di
     extra_env = sorted(k for k in env if k not in setup_env)
     if extra_env:
         out["env"] = {k: env[k] for k in extra_env}
-    ui = sorted(k for k in cfg if str(k).startswith("ui_"))
+    ui = sorted(k for k in cfg if str(k).startswith("ui_") and k not in LAUNCH_THINKING_KEYS)       # (the written-switch marker is setup's own, not something the app captured)
     if ui:
         out["app_captured"] = ui
     expert = sorted(k for k in cfg if k in EXPERT_KEYS)
@@ -102,12 +102,40 @@ def plan(config_path: Path, *, setup_module: Any, presets_module: Any = None, pr
             "was": what_was_there(cfg, setup_module.SETUP_KEYS, setup_module.SETUP_ENV), "kept": "model files, prepared packs, draft layers, picture readers, engine components, app-wide preferences"}
 
 
-def apply(config_path: Path, *, setup_module: Any, presets_module: Any = None, profiles_module: Any = None, now: Callable[[], float] = time.time) -> dict:
+#: the thinking level a `strata launch` carries from its earlier start (strata_cli/launch/runner.py EFFORT_KEYS): the keys and the marker go together, so a reset leaves none of them behind
+LAUNCH_THINKING_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
+
+
+def forget_launch_thinking(model_name: str | None, launch_dir: Path | None) -> list[str]:
+    """The launch configs of this model (launch/<name>.json) lose their thinking level: `strata launch` carries it from the earlier start, so without this a reset would come back with the Off
+    (or the level) the model ran with before.  The next launch then takes the level of the fresh install.  Returns the file names changed."""
+    changed: list[str] = []
+    if not model_name or launch_dir is None or not Path(launch_dir).is_dir():
+        return changed
+    for path in sorted(Path(launch_dir).glob("*.json")):
+        if path.name.endswith((".choices.json", ".shared-settings.json")):
+            continue
+        cfg = read_config(path)
+        if cfg.get("model_name") != model_name or not any(k in cfg for k in LAUNCH_THINKING_KEYS):
+            continue
+        for key in LAUNCH_THINKING_KEYS:
+            cfg.pop(key, None)
+        try:
+            path.write_text(json.dumps(cfg, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            changed.append(path.name)
+        except OSError:
+            pass                                       # a launch config that cannot be written keeps its level; the reset itself went on
+    return changed
+
+
+def apply(config_path: Path, *, setup_module: Any, presets_module: Any = None, profiles_module: Any = None, now: Callable[[], float] = time.time, launch_dir: Path | None = None) -> dict:
     """Do what `plan` says: copy the config to `<name>.json.reset-<time>.bak`, remove it and its sidecars, delete the model's presets, forget its calibration.
+    `launch_dir`: the folder of `strata launch`'s own run configs; the thinking level they carry is forgotten too (forget_launch_thinking).
     Returns the plan with `backup` and what was `removed`.  A file that cannot be removed is listed in `failed`; the rest goes on."""
     config_path = Path(config_path)
     p = plan(config_path, setup_module=setup_module, presets_module=presets_module, profiles_module=profiles_module)
     backup = config_path.with_name(config_path.name + ".reset-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(now())) + ".bak")
+    model_name = read_config(config_path).get("model_name")            # (read before the config goes: the launch configs of this model are found by it)
     removed, failed = [], []
     if config_path.is_file():
         try:
@@ -141,6 +169,8 @@ def apply(config_path: Path, *, setup_module: Any, presets_module: Any = None, p
             removed.append("saved tuning for this PC")
         except Exception as e:                         # noqa: BLE001
             failed.append(f"saved tuning: {e}")
+    for name in forget_launch_thinking(model_name, launch_dir):
+        removed.append("thinking level in launch/" + name)
     p["removed"], p["failed"] = removed, failed
     return p
 

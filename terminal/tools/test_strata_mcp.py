@@ -303,6 +303,42 @@ class Validation(FakeRoot):
         self.assertTrue(err, f"{tool} {args} was accepted: {res}")
         self.assertIn(text, res["error"])
 
+    def test_the_progress_poll_with_no_install_job_never_returns_a_plan(self):
+        """QA RC6: the app's install job sat 'running' for 10+ minutes on "Plan: install Qwen3.8-Flash-Next IQ3_S (84 GB download). Nothing was done yet": its progress poll (no arguments) found no install job and the call fell
+        through to the default model's plan, which has no `install` key.  progress_only never makes a plan."""
+        self.assertIsNone(self.strata.install_job())
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "no install is running")
+        self.assertIs(res["not_running"], True)
+        self.assertNotIn("plan", res)
+        self.assertNotIn("install", res)
+        # the agent's first call (no arguments, no job) keeps its documented answer: the plan of the recommended model
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertIn("plan", res)
+        # an install job that finished is still reported (not hidden by progress_only)
+        self.strata.save_state("install", {"job": "1", "pid": 0, "ident": None, "log": str(self.root / "setup.log"), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertIn("install", res)
+
+    def test_a_stopped_install_says_stopped_and_not_ended_unexpectedly(self):
+        """A24: after Stop the job read "the last install ended unexpectedly (no exit code recorded)"; it says "Stopped. What came in is kept."."""
+        log = self.root / "setup.log"
+        log.write_text("=== Step 5: downloading ===\n", encoding="utf-8")
+        self.strata.save_state("install", {"job": "j1", "pid": 0, "ident": None, "log": str(log), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")        # a crash is still a crash
+        res, err = self.call("strata_install", {})
+        self.assertIn("ended unexpectedly", res["summary"])
+        self.strata.save_state("install-stopped", {"job": "j1"})                                                  # what the Stop (cancel) leaves
+        self.assertEqual(self.strata.install_job()["result"], "stopped")
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Stopped. What came in is kept.")
+        self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
+
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
         self.assertRejected("strata_install", {"family": "llama"}, "family must be one of")
@@ -391,6 +427,19 @@ class Validation(FakeRoot):
         self.assertRejected("strata_logs", {"source": "/etc/passwd"}, "source must be one of")
         self.assertRejected("strata_benchmark", {"max_tokens": 100000}, "between")
         self.assertRejected("strata_stop", {"force": "yes"}, "true or false")
+
+    def test_the_id_of_a_custom_build_with_a_long_name_is_accepted(self):
+        """#7624: setup writes `swift-custom-<40-character slug>` (53 characters) and the tools capped an installed model's id at 49, so strata_remove,
+        strata_start and strata_logs could never name it.  The core's own rule (strata_control/models.py MODEL_ID) allows 128."""
+        long_id = "swift-custom-qwen3-8-flash-next-gsq-rco-abliterated-i"
+        self.assertEqual(len(long_id), 53)
+        tools = {t["name"]: t for t in M.tool_defs({}, {}, [])}
+        for name in ("strata_remove", "strata_start", "strata_logs"):
+            M.check_schema(tools[name]["inputSchema"], {"model": long_id})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "a" * 129})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "../x"})
 
     def test_engine_log_outside_is_not_read(self):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
@@ -533,6 +582,47 @@ class Install(FakeRoot):
         res, err = self.call("strata_install", {"model": "Q2_0", "confirm": True})
         self.assertTrue(err)
         self.assertIsNone(self.strata.install_job())
+
+
+# ------------------------------------------------------------------------------------------------ install result records
+class InstallJobResult(unittest.TestCase):
+    def test_a_completed_install_result_wins_over_a_reused_pid_but_live_jobs_stay_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            strata = M.Strata(directory)
+            record = {"job": "job-1", "pid": 1967, "ident": "pid", "model": "Q2_0", "log": ""}
+            strata.save_state("install", record)
+            strata.save_state("install-result", {"job": "job-1", "exit_code": 0, "ended": "2026-11-30 12:00:00"})
+            # Simulate the old macOS liveness test: the recorded PID now belongs to
+            # another process, so pid-only identity says it is still alive.
+            with mock.patch.object(M, "proc_alive", return_value=True) as alive:
+                finished = strata.install_job()
+            self.assertFalse(finished["running"])
+            self.assertEqual(finished["result"], "installed")
+            self.assertEqual(finished["exit_code"], 0)
+            alive.assert_not_called()
+
+            with mock.patch.object(M, "proc_alive", return_value=True), \
+                 mock.patch.object(M, "proc_tree_snapshot", return_value=[]), \
+                 mock.patch.object(M.os, "killpg", create=True) as kill_group, \
+                 mock.patch.object(M, "proc_kill_tree") as kill_tree, \
+                 mock.patch.object(M, "wait_gone"):
+                result = M.Tools(strata).strata_install(cancel=True)
+            self.assertEqual(result["summary"], "no install is running")
+            kill_group.assert_not_called()
+            kill_tree.assert_not_called()
+
+            strata.save_state("install-result", {"job": "another-job", "exit_code": 0})
+            with mock.patch.object(M, "proc_alive", return_value=True):
+                running = strata.install_job()
+            self.assertTrue(running["running"])
+            self.assertEqual(running["result"], "running")
+
+            strata.save_state("install-result", {"job": "job-1", "exit_code": 1})
+            with mock.patch.object(M, "proc_alive", return_value=True):
+                failed = strata.install_job()
+            self.assertFalse(failed["running"])
+            self.assertEqual(failed["result"], "failed")
+            self.assertEqual(failed["exit_code"], 1)
 
 
 # ------------------------------------------------------------------------------------------------ start / stop / status

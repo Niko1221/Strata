@@ -10,7 +10,7 @@
 namespace strata::prefill::fused_q36 {
 
 constexpr int kQ36Embd = 2048, kQ36FF = 512;   ///< the shape this copy is compiled for
-constexpr int kQ36MaxBatch = 128;              ///< experts per launch (moe_fused.hpp's kMaxBatch)
+constexpr int kQ36MaxBatch = 256;              ///< experts per launch (moe_fused.hpp's kMaxBatch)
 
 #if !defined(STRATA_FUSED_Q36_TU)   // (moe_fused_iq_q36.cu has the copy's own definitions of these)
 struct Batch {

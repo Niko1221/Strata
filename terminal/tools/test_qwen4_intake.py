@@ -369,11 +369,11 @@ class SyntheticSets(unittest.TestCase):
             for f in files:
                 for t in f["tensors"]:
                     if t[0] == "blk.5.attn_qkv.weight":
-                        t[2] = 10                     # Q2_K as a dense projection: not in any native_mmvq_supported list
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q2k", retype))
+                        t[2] = 15                     # Q8_K as a dense projection: not in any native_mmvq_supported list (Q2_K, type 10, has a SYCL one since 0.1.78)
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q8k", retype))
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("Q8_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen5")),
@@ -504,6 +504,31 @@ class SyntheticSets(unittest.TestCase):
         r = analyse(paths[:3])
         self.assertEqual(r["verdict"]["case"], "C")
         self.assertFalse(r["split"]["complete"])
+
+    def test_a_shard_published_under_its_own_name_is_not_a_blocker(self):
+        """The GSQ-RCO packs publish the n-gram table as a file of its own (ngram/<model>-ngram-BF16.gguf): no architecture, no tokenizer, and its header
+        says it is shard 2 of 2.  The model's shard 1 is then not an incomplete set; a table of ANOTHER model (which names another tensor total) is not taken."""
+        def apart(files):
+            md, n = files[0]["metadata"], len(files[0]["tensors"])
+            md["split.count"], md["split.no"], md["split.tensors.count"] = 2, 0, n + 1
+            files.append({"file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                          "metadata": {"split.count": 2, "split.no": 1, "split.tensors.count": n + 1},
+                          "tensors": [["per_layer_token_embd.weight", [128, 160003584], 30, 0]]})
+
+        def other_model_table(files):
+            apart(files)
+            files[-1]["metadata"]["split.tensors.count"] = 999_999
+        for mutate, complete in ((apart, True), (other_model_table, False)):
+            infos = [Q.read_local(p) for p in files_for("fn_unsloth_ud_q4_k_xl", "table-%s" % ("apart" if complete else "other"), mutate)]
+            reps = [s for s in Q.run(infos)["sets"] if s.get("architecture")]
+            with self.subTest(complete=complete):
+                v = reps[0]["verdict"]
+                self.assertEqual(reps[0]["split"]["complete"], complete, v["blockers"])
+                self.assertEqual(bool(reps[0]["split"].get("published_apart")), complete)
+                self.assertEqual(any("split set incomplete" in b for b in v["blockers"]), not complete, v["blockers"])
+                if complete:
+                    self.assertEqual(reps[0]["split"]["published_apart"]["file"], "Qwen4-35B-A3B-ngram-BF16.gguf")
+                    self.assertEqual([s["verdict"]["case"] for s in Q.run(infos)["sets"] if not s.get("architecture")], ["-"])
 
     def test_qwen35_limits(self):
         def wide(files):
