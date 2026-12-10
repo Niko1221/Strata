@@ -150,6 +150,11 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+# PHOTON v3 post-L2 prefill compression for q4_lite (Qwen4-35B-A3B), ported from nefon's
+# photon_adapter/post_l2_chunker: the C=8 chunker, the GDN coarse jump-step gates and the QSA
+# Layer-2 Skip-KV writer. The kernels build into strata_kernels; the feature is runtime opt-in
+# (--photon <adapter.hfp>), so a build without the flag is bit-for-bit stock. -DSTRATA_PHOTON_POST_L2=OFF drops it.
+option(STRATA_PHOTON_POST_L2 "Build the PHOTON v3 post-L2 prefill compression kernels for q4_lite (ported from nefon; runtime opt-in via --photon)" ON)
 if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
 endif()

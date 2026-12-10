@@ -126,6 +126,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
   endif()
+  if(STRATA_PHOTON_POST_L2 AND STRATA_ENABLE_CUDA)   # PHOTON v3 post-L2 compression (ported from nefon):
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/q4_photon_post_l2.cu)
+    target_compile_definitions(strata_kernels PRIVATE STRATA_PHOTON_POST_L2=1)
+    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})   # the Skip-KV GEMMs (cuBLAS FP16)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
