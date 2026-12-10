@@ -14413,11 +14413,17 @@ int main(int argc, char** argv) {
             // never forms a window of 9..16 rows)
             // (STRATA_PIPED_MTP: per slot its token and its drafts, pm_slot_rows(); a group's rows, pm_group_rows(), are
             // more than its slots' with STRATA_SLOT_READ_WIDE)
-            const int hrows = piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, pm_group_rows() * std::max(1, o.batch_groups))
+            const int hrows_base = piped_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT, pm_group_rows() * std::max(1, o.batch_groups))
                             : o.batch_groups > 1 ? std::max<int>(strata::kernels::kVerifyNarrowT, o.batch)
                             : !batch_mtp ? std::max<int>(strata::kernels::kVerifyNarrowT,
                                                          std::min<int>(o.batch, strata::kernels::kVerifyMaxT))
                                          : strata::kernels::kVerifyNarrowT;
+            // #8929: one serial group's batch window holds up to batch_max_t() rows (wide DFlash2 slot drafts: up to
+            // kVerifyMaxT), and a layer split hands every one of them on. An 8-row build is unchanged: hrows_base is
+            // at least kVerifyNarrowT == kVerifyMaxT there.
+            const int hrows = !piped_mtp && o.batch_groups <= 1 && batch_df2_wanted
+                            ? std::max<int>(hrows_base, std::min<int>(batch_max_t(), strata::kernels::kVerifyMaxT))
+                            : hrows_base;
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
             for (size_t si = 0; si < hand.size(); ++si) {
