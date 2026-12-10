@@ -78,7 +78,9 @@ class Which(unittest.TestCase):
         r.move_data = False
         r.existing_data_dir = lambda: None
         r.installed_card_args = lambda: []
-        with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+        with (mock.patch.object(R, "engine_backend", return_value=None),
+              mock.patch.object(R.Runner, "intel_chosen", return_value=False),
+              mock.patch.object(R.Runner, "intel_route_here", return_value=False)):
             args = r.setup_args()
         self.assertEqual(value(args, "--family"), FAM)
         self.assertEqual(value(args, "--model"), "Balanced")
