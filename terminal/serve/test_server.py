@@ -1770,6 +1770,19 @@ class SamplingKeys(unittest.TestCase):
     def keys(self, **sampling):
         return StrataEngine.sampling_keys(sampling).split()
 
+    def test_seed_fresh_on_minus_one(self):
+        """`seed: -1` (llama.cpp's convention) asks for a fresh seed: the engine gets a positive one, and two requests
+        get different ones. No seed or 0 keeps the engine's own default, as before."""
+        def fresh():
+            k = [x for x in self.keys(temperature=0.7, seed=-1) if x.startswith("seed=")]
+            self.assertEqual(len(k), 1, k)
+            return k[0]
+        a, b = fresh(), fresh()
+        self.assertGreater(int(a.split("=")[1]), 0, a)
+        self.assertNotEqual(a, b)
+        for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
+            self.assertFalse([x for x in self.keys(temperature=0.7, **keep) if x.startswith("seed=")], keep)
+
     def test_top_k(self):
         self.assertIn("top_k=10", self.keys(temperature=0.7, top_k=10))
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=64))
