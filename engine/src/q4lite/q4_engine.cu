@@ -1892,7 +1892,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (opt.profile) sec("tree_draft");
             return true;
         };
-        const bool use_tree_graphs = I.graphs && !opt.profile;
+        const bool spec_off_hybrid_win = specmoeoff::hybrid_verify_window_active(
+            specmoeoff::specmoeoff_on(), I.spec_off.hybrid_ready(), m_->experts_host, m_->stager != nullptr, N);
+        const bool use_tree_graphs = specmoeoff::verify_window_graphs_allowed(I.graphs, opt.profile, spec_off_hybrid_win);
         const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
         bool ok = true;
         if (!is_cond) {
@@ -2023,7 +2025,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
         I.win_mode = true; g_win_gemv = (N <= 16 || bw::exact_mode(opt.device)); g_win_dev = opt.device;
-        const bool spec_off_hybrid_win = specmoeoff::specmoeoff_on() && I.spec_off.hybrid_ready() && m_->experts_host > 0 && !m_->stager && N >= 2 && N <= 16;
+        const bool spec_off_hybrid_win = specmoeoff::hybrid_verify_window_active(
+            specmoeoff::specmoeoff_on(), I.spec_off.hybrid_ready(), m_->experts_host, m_->stager != nullptr, N);
         const bool more_win_on = specmoeoff::more_prefetch_on() && I.spec_off.hybrid_ready() && m_->experts_host > 0 && !m_->stager && N >= 2 && N <= 16;
         auto run_win_layer = [&](int il, cudaStream_t st, bool eager_layer) -> bool {
             const Layer& Ly = m_->layers[il];
@@ -2086,7 +2089,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
             return true;
         };
-        const bool use_win_graphs = I.graphs && !opt.profile && !spec_off_hybrid_win;
+        const bool use_win_graphs = specmoeoff::verify_window_graphs_allowed(I.graphs, opt.profile, spec_off_hybrid_win);
         const int ple_il = [&] { for (int il = 0; il < c.n_layers; ++il) if (m_->layers[il].ple.present) return il; return -1; }();
         const bool split_win_ple = use_win_graphs && !I.win_sample && ple_spec_active && !ple_collected && ple_il > 0;
         bool ok = true;
