@@ -2,8 +2,8 @@
 // (block_scores_dx_kernel) and qsa_block_topk_long (the multi-CTA top-k) against qsa_block_scores and qsa_block_topk,
 // bit for bit (GPU, synthetic data, no model).
 //
-// Needs the CUDA build with STRATA_EXPERIMENTAL_SM60 (elsewhere the _long calls forward to the plain ones and there is
-// nothing to compare; the test skips with 77) and STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1 in the environment, which make
+// Needs a CUDA build (on HIP the _long calls forward to the plain ones and there is nothing to compare; the test skips
+// with 77) and STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1 in the environment, which make
 // the new kernels run on any card (on compute capability 6.x they are the default).  STRATA_TOPK_MULTI_N=<n> fixes the
 // CTAs per query (the ctest "n3" case), otherwise one per 2,048 blocks of capacity.
 //
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
     }
     ck(cudaSetDevice(device), "cudaSetDevice");
     if (k::qsa_topk_multi_scratch_ints(1) <= 0) {
-        std::puts("SKIP: this build has no multi-CTA select (CUDA with STRATA_EXPERIMENTAL_SM60)");
+        std::puts("SKIP: this build has no multi-CTA select (the CUDA build has it)");
         return 77;
     }
     const char* dx = std::getenv("STRATA_SCORES_DX");
