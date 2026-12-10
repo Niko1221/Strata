@@ -202,7 +202,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17002,
+     "line": 17026,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -235,7 +235,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17001,
+     "line": 17025,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -305,13 +305,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16517,
+     "line": 16541,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26939,
+     "line": 26963,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -427,8 +427,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "default",
    "owner": "program",
    "note": "=2 is the default of a compute capability 12.x CUDA card with 16 GiB of memory or less (RTX 5050 to 5080 and laptop parts), decided by the main card; other cards keep it off; not bit-exact; one-card runs only; STRATA_ADAPT_FETCH=0 is the way back (BW-9 in RESULTS-BW-F.md: decode +4 to +43% by kind, hit rate 54.4 to 62.0%, KL ratio 0.948 [0.830, 1.063])",
@@ -443,13 +443,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16344,
+     "line": 16368,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26928,
+     "line": 26952,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -484,13 +484,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16343,
+     "line": 16367,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26927,
+     "line": 26951,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -525,7 +525,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26929,
+     "line": 26953,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -661,8 +661,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "program",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:32=2; sm_60 src/core/nv_defaults.cpp:46=2); opt-in elsewhere; the variable overrides it",
@@ -677,19 +677,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13246,
+     "line": 13270,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16193,
+     "line": 16217,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26895,
+     "line": 26919,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -797,7 +797,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16442,
+     "line": 16466,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -862,13 +862,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16392,
+     "line": 16416,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16393,
+     "line": 16417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -901,7 +901,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16790,
+     "line": 16814,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -934,7 +934,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17000,
+     "line": 17024,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -967,7 +967,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16408,
+     "line": 16432,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1515,13 +1515,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12040,
+     "line": 12064,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12040,
+     "line": 12064,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1819,8 +1819,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "9d2c4871de",
+   "last_date": "2026-12-04",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:35=1); opt-in elsewhere; the variable overrides it",
@@ -2208,13 +2208,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10404,
+     "line": 10351,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10361,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -2225,11 +2231,11 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
-   "status": "research",
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
    "owner": "program",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "1: the prompt path takes its own buffers instead of a loan of cache slots also with one request, on Windows and with an explicit --prefill N, when every expert fits and the free VRAM covers them; 0: never (the loan stays)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -2399,8 +2405,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "7928ec5d87",
+   "last_date": "2026-12-06",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:39=1; sm_60 src/core/nv_defaults.cpp:49=1); opt-in elsewhere; the variable overrides it",
@@ -2415,7 +2421,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18985,
+     "line": 19009,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2500,7 +2506,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22935,
+     "line": 22959,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2517,8 +2523,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "program",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -2534,7 +2540,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22757,
+     "line": 22781,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2616,7 +2622,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18313,
+     "line": 18337,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2649,7 +2655,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18315,
+     "line": 18339,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2682,7 +2688,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18314,
+     "line": 18338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2715,7 +2721,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18443,
+     "line": 18467,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2964,7 +2970,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19026,
+     "line": 19050,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3198,7 +3204,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18449,
+     "line": 18473,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3331,7 +3337,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18326,
+     "line": 18350,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3364,7 +3370,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18320,
+     "line": 18344,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3397,7 +3403,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18402,
+     "line": 18426,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3436,7 +3442,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18317,
+     "line": 18341,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3471,7 +3477,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23001,
+     "line": 23025,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3954,8 +3960,8 @@
    "first_commit": "d706f598a5",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": "15eedcdc56",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite: the NVIDIA speed path master switch (STRATA_NV_Q4 is its alias). Needs -DQ4LITE_BW_Q4=ON at build time (CMake default OFF; the CUDA 13 packages set it, the CUDA 12 ones do not); NVIDIA only. Unset / 0: the 0.1.75.1 path. --kv seal4 / seal2 need it on. REVIEW-NV 2026-12-07 M6.",
@@ -4228,7 +4234,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23642,
+     "line": 23666,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -4270,7 +4276,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16217,
+     "line": 16241,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4560,13 +4566,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22083,
+     "line": 22107,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22218,
+     "line": 22242,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -4702,7 +4708,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26112,
+     "line": 26136,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6106,7 +6112,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12195,
+     "line": 12219,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6140,7 +6146,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23930,
+     "line": 23954,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6316,8 +6322,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "b48cb37649",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core",
    "note": "[auto] described as on by default (docs/MMVQ_IL_TABLE.md:18); rollback wording at docs/release-notes-0.2.7.md:33; first named in release notes 0.2.7; name first appears in v0.2.7",
@@ -6930,8 +6936,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "a2ca43e53b",
+   "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] Side-stream dequant option from PR 3779; falls back safely; no retire verdict. [phaseA-tests/gh027/gates/3779-sm80-checklist.md:12]",
@@ -7368,13 +7374,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25352,
+     "line": 25376,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25352,
+     "line": 25376,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7741,7 +7747,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18322,
+     "line": 18346,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8411,7 +8417,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27438,
+     "line": 27462,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -8683,7 +8689,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11240,
+     "line": 11264,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8812,8 +8818,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Documented \"--pcie-mode dma, STRATA_DMA_BATCH=1\" user option. [docs/BATCHED_DMA.md:3]",
@@ -9027,7 +9033,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17927,
+     "line": 17951,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9060,13 +9066,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17888,
+     "line": 17912,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17888,
+     "line": 17912,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9099,7 +9105,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17887,
+     "line": 17911,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9212,13 +9218,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25215,
+     "line": 25239,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27751,
+     "line": 27775,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9373,7 +9379,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23866,
+     "line": 23890,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9567,8 +9573,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "6e5c7019b2",
+   "last_date": "2026-12-07",
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -9928,11 +9934,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "ba3f128c55",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "12a9fc29c4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] global exact flag of the architecture branch (QSA LSA scan, q4lite master_exact): off by default",
@@ -10468,8 +10474,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "4414c29887",
+   "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/OLDER_GPUS.md:210), 3 more",
@@ -10848,8 +10854,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "632426f71b",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "kernels/native_grouped_parity.cpp",
    "note": "[reviewed] Users run STRATA_EXP_MODE=8 on sm_75; mode 4 measured slower; documented tuning mode. [_issues_dump/2197.md:564]",
@@ -11104,7 +11110,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11263,
+     "line": 11287,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11175,13 +11181,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10678,
+     "line": 10702,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10683,
+     "line": 10707,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11206,8 +11212,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:301)",
@@ -11258,7 +11264,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23839,
+     "line": 23863,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11299,7 +11305,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23865,
+     "line": 23889,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11333,7 +11339,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23854,
+     "line": 23878,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11403,8 +11409,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "30f5457cc7",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "dsv41",
    "note": "[auto] off unless set, not documented for users",
@@ -11490,8 +11496,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "30f5457cc7",
+   "last_date": "2026-11-30",
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -11539,7 +11545,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11304,
+     "line": 11328,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11644,13 +11650,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11303,
+     "line": 11327,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23072,
+     "line": 23096,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -15233,8 +15239,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "53f59c0640",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:36=1; sm_60 src/core/nv_defaults.cpp:51=1); opt-in elsewhere; the variable overrides it",
@@ -15651,8 +15657,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:37=1); opt-in elsewhere; the variable overrides it",
@@ -15707,8 +15713,8 @@
    "first_commit": "dd24f2987c",
    "first_date": "2026-12-05",
    "since": "v0.2.29",
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": "5c13473291",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
    "note": "Opt-in (any value but 0/false/off/no) for the Strix Halo (Radeon 8060S, gfx1151, 40 CUs / 20 WGPs, integrated) Qwen4 speed paths of strata-q4-lite and strata (HIP only). Off by default; refused with one stderr line on every other card (a 32-CU 8050S included) and on any machine where another GPU is visible to strata. Fast form (without STRATA_HALO_Q4_EXACT): faster prompt and decode with lossy int8 / Q8_1 parts; see docs/STRIX_HALO.md for the golden numbers per build. The Control sets it (with STRATA_HALO_Q4_EXACT=1) in the engine environment of a .strata build (Compact / Balanced / Ultra) on a matched Strix Halo, engine 0.1.76 or newer; STRATA_HALO_Q4=0 in the run config env or the environment turns that off (docs/QWEN4_35B.md section 15).",
@@ -15812,8 +15818,8 @@
    "first_commit": "e3759b005a",
    "first_date": "2026-12-05",
    "since": "v0.2.29",
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": "44cede1e56",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "gpu-strixhalo-q4",
    "note": "Sub-switch of STRATA_HALO_Q4=1 (only read on a Strix Halo with the master switch on; strata-q4-lite): capture the attention batch in the decode hipGraph. Default on; 0 runs it eagerly.",
@@ -16095,8 +16101,8 @@
    "first_commit": "dd24f2987c",
    "first_date": "2026-12-05",
    "since": "v0.2.29",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "44cede1e56",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
    "note": "With STRATA_HALO_Q4=1: the lossless parts only. Same greedy answers as the switch off (checked: golden KL 0.000000 over 36 probes per build, identical greedy ids for short, 8K, 32K and 64K prompts, plain and MTP); NOT shown bitwise on the logits. Parts that are on in this form and swap a kernel for one with the same sums: file-form S8 GEMV / HC read in place of the packed S8 copies, grouped MoE for verify windows of 4+ rows (STRATA_HALO_Q4_WIN_GRP), the register-direct int8 expert kernel (DIRX, DIR_WIRE), dense_gemm_reuse for N >= 16, batched GDN / QSA mixers, 1-graph verify and MTP rounds, the MTP drafter at 8 / 4 bits (drafts only; the target verifies), unlocked PLE mmap on small-RAM Windows, zero-copy GTT experts. Bisect with STRATA_HALO_Q4_<SUB>=0. --spec 4 to 8 exists only with the Strix Halo switch (the stock engine caps K at 3): there MTP output is not guaranteed token-identical to plain decode (Ultra at --spec 4: first difference at token 364, with or without STRATA_HALO_Q4_WIN_GRP=0), as the verify batch takes other kernels than single-token decode; EXACT is checked against the switch off at the same arguments (--spec 2). Set by the Control together with STRATA_HALO_Q4=1 for a .strata build on a matched Strix Halo (a value of your own for either name keeps the pair out).",
@@ -16846,8 +16852,8 @@
    "first_commit": "44cede1e56",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "371b2ac15f",
-   "last_date": "2026-12-08",
+   "last_commit": "44cede1e56",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
    "note": "Sub-switch of STRATA_HALO_Q4=1 (only read on a Strix Halo with the master switch on; strata-q4-lite), fast form: load the MTP vocabulary screen from the model file when --mtp-screen is not given. Default off.",
@@ -17823,8 +17829,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it",
@@ -18003,7 +18009,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21078,
+     "line": 21102,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18081,7 +18087,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10866,
+     "line": 10890,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18843,11 +18849,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "badbb4de8b",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "badbb4de8b",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (HIP: single-stream graph for older ROCm stacks)",
@@ -19569,8 +19575,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "9c872600cf",
-   "last_date": "2026-12-08",
+   "last_commit": "69bfba3361",
+   "last_date": "2026-12-05",
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:163=1; gfx1151 (Windows) src/core/arch_defaults.cpp:174=1); opt-in elsewhere; the variable overrides it",
@@ -35507,7 +35513,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11370,
+     "line": 11394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35548,7 +35554,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11295,
+     "line": 11319,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35592,13 +35598,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11328,
+     "line": 11352,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11377,
+     "line": 11401,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35639,19 +35645,19 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11286,
+     "line": 11310,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11361,
+     "line": 11385,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26112,
+     "line": 26136,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36381,7 +36387,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13354,
+     "line": 13378,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36427,7 +36433,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10438,
+     "line": 10462,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -36472,7 +36478,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10439,
+     "line": 10463,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -37405,13 +37411,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12572,
+     "line": 12596,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12597,
+     "line": 12621,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37434,8 +37440,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "program",
    "note": "[auto] not documented for users; code default not readable from the call",
@@ -37450,7 +37456,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22057,
+     "line": 22081,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37524,7 +37530,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12583,
+     "line": 12607,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37661,7 +37667,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 757,
+     "line": 789,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37754,7 +37760,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 787,
+     "line": 819,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37788,7 +37794,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 756,
+     "line": 788,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37834,7 +37840,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15206,
+     "line": 15230,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41049,7 +41055,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11497,
+     "line": 11521,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41089,7 +41095,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11525,
+     "line": 11549,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41230,7 +41236,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11081,
+     "line": 11105,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41394,8 +41400,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "066ec78cec",
+   "last_date": "2026-12-06",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 src/core/arch_defaults.cpp:84=1); opt-in elsewhere; the variable overrides it",
@@ -41615,19 +41621,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22414,
+     "line": 22438,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22459,
+     "line": 22483,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23689,
+     "line": 23713,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41688,7 +41694,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22463,
+     "line": 22487,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41775,7 +41781,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11293,
+     "line": 11317,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41821,7 +41827,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11324,
+     "line": 11348,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41863,7 +41869,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11306,
+     "line": 11330,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41900,13 +41906,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23902,
+     "line": 23926,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27582,
+     "line": 27606,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -43529,7 +43535,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15183,
+     "line": 15207,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47379,13 +47385,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13956,
+     "line": 13980,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13965,
+     "line": 13989,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47722,6 +47728,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/OLDER_GPUS.md:242)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NOBORROW_KEEP_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10364,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "3072",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "37822ff57d",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "",
+   "note": "MiB kept free beside the prompt path's own buffers when AUTO NO-BORROW takes them (default 3072; with STRATA_AUTO_NOBORROW=1)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49233,8 +49272,8 @@
    "first_commit": "0f83f4f5b9",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "be0c00879d",
-   "last_date": "2026-12-07",
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "core/nv8211",
    "note": "1 = every NVIDIA card takes the speed parts of the community NVIDIA work (PR #8211, 0.1.76): the kernel and drafting / batching parts behind engine/include/strata/core/nv8211.hpp (QSA scorer TC_V2, prompt top-k, router PDL, sm_120 tiles, SH9, W64 pipe, PF_HC_REGION, suffix index v2 and shadow, wide DF2 batch, async commit, solo DF2 defer, per-layer cache slots). 0 = none, whatever else is set. Unset: none (0.1.75.1), unless an architecture switch asks (see STRATA_SM120_PERF). Opt-in since the RTX PRO 6000 gate: +13 % decode, greedy ids not yet shown identical to 0.1.75.1. REVIEW-NV 2026-12-07.",
@@ -49839,7 +49878,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14431,
+     "line": 14455,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50175,25 +50214,25 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15140,
+     "line": 15164,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15144,
+     "line": 15168,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15150,
+     "line": 15174,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15737,
+     "line": 15761,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50897,7 +50936,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16153,
+     "line": 16177,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51312,13 +51351,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21382,
+     "line": 21406,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23605,
+     "line": 23629,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51894,7 +51933,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13669,
+     "line": 13693,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -52202,8 +52241,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "prefill",
    "note": "[11-12] CUDA: the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up with a Q5_1 or Q8_0 down) are read by Strata's fused prompt kernels by default on compute capability 8.0, 8.6, 8.9 and 12.0 cards with 80 or more multiprocessors (RTX A6000, A40, RTX 3090, RTX PRO 5000 class), and with 40 to 79 on the staged launches unless STRATA_PF_FUSED_SM40=0, and on the DGX Spark (12.1) through its defaults table; =0 puts them back on MMQ, =1 takes them on every sm_80+ card. AMD: still opt-in (=1 with STRATA_PF_FUSED=1 on gfx12; on by default on gfx1151 under Windows). One layer on the RTX A6000, Q4_K / Q5_1, MMQ time / fused time with the 128-row tile: 1.65 / 1.49 / 1.52 / 1.29 / 1.04 / 0.97 / 0.88 at 300 / 1,000 / 2,048 / 4,096 / 8,192 / 20,000 / 32,768 tokens. [docs/STRIX_HALO.md:228]",
@@ -53470,7 +53509,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14190,
+     "line": 14214,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54298,13 +54337,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13663,
+     "line": 13687,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13663,
+     "line": 13687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54337,7 +54376,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13680,
+     "line": 13704,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55101,7 +55140,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23063,
+     "line": 23087,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55126,8 +55165,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/AMD_HIP.md:287), 2 more",
@@ -55142,7 +55181,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23089,
+     "line": 23113,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55210,7 +55249,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23109,
+     "line": 23133,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55243,7 +55282,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23439,
+     "line": 23463,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55278,7 +55317,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23443,
+     "line": 23467,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55313,7 +55352,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19804,
+     "line": 19828,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55430,7 +55469,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23435,
+     "line": 23459,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55466,7 +55505,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12891,
+     "line": 12915,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55500,7 +55539,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24276,
+     "line": 24300,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -55657,7 +55696,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24098,
+     "line": 24122,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -55742,7 +55781,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22269,
+     "line": 22293,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -55781,7 +55820,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22248,
+     "line": 22272,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55814,7 +55853,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22258,
+     "line": 22282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55848,7 +55887,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24023,
+     "line": 24047,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -55888,7 +55927,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24221,
+     "line": 24245,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -55927,7 +55966,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22265,
+     "line": 22289,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55961,7 +56000,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24272,
+     "line": 24296,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -56001,7 +56040,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14917,
+     "line": 14941,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -56040,7 +56079,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24476,
+     "line": 24500,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     }
@@ -56074,7 +56113,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22272,
+     "line": 22296,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -56114,7 +56153,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22252,
+     "line": 22276,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -56154,7 +56193,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24082,
+     "line": 24106,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -56193,19 +56232,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12909,
+     "line": 12933,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19785,
+     "line": 19809,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19786,
+     "line": 19810,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56488,7 +56527,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 318,
+     "line": 320,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56586,8 +56625,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/DETAILS.md:1638)",
@@ -56665,8 +56704,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] PR 3779 option, off by default, falls back safely. [phaseA-tests/gh027/gates/3779-sm80-checklist.md:12]",
@@ -56975,7 +57014,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11498,
+     "line": 11522,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57167,7 +57206,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26314,
+     "line": 26338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57293,13 +57332,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10405,
+     "line": 10362,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10439,
+     "line": 10463,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57319,8 +57358,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/STRIX_HALO.md:221), 1 more",
@@ -57418,13 +57457,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13389,
+     "line": 13413,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13488,
+     "line": 13512,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -57491,8 +57530,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": "afb43ae350",
+   "last_date": "2026-12-01",
    "status": "default",
    "owner": "prefill",
    "note": "[reviewed] CPU prefill share is armed by default in places (gfx12, below 1,024 tokens); variable tunes or disables. [phaseA-tests/amd-q/RESULTS.md:109]",
@@ -57543,13 +57582,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12962,
+     "line": 12986,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22777,
+     "line": 22801,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57697,8 +57736,8 @@
    "first_commit": "16c3fa0cd1",
    "first_date": "2026-11-19",
    "since": "v0.2.17",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "core",
    "note": "experts of up to N tokens may go to the CPU prompt share (default: 8; on a compute capability 12.0 card the link rule STRATA_PREFILL_CPU_SHARE_AUTO sets 32 or 64 where it raises the limit); 2,244-4,272 ms -> 1,828 ms at 4K on an x8 PCIe 4.0 link, KL ratio 1.054 [0.993, 1.120] (RESULTS-BW-E.md, RESULTS-BW-H.md)",
@@ -57851,19 +57890,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12207,
+     "line": 12231,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12208,
+     "line": 12232,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12226,
+     "line": 12250,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58016,7 +58055,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23070,
+     "line": 23094,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -58062,7 +58101,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13422,
+     "line": 13446,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58137,7 +58176,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12455,
+     "line": 12479,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58222,7 +58261,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13670,
+     "line": 13694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58233,19 +58272,19 @@
    "engine_sets": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13683
+     "line": 13707
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13685
+     "line": 13709
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13696
+     "line": 13720
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13698
+     "line": 13722
     }
    ],
    "engine_defaults": [],
@@ -58281,13 +58320,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11087,
+     "line": 11111,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12256,
+     "line": 12280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58491,7 +58530,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12188,
+     "line": 12212,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58679,8 +58718,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (sm_121 src/core/nv_defaults.cpp:67=w4a4); opt-in elsewhere; the variable overrides it",
@@ -58763,7 +58802,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12476,
+     "line": 12500,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58796,7 +58835,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12304,
+     "line": 12328,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59098,7 +59137,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12192,
+     "line": 12216,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59246,7 +59285,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23333,
+     "line": 23357,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59266,11 +59305,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "89fb25d6b3",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "program",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (prefill yield every N tokens for waiting writers; also --prefill-yield-tokens)",
@@ -59285,7 +59324,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23336,
+     "line": 23360,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59305,11 +59344,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "89fb25d6b3",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "program",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_PREFILL_YIELD_TOKENS)",
@@ -60625,7 +60664,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13341,
+     "line": 13365,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61847,11 +61886,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0053c807e3",
-   "first_date": "2026-12-09",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] Q4S experts on the main engine: =1 keeps the exact (0-ULP) grouped kernels instead of the fast forms (CUDA, HIP, SYCL)",
@@ -61886,11 +61925,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b8540baea3",
-   "first_date": "2026-12-09",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "sycl",
    "note": "[int-oneeng-fix] SYCL Q4S kernels' register file mode (development switch)",
@@ -61925,11 +61964,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b8540baea3",
-   "first_date": "2026-12-09",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "sycl",
    "note": "[int-oneeng-fix] SYCL Q4S prefill on the XMX matrix engines, on by default; =0 runs the exact grouped kernel. B70 sycl_q4s_parity 12-09: XMX max_abs 0.094 on values near 1.4e5 (rel_l1 2.4e-7), =0 is 0 ULP",
@@ -61958,11 +61997,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b8540baea3",
-   "first_date": "2026-12-09",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "sycl",
    "note": "[int-oneeng-fix] SYCL Q4S XMX prefill in one pass (default 0)",
@@ -61991,11 +62030,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "b8540baea3",
-   "first_date": "2026-12-09",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "sycl",
    "note": "[int-oneeng-fix] smallest token count for the SYCL Q4S XMX prefill (default 4)",
@@ -62017,7 +62056,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23333,
+     "line": 23357,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -62079,11 +62118,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "ba3f128c55",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "89fb25d6b3",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] master switch of the architecture branch: =1 turns on the q4_arch_flag / q4_arch_int / sub_on switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp); unset = 0.2.29 behaviour",
@@ -62179,11 +62218,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "ba3f128c55",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "b8540baea3",
-   "last_date": "2026-12-09",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] the architecture switches in their exact form only (lossy ones stay off); unset = 0.2.29 behaviour",
@@ -62212,11 +62251,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -62248,8 +62287,8 @@
    "first_commit": "3e8361992f",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": "44cede1e56",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: set runs the decode attention layers eagerly (outside the CUDA graph, host position) instead of inside the captured segments (A/B and bug hunting).",
@@ -62291,11 +62330,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e875091b8f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "badbb4de8b",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -62324,11 +62363,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e875091b8f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy). 1 = precomputed trit LUT copied to shared, 2 = __constant__ lookup; 0 runs the 0.2.29 kernel instances (q4_moe.cu lut_mode)",
@@ -62441,11 +62480,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (SpecMoEOff dynamic draft K)",
@@ -62507,11 +62546,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e875091b8f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -62667,8 +62706,8 @@
    "first_commit": "42ef567065",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "42ef567065",
+   "last_date": "2026-12-04",
    "status": "opt-in",
    "owner": "q4lite",
    "note": "strata-q4-lite, sm_90+: programmatic dependent launch for the hc up/mix kernel and Ling's single-token GEMVs (default off).",
@@ -62757,8 +62796,8 @@
    "first_commit": "b6644b8ca0",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": "58763cd3c7",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode: the router and the GDN a/b dot rows issue all float4 loads before the first use (same arithmetic, default on; 0 = off).",
@@ -62773,7 +62812,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_model.hpp",
-     "line": 80,
+     "line": 85,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62806,7 +62845,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_model.hpp",
-     "line": 84,
+     "line": 89,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62859,11 +62898,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0a3511b4f4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0a3511b4f4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (the old notes call it STRATA_QSA_ELASTIC_IX)",
@@ -63004,11 +63043,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -63043,11 +63082,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_GDN_FUSE_IN)",
@@ -63082,11 +63121,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e875091b8f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -63223,11 +63262,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (lossy: BF16 HC residual in prefill)",
@@ -63262,11 +63301,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_HC_BF16)",
@@ -63308,11 +63347,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "ba3f128c55",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (value 2 = 0.2.29, 4 = arch; the old notes call it STRATA_Q4_HC_4COL)",
@@ -63564,11 +63603,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (unified single-grid MoE prefill, CUDA sm_80+)",
@@ -63597,11 +63636,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_MOE_UNIFIED)",
@@ -63630,11 +63669,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; explicit opt-in only (STRATA_Q4_ARCH=1 does not turn it on)",
@@ -63669,11 +63708,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_MONOMOE)",
@@ -63702,11 +63741,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] tuning knob of the MoRE prefetch (STRATA_Q4_MORE_PREFETCH)",
@@ -63735,11 +63774,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] tuning knob of the MoRE prefetch (STRATA_Q4_MORE_PREFETCH)",
@@ -63768,11 +63807,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (MoRE expert prefetch)",
@@ -63801,11 +63840,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "371b2ac15f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "371b2ac15f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -63834,11 +63873,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "371b2ac15f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "371b2ac15f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (=1 keeps the MTP head in FP32 when the architecture switches are on)",
@@ -63873,11 +63912,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "e875091b8f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "e875091b8f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (the old notes call it STRATA_Q4_GDN_FUSE)",
@@ -63927,8 +63966,8 @@
    "first_commit": "db1c9fc905",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": "76dbac916b",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: set turns the fused hyper-connection read (q4_hc.cu) off and runs the separate kernels (A/B and bug hunting).",
@@ -64018,7 +64057,7 @@
    "first_commit": "08c92d18d5",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "ba3f128c55",
+   "last_commit": "3bb88a5aee",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "q4lite",
@@ -64057,8 +64096,8 @@
    "first_commit": "b6644b8ca0",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": "b6644b8ca0",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "q4lite",
    "note": "strata-q4-lite test switch: skip the packed S8_K copies (runs the file-form kernels).",
@@ -64093,11 +64132,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "371b2ac15f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "371b2ac15f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (=1 never loads the MTP screen head)",
@@ -64159,8 +64198,8 @@
    "first_commit": "c80dc5c8c3",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite: set runs the shared expert on the main stream instead of the second stream (A/B and bug hunting).",
@@ -64208,8 +64247,8 @@
    "first_commit": "1a47ed2c80",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "5db791a263",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "q4lite",
    "note": "In a q4_lite build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are compiled in. CUDA: on by default, 0 turns them off at run time. HIP: they run only with STRATA_RDNA23=1 on the RX 7900 XT / RX 6700 XT, and 0 turns them off there; this switch alone turns nothing on (review M2). Not compiled into any other build.",
@@ -64302,11 +64341,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "ba3f128c55",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -64390,8 +64429,8 @@
    "first_commit": "9c6271dfcb",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": "b5d5ea9292",
+   "last_date": "2026-12-05",
    "status": "default",
    "owner": "q4lite",
    "note": "strata-q4-lite prompt batches on the int8 tensor cores (routed experts + dense projections, two int8 activation slices). Default ON on CUDA sm_80+ and on HIP gfx11 / gfx12 (WMMA iu8, register-direct kernels); 0 is the kill switch. OFF on sm_70/75, Pascal and RDNA2 and older (no int8 tensor path there). 1 = two slices, 2 = one slice.",
@@ -64586,8 +64625,8 @@
    "first_commit": "f2fb0fef81",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "ba3f128c55",
-   "last_date": "2026-12-08",
+   "last_commit": "f2fb0fef81",
+   "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite on HIP gfx11 / gfx12 with STRATA_Q4_PF_I8 on: 0 keeps the trunk projections of prompt batches (GDN in / out, attention, hyper-connection, PLE) on Ling's fp16 WMMA GEMM instead of the register-direct int8 kernel (default 1: the int8 kernel).",
@@ -64667,11 +64706,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -64700,11 +64739,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_PLE_BATCH)",
@@ -64773,11 +64812,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -64872,11 +64911,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "f02b12965d",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -64905,11 +64944,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "78c384e0ae",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "78c384e0ae",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_SCRATCH_ALIAS)",
@@ -64944,11 +64983,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "371b2ac15f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "badbb4de8b",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (=1 / =0 decides the MTP screen head; unset: on with the fast arch switches on CUDA; the old notes call it STRATA_Q4_MTP_AUTO_SCREEN)",
@@ -64977,11 +65016,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (SpecMoEOff++ CPU expert pool for experts in host RAM)",
@@ -65017,11 +65056,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] SpecMoEOff++ mapped-host doorbell hand-off (development switch)",
@@ -65050,11 +65089,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_SPECMOEOFF)",
@@ -65083,11 +65122,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] tuning knob of SpecMoEOff++",
@@ -65116,11 +65155,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] tuning knob of SpecMoEOff++ (staging buffer MiB)",
@@ -65149,11 +65188,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] SpecMoEOff++ statistics on stderr (diagnostic)",
@@ -65182,11 +65221,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "04bc7e1591",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] SpecMoEOff++ CPU pool thread count (default: physical cores, at most 16)",
@@ -65221,11 +65260,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "371b2ac15f",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "371b2ac15f",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy)",
@@ -65293,11 +65332,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "12a9fc29c4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "12a9fc29c4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default",
@@ -65326,11 +65365,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "12a9fc29c4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "12a9fc29c4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_Q4_SUBLAYER_MEGA)",
@@ -65868,8 +65907,8 @@
    "first_commit": "e6efa2b169",
    "first_date": "2026-11-19",
    "since": "v0.2.17",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "31a6e4abf3",
+   "last_date": "2026-12-06",
    "status": "default",
    "owner": "core",
    "note": "Q8_0 one-row kernel for decode; on for compute capability 12.0 cards, off elsewhere; bit-exact, decode +1.2% (RESULTS-BW-C.md); =0 is the way back",
@@ -66328,7 +66367,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
+   "last_commit": "80660181ee",
    "last_date": "2026-12-08",
    "status": "default",
    "owner": "core",
@@ -66944,11 +66983,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0a3511b4f4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0a3511b4f4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (the old notes call it STRATA_QSA_PATTN_K8V4)",
@@ -66977,11 +67016,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "9167150057",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] context length from which the QSA LSA scan runs (default 65536)",
@@ -67016,11 +67055,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "9167150057",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (QSA LSA scan; called from strata-q4-lite only)",
@@ -67049,11 +67088,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "9167150057",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_QSA_LSA_SCAN)",
@@ -67163,8 +67202,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "534802c8dc",
+   "last_date": "2026-11-22",
    "status": "default",
    "owner": "kernels/qsa_rows_bench.cpp",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:38=1); opt-in elsewhere; the variable overrides it",
@@ -67459,11 +67498,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0a3511b4f4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0a3511b4f4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (QSA verify-share in strata-q4-lite)",
@@ -67492,11 +67531,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0a3511b4f4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0a3511b4f4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "research",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] tuning knob of STRATA_QSA_VERIFY_SHARE",
@@ -67525,11 +67564,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0a3511b4f4",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0a3511b4f4",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "q4lite",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_QSA_VERIFY_SHARE)",
@@ -67558,11 +67597,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0674000284",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0674000284",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (the old notes call it STRATA_QSA_LSA_SEMANTIC)",
@@ -67591,11 +67630,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "0674000284",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "0674000284",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_QSA_WARD_LSA)",
@@ -67678,7 +67717,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "0674000284",
+   "last_commit": "71e109b844",
    "last_date": "2026-12-08",
    "status": "research",
    "owner": "kernels/cuda",
@@ -67729,7 +67768,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25036,
+     "line": 25060,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67768,7 +67807,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13440,
+     "line": 13464,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67801,7 +67840,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13443,
+     "line": 13467,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67834,7 +67873,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13444,
+     "line": 13468,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67867,7 +67906,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13442,
+     "line": 13466,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -67933,7 +67972,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13445,
+     "line": 13469,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68046,8 +68085,8 @@
    "first_commit": "556a2d9808",
    "first_date": "2026-12-06",
    "since": "v0.2.29",
-   "last_commit": "04bc7e1591",
-   "last_date": "2026-12-08",
+   "last_commit": "f32bbfb93f",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "hip",
    "note": "=1 (exactly) turns on the RX 7900 XT (gfx1100) / RX 6700 XT (gfx1031) speed path, strata and strata-q4-lite; any other card prints one refusal line and runs the default paths. Changes answers in the last bits; docs/AMD_HIP.md The Control sets it (with STRATA_RDNA23_EXACT=1) in the engine environment of a .strata build on a discrete gfx1100 (RX 7900 XT / XTX / GRE), engine 0.1.76 or newer; the engine's card guard takes the RX 7900 XT. STRATA_RDNA23=0 in the run config env or the environment turns that off (docs/QWEN4_35B.md section 15).",
@@ -69097,8 +69136,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "45daf80e66",
-   "last_date": "2026-12-09",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
@@ -69113,7 +69152,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22498,
+     "line": 22522,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69150,7 +69189,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22560,
+     "line": 22584,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69716,8 +69755,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "3b4c803c43",
-   "last_date": "2026-12-08",
+   "last_commit": "610e96ee36",
+   "last_date": "2026-12-04",
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] off unless set, not documented for users",
@@ -69892,7 +69931,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17807,
+     "line": 17831,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69986,13 +70025,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14345,
+     "line": 14369,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14347,
+     "line": 14371,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70027,13 +70066,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14346,
+     "line": 14370,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14346,
+     "line": 14370,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70074,7 +70113,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14349,
+     "line": 14373,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70179,13 +70218,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17704,
+     "line": 17728,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17705,
+     "line": 17729,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71515,7 +71554,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23893,
+     "line": 23917,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71548,7 +71587,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23896,
+     "line": 23920,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71977,8 +72016,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:34=2; sm_60 src/core/nv_defaults.cpp:47=2; sm_121 src/core/nv_defaults.cpp:76=2); opt-in elsewhere; the variable overrides it",
@@ -72026,7 +72065,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18568,
+     "line": 18592,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72143,7 +72182,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18464,
+     "line": 18488,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72225,7 +72264,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17603,
+     "line": 17627,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72258,7 +72297,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19335,
+     "line": 19359,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72291,7 +72330,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19325,
+     "line": 19349,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72371,11 +72410,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "6bd3ed3742",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (sm_100 defaults)",
@@ -72470,8 +72509,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "be0c00879d",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core/nv8211",
    "note": "0 = compute capability 12.0 turns off the released sm_120 bundle of nv_defaults (as in 0.1.75.1: this is NOT the 0.1.75.1 path, which keeps the bundle on) and keeps the #8211 parts off. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080 (other 12.0 cards: STRATA_SM120_5070 / STRATA_SM120_UNMEASURED); =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
@@ -72558,8 +72597,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "be0c00879d",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core/nv8211",
    "note": "0 = compute capability 12.1 (GB10, DGX Spark) turns off its released nv_defaults set (docs/DGX_SPARK_LINUX.md). 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 12.1; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
@@ -72597,8 +72636,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "be0c00879d",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core/nv8211",
    "note": "0 = Pascal turns off its released nv_defaults bundle (docs/OLDER_GPUS.md). 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 6.0 / 6.1; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
@@ -72727,8 +72766,8 @@
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "be0c00879d",
+   "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core/nv_defaults",
    "note": "PR #6529: 0 = Volta sm_70 turns off its released nv_defaults bundle. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 7.0; =0 keeps them off even with STRATA_NV8211=1. A V100 4K prompt was 4.8 % slower with them (review S6). REVIEW-NV 2026-12-07.",
@@ -72827,8 +72866,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "9167150057",
-   "last_date": "2026-12-08",
+   "last_commit": "017b6b8651",
+   "last_date": "2026-11-27",
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "The bitwise Turing (sm_75) kernel series is on by default for compute capability 7.5; =0 turns it off (0.2.22 default). No measured change on our 2080 Ti.",
@@ -72857,11 +72896,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "6bd3ed3742",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (sm_80 defaults)",
@@ -72937,7 +72976,7 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
+   "last_commit": "37822ff57d",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "core/nv_defaults",
@@ -72972,8 +73011,8 @@
    "first_commit": "a2ca43e53b",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "be0c00879d",
+   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "core/nv8211",
    "note": "Ada (compute capability 8.9, RTX 40): 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 8.9; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
@@ -73002,11 +73041,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "6bd3ed3742",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "core",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default; STRATA_Q4_ARCH=1 turns it on (exact form unless lossy) (sm_90 defaults)",
@@ -73115,8 +73154,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "5db791a263",
+   "last_date": "2026-12-07",
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx12 src/core/arch_defaults.cpp:58=3; gfx1151 (Windows) src/core/arch_defaults.cpp:102=3); opt-in elsewhere; the variable overrides it",
@@ -73145,7 +73184,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22012,
+     "line": 22036,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73200,13 +73239,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16040,
+     "line": 16064,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21982,
+     "line": 22006,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73251,7 +73290,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24793,
+     "line": 24817,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73531,13 +73570,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17890,
+     "line": 17914,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27290,
+     "line": 27314,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73591,7 +73630,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27340,
+     "line": 27364,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73661,7 +73700,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26162,
+     "line": 26186,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73959,13 +73998,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23809,
+     "line": 23833,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27293,
+     "line": 27317,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73998,7 +74037,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23810,
+     "line": 23834,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74031,7 +74070,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27278,
+     "line": 27302,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74064,7 +74103,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27383,
+     "line": 27407,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74153,13 +74192,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10867,
+     "line": 10891,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11027,
+     "line": 11051,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74194,7 +74233,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12270,
+     "line": 12294,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74293,7 +74332,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12975,
+     "line": 12999,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74340,11 +74379,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "44b6373362",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "44b6373362",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (split DFlash2 stage taps)",
@@ -74660,13 +74699,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16000,
+     "line": 16024,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23071,
+     "line": 23095,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -74745,7 +74784,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14474,
+     "line": 14498,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74835,13 +74874,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13096,
+     "line": 13120,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13873,
+     "line": 13897,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74921,7 +74960,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12932,
+     "line": 12956,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74965,7 +75004,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14294,
+     "line": 14318,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75005,7 +75044,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14292,
+     "line": 14316,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75078,7 +75117,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26133,
+     "line": 26157,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75306,7 +75345,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 28213,
+     "line": 28237,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -75777,7 +75816,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25661,
+     "line": 25685,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75858,7 +75897,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25699,
+     "line": 25723,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75936,7 +75975,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17485,
+     "line": 17509,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -76035,13 +76074,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11716,
+     "line": 11740,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17866,
+     "line": 17890,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77929,7 +77968,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23196,
+     "line": 23220,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77998,13 +78037,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10542,
+     "line": 10566,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10542,
+     "line": 10566,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -78049,7 +78088,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23113,
+     "line": 23137,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -78194,7 +78233,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12147,
+     "line": 12171,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -78524,13 +78563,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16204,
+     "line": 16228,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16218,
+     "line": 16242,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79281,37 +79320,37 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10451,
+     "line": 10475,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13331,
+     "line": 13355,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15816,
+     "line": 15840,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17501,
+     "line": 17525,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17792,
+     "line": 17816,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26405,
+     "line": 26429,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -79406,13 +79445,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27004,
+     "line": 27028,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 27041,
+     "line": 27065,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -79597,7 +79636,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26834,
+     "line": 26858,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -79699,13 +79738,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14063,
+     "line": 14087,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14081,
+     "line": 14105,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -79782,7 +79821,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13159,
+     "line": 13183,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -80042,11 +80081,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "44b6373362",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "44b6373362",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (UniEP compressed communication)",
@@ -80075,11 +80114,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "44b6373362",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "44b6373362",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (UniEP multicast; the old notes call the group STRATA_UNIEP)",
@@ -80108,11 +80147,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "44b6373362",
-   "first_date": "2026-12-08",
+   "first_commit": null,
+   "first_date": null,
    "since": null,
-   "last_commit": "44b6373362",
-   "last_date": "2026-12-08",
+   "last_commit": null,
+   "last_date": null,
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_UNIEP_MULTICAST)",
@@ -80442,7 +80481,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10805,
+     "line": 10829,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -80629,8 +80668,8 @@
    "first_commit": "a14c910fe6",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
-   "last_commit": "6bd3ed3742",
-   "last_date": "2026-12-08",
+   "last_commit": "27c4aa3a2a",
+   "last_date": "2026-12-07",
    "status": "default",
    "owner": "core",
    "note": "enabled by default on sm_86, gfx12, sm_121 via engine/src/core/nv_defaults.cpp:74,103,135,217 (read in verify.cpp:1419,1426)",
@@ -81636,7 +81675,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17721,
+     "line": 17745,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81670,7 +81709,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17718,
+     "line": 17742,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81858,7 +81897,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17808,
+     "line": 17832,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81897,7 +81936,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12855,
+     "line": 12879,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
