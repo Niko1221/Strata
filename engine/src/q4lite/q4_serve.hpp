@@ -66,6 +66,7 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
+    bool picture_reuse = false;                       // STRATA_Q4_PICTURE_REUSE / --picture-reuse: a conversation with pictures continues the resident state when its pictures are unchanged (off = a picture request reads from 0, as before)
 };
 
 namespace serve_detail {
@@ -314,7 +315,7 @@ inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, M
 }
 
 // The device M-RoPE table for this request: a picture request's own; a text request puts the identity back when the last one left a picture's (the resident cells were rotated by that picture's
-// positions: the caller then starts from an empty context).  `dirty` follows the table.  Returns true when the table was changed back (the caller drops its resident conversation).
+// positions: pics_match decides whether they may be continued).  `dirty` follows the table.  Returns true when the table was changed back.
 inline bool mm_table_for(Q4Engine& E, bool mm_req, const MmPrompt& mp, bool& dirty, std::string& err, bool& failed) {
     failed = false;
     if (mm_req) {
@@ -328,6 +329,43 @@ inline bool mm_table_for(Q4Engine& E, bool mm_req, const MmPrompt& mp, bool& dir
         return true;
     }
     return false;
+}
+
+// Prefix reuse for conversations with pictures.  Every picture is the same <|image_pad|> id, so equal token ids do not say the pictures are equal.  What the resident state holds is
+// remembered per picture: where it starts, how long it is, and a hash of its rows and M-RoPE positions.  A request continues the state only when its pictures below the resident position are exactly
+// those; the positions of every resident cell are then the same as a full read would give (the table past a picture continues with its delta, q4_vision.hpp).
+struct PicSpan {
+    int start = 0, len = 0;
+    uint64_t hash = 0;
+    bool operator==(const PicSpan& o) const { return start == o.start && len == o.len && hash == o.hash; }
+};
+inline uint64_t fnv1a(uint64_t h, const void* p, size_t n) {
+    const unsigned char* b = static_cast<const unsigned char*>(p);
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+inline std::vector<PicSpan> pic_spans(const MmPrompt& mp) {   // empty for a text request
+    std::vector<PicSpan> v;
+    const int n = static_cast<int>(mp.row.size());
+    for (int i = 0; i < n;) {
+        if (!mp.row[static_cast<size_t>(i)]) { ++i; continue; }
+        PicSpan s;
+        s.start = i;
+        s.hash = 14695981039346656037ull;
+        for (; i < n && mp.row[static_cast<size_t>(i)]; ++i) {
+            s.hash = fnv1a(s.hash, mp.row[static_cast<size_t>(i)], static_cast<size_t>(mp.D) * sizeof(float));
+            s.hash = fnv1a(s.hash, &mp.table[static_cast<size_t>(i) * 3], 3 * sizeof(mp.table[0]));
+            ++s.len;
+        }
+        v.push_back(s);
+    }
+    return v;
+}
+inline bool pics_match(const std::vector<PicSpan>& held, const std::vector<PicSpan>& now, int fed) {   // the pictures that start below position `fed` are the same
+    size_t a = 0, b = 0;
+    while (a < held.size() && held[a].start < fed) ++a;
+    while (b < now.size() && now[b].start < fed) ++b;
+    return a == b && std::equal(held.begin(), held.begin() + static_cast<std::ptrdiff_t>(a), now.begin());
 }
 
 // the picture rows of the prefill chunk done .. done+n go to the engine's next forward() (rows of text tokens stay null)
@@ -376,6 +414,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    std::vector<PicSpan> pics; // the pictures of the resident state
     std::vector<float> lg;
     std::vector<int> cnt;
     if (spec && cfg.lookup.enabled()) {
@@ -419,8 +458,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
-        // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
-        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        // ---- the M-RoPE table: a picture request has its own; a text request puts the identity back (whether the resident state may be continued is pics_match's question below)
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf) && !cfg.picture_reuse) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        const std::vector<PicSpan> now_pics = pic_spans(mp);
         // ---- prefix reuse
         int common = 0;
         {
@@ -428,7 +468,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             while (common < m && tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
+        if (fed > 0 && E.pos() == fed && common >= fed && fed < T0 && (cfg.picture_reuse ? pics_match(pics, now_pics, fed) : !mm_req)) start = fed;   // the resident state is a prefix of this prompt (a picture request only with picture_reuse, and then only when its pictures are the resident ones)
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
             E.reset();
@@ -441,8 +481,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
         }
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
-        if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
+        if (spec) spec->resume_at(mm_req ? 0 : start);   // keeps the drafter only when it covers exactly the resident positions (a picture request does not use it)
         tok.assign(q.ids.begin(), q.ids.end());
+        pics = now_pics;
         if (start > 0) proto("RESUME %d", start);
 
         // ---- prefill, in chunks

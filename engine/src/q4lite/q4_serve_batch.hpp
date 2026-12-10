@@ -47,6 +47,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::vector<float> colg;    // the logits of a BCO prompt's last token, kept for that BGEN (valid while the slot holds exactly that prompt: colg_ok)
         bool colg_ok = false;
         std::string held;           // a BGEN that arrived while the slot was still reading its BCO prompt
+        std::vector<PicSpan> pics;  // the pictures of the slot's conversation (only a single request brings any)
     };
     std::vector<Sl> sl(S);
     std::deque<int> adm;            // slots being read, oldest first
@@ -77,7 +78,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         Sl& s = sl[0];
         E.select_slot(0);
-        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf) && !cfg.picture_reuse) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+        const std::vector<PicSpan> now_pics = pic_spans(mp);
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         int common = 0;
@@ -86,10 +88,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             while (common < m && s.tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
+        if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0 && (cfg.picture_reuse ? pics_match(s.pics, now_pics, s.fed) : !mm_req)) start = s.fed;
         if (start == 0) { E.reset(); s.fed = 0; }
-        if (spec) spec->resume_at(start);
+        if (spec) spec->resume_at(mm_req ? 0 : start);
         s.tok.assign(q.ids.begin(), q.ids.end());
+        s.pics = now_pics;
+        if (cfg.picture_reuse) s.colg_ok = false;   // the slot's conversation is now this prompt
         if (start > 0) proto("RESUME %d", start);
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         int done = start, last_off = 0, last_n = 0;
@@ -177,13 +181,13 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
         if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
-        if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
+        if (mm_dirty) {   // the last single request was a picture: the identity table back (slot 0 starts over, its cells were rotated by the picture's positions; with picture_reuse it keeps its conversation, and only a request with the same pictures continues it)
             std::string e2;
             bool mf = false;
             const MmPrompt none;
             mm_table_for(E, false, none, mm_dirty, e2, mf);
             if (mf) { proto("ERR image: %s", e2.c_str()); return; }
-            sl[0].tok.clear(); sl[0].fed = 0; sl[0].colg_ok = false;
+            if (!cfg.picture_reuse) { sl[0].tok.clear(); sl[0].fed = 0; sl[0].colg_ok = false; }
         }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return; }
@@ -225,11 +229,12 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         s.colg.clear();
         s.colg.shrink_to_fit();
         int start = 0;
-        if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
+        if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0 && (!cfg.picture_reuse || pics_match(s.pics, {}, s.fed))) start = s.fed;   // a slot request is text
         E.select_slot(k);
         if (start == 0) { E.reset(); s.fed = 0; }
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
+        s.pics.clear();
         s.start = start;
         s.done = start;
         s.lg.clear();
