@@ -2927,6 +2927,10 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
         if (j0 + u >= m.rpw) break;
         const int64_t b = m.row0 + 32 * (j0 + u) + lane;
         const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        const unsigned same = __match_any_sync(0xffffffffu, bin);
+        if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&h[warp][bin], __popc(same) * R);
+#else
         // the scores share their top bits: the lanes on the first lane's bin in one atomic (no __match_any_sync on 6.x)
         const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);
         if (pend) {
@@ -2936,6 +2940,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
             else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
         }
+#endif
         if (bin >= 0 && b == m.n_bid) atomicAdd(&h[warp][bin], m.wtail - R);
       }
     }
@@ -4353,38 +4358,65 @@ static bool scores_dx_device(int& sms) {
 }
 
 template <int NQ>
-static void scores_dx_launch(const float* pooled, const float* q_idx, const int32_t* steps, int64_t max_blocks,
+static bool scores_dx_launch(const float* pooled, const float* q_idx, const int32_t* steps, int64_t max_blocks,
                              float* scores, int sms, cudaStream_t st) {
     const size_t smem = (size_t) (DX_NB * DX_KS + NQ * IDX_HEADS * IDX_DIM + NQ * IDX_HEADS * DX_NB) * sizeof(float);
-    static thread_local int per_sm[64][9] = {};          // CTAs per multiprocessor, by device and NQ
+    static thread_local int per_sm[64][17] = {};          // CTAs per multiprocessor, by device and NQ (1..8, 16)
     int dev = 0;
     cudaGetDevice(&dev);
     int& occ = per_sm[dev & 63][NQ];
-    if (occ == 0 && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, block_scores_dx_kernel<NQ>, DX_T, smem) !=
-                         cudaSuccess || occ < 1)) {
-        cudaGetLastError();
-        occ = 2;
+    if (occ == 0) {
+        // The 48 KB launch limit counts the kernel's static shared memory (s_nbid) too.  Past it the launch needs the
+        // opt-in, which a pre-Volta card does not keep: an sm_60 answers 65536 and accepts the cudaFuncSetAttribute,
+        // then fails the LAUNCH with "invalid argument" (fused_gr.cu) - so below cc 7 such an NQ is refused (occ -1).
+        cudaFuncAttributes fa{};
+        const bool fa_ok = cudaFuncGetAttributes(&fa, block_scores_dx_kernel<NQ>) == cudaSuccess;
+        const size_t total = smem + (fa_ok ? fa.sharedSizeBytes : 0);
+        const bool big = !fa_ok || total > 48 * 1024;
+        if (big) {
+            int cc = 0, optin = 0;
+            const bool ok = fa_ok && cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            strata::cc_major_of(cc) >= 7 &&
+                            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                            (size_t) optin >= total &&
+                            cudaFuncSetAttribute(block_scores_dx_kernel<NQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) == cudaSuccess;
+            if (!ok) {
+                cudaGetLastError();
+                occ = -1;
+            }
+        }
+        if (occ == 0 && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, block_scores_dx_kernel<NQ>, DX_T, smem) !=
+                             cudaSuccess || occ < 1)) {
+            cudaGetLastError();
+            occ = big ? -1 : 2;   // an opt-in launch whose occupancy cannot be read is not risked
+        }
     }
+    if (occ < 0) return false;
     const int64_t tiles = (max_blocks + DX_NB - 1) / DX_NB, want = (int64_t) occ * sms;
     const unsigned grid = (unsigned) (want < tiles ? want : tiles);
     block_scores_dx_kernel<NQ><<<grid, DX_T, smem, st>>>(pooled, q_idx, steps, max_blocks, scores);
+    return true;
 }
 
 static bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                 int64_t nq, int64_t max_blocks, float* scores, void* stream) {
     int sms = 0;
-    if (nq < 1 || nq > MQ || !scores_dx_device(sms)) return false;
+    if (nq < 1 || (nq > MQ && nq != 2 * MQ) || !scores_dx_device(sms)) return false;
     const cudaStream_t st = (cudaStream_t) stream;
+    bool launched = false;
     switch (nq) {
-        case 1: scores_dx_launch<1>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 2: scores_dx_launch<2>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 3: scores_dx_launch<3>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 4: scores_dx_launch<4>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 5: scores_dx_launch<5>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 6: scores_dx_launch<6>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        case 7: scores_dx_launch<7>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
-        default: scores_dx_launch<8>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 1: launched = scores_dx_launch<1>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 2: launched = scores_dx_launch<2>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 3: launched = scores_dx_launch<3>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 4: launched = scores_dx_launch<4>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 5: launched = scores_dx_launch<5>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 6: launched = scores_dx_launch<6>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 7: launched = scores_dx_launch<7>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 8: launched = scores_dx_launch<8>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        case 16: launched = scores_dx_launch<16>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
+        default: return false;
     }
+    if (!launched) return false;
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (dx): %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -4470,7 +4502,7 @@ void qsa_block_scores_long(const float* pooled, const float* dead, const float* 
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R && scores_multi_on() &&
-        nq <= MQ && active_blocks <= 0 &&
+        (nq <= MQ || nq == 2 * MQ) && active_blocks <= 0 &&
         qsa_block_scores_dx(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream))
         return;
 #endif
