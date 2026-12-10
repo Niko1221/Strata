@@ -89,9 +89,9 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
             self.assertFalse(F.parallel_offered("Ultra", backend))
             self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend=backend), 1)
             self.assertEqual(F.parallel_args(32, "Ultra", backend), [])
-            self.assertNotIn("--ple-io", F.STRATA_SERVE_FLAGS)
+            self.assertEqual(F.STRATA_SERVE_FLAGS["--ple-io"], 1)
             self.assertNotIn("--mtp-screen", F.STRATA_SERVE_FLAGS)
-            self.assertIn("--ple-io", F.STRATA_SERVE_IGNORED)
+            self.assertNotIn("--ple-io", F.STRATA_SERVE_IGNORED)
 
             gguf_args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/p", profile="/m/prof.bin", ctx=32768, backend=backend)
             self.assertEqual(gguf_args[gguf_args.index("--prefill") + 1], "4096")
@@ -102,7 +102,7 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
                 F.write_uniform_profile(p)
                 self.assertEqual(p.read_bytes(), _expected_uniform_bytes())
 
-            # strata_engine_args drops --ple-io (quietly), --mtp-screen, and --parallel identically to base
+            # PLE mode reaches CUDA and HIP; Halo-only screen and parallel stay gated.
             cfg = {
                 "exe": F.exe_reference("Ultra", backend or "cuda"),
                 "arch": F.ARCH,
@@ -112,7 +112,10 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
                          "--ple-io", "mmap", "--mtp-screen", "--parallel", "32"],
             }
             out = K.strata_engine_args(cfg, announce=False)
-            self.assertNotIn("--ple-io", out)
+            if (backend or "cuda") in ("cuda", "hip"):
+                self.assertEqual(out[out.index("--ple-io") + 1], "mmap")
+            else:
+                self.assertNotIn("--ple-io", out)
             self.assertNotIn("--mtp-screen", out)
             self.assertNotIn("--parallel", out)
 
