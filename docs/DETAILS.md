@@ -1229,8 +1229,12 @@ it marks, which leaves frame 0 unpaired and shifts every label; with it, answers
 **Any length is one request.** `strata-vision` reads the video's length and plans within a budget: every frame at 2 fps
 and up to 768 tokens per pair (Qwen's own default, qwen-vl-utils) while that fits, then smaller frames down to 128 per pair, then a lower frame rate spread
 over the whole video. The budget is 60% of the context (at most 224K, the Qwen3.8-Flash-Next card's setting for
-hour-scale video), shared by the videos of one request. It encodes 64 frames at a time, so its memory does not grow
-with the length.
+hour-scale video), shared by the videos of one request. It reads and encodes one frame pair at a time, so its memory
+does not grow with the length.
+
+The CPU, NVIDIA and AMD picture readers read videos. The Mac (Metal) and Intel GPU readers answer that they cannot yet,
+and so do the models whose engine reads pictures itself (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4 on
+strata-q4-lite).
 
 | `"vision"` key | Default | What it does |
 | --- | --- | --- |
@@ -1256,6 +1260,10 @@ tokens, the default before it became 768):
 | 36 s, 1080p | 39K (64K context) | 72 (2 fps) | 16,128 | GPU 8.6 s |
 | 10 min, 540p | 39K (64K context) | 614 (~1 fps) | 36,840 | GPU 21 s |
 | 10 min, 540p | 157K (256K context) | 1,200 (2 fps) | 158,400 | GPU 71 s (peak 859 MB of RAM) |
+
+The table was measured with the llama.cpp-based encoder that 0.2.16 replaced. Strata's own picture reader on the same
+10-second clip at 448 tokens per pair (2,530 tokens, 10 pairs): RTX 5070 Ti 1.5 s, i9-13900K 16 threads 17.2 s; per pair
+its rows match the llama.cpp-based encoder's at a mean cosine of 0.9999 or more.
 
 - The 10-second clip, asked to describe it in order and what lies on the counter and when: the scene right, "a
   revolver ... at the 6-second mark" (in view from ~6 s); 6.4 s for the whole request with the GPU encoder.

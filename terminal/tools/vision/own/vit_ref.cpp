@@ -186,6 +186,13 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     if (!read_t(gg, "v.patch_embd.weight", w0, err)) return false;
     if (g.patch_taps == 2) {
         if (!read_t(gg, "v.patch_embd.weight.1", w1, err)) return false;
+        // a video's frame pair: [tap 0 | tap 1] per output row, against [first frame | second frame] per patch
+        const size_t K0 = (size_t) 3 * g.patch * g.patch, rows = w0.size() / K0;
+        patch_w2_.resize(2 * w0.size());
+        for (size_t d = 0; d < rows; ++d) {
+            std::copy(w0.begin() + d * K0, w0.begin() + (d + 1) * K0, patch_w2_.begin() + 2 * d * K0);
+            std::copy(w1.begin() + d * K0, w1.begin() + (d + 1) * K0, patch_w2_.begin() + (2 * d + 1) * K0);
+        }
         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
     }
     patch_w_ = std::move(w0);
@@ -233,19 +240,25 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
         tx[(size_t) t] = 2 * (b % nbx) + r % 2;
     }
 
-    // ---- patch embedding: im2col in merge order, one GEMM ----
+    // ---- patch embedding: im2col in merge order, one GEMM (a video's frame pair: both frames' patches side by side, against both taps) ----
     const int K0 = 3 * P * P;
-    std::vector<float> A((size_t) N * K0);
+    const bool pair = !img.chw1.empty();
+    if (pair && (patch_w2_.empty() || img.chw1.size() != img.chw.size())) { err = patch_w2_.empty() ? "this tower has one temporal tap: it cannot read a video" : "the frames of a pair differ in size"; return false; }
+    const int K = pair ? 2 * K0 : K0;
+    std::vector<float> A((size_t) N * K);
     const size_t plane = (size_t) img.w * img.h;
     parallel_for(N, nth, [&](int t) {
-        float* a = &A[(size_t) t * K0];
+        float* a = &A[(size_t) t * K];
         const int py = ty[(size_t) t], px = tx[(size_t) t];
-        for (int c = 0; c < 3; ++c)
-            for (int ky = 0; ky < P; ++ky)
-                std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+        for (int f = 0; f < (pair ? 2 : 1); ++f) {
+            const float* src = f ? img.chw1.data() : img.chw.data();
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) f * K0 + (size_t) c * P * P + (size_t) ky * P, &src[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+        }
     });
     std::vector<float> x((size_t) N * D);
-    gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+    gemm(A.data(), (size_t) K, N, K, pair ? patch_w2_.data() : patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
     A.clear();
     A.shrink_to_fit();
 

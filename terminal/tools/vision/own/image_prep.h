@@ -26,6 +26,7 @@ struct ImageU8 {
 struct PreparedImage {
     int w = 0, h = 0;               // the size the tower sees (multiples of patch * merge)
     std::vector<float> chw;         // 3 * h * w, normalised, channel planes
+    std::vector<float> chw1;        // a video's second frame of the temporal patch, as chw (empty: a still picture, fed to both taps)
 };
 
 struct Size2 {

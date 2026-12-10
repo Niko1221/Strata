@@ -748,8 +748,8 @@ class VideoParts(unittest.TestCase):
 
         def encode_video(self, source, opts, keep=()):
             self.opts.append(opts)
-            # "<0.2 seconds>" (two text ids), then two frame pairs of 2 and 4 cells between start/end ids 900/901
-            return self.vid, 6, [[70, 71], [900], 2, [901, 72], [900], 4, [901]]
+            # two frame pairs: at 0.2 s of 2 cells, at 1.2 s of 4
+            return self.vid, 6, [("0.2", 2), ("1.2", 4)]
 
     def setUp(self):
         self.tok = ByteTokenizer()
@@ -773,11 +773,13 @@ class VideoParts(unittest.TestCase):
         ids, _, _ = self.svc.prepare(msgs, None, {})
         self.assertNotIn(self.vpad, ids)
         self.assertEqual(ids.count(self.pad), 6)
-        i = ids.index(70)
-        self.assertEqual(ids[i:i + 13], [70, 71, 900, self.pad, self.pad, 901, 72, 900] + [self.pad] * 4 + [901])
+        # as the Qwen3-VL processor writes it: per pair "<t seconds>", <|vision_start|>, the cells, <|vision_end|>
+        want = (self.tok.encode("<0.2 seconds>") + [self.start] + [self.pad] * 2 + [self.end] +
+                self.tok.encode("<1.2 seconds>") + [self.start] + [self.pad] * 4 + [self.end])
+        i = next(i for i in range(len(ids)) if ids[i:i + len(want)] == want)
         # the template's own <|vision_start|> / <|vision_end|> went with the marker
         self.assertNotEqual(ids[i - 1], self.start)
-        self.assertNotEqual(ids[i + 13], self.end)
+        self.assertNotEqual(ids[i + len(want)], self.end)
         self.assertEqual(self.vision.opts, [{"fps": 1}])
         self.assertEqual(Path(self.svc.embeddings.path).read_bytes(), b"VV")
         self.assertEqual((self.vision.context, self.vision.videos_in_request), (CTX, 1))
@@ -826,9 +828,10 @@ class VideoParts(unittest.TestCase):
 
     def test_layout_and_options(self):
         from serve.server import VIDEO_DEFAULTS, VIDEO_FALLBACK_TOTAL, VIDEO_MAX_TOTAL, Vision
-        self.assertEqual(Vision.parse_layout("T1,2;I98;T3;I4"), [[1, 2], 98, [3], 4])
-        with self.assertRaises(ValueError):
-            Vision.parse_layout("X1")
+        self.assertEqual(Vision.parse_layout("0.5:98;1.5:4"), [("0.5", 98), ("1.5", 4)])
+        for bad in ("X1", "T1,2;I98", "0.5:0", "-1:4", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Vision.parse_layout(bad)
         v = Vision.__new__(Vision)
         v.video = dict(VIDEO_DEFAULTS)
         self.assertEqual(v.video_options({"fps": "1", "max_frames": 8}),
@@ -850,7 +853,7 @@ class VideoParts(unittest.TestCase):
         v.dir, v.lock, v.cache, v.video = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}, \
             dict(VIDEO_DEFAULTS)
         v.proc = mock.Mock()
-        v.proc.stdout.readline.side_effect = ["OK 6 2 4 120\n", "LAYOUT T5;I2;T6;I4\n"]
+        v.proc.stdout.readline.side_effect = ["OK 6 2 4 120\n", "LAYOUT 0.5:2;1.5:4\n"]
         with mock.patch.object(Vision, "load", return_value=b"mp4"):
             path, n, layout = v.encode_video("x", {"max_frames": 4})
             again = v.encode_video("x", {"max_frames": 4})          # cached: the encoder is not asked twice
@@ -858,7 +861,7 @@ class VideoParts(unittest.TestCase):
         # fps, frames, max side, tokens per pair, the whole video's budget, min per pair, then names relative to the
         # encoder's directory (#480)
         self.assertRegex(line, r"^ENCV 2 4 0 768 12288 128 [0-9a-f]{32}\.vid [0-9a-f]{32}\.sve\n$")
-        self.assertEqual((n, layout), (6, [[5], 2, [6], 4]))
+        self.assertEqual((n, layout), (6, [("0.5", 2), ("1.5", 4)]))
         self.assertEqual(again, (path, n, layout))
         self.assertEqual(v.proc.stdin.write.call_count, 1)
         shutil_rmtree(v.dir)

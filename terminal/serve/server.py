@@ -3854,16 +3854,20 @@ class Vision:
                 self.cache.pop(old)[0].unlink(missing_ok=True)
 
     @staticmethod
-    def parse_layout(text: str) -> list:
-        """strata-vision's LAYOUT -> [list of text token ids | int image cells, ...] in prompt order."""
+    def parse_layout(text: str) -> list[tuple[str, int]]:
+        """strata-vision's LAYOUT ("<seconds>:<cells>;..." per frame pair) -> [(seconds as the encoder wrote it, image cells), ...] in
+        prompt order.  The prompt builder writes each pair's "<t seconds>" text and markers around its cells."""
         out = []
         for item in filter(None, text.split(";")):
-            if item[0] == "I":
-                out.append(int(item[1:]))
-            elif item[0] == "T":
-                out.append([int(t) for t in item[1:].split(",") if t])
-            else:
-                raise ValueError("the vision encoder sent a bad video layout")
+            t, _, n = item.partition(":")
+            try:
+                if float(t) < 0 or int(n) <= 0:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("the vision encoder sent a bad video layout") from None
+            out.append((t, int(n)))
+        if not out:
+            raise ValueError("the vision encoder sent a bad video layout")
         return out
 
     def video_options(self, opts: dict) -> dict:
@@ -3889,8 +3893,8 @@ class Vision:
 
     def encode_video(self, source: str | bytes, opts: dict | None = None, keep=()) -> tuple[Path, int, list]:
         """-> (embeddings file: one SVE1 record per frame pair, number of image cells, layout).  The layout replaces
-        the template's <|vision_start|><|video_pad|><|vision_end|>: text token ids (each pair's "<t seconds>" and its
-        <|vision_start|> / <|vision_end|>) and image cell counts, in order.  `source`: what load() reads, or the
+        the template's <|vision_start|><|video_pad|><|vision_end|>: per frame pair its time (seconds) and image cells,
+        in order (see parse_layout).  `source`: what load() reads, or the
         video's bytes (an http(s) URL is downloaded before, outside the FIFO).  `keep` as for encode()."""
         data = source if isinstance(source, bytes) else self.load(source)
         o = self.video_options(opts or {})
@@ -6298,9 +6302,9 @@ class Service:
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                # A video's <|vision_start|><|video_pad|><|vision_end|> is replaced whole by its layout: each frame pair's
-                # "<t seconds>" text and start/end markers, and one <|image_pad|> per cell - the engine places image rows
-                # at image pads (and its PLE reads the image id there, as llama.cpp does for any embedding input).
+                # A video's <|vision_start|><|video_pad|><|vision_end|> is replaced whole by its layout, as the Qwen3-VL processor
+                # writes it: per frame pair "<t seconds>", <|vision_start|>, one <|image_pad|> per cell, <|vision_end|> - the engine
+                # places image rows at image pads (and its PLE reads the image id there, as llama.cpp does for any embedding input).
                 literal = self.tok.encode(IMAGE_PAD, parse_special=False)
                 vliteral = self.tok.encode(VIDEO_PAD, parse_special=False)
                 out, k, kv, j = [], 0, 0, 0
@@ -6318,8 +6322,8 @@ class Service:
                             raise ValueError("the prompt and its videos do not match")
                         path, _, layout = encoded_v[kv]
                         out.pop()                                          # the template's <|vision_start|>
-                        for item in layout:
-                            out += [pad] * item if isinstance(item, int) else item
+                        for seconds, cells in layout:
+                            out += self.tok.encode(f"<{seconds} seconds>", parse_special=False) + [start] + [pad] * cells + [end]
                         records.append(path)
                         kv += 1
                         if j + 1 < len(ids) and ids[j + 1] == end:         # and its <|vision_end|>
