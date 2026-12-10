@@ -321,7 +321,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.preset:
         s.name = s.name or a.preset
     if a.model_path:
-        s.model_path = str(Path(a.model_path).expanduser())
+        s.model_path = str(Path(a.model_path).expanduser().absolute())
         if not a.model:
             s.family = s.model = None
             s.custom_id = s.custom_label = None
