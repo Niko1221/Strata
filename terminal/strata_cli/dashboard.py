@@ -749,7 +749,7 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
 
     top = _visual_pair(_visual_panel(hero, "THROUGHPUT", cyan, color),
                        _visual_panel(gpu_lines, f"GPUS · {len(indices)} "
-                                     f"{'selected' if selected else 'reported'}", green, color))
+                                     f"{'selected' if selected_keys else 'reported'}", green, color))
     middle = _visual_panel(context_lines, "CONTEXT / BATCHING", violet, color)
     lower_height = max(lower_rows + 2, height - 23)
     lower = _visual_pair(_visual_panel(slot_lines, "PARALLEL SLOTS", amber, color,

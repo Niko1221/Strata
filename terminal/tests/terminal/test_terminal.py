@@ -1446,6 +1446,18 @@ class HeadlessMonitorTests(unittest.TestCase):
                 await pilot.press("q")
         asyncio.run(exercise())
 
+    def test_device_identity_carries_the_family_only_when_the_row_names_one(self):
+        # a card's number is its family's own (docs/REPLICAS.md): two families sharing a number are two cards,
+        # so their selections keep two identities; a row with no family (an old server, a non-replica run)
+        # keeps the plain number its selection always had.
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": "cuda"}), ("device", "cuda:0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": "hip"}), ("device", "hip:0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0}), ("device", "0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": None}), ("device", "0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 3, "backend": ""}), ("device", "3"))
+        self.assertEqual(MonitorApp._identity("slot", {"slot": 7}), ("slot", "7"))
+        self.assertEqual(MonitorApp._identity("live", {"id": "finishing-1"}), ("live", "finishing-1"))
+
     def test_table_keys_and_device_identity_survive_reorder(self):
         initial = four_gpu_snapshot()
         initial["work"]["requests"] = [{"id": f"r{i:02d}", "state": "queued"} for i in range(20)]
