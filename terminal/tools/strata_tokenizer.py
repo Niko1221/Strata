@@ -173,7 +173,8 @@ def pre_tokenizer_kind(pre) -> str | None:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None,
+                 ignore_merges: bool | None = None):
         self.tokens = tokens
         self.pre = pre
         # the tokenizer.json's text normalizer: "nfc" (Ling-3.2-Air) composes the text between special tokens before it is split; None applies none
@@ -181,8 +182,9 @@ class Tokenizer:
             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
         self.nfc = normalizer == "nfc"
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
-        # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
-        self.ignore_merges = pre in IGNORE_MERGES_PRES
+        # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).  An explicit ignore_merges (from a
+        # converted pack's tokenizer.json) overrides the pre-type default.
+        self.ignore_merges = (pre in IGNORE_MERGES_PRES) if ignore_merges is None else bool(ignore_merges)
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).

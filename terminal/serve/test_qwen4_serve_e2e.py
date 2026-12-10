@@ -43,7 +43,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def small_tokenizer(out: Path):
+def small_tokenizer(out: Path, *, pre: str = "qwen4", extra_vocab: tuple[str, ...] = (), hf_ignore_merges: bool = False):
     """The real file's shape (a Split with the Qwen3.5 pattern, ByteLevel, special and plain added tags) on a 256-byte vocabulary, written by extract_hf like setup does."""
     b2u = strata_tokenizer.bytes_to_unicode()
     vocab = {b2u[b]: b for b in range(256)}
@@ -51,18 +51,24 @@ def small_tokenizer(out: Path):
     for a, b in (("h", "e"), ("he", "l"), ("hel", "l"), ("hell", "o")):
         merges.append(f"{a} {b}")
         vocab[a + b] = len(vocab)
+    for tok in extra_vocab:
+        if tok not in vocab:
+            vocab[tok] = len(vocab)
     n = len(vocab)
     added = [{"id": n + i, "content": t, "special": t in SPECIAL} for i, t in enumerate(SPECIAL + TAGS)]
+    model = {"type": "BPE", "vocab": vocab, "merges": merges}
+    if hf_ignore_merges:
+        model["ignore_merges"] = True
     hf = {"version": "1.0", "added_tokens": added, "normalizer": {"type": "NFC"},
           "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": strata_tokenizer.QWEN35_PATTERN}, "behavior": "Isolated", "invert": False},
                                                                     {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]},
-          "model": {"type": "BPE", "vocab": vocab, "merges": merges}}
+          "model": model}
     raw = out / "raw"
     raw.mkdir(parents=True)
     (raw / "tokenizer.json").write_text(json.dumps(hf), encoding="utf-8")
     (raw / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
     (raw / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
-    strata_tokenizer.extract_hf(raw, out / "pack", pre="qwen35")
+    strata_tokenizer.extract_hf(raw, out / "pack", pre=pre)
     tok_dir = out / "pack" / "tokenizer"
     tokens = [None] * (max(a["id"] for a in added) + 1)
     for t, i in json.loads((tok_dir / "vocab.json").read_text(encoding="utf-8")).items():
@@ -70,7 +76,8 @@ def small_tokenizer(out: Path):
     types = json.loads((tok_dir / "token_type.json").read_text())
     cfg = json.loads((tok_dir / "tokenizer.json").read_text(encoding="utf-8"))
     merges_txt = (tok_dir / "merges.txt").read_text(encoding="utf-8").split("\n")
-    return tok_dir, strata_tokenizer.Tokenizer(tokens, merges_txt, types, cfg["pre"], cfg["special_ids"]), {a["content"]: a["id"] for a in added}
+    return tok_dir, strata_tokenizer.Tokenizer(tokens, merges_txt, types, cfg["pre"], cfg["special_ids"],
+                                             normalizer=cfg.get("normalizer"), ignore_merges=cfg.get("ignore_merges")), {a["content"]: a["id"] for a in added}, vocab
 
 
 def post_json(url, body, timeout=30.0):
@@ -93,10 +100,11 @@ def get_json(url, timeout=10.0):
 
 
 class Harness:
-    def __init__(self, tmp: Path, scripts: list[str], *, env: dict | None = None, extra_args: list | None = None, cfg_extra: dict | None = None, parallel_ready: bool = False):
+    def __init__(self, tmp: Path, scripts: list[str], *, env: dict | None = None, extra_args: list | None = None, cfg_extra: dict | None = None, parallel_ready: bool = False,
+                 tok_pre: str = "qwen4", extra_vocab: tuple[str, ...] = (), hf_ignore_merges: bool = False):
         self.tmp = tmp
         self.parallel_ready = parallel_ready
-        self.tok_dir, self.tok, self.ids = small_tokenizer(tmp / "tok")
+        self.tok_dir, self.tok, self.ids, self.vocab = small_tokenizer(tmp / "tok", pre=tok_pre, extra_vocab=extra_vocab, hf_ignore_merges=hf_ignore_merges)
         self.record_path = tmp / "gens.log"
         script_path = tmp / "scripts.json"
         script_path.write_text(json.dumps([self.tok.encode(s, parse_special=True) for s in scripts]), encoding="utf-8")
@@ -158,13 +166,17 @@ class Harness:
 
     def gens(self):
         """The GEN lines the engine got: [(key words, prompt text)]."""
+        return [(keys, self.tok.decode(ids)) for keys, ids in self.gen_ids()]
+
+    def gen_ids(self):
+        """The GEN lines the engine got: [(key words, token ids)]."""
         out = []
         if not self.record_path.exists():
             return out
         for line in self.record_path.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             ids = [int(x) for x in parts[-1].split(",")]
-            out.append((parts[2:-1], self.tok.decode(ids)))
+            out.append((parts[2:-1], ids))
         return out
 
 
@@ -277,6 +289,32 @@ class Serve(unittest.TestCase):
                         finish = ch.get("finish_reason") or finish
         self.assertEqual(text, "hello")
         self.assertEqual(finish, "stop")
+
+    def test_pack_ignore_merges_is_preserved_with_legacy_qwen35_pre(self):
+        # Regression: packs extracted with pre="qwen35" and "ignore_merges": true must still
+        # use direct-vocab tokens when server.py reloads them, so replay matches generated ids.
+        h = self.run_harness(scripts=("</think>xyz<|im_end|>", "</think>ok<|im_end|>"),
+                             tok_pre="qwen35", extra_vocab=("xyz",), hf_ignore_merges=True)
+        xyz_id = h.vocab["xyz"]
+        first = post_json(h.base + "/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "xyz"}],
+            "max_tokens": 16,
+        })
+        first_msg = first["choices"][0]["message"]
+        post_json(h.base + "/v1/chat/completions", {
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {"role": "user", "content": "xyz"},
+                {"role": "assistant", "content": first_msg["content"]},
+                {"role": "user", "content": "next"},
+            ],
+            "max_tokens": 16,
+        })
+        gen_runs = h.gen_ids()
+        self.assertEqual(len(gen_runs), 2)
+        self.assertIn(xyz_id, gen_runs[0][1])
+        self.assertEqual(gen_runs[1][1].count(xyz_id), 2)
 
     def loop_file(self):
         d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
