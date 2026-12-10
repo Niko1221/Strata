@@ -2561,13 +2561,15 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
     does not make the model downloaded."""
     log = prog.get("download") or {}
     cur_gb = float(log.get("total_gb") or 0)
+    log_file = str(log.get("file") or "")
     rows = []
     for f in files:
         p = Path(f["path"])
         part = p.with_name(p.name + ".part")
         pieces = False                                   # fetched as parts (.part-NN / .joining): the log's figure is for one part only
         try:
-            if part.is_file():
+            # A different mirror may have left its whole-file download behind.
+            if part.is_file() and not log_file.startswith(f"{p.name} (part "):
                 state, have = "downloading", part.stat().st_size
             elif p.is_file():
                 state, have = "done", p.stat().st_size
@@ -2579,7 +2581,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
         except OSError:
             state, have = "waiting", 0
         total = f.get("bytes") or (have if state == "done" else 0)
-        named = p.name in str(log.get("file", "")) or (f.get("role") == "vision" and str(log.get("file", "")).startswith("vision encoder"))
+        named = p.name in log_file or (f.get("role") == "vision" and log_file.startswith("vision encoder"))
         if state == "downloading" and cur_gb and named and not pieces:   # the log line names this file (setup calls the picture reader "vision encoder")
             # The .part file is as long as the furthest byte written, which the parallel pieces push to the full size well before the
             # download is done: the pieces setup counts are the truth.

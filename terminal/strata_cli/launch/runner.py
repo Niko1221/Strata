@@ -2099,6 +2099,12 @@ class Runner:
             lines.append(line)
             lines[:] = lines[-1500:]
             prog = cat.mcp.install_progress(lines)
+            if not prog.get("step") and step_seen and step_seen.startswith("5/"):
+                # The download heading fell out of the diagnostic log before the next step began.
+                prog["step"] = step_seen
+                words = cat.mcp.progress_words_for(5, lines, prog.get("download"))
+                if words:
+                    prog["label"], prog["phase"] = words
             prog = cat.mcp.combined_progress(prog, job)
             dl, phase, label = prog.get("download"), prog.get("phase"), prog.get("label")
             if prog.get("step") != step_seen:
