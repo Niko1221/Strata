@@ -1752,8 +1752,11 @@ def repair_arguments(args, schema=None, notes=None):
     The envelope itself can carry the slips: the parameters inside an undeclared `arguments` object are read with the
     same rules (the envelope unwraps only when the schema then settles every key), and an envelope that holds a plain
     string or list is the content of the one declared array-of-strings parameter. A string in the envelope that itself
-    parses as JSON is read as that JSON first (an object or list then settles by the same rules, so the JSON text never
-    becomes a command's own text). Anything the schema does not settle stays as written; each repair is noted in `notes`
+    parses as JSON is read as that JSON first: an object or list then settles by the same rules (so the JSON text never
+    becomes a command's own text), and a string it parses to is the array's one string — JSON-level quoting at the
+    envelope's outer level comes off (a quoted command is the same bytes whether it was JSON text or plain text written
+    with stray quotes; quotes further inside parse as nothing and stay). Anything the schema does not settle stays as
+    written; each repair is noted in `notes`
     (the server's repaired-line, #4427)."""
     props, required = _tool_params(schema)
     if not props or not isinstance(args, dict) or not args:
@@ -1767,7 +1770,7 @@ def repair_arguments(args, schema=None, notes=None):
                 parsed = json.loads(inner)
             except ValueError:
                 parsed = None
-            if isinstance(parsed, (dict, list)):
+            if isinstance(parsed, (dict, list, str)):
                 inner, held_json = parsed, True    # the envelope held JSON text: read it as that JSON
         if isinstance(inner, dict) and inner and all(k in props for k in inner):
             del out["arguments"]

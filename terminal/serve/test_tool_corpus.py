@@ -243,6 +243,13 @@ add("6285-arguments-envelope-json-text-unsettled-kept", '<tool_call><function=ru
     json.dumps(json.dumps({"foo": "x"})) + "</parameter></function></tool_call>",
     [("run_commands", {"arguments": json.dumps({"foo": "x"})})], tools=[RUN_COMMANDS],
     source="#6315 review round 2: JSON text nothing settles stays as written (the plain-text control above must not change)")
+add("6285-arguments-envelope-json-text-quoted-string", '<tool_call><function=run_commands><parameter=arguments>' +
+    json.dumps(json.dumps("ls")) + "</parameter></function></tool_call>",
+    [("run_commands", {"commands": ["ls"]})], tools=[RUN_COMMANDS], notes=2,
+    source="#6315 review round 3 (erycsonero): the JSON text is of one string — the text is not the command, its quoting comes off")
+add("6285-arguments-envelope-quotes-inside-kept", '<tool_call><function=run_commands><parameter=arguments>foo "x"'
+    "</parameter></function></tool_call>", [("run_commands", {"commands": ['foo "x"']})], tools=[RUN_COMMANDS], notes=1,
+    source="#6315 review round 3: quotes inside the text parse as nothing — the one-string reading keeps them")
 add("6285-array-of-objects-one-string", '<tool_call><function=run_commands><parameter=commands>[{"cmd":"ls",'
     '"is_background":false}]</parameter></function></tool_call>', [("run_commands", {"commands": ["ls"]})],
     tools=[RUN_COMMANDS], notes=1, source="#6285 row 3: an array of strings written as an array of objects")
