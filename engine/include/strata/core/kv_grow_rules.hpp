@@ -4,6 +4,8 @@
 // first cells only (16,384 by default; layer.cpp). From then on a request may only run once its cells are mapped, so the
 // K/V must be able to grow for the whole run. It grows in two ways: the expert cache gives it the chunks of slots just
 // below the prompt path's loan (the experts there are given up), and when the cache has nothing to give, new VRAM.
+// With STRATA_KV_GROW_VRAM_FIRST=1, new VRAM above the reserve goes first (kv_grow_vram_room) and the cache gives slots
+// only for the rest.
 // The cache can give slots only with a VMM range of its own, a residency table, an expert source to compute the given-up
 // experts from, and a top above its floor; without one of those the K/V still grows, from new VRAM alone. (Before, the
 // whole elastic K/V was switched off in that case while its pools stayed at their first cells, and a longer prompt wrote
@@ -29,6 +31,20 @@ inline KvGrowStart kv_grow_start(bool pools_elastic, bool cache_vmm, bool reside
     s.on = pools_elastic;
     s.from_cache = pools_elastic && cache_vmm && residency && source && top > floor;
     return s;
+}
+
+/// The whole chunks of new VRAM the K/V may take before the expert cache gives it any slot: what the driver has free
+/// above `reserve_bytes` (--vram-reserve-mib), in chunks of `granularity`; 0 when `vram_first` is off (the default:
+/// the cache gives first, as before; STRATA_KV_GROW_VRAM_FIRST=1 turns it on).
+inline int64_t kv_grow_vram_room(bool vram_first, uint64_t free_bytes, uint64_t reserve_bytes, uint64_t granularity) {
+    if (!vram_first || granularity == 0 || free_bytes <= reserve_bytes) return 0;
+    return (int64_t) ((free_bytes - reserve_bytes) / granularity);
+}
+
+/// The chunks the expert cache still has to give for a grow of `need` chunks: what the chunks already out of the cache
+/// (`out`: the spare ones and the mapped ones in slots that hold no expert) and new VRAM (`room`) do not cover.
+inline int64_t kv_grow_from_cache(int64_t need, int64_t out, int64_t room) {
+    return std::max<int64_t>(0, need - out - room);
 }
 
 /// The cells one grow maps for a request that needs `cells`: whole steps of `step` cells, at most the context.

@@ -37352,6 +37352,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_GROW_VRAM_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12366,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:254"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "[reviewed] opt-in: with --kv-grow the K/V takes free VRAM above --vram-reserve-mib before the expert cache gives slots; unset or 0 = the cache gives first, as before. [docs/DETAILS.md:254]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_HOST_DMA",
    "backends": [
     "cuda-hip",
