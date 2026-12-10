@@ -1,0 +1,143 @@
+[stock]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (5936 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46300 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4158.5
+BDONE 3 192 length 11229.0
+BDONE 1 192 length 9434.5
+BDONE 2 192 length 7676.0
+
+[self-commit]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.16 s (5671 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46523 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4164.0
+BDONE 3 192 length 11251.6
+BDONE 1 192 length 9456.8
+BDONE 2 192 length 7696.3
+
+[side-mixer]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (6028 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (41735 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4080.7
+BDONE 3 192 length 11194.4
+BDONE 1 192 length 9390.6
+BDONE 2 192 length 7614.5
+
+[stock2]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.14 s (6086 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46619 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4181.9
+BDONE 3 192 length 11334.0
+BDONE 1 192 length 9519.5
+BDONE 2 192 length 7736.2
+
+[deferred-gdn]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.16 s (5585 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46733 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4074.8
+BDONE 3 192 length 11126.6
+BDONE 1 192 length 9325.9
+BDONE 2 192 length 7551.1
+
+[self-commit2]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.17 s (5223 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46341 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4169.2
+BDONE 3 192 length 11250.5
+BDONE 1 192 length 9460.5
+BDONE 2 192 length 7694.0
+
+[stock3]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.17 s (5203 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46502 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4187.1
+BDONE 3 192 length 11253.4
+BDONE 1 192 length 9473.9
+BDONE 2 192 length 7715.6
+
+[stock4]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (5701 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46509 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4131.0
+BDONE 3 192 length 11213.9
+BDONE 1 192 length 9420.3
+BDONE 2 192 length 7654.0
+
+[side-mixer2]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (5714 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46502 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4069.2
+BDONE 3 192 length 11123.4
+BDONE 1 192 length 9326.8
+BDONE 2 192 length 7566.2
+
+[stock5]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (5941 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46361 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4126.6
+BDONE 3 192 length 11184.5
+BDONE 1 192 length 9396.3
+BDONE 2 192 length 7632.4
+
+[side-mixer3]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (6016 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46362 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4066.0
+BDONE 3 192 length 11099.3
+BDONE 1 192 length 9316.8
+BDONE 2 192 length 7557.1
+
+[stock6]
+strata: sm_121 (GB10): 10 speed switches on by default (STRATA_SM121_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): HC_UPMIX SIDE_MIXER SPEC_COST DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_NVFP4 VERIFY_DEVICE_HITS
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1189 MiB of VRAM (experts 816, dense 66), files read in 0.15 s (5950 MiB/s)
+strata generate: expert cache 10240 slots, 19.92 GiB of VRAM; policy is
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.5 s (46499 MB/s); slot 0 verified
+strata verify: batch windows of up to 4 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS)
+BDONE 0 135 stop 4158.8
+BDONE 3 192 length 11212.5
+BDONE 1 192 length 9424.6
+BDONE 2 192 length 7667.3
