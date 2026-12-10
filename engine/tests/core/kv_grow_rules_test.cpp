@@ -283,6 +283,21 @@ int main() {
         run_hetero(110, 240);   // STRATA_KV_GROW_FLOOR > top_init multi-cycle
     }
 
+    // Q4S #8367 25% / 128-slot floor under prompt-loan tail retreat and zero-need free-VRAM fast path:
+    {
+        // Tight VRAM where top < floor (25% of 2106 = 526): keep_floor preserves 526 slots across retreat
+        // while still refusing cache donations when retreat is disabled.
+        CHECK(kv_grow_top_cap(2106, 253, 253, 526, 80, true) == 1833);
+        CHECK(!kv_grow_start(true, true, true, true, 253, 526, 253).from_cache);
+        CHECK(kv_grow_start(true, true, true, true, 253, 526, 1833).from_cache);
+        // Tiny cache (slots < 128): clamped to slots, no slots donated even with retreat enabled.
+        CHECK(kv_grow_top_cap(100, 60, 60, 100, 20, true) == 60);
+        // plan_need == 0 (free VRAM satisfies the whole grow): band stays untouched at {lo0, top0}.
+        const KvGrowBand noop = kv_grow_plan_band(253, 253, 2106, 526, 80, true, 0, 0,
+                                                  [](int64_t, int64_t) { return 100; });
+        CHECK(noop.lo == 253 && noop.top == 253);
+    }
+
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;

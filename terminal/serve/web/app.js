@@ -588,6 +588,7 @@ function renderContext(live, eng, last, on) {
   $("ctx-note").hidden = !c.queued;
 }
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+  const lastDecode = last && last.output_tokens > 1 && Number.isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -631,7 +632,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     detail = "Load brings it back. A message does too.";
   } else if (last) {
     delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
+    detail = `last: ${fmt(last.output_tokens)} tokens${lastDecode != null ? ` at ${fmt(lastDecode, 1)} tok/s` : ""}`;
   }
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
@@ -640,12 +641,14 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // the eight cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
   // (token-weighted, the same figure the engine's DONE lines and Prometheus report). Live stays live.
-  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+  // #8545: a request's first token comes with the prefill, the decode rate is about the tokens after it: when every request gave one token (output_tokens == requests) the decode time is a few
+  // milliseconds of bookkeeping and the average would read thousands of tokens a second. Then there is no run average (and the last request is ignored the same way, lastDecode).
+  const avgDecode = totals && totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? totals.output_tokens / (totals.decode_ms / 1000) : null;
   const readTokens = totals ? totals.prompt_tokens - (totals.reused || 0) : 0;
   const avgPrefill = totals && totals.prompt_ms > 0 && readTokens > 0 ? readTokens / (totals.prompt_ms / 1000) : null;
-  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
+  const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastDecode;
   setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : last ? "Decode last request" : "Decode");
+            live.state === "generating" ? "Decode now" : avgDecode != null ? "Decode · run average" : lastDecode != null ? "Decode last request" : "Decode");
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
   setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
@@ -725,7 +728,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const avg = [];
   if (totals && totals.requests) {
     const read = totals.prompt_tokens - totals.reused;
-    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
+    avg.push(["Decode avg", totals.decode_ms > 0 && totals.output_tokens > Math.max(1, totals.requests || 0) ? `${fmt(totals.output_tokens / (totals.decode_ms / 1000), 1)} t/s` : "–",
               "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."]);
     avg.push(["Prefill avg", totals.prompt_ms > 0 && read > 0 ? `${fmt(read / (totals.prompt_ms / 1000))} t/s` : "–",
               "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."]);
@@ -809,7 +812,8 @@ function renderAbout(eng, hw, st) {
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
     ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
-    ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
+    // #8052: strata-q4-lite's INFO says spec=mtp|off (a word, no mtp_max): the row then names the layer without a count, never "NaN tokens"
+    ["Speculation", eng.spec && eng.spec !== "off" && (eng.drafting == null || eng.drafting === "mtp") ? `${Number.isFinite(Number(eng.mtp_max || eng.spec)) ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens` : "MTP draft layer on"}${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
@@ -1408,11 +1412,14 @@ function releasePending() {
   if (!pending) return;
   const p = pending;
   pending = null;
+  returnToComposer(p);
+  setBusy(!!busy);
+}
+function returnToComposer(p) {
   if (!$("input").value.trim()) $("input").value = p.text;
   else $("input").value = `${p.text}\n\n${$("input").value}`;
   attachments = [...p.images, ...p.files, ...attachments];
   renderAttachments(); autosize();
-  setBusy(!!busy);
 }
 // after an answer: an interrupted one sends an interjection, a finished one sends a queued message
 function settlePending(cut, finished) {
@@ -1434,14 +1441,15 @@ async function send(payload) {
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
+  messages.push(user);
   if (own) {
     attachments = [];
     renderAttachments();
     $("input").value = "";
     autosize();
   }
-  return generateReply();
+  return generateReply({user});
 }
 // #5508: Stop stays a plain stop. When it left thinking but no answer, the reply offers "Answer from this thinking": one new request,
 // with thinking off, that hands the model what it worked out and asks for the answer only (history.js finishTurn).
@@ -1490,6 +1498,21 @@ async function generateReply(opts = {}) {
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+      const user = opts.user;
+      if (r.status === 400 && user?.images.length && messages.at(-2) === user &&
+          typeof msg === "string" && msg.startsWith("the image could not be read")) {
+        // The rejected turn will block later requests if its picture stays in the history.
+        messages.splice(-2);
+        busy = null;
+        setBusy(false);
+        returnToComposer(user);
+        renderChat();
+        paintLive();
+        saveChat();
+        toast("error", tr("toast.requestFailed", "The request failed"),
+              tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
+        return;
+      }
       if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
       throw new Error(msg);
     }
@@ -1605,7 +1628,7 @@ $("export-btn").onclick = () => {
 };
 
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
-const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
+const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|mq4|mq5|mqh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||

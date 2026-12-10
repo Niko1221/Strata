@@ -23,6 +23,9 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/pinned.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -223,6 +226,12 @@ public:
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
     /// (layer, expert) - take `blob_stable`.  The pointers stay valid as long as the source is open.
     virtual int blob_parts(int64_t layer, int64_t expert, BlobPart* out) { (void) layer; (void) expert; (void) out; return 0; }
+#if defined(STRATA_HAVE_Q4S)
+    /// Q4S (.strata Section 4) zero-copy CPU accessors: stable 256-B header and raw mapped Section 4 slab body.
+    /// Null for non-Q4S sources (which serve contiguous blobs through `blob()`).
+    virtual const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    virtual const uint8_t* q4s_body(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
+#endif
     /// The caller has queued an asynchronous copy out of `blob` (a pointer this source handed out) on `stream` (a
     /// cudaStream_t): the source must not overwrite or recycle that memory until the copy has finished.  A source whose
     /// pointers are never recycled ignores it.  (#1237: a page-locked stage buffer is read by the DMA after the copy call
@@ -1460,7 +1469,80 @@ private:
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's
 /// gate/up/down at its recorded (file, offset) must be that tensor (`blk.L.ffn_<role>_exps.weight`), of the
 /// layout's type and dimensions, and inside the file.  `native` is the --native shard (see set_gguf).
+#if defined(STRATA_HAVE_Q4S)
+/// For Q4S packs (qwen4exp.strata_experts), verifies lay.sk == true and validates the .strata Section 3/4 directory.
+#endif
 bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
+#if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) route: the q4_lite shape of the CUDA / HIP / SYCL engines only
+
+/// Reads the `qwen4exp.strata_experts` metadata path from a GGUF file (empty if key is absent; resolves relative
+/// paths against the GGUF's parent directory). Returns false on I/O or malformed-value error.
+bool read_q4s_strata_path(const std::string& gguf, std::string& out_strata_path, std::string& err);
+
+/// Q4S (.strata v1.1/v1.2 Section 4) expert source: maps the `.strata` file via the OS page cache (no pinned RAM
+/// duplicate copy; PCIe-share / device_alias disabled so misses run on the CPU pool).
+/// - `blob_parts(l, e, out)` returns 2 zero-copy parts: Part 0 = stable 256-B Q4sBlobHeader, Part 1 = mapped Section 4 body at +256.
+/// - `q4s_header(l, e)` + `q4s_body(l, e)` provide zero-copy direct access for the CPU pool.
+/// - `copy_blob(l, e, dst)` assembles contiguous [256-B header | body] thread-safely (for stagers / verify_slot).
+/// - `blob(l, e)` assembles contiguous [256-B header | body] into a reusable host ring for callers that need a single pointer.
+class Q4sExpertSource : public ExpertSource {
+public:
+    Q4sExpertSource() = default;
+    ~Q4sExpertSource() override;
+    Q4sExpertSource(const Q4sExpertSource&) = delete;
+    Q4sExpertSource& operator=(const Q4sExpertSource&) = delete;
+
+    bool open(const std::string& strata_path, const strata::kernels::cpu::ExpertLayout& lay, std::string& err);
+    void close();
+
+    bool mapped() const { return base_ != nullptr; }
+    const std::string& strata_path() const { return strata_path_; }
+    uint64_t total_body_bytes() const { return total_body_bytes_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+
+    const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const override;
+    const uint8_t* q4s_body(int64_t layer, int64_t expert) override;
+    int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    const uint8_t* blob(int64_t layer, int64_t expert) override;
+    const uint8_t* blob_stable(int64_t layer, int64_t expert) override { return blob(layer, expert); }
+    bool transient(int64_t layer, int64_t expert) const override { (void) layer; (void) expert; return true; }
+    bool pinned(int64_t, int64_t) const override { return false; }
+    const uint8_t* device_alias(int64_t, int64_t) const override { return nullptr; }
+    bool pcie_layer(int64_t) const override { return false; }
+    bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
+    void prefetch(int64_t layer, int64_t expert) override;
+    void warm(int64_t layer, const int64_t* experts, int64_t n) override;
+    bool warms() const override { return base_ != nullptr; }
+    uint64_t release(int64_t layer, int64_t expert) override;
+
+private:
+    std::string strata_path_;
+    const uint8_t* base_ = nullptr;
+    const uint8_t* sec4_base_ = nullptr;
+    uint64_t file_bytes_ = 0;
+    uint64_t sec4_bytes_ = 0;
+    uint64_t total_body_bytes_ = 0;
+    uint64_t max_blob_ = 0;
+    int64_t n_layers_ = 0;
+    int64_t n_expert_ = 0;
+    std::vector<Q4sBlobHeader> headers_;   ///< stable [n_layers * n_expert] array for async blob_parts
+    std::vector<uint64_t> body_off_;       ///< relative to sec4_base_
+    std::vector<uint32_t> body_bytes_;     ///< raw Section 4 slab body length
+    std::atomic<int64_t> reads_{0};
+    // Lazy fallback staging ring for callers that invoke blob() instead of blob_parts()/q4s_body().
+    static constexpr size_t kStageSlots = 64;
+    std::mutex stage_mu_;
+    std::vector<std::vector<uint8_t>> stage_buf_;
+    size_t stage_next_ = 0;
+#if defined(_WIN32)
+    void* file_ = nullptr;
+    void* mapping_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+#endif
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).

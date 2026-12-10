@@ -456,6 +456,26 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json;
       throw failure(result, 'The drafter could not be checked.');
     },
+    /**
+     * Does this model's draft layer hold Qwen's earlier weights (before 2026-12-07) and is a refresh due now (`strata drafting refresh --check`: the draft layer is on, it is Strata's own file, no failed try a short while
+     * ago)? Nothing is changed or downloaded. Resolves true or false; an older Control without the command, or any failure, is false (the model loads as it did).
+     */
+    async draftRefreshNeeded({ configPath } = {}) {
+      try {
+        const result = await call(['drafting', 'refresh', '--config', configPath, '--check', '--output', 'json'], { timeoutMs: 30_000 });
+        return result.json?.ok === true && result.json.refresh === true;
+      } catch { return false; }
+    },
+    /**
+     * Make the model's draft layer again from Qwen's new weights (`strata drafting refresh`): only that layer is fetched (a GSQ-RCO file gets its changed 464 MiB, the tiers' sidecar is 375 MB), the earlier one stays in place
+     * until the new one is whole, and nothing happens while a model that uses it is loaded. `onEvent` gets {event: 'progress', step, done, total} and {event: 'line', text}. Resolves { refreshed, needed, note }: a refresh that could
+     * not be done (no connection, no room, a wrong file) is refreshed false with the reason in `note`, not an error; the earlier draft layer keeps working. An abort (the person's Stop) rejects.
+     */
+    async draftRefresh({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['drafting', 'refresh', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The draft layer could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'refresh_failed' });
+    },
     /** Fetch and pack the drafter when the choice would use it and it is not here (`strata drafting fetch --if-needed`); `onEvent` gets {step, done, total}. */
     async draftingFetch({ configPath, mode = null, noSplit = false, unloading = false, throttle = false, onEvent = null, signal = null } = {}) {
       const args = ['drafting', 'fetch', '--config', configPath, ...(mode ? ['--mode', mode] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--if-needed', ...(throttle ? ['--throttle'] : []), '--output', 'jsonl'];

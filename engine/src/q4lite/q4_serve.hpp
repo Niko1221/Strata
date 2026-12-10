@@ -20,6 +20,7 @@
 // last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.
 #pragma once
 
+#include "q4_dflash2_bw.hpp"
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -54,11 +55,17 @@ struct ServeCfg {
     int vram_ranks = 0, host_ranks = 0;
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
+    Q4Dflash2* dflash2 = nullptr;                     // NVIDIA DFlash2 drafter (--draft dflash2 --draft-model / --dflash2): `spec=dflash2` in INFO
+    Q4Dflash2Runner* df2_runner = nullptr;            // pre-initialized runner (optional; created on demand if null)
+    int df2_tree_n = 16;                              // DFlash2 verify window width (6..16)
+    float draft_conf = 0.35f;                         // --draft-conf threshold (default 0.35 on sm_120)
     int spec_k = 2;                                   // drafts per round
     int n_embd = 2048;                                // the model width (the picture rows must match it)
     int slots = 1;                                    // --parallel N: batch slots (q4_serve_batch.hpp); 1 = the single-request loop below
     LookupCfg lookup;                                 // host draft sources (--lookup / --num-draft); off by default
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
+    int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
+    bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
 };
 
 namespace serve_detail {
@@ -337,22 +344,40 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
+    std::string err;
+    std::unique_ptr<SpecDecoder> spec;
+    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    std::unique_ptr<Q4Dflash2Runner> df2_run_own;
+    Q4Dflash2* df2_dev = cfg.dflash2;
+    Q4Dflash2Runner* df2_run = cfg.df2_runner;
+    if (df2_dev && !df2_run) {
+        df2_run_own.reset(new Q4Dflash2Runner());
+        if (!df2_run_own->init(E, *df2_dev, err)) {
+            std::fprintf(stderr, "strata-q4-lite: DFlash2 runner unavailable (%s); falling back to %s\n",
+                         err.c_str(), cfg.mtp ? "MTP" : "plain decode");
+            df2_run_own.reset();
+            df2_dev = nullptr;
+            err.clear();
+        } else {
+            df2_run = df2_run_own.get();
+        }
+    }
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
+          df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
+          cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
     in.start();
-    std::string line, err;
+    std::string line;
     bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
-    std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     if (spec && cfg.lookup.enabled()) {
         spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
         std::string werr;
@@ -407,7 +432,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
             E.reset();
+            if (df2_dev) df2_dev->reset(E.stream());
+            if (df2_run) df2_run->reset_suffix(E.stream());
             fed = 0;
+        } else if (df2_run) {
+            // Re-sync rolling GPU suffix index to the exact reused prefix [0 .. start)
+            df2_run->reset_suffix(E.stream());
+            df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
         }
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
@@ -416,6 +447,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
+        // STRATA_HALO_Q4 (Strix Halo): a greedy request without penalties takes its tokens from the device argmax (the first index of the maximum, as pick) and the device's finite check
+        // (every 97th logit, as finite_row) instead of copying the 248,320 logits of every token to the host
+        const bool dev_pick = E.halo_mode() != 0 && q.temperature <= 0.0f && !q.has_penalty();
+        int dev_tok = -1;
         std::vector<const float*> crow;
         int done = start;
         bool cancelled = false;
@@ -426,9 +461,16 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
+            }
+            if (df2_dev && !mm_req) {
+                if (!df2_dev->ingest_taps(E.taps_dev(), n, done, E.stream(), err)) {
+                    proto("ERR dflash2: %s", err.c_str());
+                    return 1;
+                }
+                if (df2_run) df2_run->ingest_suffix_host(q.ids.data() + done, n, E.stream());
             }
             if (spec && !mm_req) {
                 if (last) { last_off = done; last_n = n; }
@@ -458,15 +500,81 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
-            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
-            apply_penalties(lg.data(), V, q, tok, cnt);
-            const int next = pick(lg.data(), V, q, rng);
+            int next = -1;
+            if (dev_pick) {
+                if (dev_tok < 0 || dev_tok >= V || !E.last_argmax_finite()) { finish = "nonfinite"; break; }
+                next = dev_tok;
+            } else {
+                if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                apply_penalties(lg.data(), V, q, tok, cnt);
+                next = pick(lg.data(), V, q, rng);
+            }
             tok.push_back(next);
             ++made;
             proto("T %d", next);
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
+            if (df2_run && df2_dev && !mm_req && made == 1) {
+                const bool sampled = q.temperature > 0.0f || q.has_penalty();
+                Q4Dflash2Runner::Stats df2_st;
+                bool need_plain = false;
+                auto on_stop = [&]() -> bool {
+                    if (in.stop.load()) { finish = "cancel"; return true; }
+                    return false;
+                };
+                if (!sampled && E.window_ok(cfg.df2_tree_n)) {
+                    std::vector<int> df2_out;
+                    auto on_tok = [&](int dt) -> bool {
+                        tok.push_back(dt);
+                        ++made;
+                        proto("T %d", dt);
+                        if (is_eos(dt)) { finish = "stop"; return false; }
+                        if (in.stop.load()) { finish = "cancel"; return false; }
+                        return true;
+                    };
+                    if (!df2_run->decode_greedy(E, *df2_dev, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
+                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain)) {
+                        proto("ERR dflash2: %s", err.c_str());
+                        return 1;
+                    }
+                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, cfg.df2_tree_n - 1);
+                    spec_accepted += std::max<long>(0, static_cast<long>(df2_out.size()) - 1 - df2_st.rounds);
+                } else {
+                    SpecSampling sp;
+                    sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                    sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+                    auto on_tok_sampled = [&](int dt) -> bool {
+                        proto("T %d", dt);
+                        if (is_eos(dt)) { finish = "stop"; return false; }
+                        if (in.stop.load()) { finish = "cancel"; return false; }
+                        return true;
+                    };
+                    const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
+                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
+                                                 on_tok_sampled, on_stop, df2_st, need_plain, err)) {
+                        proto("ERR dflash2: %s", err.c_str());
+                        return 1;
+                    }
+                    spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, s_n - 1);
+                    spec_accepted += std::max<long>(0, static_cast<long>(df2_st.tokens) - df2_st.rounds);
+                }
+                fed = E.pos();
+                if (!need_plain || made >= limit || std::string(finish) != "length") break;
+                const int pos0 = E.pos();
+                dev_tok = -1;
+                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
+                if (!df2_dev->ingest_taps(E.taps_dev(), 1, pos0, E.stream(), err)) {
+                    proto("ERR dflash2: %s", err.c_str());
+                    return 1;
+                }
+                df2_run->ingest_suffix_host(&tok.back(), 1, E.stream());
+                fed = E.pos();
+                continue;
+            }
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
                 SpecSampling sp;
@@ -491,21 +599,30 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
-                if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
+                dev_tok = -1;
+                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
                 fed = E.pos();
                 continue;
             }
-            if (!E.forward(&next, 1, 1, &lg, err)) {
+            dev_tok = -1;
+            if (!E.forward(&next, 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") {
+            tok.clear();
+            fed = 0;
+            E.reset();
+            if (spec) spec->reset();
+            if (df2_dev) df2_dev->reset(E.stream());
+            if (df2_run) df2_run->reset_suffix(E.stream());
+        }   // drop the cached state: the next request reads its prompt from the start
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],

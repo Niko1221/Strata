@@ -11,6 +11,10 @@ umf*.dll: loaded by name at run time), lets package_engine.py bundle everything 
 Visual C++ runtime), and checks the result with package_engine.py --verify and binary_deps.py.  The Level Zero loader (ze_loader.dll) and the compute runtime stay the
 PC's own (the Intel graphics driver).  The package runs with a minimal PATH and no ONEAPI_ROOT: `--smoke` does that (strata.exe --help under `cmd /c` with PATH=System32 only).
 
+Symbols (owner decision 2026-11-25, as every engine package): the build is configured with -DSTRATA_KEEP_SYMBOLS=ON (engine/cmake/strata_symbols.cmake: host-pass CodeView line tables, the
+MSVC linker options, no change to the device code or to any optimisation flag) and `keep_symbols.py pe --require` copies strata.pdb to ${SYMBOLS_DIR:-<repo>/symbols}/<package name>/ (never into
+the package).  STRATA_KEEP_SYMBOLS=0 builds without (a test build); --exe with an exe that has no PDB beside it (or --pdb-dir) stops unless STRATA_KEEP_SYMBOLS=0.
+
     SHAPE=q4_lite python tools/packaging/build_sycl_windows.py ...    # the engine of a model shape, its own component strata-q4-lite (as build_cuda_windows.py and shape_build.sh do)
 
 With SHAPE=<geometry> the engine is configured with -DSTRATA_GEOMETRY=<SHAPE> (unless --extra-cmake already names a -DSTRATA_GEOMETRY...), `strata.exe --geometry` must print SHAPE, and
@@ -38,6 +42,26 @@ def engine_version() -> str:
     if not m:
         raise SystemExit("build_sycl_windows.py: no project VERSION in engine/CMakeLists.txt")
     return m.group(1)
+
+
+def keep_symbols() -> bool:
+    """The release keeps a PDB per exe (owner decision 2026-11-25, as build_cuda_windows.py); STRATA_KEEP_SYMBOLS=0 builds without (a test build)."""
+    return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
+
+
+def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
+    """The release's engine configure flags (CMake defaults for everything not named).  `symbols` adds -DSTRATA_KEEP_SYMBOLS=ON as the LAST flag of the release line: engine/cmake/strata_symbols.cmake
+    then gives the host compile `/clang:-Xarch_host /clang:-g1` and the linker /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /PDBALTPATH:%_PDB%; no optimisation level, no define, no device flag."""
+    cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={aot}"]
+    if symbols:
+        cfg.append("-DSTRATA_KEEP_SYMBOLS=ON")
+    return cfg + extra
+
+
+def symbols_dir(shape: str, ver: str) -> Path:
+    """Where the symbol files of this package go: ${SYMBOLS_DIR:-<repo>/symbols}/<package name>/, the names build_sycl_linux.sh uses (never inside the package)."""
+    base = ("strata-" + shape.replace("_", "-")) if shape else "strata-engine"
+    return Path(os.environ.get("SYMBOLS_DIR") or REPO / "symbols") / f"{base}-{ver}-windows-x86_64-sycl"
 
 
 def run(cmd: list[str], vcvars: str | None, setvars: str | None, cwd: Path | None = None) -> None:
@@ -90,6 +114,7 @@ def main(argv=None) -> int:
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--extra-cmake", default="")
+    ap.add_argument("--pdb-dir", type=Path, default=None, help="where strata.pdb is (default: beside the exe); STRATA_KEEP_SYMBOLS=0 in the environment builds and packages without symbols (SYMBOLS_DIR says where they go, default <repo>/symbols)")
     ap.add_argument("--smoke", action="store_true", help="after packaging, run the minimal-PATH check")
     a = ap.parse_args(argv)
 
@@ -110,7 +135,7 @@ def main(argv=None) -> int:
                 ap.error("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with --extra-cmake=-DSTRATA_GEOMETRY_FILE=<abs path>" % shape)
             extra.append("-DSTRATA_GEOMETRY=" + shape)
     if exe is None:
-        cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={a.aot}"] + extra
+        cfg = configure_flags(a.aot, extra, keep_symbols())
         run(["cmake", "-G", "Ninja", "-S", str(REPO / "engine" / "sycl"), "-B", str(build), *cfg], a.vcvars, setvars)
         run(["cmake", "--build", str(build), "--target", "strata", "--", "-j", str(a.jobs)], a.vcvars, setvars)
         exe = build / "strata.exe"
@@ -123,6 +148,12 @@ def main(argv=None) -> int:
             print(f"build_sycl_windows.py: the engine says --geometry {named!r}, not {shape!r} (the header's kGeometryName must be the shape's name)", file=sys.stderr)
             return 1
         print(f"the engine is built for {shape} (strata.exe --geometry)", flush=True)
+    if keep_symbols():
+        # the PDB of the exe this package ships, copied out of the build folder before anything cleans it (never into the package); --require stops the build when the exe has no CodeView record
+        sym = symbols_dir(shape, ver)
+        pdb_dir = Path(a.pdb_dir) if a.pdb_dir else Path(exe).parent
+        subprocess.run([a.python, str(PACK / "keep_symbols.py"), "pe", "--out", str(sym), "--pdb-dir", str(pdb_dir), "--require", str(exe)], check=True)
+        print("symbols:", sym, flush=True)
 
     stage = Path(tempfile.mkdtemp(prefix="strata-sycl-win-stage-"))
     try:

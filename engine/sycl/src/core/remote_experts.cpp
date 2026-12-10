@@ -196,7 +196,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     std::vector<int64_t> sizes;
     if (lay.native) {
         sizes.reserve(selected.size());
+#if defined(STRATA_HAVE_Q4S)
+        for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first, pair.second));
+#else
         for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first));
+#endif
     }
     size_t free_bytes = 0, total_bytes = 0;
     /*
@@ -211,7 +215,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
     uint64_t needed = 0;
     for (const auto& pair : selected)
+#if defined(STRATA_HAVE_Q4S)
+        needed += lay.native ? (lay.blob_bytes(pair.first, pair.second) + 255) / 256 * 256 : lay.max_blob;
+#else
         needed += lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
+#endif
     // Leave room for the CUDA context, staging and later driver allocations, especially under WDDM.
     if (needed + (512ull << 20) > free_bytes) {
         err = "CUDA" + std::to_string(device) + " experts: slots leave less than 512 MiB free; reduce --expert-cache-device" + std::to_string(device);
@@ -224,7 +232,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     for (const auto& pair : selected) {
         const int32_t slot = cache_.admit(pair.first, pair.second);
         const uint8_t* blob = source.blob(pair.first, pair.second);
+#if defined(STRATA_HAVE_Q4S)
+        if (slot < 0 || !blob || !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first, pair.second))) {
+#else
         if (slot < 0 || !blob || !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first))) {
+#endif
             err = "CUDA" + std::to_string(device) + " experts: " +
                   (err.empty() ? "cache fill failed" : err);
             close(); return false;
@@ -232,7 +244,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
     const auto& first = selected.front();
     if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
+#if defined(STRATA_HAVE_Q4S)
+                            err, (int64_t) lay.blob_bytes(first.first, first.second))) {
+#else
                             err, (int64_t) lay.blob_bytes(first.first))) {
+#endif
         err = "CUDA" + std::to_string(device) + " experts: " + err;
         close(); return false;
     }
