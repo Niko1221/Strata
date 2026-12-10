@@ -95,14 +95,169 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
+#if !defined(STRATA_USE_HIP)
+// Deferred state is compared after every output and every explicit flush. Capture the step pair once and replay it,
+// so the test exercises device-resident counters rather than a host-selected phase.
+int deferred_parity() {
+    using namespace strata::kernels;
+    constexpr int S = 128, hk = 16, hv = 32, C = S * (2 * hk + hv);
+    // The upstream GdnGroups reference holds at most eight slots even when a verify window holds 16 rows.
+    const int slots = kVerifyMaxT < 8 ? kVerifyMaxT : 8;
+    const size_t ns = (size_t)S * hv * S, ny = (size_t)slots * S * hv;
+    std::mt19937 rng(4242); std::normal_distribution<float> rnd(0.0f, 1.0f);
+    constexpr int patterns = 8;
+    const size_t hn = (size_t)slots * C, gn = (size_t)slots * hv;
+    std::vector<float> init(ns * slots), h(patterns * hn), gate(patterns * gn), beta(gate.size());
+    std::vector<float> z(patterns * ny), gamma(S, 1.0f), a(ny), b(ny), sa(init.size()), sb(init.size());
+    for (float& v : init) v = rnd(rng) * 0.02f;
+    for (int p = 0; p < patterns; ++p) for (int i = 0; i < slots; ++i) {
+        for (int j = 0; j < C; ++j) h[(size_t)p * hn + (size_t)i * C + j] = rnd(rng) * (j < 2 * hk * S ? 0.08838835f : 0.5f);
+        for (int j = 0; j < hv; ++j) { gate[p * gn + i * hv + j] = -0.03f - 0.05f * (rng() % 100) / 100.0f; beta[p * gn + i * hv + j] = 0.1f; }
+    }
+    for (float& v : z) v = rnd(rng);
+    auto alloc = [](size_t n) { void* p = nullptr; check(cudaMalloc(&p, n), "deferred malloc"); return p; };
+    auto copy = [](void* dst, const void* src, size_t n) { check(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice), "deferred upload"); };
+    auto* s0 = (float*)alloc(init.size() * 4); auto* s1 = (float*)alloc(init.size() * 4);
+    auto* dh = (float*)alloc(h.size() * 4); auto* dg = (float*)alloc(gate.size() * 4); auto* db = (float*)alloc(beta.size() * 4);
+    auto* dz = (float*)alloc(z.size() * 4); auto* dm = (float*)alloc(gamma.size() * 4);
+    auto* y0 = (float*)alloc(ny * 4); auto* y1 = (float*)alloc(ny * 4); auto* keep = (int32_t*)alloc(4);
+    auto* records = (GdnDeferredHead*)alloc((size_t)slots * hv * sizeof(GdnDeferredHead));
+    copy(s0, init.data(), init.size() * 4); copy(s1, init.data(), init.size() * 4); copy(dh, h.data(), h.size() * 4);
+    copy(dg, gate.data(), gate.size() * 4); copy(db, beta.data(), beta.size() * 4); copy(dz, z.data(), z.size() * 4); copy(dm, gamma.data(), gamma.size() * 4);
+    const int32_t one = 1; copy(keep, &one, 4); check(cudaMemset(records, 0, (size_t)slots * hv * sizeof(GdnDeferredHead)), "deferred zero");
+    GdnGroups normal; GdnDeferredGroups def; normal.n = def.n = slots;
+    for (int i = 0; i < slots; ++i) { normal.state[i] = s0 + i * ns; normal.keep[i] = keep; normal.first[i] = i; normal.ntok[i] = 1;
+        def.state[i] = s1 + i * ns; def.deferred[i] = records + i * hv; def.first[i] = i; def.ntok[i] = 1; }
+    cudaStream_t stream; cudaGraph_t graph; cudaGraphExec_t exec;
+    check(cudaStreamCreate(&stream), "deferred stream");
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "capture begin");
+    gdn_step_norm_groups(normal, dh, C, dg, db, dz, dm, 1e-5f, y0, hk, hv, true, stream);
+    gdn_step_norm_groups_deferred(def, dh, C, dg, db, dz, dm, 1e-5f, y1, hk, hv, stream);
+    check(cudaStreamEndCapture(stream, &graph), "capture end"); check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "graph instantiate");
+    auto rel = [](const std::vector<float>& x, const std::vector<float>& y) {
+        double diff = 0, norm = 0; for (size_t i = 0; i < x.size(); ++i) { double d = (double)x[i] - y[i]; diff += d*d; norm += (double)x[i]*x[i]; }
+        return std::sqrt(diff / (norm > 1e-30 ? norm : 1e-30));
+    };
+    int bad = 0, phase = 0; double maxout = 0, maxstate = 0;
+    // One uninterrupted run covers eight natural 8-token materializations; the second probes mid-cycle flushes.
+    for (int run = 0; run < 2; ++run) {
+        if (run != 0) {
+            copy(s0, init.data(), init.size() * 4); copy(s1, init.data(), init.size() * 4);
+            check(cudaMemset(records, 0, (size_t)slots * hv * sizeof(GdnDeferredHead)), "deferred reset");
+            phase = 0;
+        }
+        for (int t = 1; t <= 64; ++t) {
+            const size_t p = (t - 1) % patterns;
+            copy(dh, h.data() + p * hn, hn * 4); copy(dg, gate.data() + p * gn, gn * 4);
+            copy(db, beta.data() + p * gn, gn * 4); copy(dz, z.data() + p * ny, ny * 4);
+            check(cudaGraphLaunch(exec, stream), "graph launch"); check(cudaStreamSynchronize(stream), "graph sync");
+            phase = (phase + 1) % kGdnDeferredR;
+            int32_t count = -1;
+            const int sample = (t - 1) % slots, head = (t - 1) % hv;
+            check(cudaMemcpy(&count, &records[sample * hv + head].count, sizeof(count), cudaMemcpyDeviceToHost), "deferred count");
+            if (count != phase) { std::fprintf(stderr, "deferred count step %d: got %d want %d\n", t, count, phase); ++bad; }
+            if (t == 1) {
+                check(cudaMemcpy(sb.data(), s1, init.size() * 4, cudaMemcpyDeviceToHost), "fast-path state");
+                if (std::memcmp(sb.data(), init.data(), init.size() * 4) != 0) {
+                    std::fprintf(stderr, "deferred fast path wrote state\n"); ++bad;
+                }
+            }
+            check(cudaMemcpy(a.data(), y0, ny * 4, cudaMemcpyDeviceToHost), "normal output");
+            check(cudaMemcpy(b.data(), y1, ny * 4, cudaMemcpyDeviceToHost), "deferred output");
+            double e = rel(a, b); if (!std::isfinite(e) || e >= 1e-5) ++bad; if (e > maxout) maxout = e;
+            if (t == 64 || (run == 1 && (t == 3 || t == 7 || t == 8 || t == 13))) {
+                for (int i = 0; i < slots; ++i) gdn_deferred_flush(s1 + i * ns, records + i * hv, hv, stream);
+                phase = 0;
+                check(cudaStreamSynchronize(stream), "flush sync");
+                std::vector<GdnDeferredHead> host_records((size_t)slots * hv);
+                check(cudaMemcpy(host_records.data(), records, host_records.size() * sizeof(GdnDeferredHead), cudaMemcpyDeviceToHost), "flushed counts");
+                for (const auto& record : host_records) if (record.count != 0) { ++bad; break; }
+                check(cudaMemcpy(sa.data(), s0, init.size() * 4, cudaMemcpyDeviceToHost), "normal state");
+                check(cudaMemcpy(sb.data(), s1, init.size() * 4, cudaMemcpyDeviceToHost), "deferred state");
+                e = rel(sa, sb); if (!std::isfinite(e) || e >= 1e-5) ++bad; if (e > maxstate) maxstate = e;
+                if (t == 8) {
+                    for (int i = 0; i < slots; ++i) gdn_deferred_flush(s1 + i * ns, records + i * hv, hv, stream);
+                    check(cudaStreamSynchronize(stream), "empty flush sync");
+                    check(cudaMemcpy(sa.data(), s1, init.size() * 4, cudaMemcpyDeviceToHost), "empty flush state");
+                    if (std::memcmp(sa.data(), sb.data(), init.size() * 4) != 0) { std::fprintf(stderr, "empty flush changed state\n"); ++bad; }
+                }
+            }
+        }
+    }
+    std::printf("deferred parity slots=%d runs=2 max output rel-rms=%.9g state=%.9g failures=%d\n", slots, maxout, maxstate, bad);
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
+    for (void* p : { (void*)s0, (void*)s1, (void*)dh, (void*)dg, (void*)db, (void*)dz, (void*)dm, (void*)y0, (void*)y1, (void*)keep, (void*)records }) cudaFree(p);
+    return bad;
+}
+
+// A separate opt-in benchmark uses distinct state for all 30 layers; it reports per-token time, not per graph.
+int bench_deferred() {
+    using namespace strata::kernels;
+    constexpr int S = 128, hk = 16, hv = 32, C = S * (2 * hk + hv), slots = 8, layers = 30;
+    const size_t state_n = (size_t)S * S * hv, nstates = (size_t)layers * slots;
+    auto alloc = [](size_t n) { void* p = nullptr; check(cudaMalloc(&p, n), "benchmark malloc"); return p; };
+    auto* states = (float*)alloc(nstates * state_n * sizeof(float));
+    auto* records = (GdnDeferredHead*)alloc(nstates * hv * sizeof(GdnDeferredHead));
+    auto* h = (float*)alloc((size_t)slots * C * 4); auto* gate = (float*)alloc((size_t)slots * hv * 4);
+    auto* beta = (float*)alloc((size_t)slots * hv * 4); auto* z = (float*)alloc((size_t)slots * hv * S * 4);
+    auto* gamma = (float*)alloc(S * 4); auto* y = (float*)alloc((size_t)slots * hv * S * 4); auto* keep = (int32_t*)alloc(4);
+    std::mt19937 rng(1234); std::normal_distribution<float> rnd(0.0f, 1.0f);
+    std::vector<float> hh((size_t)slots * C), gg((size_t)slots * hv, -0.05f), bb(gg.size(), 0.1f),
+        zz((size_t)slots * hv * S), gm(S, 1.0f), initial(state_n * 8);
+    for (int i = 0; i < slots; ++i) for (int j = 0; j < C; ++j)
+        hh[(size_t)i * C + j] = rnd(rng) * (j < 2 * hk * S ? 0.08838835f : 0.5f);
+    for (float& v : zz) v = rnd(rng);
+    for (float& v : initial) v = rnd(rng) * 0.02f;
+    auto upload = [](void* dst, const void* src, size_t bytes) { check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "bench upload"); };
+    upload(h, hh.data(), hh.size() * 4); upload(gate, gg.data(), gg.size() * 4); upload(beta, bb.data(), bb.size() * 4);
+    upload(z, zz.data(), zz.size() * 4); upload(gamma, gm.data(), gm.size() * 4);
+    int32_t one = 1; upload(keep, &one, 4);
+    std::vector<GdnGroups> normal(layers); std::vector<GdnDeferredGroups> def(layers);
+    for (int l = 0; l < layers; ++l) { normal[l].n = def[l].n = slots; for (int i = 0; i < slots; ++i) {
+        const size_t idx = (size_t)l * slots + i;
+        normal[l].state[i] = states + idx * state_n; normal[l].keep[i] = keep; normal[l].first[i] = i; normal[l].ntok[i] = 1;
+        def[l].state[i] = states + idx * state_n; def[l].deferred[i] = records + idx * hv; def[l].first[i] = i; def[l].ntok[i] = 1;
+    }}
+    cudaStream_t stream; cudaEvent_t start, end;
+    check(cudaStreamCreate(&stream), "bench stream"); check(cudaEventCreate(&start), "bench event"); check(cudaEventCreate(&end), "bench event");
+    for (int mode = 0; mode < 2; ++mode) {
+        for (size_t i = 0; i < nstates; i += 8) upload(states + i * state_n, initial.data(), initial.size() * 4);
+        check(cudaMemsetAsync(records, 0, nstates * hv * sizeof(GdnDeferredHead), stream), "bench records zero");
+        check(cudaStreamSynchronize(stream), "bench init sync");
+        cudaGraph_t graph; cudaGraphExec_t exec; check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "bench capture");
+        for (int t = 0; t < 8; ++t) for (int l = 0; l < layers; ++l) {
+            if (mode == 0) gdn_step_norm_groups(normal[l], h, C, gate, beta, z, gamma, 1e-5f, y, hk, hv, true, stream);
+            else gdn_step_norm_groups_deferred(def[l], h, C, gate, beta, z, gamma, 1e-5f, y, hk, hv, stream);
+        }
+        check(cudaStreamEndCapture(stream, &graph), "bench end capture"); check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "bench instantiate");
+        for (int i = 0; i < 2; ++i) check(cudaGraphLaunch(exec, stream), "bench warmup");
+        check(cudaEventRecord(start, stream), "bench start");
+        for (int i = 0; i < 8; ++i) check(cudaGraphLaunch(exec, stream), "bench launch");
+        check(cudaEventRecord(end, stream), "bench end"); check(cudaEventSynchronize(end), "bench sync");
+        float ms = 0; check(cudaEventElapsedTime(&ms, start, end), "bench elapsed");
+        std::printf("%s 30 layers x 8 slots x 32 heads: %.4f ms/step (64 timed steps, synthetic inputs)\n", mode ? "deferred" : "standard", ms / 64);
+        cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
+    }
+    cudaEventDestroy(start); cudaEventDestroy(end); cudaStreamDestroy(stream);
+    for (void* p : { (void*)states, (void*)records, (void*)h, (void*)gate, (void*)beta, (void*)z, (void*)gamma, (void*)y, (void*)keep }) cudaFree(p);
+    return 0;
+}
+
+#endif  // !STRATA_USE_HIP
 }  // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // (progress lines survive a crash)
     bool selftest = false;
+    bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: gdn_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") do_bench = true;
+#if !defined(STRATA_USE_HIP)
+        else if (std::string(argv[i]) == "--deferred-parity") return deferred_parity();
+        else if (std::string(argv[i]) == "--bench-deferred") return bench_deferred();
+#endif
+        else { std::fprintf(stderr, "usage: gdn_parity [--selftest] [--bench] [--deferred-parity] [--bench-deferred]\n"); return 2; }
     }
 
     const int S = 128, h_k = 16, h_v = 48;      // the artifact's real geometry
@@ -617,6 +772,90 @@ int main(int argc, char** argv) {
         else
             std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
         bad += lb_bad;
+    }
+
+    // ================= 7. Wide-T (T=16, 32, 64) bitwise check + optional --bench =================
+    if constexpr (strata::kernels::kVerifyMaxT >= 16) {
+        cudaStream_t wst = nullptr;
+        check(cudaStreamCreate(&wst), "wstr");
+        const int h_k_w = 16, h_v_w = 32;
+        const int qk = S * h_k_w, vd = S * h_v_w, C = 2 * qk + vd;
+        const int ts[] = {2, 4, 8, 16, 32, 64};
+        int w_bad = 0, w_n = 0;
+        for (int T : ts) {
+            if (T > strata::kernels::kVerifyMaxT) continue;
+            std::vector<float> st0((size_t) S * h_v_w * S), hb((size_t) T * C), gt((size_t) T * h_v_w),
+                bt((size_t) T * h_v_w), zv((size_t) T * vd), gm(S, 1.0f);
+            for (auto& x : st0) x = gauss(rng) * 0.1f;
+            for (auto& x : hb) x = gauss(rng) * 0.1f;
+            for (auto& x : gt) x = -(0.5f + (float) (rng() % 100) / 50.0f);
+            for (auto& x : bt) x = (float) (rng() % 100) / 100.0f;
+            for (auto& x : zv) x = gauss(rng);
+            for (auto& x : gm) x = 0.5f + (float) (rng() % 100) / 100.0f;
+            float *d_st = nullptr, *d_sr = nullptr, *d_h = nullptr, *d_g = nullptr, *d_b = nullptr,
+                  *d_z = nullptr, *d_gm = nullptr, *d_y = nullptr, *d_yr = nullptr;
+            void *d_q = nullptr, *d_qr = nullptr;
+            const size_t qb = strata::kernels::native_q8_1_bytes(vd, T);
+            check(cudaMalloc(&d_st, st0.size() * 4), "wst"); check(cudaMalloc(&d_sr, st0.size() * 4), "wsr");
+            check(cudaMalloc(&d_h, hb.size() * 4), "wh"); check(cudaMalloc(&d_g, gt.size() * 4), "wg");
+            check(cudaMalloc(&d_b, bt.size() * 4), "wb"); check(cudaMalloc(&d_z, zv.size() * 4), "wz");
+            check(cudaMalloc(&d_gm, gm.size() * 4), "wgm"); check(cudaMalloc(&d_y, (size_t) T * vd * 4), "wy");
+            check(cudaMalloc(&d_yr, (size_t) T * vd * 4), "wyr");
+            check(cudaMalloc(&d_q, qb), "wq"); check(cudaMalloc(&d_qr, qb), "wqr");
+            check(cudaMemcpy(d_st, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "wcst");
+            check(cudaMemcpy(d_sr, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "wcsr");
+            check(cudaMemcpy(d_h, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice), "wch");
+            check(cudaMemcpy(d_g, gt.data(), gt.size() * 4, cudaMemcpyHostToDevice), "wcg");
+            check(cudaMemcpy(d_b, bt.data(), bt.size() * 4, cudaMemcpyHostToDevice), "wcb");
+            check(cudaMemcpy(d_z, zv.data(), zv.size() * 4, cudaMemcpyHostToDevice), "wcz");
+            check(cudaMemcpy(d_gm, gm.data(), gm.size() * 4, cudaMemcpyHostToDevice), "wcgm");
+            // Reference: single-token fused_gdn_step_norm loop + native_quantize_q8_1
+            for (int t = 0; t < T; ++t) {
+                const float* ht = d_h + (size_t) t * C;
+                strata::kernels::fused_gdn_step_norm(d_sr, ht, ht + qk, ht + 2 * qk, d_g + (size_t) t * h_v_w,
+                                                     d_b + (size_t) t * h_v_w, d_z + (size_t) t * vd, d_gm, 1e-6f,
+                                                     d_yr + (size_t) t * vd, h_k_w, h_v_w, wst);
+            }
+            strata::kernels::native_quantize_q8_1(d_yr, d_qr, vd, T, wst);
+            strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                 nullptr, wst, 0, d_q);
+            check(cudaStreamSynchronize(wst), "wsync");
+            std::vector<float> y((size_t) T * vd), yr((size_t) T * vd);
+            std::vector<uint8_t> q(qb), qr(qb);
+            check(cudaMemcpy(y.data(), d_y, y.size() * 4, cudaMemcpyDeviceToHost), "wdy");
+            check(cudaMemcpy(yr.data(), d_yr, yr.size() * 4, cudaMemcpyDeviceToHost), "wdyr");
+            check(cudaMemcpy(q.data(), d_q, qb, cudaMemcpyDeviceToHost), "wdq");
+            check(cudaMemcpy(qr.data(), d_qr, qb, cudaMemcpyDeviceToHost), "wdqr");
+            const bool ok = (std::memcmp(y.data(), yr.data(), y.size() * 4) == 0) &&
+                            (std::memcmp(q.data(), qr.data(), qb) == 0);
+            ++w_n;
+            if (!ok) {
+                std::printf("    *** wide gdn_step_norm_multi T=%d (h_v=32, qfuse) differs from single-token ***\n", T);
+                ++w_bad;
+            }
+            if (do_bench) {
+                for (int i = 0; i < 20; ++i)
+                    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                         nullptr, wst, 0, d_q);
+                check(cudaStreamSynchronize(wst), "wbw");
+                cudaEvent_t ea, eb; check(cudaEventCreate(&ea), "wea"); check(cudaEventCreate(&eb), "web");
+                check(cudaEventRecord(ea, wst), "wrea");
+                for (int i = 0; i < 100; ++i)
+                    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                         nullptr, wst, 0, d_q);
+                check(cudaEventRecord(eb, wst), "wreb"); check(cudaEventSynchronize(eb), "wseb");
+                float ms = 0; cudaEventElapsedTime(&ms, ea, eb);
+                cudaEventDestroy(ea); cudaEventDestroy(eb);
+                const double us = (double) ms * 1000.0 / 100.0;
+                std::printf("  [bench] gdn_step_norm_multi T=%2d (h_v=32, qfuse): %.2f us/layer (30L = %.3f ms)\n",
+                            T, us, us * 30.0 / 1000.0);
+            }
+            cudaFree(d_st); cudaFree(d_sr); cudaFree(d_h); cudaFree(d_g); cudaFree(d_b);
+            cudaFree(d_z); cudaFree(d_gm); cudaFree(d_y); cudaFree(d_yr); cudaFree(d_q); cudaFree(d_qr);
+        }
+        check(cudaStreamDestroy(wst), "wstrd");
+        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi wide T=2..64 qfuse", w_bad ? "*** NO ***" : "bitwise", w_n);
+        bad += w_bad;
     }
 
     std::printf("\ngdn: %d failures\n", bad);

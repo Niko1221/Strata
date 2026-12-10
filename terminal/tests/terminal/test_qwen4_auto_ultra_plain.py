@@ -37,8 +37,9 @@ class FitNumber(unittest.TestCase):
         for build in ("Compact", "Balanced", "UD-Q4_K_XL"):
             for gib in (12.0, 16.0, 24.0):
                 self.assertTrue(qwen4_fit.mtp_auto_on(gib, False, build, "NVIDIA GeForce RTX 4090", "cuda"), (build, gib))
-        for backend in (None, "hip", "metal", "sycl"):
+        for backend in (None, "hip", "metal"):
             self.assertTrue(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "AMD Radeon", backend), backend)
+        self.assertFalse(qwen4_fit.mtp_auto_on(24.0, False, "Ultra", "Intel Arc", "sycl"))        # Intel Arc has its own rule: Ultra is plain on Auto (tools/test_qwen4_intel_auto.py)
         self.assertTrue(qwen4_fit.mtp_auto_on(None, True, "Ultra", "Apple M4", "cuda"))      # a unified pool is on, as before
 
     def test_the_words_of_the_person_win(self):

@@ -45,6 +45,9 @@ mod shell;
 // Plain std, built on every platform so its decisions are tested everywhere; only the Linux window process uses it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fontguard;
+// Linux AppImage: absolute paths in the image-loader and input-method module caches (#8031).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod modulecache;
 // The same for the DMA-BUF renderer choice (#5417).
 mod renderer_choice;
 #[cfg(target_os = "linux")]
@@ -451,6 +454,23 @@ fn port_is_bound(port: u16) -> bool {
     }
 }
 
+/// What a host that has ended means for the health wait (#8819): a failure ends the wait now; an exit with code 0 is the host that found another App Host on its port and
+/// left it running, so the wait goes on for that one's answer, but only for `ATTACH_GRACE` after the exit was first seen.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const ATTACH_GRACE: Duration = Duration::from_secs(5);
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn host_exit_verdict(success: bool, why: &str, since: &mut Option<Instant>, now: Instant) -> Option<String> {
+    if !success {
+        return Some(why.to_string());
+    }
+    let first = *since.get_or_insert(now);
+    if now.duration_since(first) < ATTACH_GRACE {
+        None
+    } else {
+        Some(format!("{why} and no host answered"))
+    }
+}
+
 /// Wait until the host answers `/api/health`, or give up.
 fn wait_for_health(
     port: u16,
@@ -624,6 +644,10 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let port = pick_stable_port()?;
     let token = random_token();
     let mut cmd = host_command(&res, port, &token)?;
+    // #8819: the host's stdin is a pipe whose write end stays in this process (the Child below): the host ends when it is closed, which the system does however this
+    // process ends (window closed, crash, killed in Task Manager, logoff). The probe of this process's id the host also runs (STRATA_EXIT_WITH_PARENT) cannot say that
+    // when the id was given to another program, and a host the shell lost track of kept the port for every later start.
+    cmd.stdin(Stdio::piped()).env("STRATA_EXIT_WITH_STDIN", "1");
     // This process shows the page in its own window: the host says so at /api/app/mode, and the page then hands a link in an answer to
     // the host, which opens it in the default browser (#5072, #4721). Without it the mode was null and the click called window.open,
     // which the app window ignores. The Linux shell sets the same variable in supervisor.rs.
@@ -666,11 +690,15 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     }
 
     let state_app = app.clone();
-    wait_for_health(port, Duration::from_secs(60), move || {
+    let mut left_cleanly: Option<Instant> = None;
+    // #8819: 120 s, not 60: a cold start that is still doing its first work (access repair, hardware read, engine checks) is progress, not a failure. A host that left with a
+    // failure ends the wait at once. One that left with exit code 0 found an App Host of an earlier session answering on this port and attached the app to it (app/host
+    // server/index.mjs): the answer of that host is then what the wait is for; if none comes within 5 s the wait ends as before.
+    wait_for_health(port, Duration::from_secs(120), move || {
         let state = state_app.state::<HostProcess>();
         let mut guard = state.0.lock().unwrap();
         match guard.as_mut().map(|c| c.try_wait()) {
-            Some(Ok(Some(status))) => Some(format!("exit status {status}")),
+            Some(Ok(Some(status))) => host_exit_verdict(status.success(), &format!("exit status {status}"), &mut left_cleanly, Instant::now()),
             _ => None,
         }
     })?;
@@ -1386,6 +1414,14 @@ fn run_window_process() -> ! {
             std::env::set_var("FONTCONFIG_FILE", conf);
         }
     }
+    // The AppImage names its GTK image-loader and input-method modules by bare file name; where that finds nothing the window aborts at the first SVG icon (#8031, #8580, #7607).
+    // The caches are copied with absolute paths and the variables the AppImage set are pointed at the copies (modulecache.rs). Only this process, before GTK starts.
+    {
+        let env = |k: &str| std::env::var(k).ok();
+        for (var, file) in modulecache::fixes(&env, &desktoplog::data_dir().join("module-caches")) {
+            std::env::set_var(var, file);
+        }
+    }
     // The shell is this process's parent: when it is gone (killed, crashed, logged off) the window goes too.
     let parent = std::os::unix::process::parent_id();
     std::thread::spawn(move || loop {
@@ -1487,6 +1523,23 @@ mod tests {
         let host = answer_with(r#"{"ok":true,"uptimeSec":2,"backend":"none","engine":null,"clients":0}"#);
         assert_eq!(health_answer(host), identity::Answer::AppHost);
         assert!(wait_for_health(host, Duration::from_secs(5), || None).is_ok());
+    }
+
+    #[test]
+    fn a_host_that_attached_to_an_earlier_one_is_not_a_failed_start() {
+        // #8819: a host that left with a failure ends the wait now; one that left with exit code 0 (an App Host already answers on the port) gets 5 s for that answer.
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(host_exit_verdict(false, "exit status exit code: 1", &mut since, t0).is_some());
+        assert!(since.is_none());
+        assert!(host_exit_verdict(true, "exit status exit code: 0", &mut since, t0).is_none());
+        assert!(host_exit_verdict(true, "exit status exit code: 0", &mut since, t0 + Duration::from_secs(4)).is_none());
+        let late = host_exit_verdict(true, "exit status exit code: 0", &mut since, t0 + Duration::from_secs(6)).unwrap();
+        assert!(late.contains("no host answered"), "{late}");
+        // and the wait itself returns Ok as soon as the earlier host answers, although the child it started has already ended
+        let host = answer_with(r#"{"ok":true,"uptimeSec":2,"backend":"none","engine":null,"clients":0}"#);
+        let mut seen = None;
+        assert!(wait_for_health(host, Duration::from_secs(5), || host_exit_verdict(true, "exit status exit code: 0", &mut seen, Instant::now())).is_ok());
     }
 
     #[test]

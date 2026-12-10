@@ -87,8 +87,19 @@ def code_versions():
     }
 
 
+def held_installers(manifest):
+    """Installer file names that stay on an EARLIER release (0.2.29: the Mac dmg of v0.2.28; the Mac app does not move with it): the pages keep naming them, the check does not
+    ask for them in this release's asset list, and --write leaves them alone. Optional key "held_installers" of docs/data/release.json."""
+    return set(manifest.get("held_installers") or [])
+
+
 def expand(manifest):
-    return [n.format(v=manifest["product_version"]) for n in INSTALLER_NAMES]
+    kinds = set()                                          # "Strata-0.2.28-macos-arm64.dmg" -> "Strata--macos-arm64.dmg": the installer kind a held name stands for
+    for h in held_installers(manifest):
+        m = INSTALLER_RE.fullmatch(h)
+        if m:
+            kinds.add(h.replace(m.group(1), "", 1))
+    return [t.format(v=manifest["product_version"]) for t in INSTALLER_NAMES if t.format(v="") not in kinds]
 
 
 def rewrite(text, regex, keys, manifest):
@@ -109,7 +120,8 @@ def write(manifest):
     changed = []
     for rel_path in doc_pages.current_pages():
         text = read(rel_path)
-        new = INSTALLER_RE.sub(lambda m: m.group(0).replace(m.group(1), manifest["product_version"], 1), text)
+        held = held_installers(manifest)
+        new = INSTALLER_RE.sub(lambda m: m.group(0) if m.group(0) in held else m.group(0).replace(m.group(1), manifest["product_version"], 1), text)
         for page, regex, keys in LINES:
             if page == rel_path:
                 new = rewrite(new, regex, keys, manifest)
@@ -194,6 +206,8 @@ def check(manifest, families=()):
         text = read(rel_path)
         for m in INSTALLER_RE.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
+            if m.group(0) in held_installers(manifest):
+                continue
             if m.group(1) != manifest["product_version"]:
                 problems.append("%s:%d names %s, the release is %s" % (rel_path, line, m.group(0), manifest["product_version"]))
             else:

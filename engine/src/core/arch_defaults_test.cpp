@@ -89,16 +89,25 @@ int main() {
         CHECK(apply_gdn_chunked_default(true, true).empty() && std::string(std::getenv("STRATA_GDN_CHUNKED")) == "0");
         unset("STRATA_GDN_CHUNKED");
     }
-    // 0.2.10 (STRIX-TDR): the helper-thread launch, Windows gfx1151 only
+    // 0.2.10 (STRIX-TDR): the helper-thread launch, Windows gfx1151 and (#7915 / #7967) Windows gfx12 only
     unset("STRATA_GFX1151_DEFAULTS");
+    unset("STRATA_GFX12_DEFAULTS");
     CHECK(launch_default_env("gfx1151", true).size() == 1 && launch_default_env("gfx1151", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH");
     CHECK(launch_default_env("gfx1151:sramecc-:xnack-", true).size() == 1);
     CHECK(launch_default_env("gfx1151", false).empty());
-    CHECK(launch_default_env("gfx1201", true).empty());
+    CHECK(launch_default_env("gfx1201", true).size() == 1 && launch_default_env("gfx1201", true)[0].first == "STRATA_VERIFY_ASYNC_LAUNCH");
+    CHECK(launch_default_env("gfx1200", true).size() == 1);
+    CHECK(launch_default_env("gfx1201", false).empty());
+    CHECK(launch_default_env("gfx1100", true).empty());
     CHECK(launch_default_env("", true).empty());
     put("STRATA_GFX1151_DEFAULTS", "0");
     CHECK(launch_default_env("gfx1151", true).empty());
+    CHECK(launch_default_env("gfx1201", true).size() == 1);   // each family has its own off switch
     unset("STRATA_GFX1151_DEFAULTS");
+    put("STRATA_GFX12_DEFAULTS", "0");
+    CHECK(launch_default_env("gfx1201", true).empty());
+    CHECK(launch_default_env("gfx1151", true).size() == 1);
+    unset("STRATA_GFX12_DEFAULTS");
     // other architectures (and CUDA, which passes an empty name): nothing
     CHECK(arch_default_env("gfx1100").empty());
     CHECK(arch_default_env("gfx1150").empty());

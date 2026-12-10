@@ -71,11 +71,9 @@ inline void gemv_dense(const DevMat& m, const void* act, bool act_q8, int N, flo
     if (m.qp && m.ep) {
         if (!act_q8 && N >= 16 && gpu::gemm_s8p_xmx(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s))
             return;
-        if (N < 16) {
-            if (act_q8) gpu::gemv_s8p_q8(m.qp, m.ep, m.rows, m.cols, act, N, out, out_stride, s);
-            else gpu::gemv_s8p_f32(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s);
-            return;
-        }
+        if (act_q8) gpu::gemv_s8p_q8(m.qp, m.ep, m.rows, m.cols, act, N, out, out_stride, s);
+        else gpu::gemv_s8p_f32(m.qp, m.ep, m.rows, m.cols, static_cast<const float*>(act), N, out, out_stride, s);
+        return;
     }
 #else
     if (!act_q8 && N == 1 && m.qp && m.ep) {
@@ -90,8 +88,12 @@ struct LoadOptions {
     bool load_experts = true;        // false: trunk only (tests on a small card)
     bool verify_upload = false;      // compare every uploaded tensor with the file's bytes (slow)
     int device = 0;
-    uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
-    bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state, drafter)
+    int64_t vram_budget_bytes = -1;  // >= 0: explicit VRAM cap for routed experts; < 0: auto (free VRAM - reserve_bytes)
+    double expert_frac = -1.0;       // >= 0: explicit fraction of expert bytes in VRAM
+    bool embed_on_host = false;      // keep embed_tokens in pinned USM host memory (8-16 GB cards)
+    bool pack_in_place = true;       // repack S8_K/S6_K trunk matrices directly into (qp, ep) during upload (saves 1.66 GiB VRAM)
+    std::string expert_order = "strp"; // "strp" (STRP marginal hit/byte) or "id"
 };
 
 class GpuModel {
@@ -119,14 +121,21 @@ public:
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
 
     uint64_t trunk_bytes = 0, expert_bytes = 0;
+    uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
+    int experts_vram = 0, experts_host = 0;
+    double est_h2d_mb_per_tok = 0.0;
+    std::string tier_mode = "A";
+    std::string order_source;
     double load_seconds = 0;
     std::string report() const;
+    std::string describe_expert_profile(const Q4File& f) const;
 
 private:
     uint8_t* arena_ = nullptr;
     size_t arena_size_ = 0;
     uint8_t* sec4_ = nullptr;
     std::vector<uint8_t*> sec4_chunks_;
+    std::vector<void*> host_sec4_chunks_;
     std::vector<void*> packed_bufs_;
     uint8_t* h_embed_buf_ = nullptr;
     const uint8_t** slab_tab_ = nullptr;

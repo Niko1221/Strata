@@ -245,8 +245,8 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9
                 if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", "shard2")):
                     st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
-                if mtp != "off" and not (folder / fam_mod.GGUF_MTP_RT / "dense.bin").is_file():          # the drafter is built at install, not downloaded
-                    st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.GGUF_MTP_BYTES / 1e9, 2)))
+                if mtp != "off" and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():          # the drafter is built at install, not downloaded
+                    st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_bytes(model) / 1e9, 2)))
                 if wants_pictures and not (folder / fam_mod.GGUF_FILES["mmproj"][0]).is_file():
                     st.parts.append(Part("mmproj", "the picture reader", round(qwen4_fit.GGUF_MMPROJ_BYTES / 1e9, 2)))
                 if loop == "on" and fam_mod.loop_ready(model, backend) and not (folder / fam_mod.LOOP_FILE).is_file():

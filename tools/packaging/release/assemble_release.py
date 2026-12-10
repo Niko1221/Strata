@@ -77,6 +77,8 @@ def main(argv=None) -> int:
     ap.add_argument("--packed", action="append", type=Path, default=[])
     ap.add_argument("--app-dir", type=Path, default=None)
     ap.add_argument("--tauri-pub", type=Path, default=None)
+    ap.add_argument("--app-url-base", default=None, help="TEST runs only: the base url latest.json gives the installers (for example http://127.0.0.1:19080/); default the GitHub latest-download address")
+    ap.add_argument("--retain-dir", type=Path, default=None, help="folder holding the files of the plan's held_install_lines (the archive of a platform this release ships no Control for); each is copied into UPLOAD after its size and sha256 are checked against the line")
     ap.add_argument("--expires-days", type=int, default=None, help="feed expiry (default: 60 for a test run, none with --real)")
     ap.add_argument("--real", action="store_true", help="sign with the RELEASE key: the key folder must hold the plan's release_key_id")
     a = ap.parse_args(argv)
@@ -186,9 +188,15 @@ def main(argv=None) -> int:
     have_app = False
     names = rp.installer_names(plan)
     latest = "https://github.com/%s/releases/latest/download/" % plan["repo"]
+    if a.app_url_base:
+        if a.real:
+            sys.exit("--app-url-base is for a local TEST feed only (never with --real)")
+        latest = a.app_url_base.rstrip("/") + "/"       # a local test feed: latest.json names the installers on the local server (QA's sandbox update)
     if a.app_dir and "installers" not in plan["without"]:
         pub = a.tauri_pub.read_text(encoding="utf-8").strip() if a.tauri_pub else None
-        targets = {"windows-x86_64": names["windows"], "darwin-aarch64": names["mac_app"]}
+        targets = {"windows-x86_64": names["windows"]}
+        if "macapp" not in plan["without"]:
+            targets["darwin-aarch64"] = names["mac_app"]
         if "appimage" not in plan["without"]:
             targets["linux-x86_64"] = names["appimage"]
         for target, fn in targets.items():
@@ -225,11 +233,21 @@ def main(argv=None) -> int:
     link_or_copy(rel_arm / "strata-feed.json.sig", up / "strata-feed-linux-aarch64.json.sig")
     if have_app:
         link_or_copy(rel / "app" / "latest.json", up / "latest.json")
-    man = ""
-    for dd in (rel, rel_arm):
-        if (dd / "install-manifest.txt").is_file():
-            man += (dd / "install-manifest.txt").read_text(encoding="utf-8")
-    (up / "install-manifest.txt").write_text(man, encoding="utf-8", newline="\n")
+    main_lines = [ln for ln in (rel / "install-manifest.txt").read_text(encoding="utf-8").splitlines() if ln.strip()] if (rel / "install-manifest.txt").is_file() else []
+    arm_lines = [ln for ln in (rel_arm / "install-manifest.txt").read_text(encoding="utf-8").splitlines() if ln.strip()] if (rel_arm / "install-manifest.txt").is_file() else []
+    held = list(plan.get("held_install_lines") or [])
+    for ln in held:
+        plat, _ver, fname, hsha, hsize = ln.split()
+        if a.retain_dir is None or not (a.retain_dir / fname).is_file():
+            sys.exit("held install line of %s: --retain-dir must hold %s" % (plat, fname))
+        src_f = a.retain_dir / fname
+        if src_f.stat().st_size != int(hsize) or rp.sha256_file(src_f) != hsha:
+            sys.exit("held install line of %s: %s differs from the line (size, sha256)" % (plat, fname))
+        link_or_copy(src_f, up / fname)
+        print("RETAINED %s %s B sha256 %s (held install line of %s)" % (fname, format(int(hsize), ","), hsha, plat), flush=True)
+    # the order of the live install-manifest.txt: the main feed's lines and the held ones by platform name, the aarch64 lines last
+    man_lines = sorted(main_lines + held, key=lambda ln: ln.split()[0]) + arm_lines
+    (up / "install-manifest.txt").write_text("".join(ln + "\n" for ln in man_lines), encoding="utf-8", newline="\n")
     for n in ("install.sh", "install.ps1"):
         r = subprocess.run(["git", "-C", str(a.src), "show", "%s:tools/packaging/%s" % (commit, n)], capture_output=True)
         if r.returncode:
