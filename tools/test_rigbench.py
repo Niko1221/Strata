@@ -7,6 +7,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "rigbench"))
 
 from rigbench import charts, cli, config, report, runner, suites  # noqa: E402
@@ -155,6 +157,9 @@ def test_ui_guard(tmp_path):
     httpd.shutdown()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="this computer stands in for the server, whose commands (du -sb, df -Pk, tar) are Linux's; "
+                           "the Linux job runs it")
 def test_models_scan_copy_and_run(tmp_path, monkeypatch):
     from rigbench import models
     monkeypatch.setattr(models, "LIBRARY", tmp_path / "library.json")
