@@ -1898,6 +1898,9 @@ class OutputParser:
                     aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
             elif "__" not in name:
                 aliases.setdefault("mcp__" + name, set()).add(name)
+        # Qwen sometimes shortens Codex's declared shell tool to `exec`.
+        if "exec_command" in self.schemas:
+            aliases.setdefault("exec", {"exec_command"})
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
