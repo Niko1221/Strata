@@ -536,6 +536,19 @@ struct InkModelFile {
         return rd.read_expert_body(dir_index, out, err);
     }
 
+    bool gguf_cold_expert_stream_desc(size_t dir_index, GgufExpertStreamDesc& out, std::string& err) const {
+        if (kind != ModelSourceKind::Gguf || !gguf_adapter) {
+            err = "adapter-backed cold experts require a GGUF model";
+            return false;
+        }
+        return gguf_adapter->cold_expert_stream_desc(dir_index, out, err);
+    }
+
+    bool read_gguf_cold_chunk(int file_idx, uint64_t off, uint8_t* dst, size_t len) const {
+        return kind == ModelSourceKind::Gguf && gguf_adapter &&
+               gguf_adapter->read_cold_chunk(file_idx, off, dst, len);
+    }
+
     bool verify_sections(std::string& err, bool verify_section4 = true) const {
         if (kind != ModelSourceKind::Strata) return true;  // safetensors/GGUF verified via header/bounds at open
         std::vector<uint8_t> chunk(8 * 1024 * 1024);
