@@ -1,0 +1,24 @@
+[
+ {
+  "label": "decode-1",
+  "prompt_chars": 1200,
+  "prompt_tokens": 729,
+  "completion_tokens": 320,
+  "ttft_ms": 3086.5,
+  "prefill_tps": 236.2,
+  "decode_wall_s": 10.03,
+  "decode_tps": 31.82,
+  "total_s": 13.11
+ },
+ {
+  "label": "decode-2",
+  "prompt_chars": 1200,
+  "prompt_tokens": 729,
+  "completion_tokens": 320,
+  "ttft_ms": 2321.1,
+  "prefill_tps": 314.1,
+  "decode_wall_s": 8.17,
+  "decode_tps": 39.05,
+  "total_s": 10.49
+ }
+]
