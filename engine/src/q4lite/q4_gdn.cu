@@ -730,7 +730,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             K::gdn_step_norm_multi(state_f32, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
                                    kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr, stream);       // outputs, state untouched
             K::gdn_step_norm_multi(state_f32, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
-                                   kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream);       // commit: state advances n tokens
+                                   kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream, n);    // commit: state advances n tokens (t_out_begin = n: the outputs were already written above)
         }
     }
     if (st.S_bf16) {
@@ -848,7 +848,7 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     }
 #endif
     if (n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: wide window requires Blackwell split GDN");
-    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
+    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream, n);   // t_out_begin = n: the commit is state-only (its outputs in sc.oc are never read)
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
@@ -878,7 +878,7 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
         return launch_ok(err, "gdn_commit(bw)");
     }
 #endif
-    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
+    K::gdn_step_norm_multi(state_f32, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream, vb.n);   // state-only commit: sc.oc is never read
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
