@@ -507,6 +507,19 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
 
+    def test_check_expert_layout_needs_no_output_and_writes_nothing(self):
+        for gate, expected, message in ((Q.Q8_0, 0, "expert layout check passed"),
+                                        (Q.F32, 1, "layer 1: gate and up differ in type")):
+            with self.subTest(gate=gate), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                root = Path(tmp)
+                paths = split_model(root, gate1=gate)
+                before = {p.name: p.read_bytes() for p in paths}
+                with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(paths[0]), "--check-expert-layout"]), \
+                     contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(iq_pack.main(), expected)
+                self.assertIn(message, log.getvalue())
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+
     def test_interrupted_pack(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)

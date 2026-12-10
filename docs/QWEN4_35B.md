@@ -16,6 +16,10 @@ cmake --build build-q4lite --target strata -j 10
 
 ## 2. The trunk view and the pack
 
+Before writing a trunk view for a custom quant, you can run `python terminal/tools/iq_pack.py --gguf MODEL.gguf --check-expert-layout`
+on the original file (use shard 1 for a split GGUF). This checks the model's expert layout from its tensor metadata.
+The gate and up projections must have the same type and byte size within each routed layer.
+
 The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
 tensors.  Write the 40-block trunk view, then pack it:
 

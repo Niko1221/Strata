@@ -651,7 +651,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--base", help="optional: a Q2_0 canonical pack whose dense.bin holds the shared float tensors")
-    ap.add_argument("--out", required=True)
+    output = ap.add_mutually_exclusive_group(required=True)
+    output.add_argument("--out", help="write the pack to this directory")
+    output.add_argument("--check-expert-layout", action="store_true",
+                        help="check the routed expert layout before preparing or packing a GGUF")
     ap.add_argument("--skip-experts", action="store_true", help="rewrite the index only")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
@@ -668,12 +671,6 @@ def main() -> int:
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
     # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
-    base = pathlib.Path(a.base).resolve() if a.base else None
-    out = pathlib.Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-
-    g = G.GGUFFile(src)
-    mm = np.memmap(src, dtype=np.uint8, mode="r")
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
@@ -683,6 +680,15 @@ def main() -> int:
         print(got)
         return 1
     layout, text, n_expert, offset = got
+    if a.check_expert_layout:
+        print("expert layout check passed (%d routed layers, %d experts per layer)" % (len(layout), n_expert))
+        return 0
+
+    base = pathlib.Path(a.base).resolve() if a.base else None
+    out = pathlib.Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    g = G.GGUFFile(src)
+    mm = np.memmap(src, dtype=np.uint8, mode="r")
     if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts):
         a.experts_bin = True   # the GGUF holds the weights without the scale tails: the engine must read experts.bin
     # ---- prism.hadamard: rotated experts need hadamard.txt beside native_experts.txt, which becomes v5 so an engine
