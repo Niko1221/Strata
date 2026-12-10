@@ -1,0 +1,83 @@
+=== Controlled 4-arm A/B benchmark (2026-12-10, --ple-io mmap, greedy temperature=0, reasoning_effort=low) ===
+
+--- ARM 0: stock_c256 (start_temp=47C, end_temp=85C) ---
+[stock_c256] READY in 15.1s | gpu: 51C 55.7W 21648MiB
+strata-q4-lite: note: prefill chunk 1024 -> 256 (the model does not fit the card's 21763 MiB free memory: a bigger chunk would cost experts on the card)
+strata-q4-lite: note: VRAM reserve 1150 -> 1259 MiB for the MTP drafter (prefill chunk 256, context 131072, 1 slot)
+q4lite: mixers state arena 368.7 MiB for 1 slot(s)
+experts: 9550 in VRAM (17.10 GiB), 690 in pinned host memory (1.10 GiB), ranked by STRP profile; card free before 18.33 GiB (elastic)
+MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 309 MiB, load 0.8 s
+[warmup] in=26 out=3 tg=45.7 tok/s
+[fresh_4k] in=9169 out=200 wall=20.85s pp=485.8 tg=104.4 tok/s draft=129/134 (96.3%)
+[quant_json_dsl] in=209 out=700 wall=8.79s pp=430.3 tg=85.0 tok/s draft=385/531 (72.5%)
+[fresh_16k] in=33055 out=160 wall=71.08s pp=478.9 tg=81.5 tok/s draft=100/112 (89.3%) | gpu: 85C 208.3W 21692MiB
+[ckpt_turn1] in=5273 out=48 rc_chars=163 content='eval-000000' pp=460.5 tg=76.8
+[ckpt_turn2_restored] in=5302 cached=5273 (99.5%) wall=1.29s vs cold_wall=12.83s | EXACT_MATCH=True
+q4lite ckpt: restored 5273 tokens (resident 5322 diverged at 5273)
+
+--- ARM 1: bw_fast_c512_r1950 (start_temp=64C, end_temp=85C) ---
+[bw_fast_c512_r1950] READY in 16.6s | gpu: 66C 61.3W 21070MiB
+q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 active (FAST mode) on device 0: NVIDIA Turing RTX 20 / T4 (NVIDIA GeForce RTX 2080 Ti, sm_75, 68 SMs, 21.5 GiB, L2 6 MiB, pin 0 MiB, tc80=0, wave=136 CTAs)
+q4lite: mixers state arena 265.6 MiB for 1 slot(s)
+experts: 9053 in VRAM (16.24 GiB), 1187 in pinned host memory (1.96 GiB), ranked by STRP profile; card free before 18.15 GiB (elastic)
+MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 420 MiB, load 0.7 s
+[warmup] in=26 out=3 tg=40.4 tok/s
+q4lite nv: in-graph GPU Temporal-STRP LRU active (64 slots x 2.58 MiB = 165.0 MiB VRAM, 1187 host experts)
+q4lite nv: async prefill host-expert DMA stager ready (2 x 151 MiB VRAM)
+[fresh_4k] in=9169 out=200 wall=12.47s pp=893.1 tg=93.1 tok/s draft=119/141 (84.4%)
+[quant_json_dsl] in=209 out=700 wall=8.03s pp=451.6 tg=93.2 tok/s draft=396/528 (75.0%)
+[fresh_16k] in=33055 out=160 wall=40.20s pp=873.2 tg=70.9 tok/s draft=93/116 (80.2%) | gpu: 85C 156.0W 21704MiB
+[ckpt_turn1] in=5273 out=48 rc_chars=163 content='eval-000000' pp=805.5 tg=77.7
+[ckpt_turn2_restored] in=5302 cached=5273 (99.5%) wall=1.20s vs cold_wall=7.71s | EXACT_MATCH=True
+q4lite ckpt: restored 5273 tokens (resident 5321 diverged at 5273)
+
+--- ARM 2: bw_fast_c1024_r2100 (start_temp=65C, end_temp=85C) ---
+[bw_fast_c1024_r2100] READY in 17.6s | gpu: 68C 61.6W 21142MiB
+q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 active (FAST mode) on device 0: NVIDIA Turing RTX 20 / T4 (NVIDIA GeForce RTX 2080 Ti, sm_75, 68 SMs, 21.5 GiB, L2 6 MiB, pin 0 MiB, tc80=0, wave=136 CTAs)
+q4lite: mixers state arena 379.4 MiB for 1 slot(s)
+experts: 8776 in VRAM (15.76 GiB), 1464 in pinned host memory (2.45 GiB), ranked by STRP profile; card free before 17.81 GiB (elastic)
+MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 641 MiB, load 0.7 s
+[warmup] in=26 out=3 tg=44.1 tok/s
+q4lite nv: in-graph GPU Temporal-STRP LRU active (64 slots x 2.58 MiB = 165.0 MiB VRAM, 1464 host experts)
+q4lite nv: async prefill host-expert DMA stager ready (1 x 230 MiB VRAM)
+[fresh_4k] in=9169 out=200 wall=10.04s pp=1148.0 tg=100.2 tok/s draft=127/137 (92.7%)
+[quant_json_dsl] in=209 out=700 wall=8.34s pp=411.5 tg=90.1 tok/s draft=396/528 (75.0%)
+[fresh_16k] in=33055 out=160 wall=33.68s pp=1058.8 tg=67.6 tok/s draft=94/114 (82.5%) | gpu: 85C 133.9W 21734MiB
+
+--- ARM 3: bw_fast_c1024_r2100_lk6c4 (start_temp=65C, end_temp=85C) ---
+[bw_fast_c1024_r2100_lk6c4] READY in 17.1s | gpu: 67C 119.4W 21388MiB
+q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 active (FAST mode) on device 0: NVIDIA Turing RTX 20 / T4 (NVIDIA GeForce RTX 2080 Ti, sm_75, 68 SMs, 21.5 GiB, L2 6 MiB, pin 0 MiB, tc80=0, wave=136 CTAs)
+q4lite: mixers state arena 379.4 MiB for 1 slot(s)
+experts: 8772 in VRAM (15.76 GiB), 1468 in pinned host memory (2.45 GiB), ranked by STRP profile; card free before 17.81 GiB (elastic)
+MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 641 MiB, load 0.6 s
+q4lite nv: in-graph GPU Temporal-STRP LRU active (64 slots x 2.58 MiB = 165.0 MiB VRAM, 1468 host experts)
+[warmup] in=26 out=3 tg=77.1 tok/s
+q4lite nv: async prefill host-expert DMA stager ready (1 x 176 MiB VRAM)
+[fresh_4k] in=9169 out=200 wall=10.25s pp=1146.7 tg=90.9 tok/s draft=121/171 (70.8%)
+[quant_json_dsl] in=209 out=700 wall=7.82s pp=408.8 tg=96.6 tok/s draft=434/601 (72.2%)
+[fresh_16k] in=33055 out=160 wall=33.52s pp=1061.2 tg=70.2 tok/s draft=94/118 (79.7%) | gpu: 85C 172.2W 21734MiB
+
+=== Separate systemd observational run (2026-12-10, --ple-io ram + LimitMEMLOCK=infinity, sanitized paths) ===
+[strata] 2026-12-10 10:45:08 engine started: /path/to/strata-q4-lite --serve --model /path/to/models/Qwen4-35B-A3B-Balanced.strata --ple-gguf /path/to/models/Qwen4-35B-A3B-PLE-Q8_0.gguf --ple-io ram --mtp /path/to/models/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata --spec 2 --lookup 6 --lookup-max-t 6 --lookup-cons 4 --chunk 1024 --max-ctx 131072 --kv int8 --embed-host on --device 0 --vram-reserve 2100
+q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 active (FAST mode) on device 0: NVIDIA Turing RTX 20 / T4 (NVIDIA GeForce RTX 2080 Ti, sm_75, 68 SMs, 21.5 GiB, L2 6 MiB, pin 0 MiB, tc80=0, wave=136 CTAs)
+model Qwen4-35B-A3B-Balanced tier balanced format strata_v1.2 geometry q4_lite, 894 trunk tensors
+PLE table Q8_0: 160003086 rows
+q4lite: mixers state arena 379.4 MiB for 1 slot(s)
+q4lite tier: the placement starts from the usage profile /home/<user>/.strata/q4lite-usage/Qwen4-35B-A3B-Balanced.strata.bin (29365 tokens)
+q4lite tier: slab size classes (bytes: on the card / all): 1392640: 1891 / 2400; 1785856: 3726 / 4320; 2179072: 1005 / 1120; 2441216: 1482 / 1680; 2703360: 674 / 720;
+q4lite tier: 16136 of 18640 MiB of experts on the card (85.7 % of the experts), the rest in pinned RAM; floor 2100 MiB, 12.3 s
+experts: 8778 in VRAM (15.76 GiB), 1462 in pinned host memory (2.45 GiB), ranked by STRP profile; card free before 17.81 GiB (elastic)
+kv: 0.14 of 1.46 GiB mapped under 50 pools (virtual, grows with the context)
+tier: 8068 of 9320 chunks of experts on the card (85.7 % of the experts), 0 chunks given to the KV, 0 taken back
+q4lite: trunk 2.28 GiB, experts 18.20 GiB, 40 layers, load 1.5 s, packed S8 copies 0.00 GiB, embed_tokens on the host
+PLE table: locked in RAM (20.3 GiB; RAM budget 123.6 GiB, experts pinned 3.8 GiB)
+MTP: weights 203.4 MiB (fp32), experts 254 MiB, scratch + KV 641 MiB, load 0.6 s
+q4lite nv: in-graph GPU Temporal-STRP LRU active (64 slots x 2.58 MiB = 165.0 MiB VRAM, 1462 host experts)
+q4-lite: host drafts on (lookup min match 6, max window 6, numeric digit0 -1)
+q4lite nv: async prefill host-expert DMA stager ready (1 x 176 MiB VRAM)
+q4lite elastic: KV grows to 102403 cells (0 chunks from free card memory, 20 taken from the experts)
+q4lite ckpt: restored 36971 tokens (resident 40484 diverged at 38227)
+q4lite ckpt: restored 51180 tokens (resident 55618 diverged at 54420)
+q4lite ckpt: restored 73217 tokens (resident 73719 diverged at 73576)
+q4lite ckpt: restored 76874 tokens (resident 89164 diverged at 89162)
+q4lite ckpt: restored 76874 tokens (resident 89514 diverged at 89177)
