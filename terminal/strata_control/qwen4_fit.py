@@ -137,9 +137,15 @@ def parallel_slot_gib(ctx: int | None = None, kv: str | None = None) -> float:
     return kv_gib(ctx, 1, kv)
 
 
+def _check_parallel_build(build: str) -> None:
+    if build in GGUF_QUANT_NAMES:
+        raise ValueError(f"Cannot estimate parallel slots for Qwen4 GGUF build {build}: this estimator only supports .strata builds.")
+
+
 def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, n: int = 1, *, kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> bool:
-    """Do `n` slots keep the build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
+    """Do `n` slots keep a .strata build where one slot keeps it?  The extra slots' memory comes out of the card (the elastic engine takes it from the coldest experts): true while the plan does not fall to a slower
     place than with one slot (resident < hybrid < drive).  Warn-only: nothing is refused for a no (the engine runs fewer slots, `batch_slots=K` in its INFO line, and says so)."""
+    _check_parallel_build(build)
     n = max(1, int(n))
     base = mode_of(build, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, backend=backend, **kw)
     if n == 1:
@@ -151,7 +157,8 @@ def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, ctx: int |
 
 
 def max_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, choices=(1, 2, 4, 8), kv: str | None = None, unified: bool = False, backend: str | None = None, **kw) -> int:
-    """The largest of `choices` that parallel_fits (at least 1)."""
+    """The largest of `choices` that fits a .strata build (at least 1)."""
+    _check_parallel_build(build)
     best = 1
     for n in sorted(int(c) for c in choices):
         if parallel_fits(build, vram_gib, ram_gib, ctx, n, kv=kv, unified=unified, backend=backend, **kw):
