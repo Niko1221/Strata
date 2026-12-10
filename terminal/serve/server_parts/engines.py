@@ -432,7 +432,8 @@ def btrace(*a):
 # These native lines can arrive before EOF or even be followed by DONE.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
-                  "ERR verify: the GPU stopped waiting", "ERR mtp draft step: unspecified launch failure")
+                  "ERR verify: the GPU stopped waiting", "ERR mtp draft: unspecified launch failure",
+                  "ERR mtp draft step: unspecified launch failure")
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:

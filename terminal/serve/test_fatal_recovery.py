@@ -27,6 +27,8 @@ for line in sys.stdin:
    elif mode=='expired':print("ERR verify: the GPU stopped waiting for the CPU experts' rows (flag M) of layer 17 (group 0, window 3 at position 4100, 1 tokens, device 0 layers [0,48)): the CPU took 412 ms, longer than the GPU's wait of 200 reads; the window was discarded",flush=True);print('DONE 0 1 0 1 error',flush=True)
    elif mode=='mtp-launch':
     print('ERR mtp draft step: unspecified launch failure',flush=True)
+   elif mode=='mtp-launch-no-step':
+    print('ERR mtp draft: unspecified launch failure',flush=True)
    else:
     kind='verify batch' if mode=='batch' else 'verify'
     print(f'ERR {kind}: timed out at layer 18; its GPU waits were released and the GPU finished (#267)',flush=True)
@@ -144,6 +146,9 @@ class FatalRecovery(unittest.TestCase):
 
     def test_mtp_launch_failure_http_is_the_503_restart(self):
         self.check_http_503_and_restart("mtp-launch", "mtp draft step: unspecified launch failure")
+
+    def test_mtp_launch_failure_without_step_http_is_the_503_restart(self):
+        self.check_http_503_and_restart("mtp-launch-no-step", "mtp draft: unspecified launch failure")
 
     def test_generate_batched_refuses_a_dead_engine(self):
         e=self.engine('fatal');e.close()
