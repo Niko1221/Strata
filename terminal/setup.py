@@ -2048,6 +2048,21 @@ def gpus():
     return found
 
 
+def fail_nvidia_gpu_probe(amd):
+    """Explain a failed GPU query without assuming the GPU or its driver is missing (#9172)."""
+    version = engine_component.nvidia_driver_version()
+    major = driver_major({"driver": version or ""})
+    amd_hint = f"; AMD ({', '.join(AMD_ARCHS)}): --backend hip" if amd else ""
+    if 0 < major < CUDA12_COMPAT_DRIVER:
+        fail(f"no NVIDIA GPU found by the setup query (NVIDIA driver reported as {version}, "
+             f"below the CUDA 12 minimum of {CUDA12_COMPAT_DRIVER})",
+             "check the NVIDIA driver in this environment. In a VM or container, check the guest driver "
+             "and GPU access with your provider, then run setup again" + amd_hint)
+    fail("no NVIDIA GPU found by the setup query",
+         "run `nvidia-smi` in this shell. If it lists GPUs, run `nvidia-smi --query-gpu=compute_cap --format=csv,noheader` "
+         "and include the result in your report. If `nvidia-smi` fails, check your NVIDIA driver and GPU access" + amd_hint)
+
+
 def effective_vram_gb(g) -> float:
     """Usable VRAM of card `g`: when `free_gb` was reported by nvidia-smi (#6662), use min(vram_gb, free_gb)
     so cards held by the desktop/browser/another process don't over-pick tiers; otherwise fall back to vram_gb."""
@@ -15374,9 +15389,7 @@ def main() -> int:
             say(line)
     else:
         if not found:
-            fail("no NVIDIA GPU found (nvidia-smi did not answer)",
-                 "install the NVIDIA driver from https://www.nvidia.com/drivers and restart the PC"
-                 + (f"; AMD ({', '.join(AMD_ARCHS)}): --backend hip" if amd else ""))
+            fail_nvidia_gpu_probe(amd)
         if len(found) > 1 or gpu_problem(found[0]) is not None:
             gpu_table(found)
         sel = choose_gpus(a, found)                    # asked when two or more cards can share the model
