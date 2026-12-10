@@ -166,7 +166,6 @@ void photon_collapse_and_rmspool_c8_fused_kernel(
 constexpr float kPhotonRmsNormEps    = 1e-6f;        // ModelConfig::RMS_NORM_EPS
 constexpr float kPhotonQsaRopeTheta  = 10000000.0f; // ModelConfig::QSA_ROPE_THETA (NEOX, 1e7)
 constexpr int   kPhotonQsaIdxOutDim  = 640;         // ModelConfig::QSA_IDX_OUT_DIM (raw K at cols 512..639)
-constexpr int   kGdnQkvDim           = 8192;        // ModelConfig::GDN_QKV_DIM = 2*GDN_K_DIM + GDN_V_DIM
 
 #define PHOTON_CUBLAS_CHECK(call)                                                   \
     do {                                                                            \
@@ -189,93 +188,89 @@ void photon_silu_f16_inplace_kernel(half* __restrict__ x, size_t n) {
     x[i] = __float2half(v / (1.0f + __expf(-v)));
 }
 
-// GDN coarse jump-step gates (nefon gdn_compute_ab_gates_kernel, verbatim):
-//   g    = -exp(a_log[h]) * softplus(a_in + dt_bias) [* decay_mult[h]]
-//   beta = 1 - (1 - sigmoid(b_in [+ beta_bias[h]])) ^ [c_eff[h]]
-// The three PHOTON arrays are optional (nullptr = stock behaviour); the coarse
-// sweep always passes the adapter's per-head [32] values.
+// GDN coarse jump-step gates -- Strata's stock formula with the adapter's
+// corrections on top. Strata's stock gate (gdn_gates_kernel) is
+// softplus(a + dt)[h] * ssm_a[h], and the GGUF weights are calibrated for it;
+// nefon's formula (-exp(a_log) * softplus(a + dt_bias)) computes the same
+// underlying gate from a differently-encoded weight, so the adapter's
+// multiplicative jump-step correction applies to Strata's stock value directly:
+//   gate = softplus(a + dt)[h] * ssm_a[h] * decay_mult[h]
+//   beta = 1 - (1 - sigmoid(b + beta_bias[h])) ^ c_eff[h]
+// (beta has no convention gap: sigmoid is sigmoid in both engines.) `ab` is
+// Strata's interleaved [T, 2*HV] projection layout -- alpha at t*2*HV+h, beta at
+// t*2*HV+HV+h, the same bytes the stock kernel reads.
 __global__ __launch_bounds__(256)
-void photon_gdn_compute_ab_gates_kernel(
-    const float* __restrict__ a_in,       // [M, 32]
-    const float* __restrict__ b_in,       // [M, 32]
-    const float* __restrict__ a_log,      // [32] model GDN parameters
-    const float* __restrict__ dt_bias,    // [32] model GDN parameters
-    const float* __restrict__ decay_mult, // [32] PHOTON coarse jump-step multiplier
-    const float* __restrict__ beta_bias,  // [32] PHOTON coarse write bias
-    const float* __restrict__ c_eff,      // [32] PHOTON closed-form multi-step exponent
-    float* __restrict__ g_out,            // [M, 32]
-    float* __restrict__ beta_out,         // [M, 32]
-    int M
+void photon_gdn_gates_kernel(
+    const float* __restrict__ ab,          // [T, 2*HV] interleaved alpha|beta
+    const float* __restrict__ dt,          // [HV] ssm_dt.bias
+    const float* __restrict__ ssm_a,       // [HV] ssm_a (gate scale; negative in the GGUF)
+    const float* __restrict__ decay_mult,  // [HV] PHOTON coarse jump-step multiplier
+    const float* __restrict__ beta_bias,   // [HV] PHOTON coarse write bias
+    const float* __restrict__ c_eff,       // [HV] PHOTON closed-form multi-step exponent
+    float* __restrict__ gate,              // [T, HV]
+    float* __restrict__ beta,              // [T, HV]
+    int64_t T, int64_t HV
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= M * 32) return;
-    int h = idx & 31;
-    float av = a_in[idx] + dt_bias[h];
-    float sp = (av > 20.0f) ? av : log1pf(expf(av));
-    float g = -expf(a_log[h]) * sp;
-    if (decay_mult) g *= decay_mult[h];
-    float bv = b_in[idx];
-    if (beta_bias) bv += beta_bias[h];
-    g_out[idx] = g;
-    float b1 = 1.0f / (1.0f + expf(-bv));
-    if (c_eff) {
-        b1 = 1.0f - powf(fmaxf(1.0f - b1, 1e-6f), c_eff[h]);
-    }
-    beta_out[idx] = b1;
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= T * HV) return;
+    const int64_t t = i / HV, h = i % HV;
+    const float v = ab[t * 2 * HV + h] + dt[h];
+    gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h] * decay_mult[h];
+    const float bv = ab[t * 2 * HV + HV + h] + beta_bias[h];
+    const float b1 = 1.0f / (1.0f + __expf(-bv));
+    beta[i] = 1.0f - powf(fmaxf(1.0f - b1, 1e-6f), c_eff[h]);
 }
 
-// V write scale (nefon gdn_scale_v_photon_kernel, verbatim): post-conv, pre-sweep,
-// each V head's 128 columns scaled by v_scale[head]. V occupies columns 4096..8191
-// of the [M, 8192] post-conv buffer ([Q(2048)|K(2048)|V(4096)]).
+// V write scale (nefon's gdn_scale_v_photon_kernel): post-conv, pre-sweep, each
+// V head's v_head_dim columns scaled by v_scale[head]. V occupies the last
+// C - v_start columns of the [M, C] post-conv buffer ([Q|K|V]).
 __global__ __launch_bounds__(256)
 void photon_gdn_scale_v_kernel(
-    float* __restrict__ qkv_conv,      // [M, 8192]
-    const float* __restrict__ v_scale, // [32]
-    int M
+    float* __restrict__ qkv_conv,        // [M, C]
+    const float* __restrict__ v_scale,   // [HV]
+    int64_t M, int64_t C, int64_t v_start, int64_t v_head_dim
 ) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = static_cast<size_t>(M) * 4096;
-    if (idx >= total) return;
-    const size_t t = idx >> 12;
-    const size_t c = idx & 4095;
-    const int vh = static_cast<int>(c >> 7);
-    qkv_conv[t * kGdnQkvDim + 4096 + c] *= v_scale[vh];
+    const int64_t vdim = C - v_start;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= M * vdim) return;
+    const int64_t t = idx / vdim, c = idx % vdim;
+    const int64_t vh = c / v_head_dim;
+    qkv_conv[t * C + v_start + c] *= v_scale[vh];
 }
 
-// The coarse C=8 GDN conv (nefon gdn_causal_conv1d_silu_prefill_kernel's
-// photon_coarse_c8 branch, standalone here): the analytical chunk-averaged 2-tap
-// causal convolution that replaces the 4-tap conv when sweeping coarse chunks:
+// The coarse C=8 GDN conv -- a drop-in for the stock gdn_conv (same buffer roles,
+// FP32, one thread per channel walking the sequence), with the analytical
+// chunk-averaged 2-tap causal convolution that replaces the 4-tap conv when
+// sweeping coarse chunks (nefon's photon_coarse_c8 derivation):
 //   (1/8) sum_{r=0..7} (w0 x_{8m+r-3} + w1 x_{8m+r-2} + w2 x_{8m+r-1} + w3 x_{8m+r})
 //     = ((3 w0 + 2 w1 + w2)/8) * x_{m-1} + ((5 w0 + 6 w1 + 7 w2 + 8 w3)/8) * x_m
 // where x_m is the coarse (already chunk-pooled) QKV value of chunk m. The first
-// coarse chunk has no predecessor: its x_{m-1} comes from the exact pass's conv
-// state (the mean of state_in's three taps) -- the exact->coarse handoff. SiLU after.
+// coarse chunk has no predecessor: its x_{m-1} is the exact pass's conv history
+// (the mean of its three taps) -- the exact->coarse handoff. Like the stock kernel
+// the 3-deep history is rolled and written back (the last three coarse qkv values),
+// so the next window's chunk 0 seeds from this window's end. SiLU after, as stock.
 __global__ __launch_bounds__(256)
-void photon_gdn_coarse_conv_silu_kernel(
-    const half* __restrict__ qkv_in,   // [M_c, 8192] coarse QKV projection (FP16)
-    const half* __restrict__ conv_w,   // [8192, 4] model causal conv1d weights
-    const half* __restrict__ state_in, // [8192, 3] exact-pass conv state (seeds chunk 0)
-    float* __restrict__ qkv_out,       // [M_c, 8192] post-conv+SiLU (FP32)
-    int M_c
+void photon_gdn_coarse_conv_kernel(
+    float* __restrict__ hist,       // [C, 3] conv history: in = exact-pass state (seeds chunk 0)
+    const float* __restrict__ qkv,  // [T, C] coarse QKV projection (FP32)
+    const float* __restrict__ w,    // [C, 4] model causal conv1d weights
+    float* __restrict__ h,          // [T, C] post-conv+SiLU output (FP32)
+    int64_t T, int64_t C
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
-    if (c >= kGdnQkvDim || t >= M_c) return;
-
-    const float w0 = __half2float(__ldg(conv_w + c * 4 + 0));
-    const float w1 = __half2float(__ldg(conv_w + c * 4 + 1));
-    const float w2 = __half2float(__ldg(conv_w + c * 4 + 2));
-    const float w3 = __half2float(__ldg(conv_w + c * 4 + 3));
-
-    float prev_c = (t > 0)
-        ? __half2float(__ldg(qkv_in + static_cast<size_t>(t - 1) * kGdnQkvDim + c))
-        : ((__half2float(__ldg(state_in + c * 3 + 0))
-          + __half2float(__ldg(state_in + c * 3 + 1))
-          + __half2float(__ldg(state_in + c * 3 + 2))) * (1.0f / 3.0f));
-    float curr_c = __half2float(__ldg(qkv_in + static_cast<size_t>(t) * kGdnQkvDim + c));
-    float y = ((3.0f * w0 + 2.0f * w1 + w2) * 0.125f) * prev_c
-            + ((5.0f * w0 + 6.0f * w1 + 7.0f * w2 + 8.0f * w3) * 0.125f) * curr_c;
-    qkv_out[static_cast<size_t>(t) * kGdnQkvDim + c] = y / (1.0f + __expf(-y));
+    if (c >= C) return;
+    const float w0 = w[c * 4 + 0], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    const float a_prev = (3.0f * w0 + 2.0f * w1 + w2) * 0.125f;
+    const float a_curr = (5.0f * w0 + 6.0f * w1 + 7.0f * w2 + 8.0f * w3) * 0.125f;
+    float v0 = hist[c * 3 + 0], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
+    for (int64_t t = 0; t < T; ++t) {
+        const float x = qkv[t * C + c];
+        const float prev = (t > 0) ? qkv[(t - 1) * C + c] : (v0 + v1 + v2) * (1.0f / 3.0f);
+        const float s = a_prev * prev + a_curr * x;
+        h[t * C + c] = s / (1.0f + __expf(-s));
+        v0 = v1; v1 = v2; v2 = x;
+    }
+    hist[c * 3 + 0] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
 }
 
 // HFP5 v3 Skip-KV prep (nefon photon_skip_v3_conv_diff_rmsnorm_kernel, verbatim):
@@ -742,48 +737,50 @@ void launch_photon_chunk_post_l2(
 }
 
 // ----------------------------------------------------------------------------
-// GDN coarse-sweep launchers (the call sites of nefon's gated_deltanet_verify.cu).
-// The coarse sweep runs L3..L39's GDN layers on M_c coarse chunks; these are the
-// photon-adjusted gate math, the V write scale, and the chunk-averaged conv.
+// GDN coarse-sweep launchers (the call sites of nefon's gated_deltanet_verify.cu,
+// adapted to Strata's GDN buffers: FP32, the interleaved [T, 2*HV] a/b projection
+// layout, and the geometry passed in from the loaded model). The coarse sweep runs
+// L3..L39's GDN layers on M_c coarse chunks.
 // ----------------------------------------------------------------------------
 
-// One coarse GDN step's decay/write gates. gate.decay_mult/beta_bias/c_eff are the
-// adapter's per-head [32] arrays (the kernel also accepts nullptr for stock behaviour;
-// the coarse sweep always passes all three).
-void launch_photon_gdn_compute_ab_gates(
-    const float* a_in, const float* b_in,       // [M, 32] coarse-step inputs
-    const float* a_log, const float* dt_bias,   // [32] model GDN parameters
+// One coarse GDN step's decay/write gates: Strata's stock formula (softplus(a + dt)
+// * ssm_a -- the GGUF weights are calibrated for it) with the adapter's per-head
+// multiplicative jump-step correction on top, and beta = 1 - (1 - sigmoid(b +
+// beta_bias)) ^ c_eff.
+void launch_photon_gdn_gates(
+    const float* ab, const float* dt, const float* ssm_a,
     const PhotonGdnLayerGate& gate,
-    float* g_out, float* beta_out,              // [M, 32]
-    int M, cudaStream_t stream)
+    float* gate_out, float* beta_out,
+    int64_t T, int64_t hv, cudaStream_t stream)
 {
-    if (M <= 0) return;
-    const int n = M * kPhotonGdnVHeads;
-    photon_gdn_compute_ab_gates_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
-        a_in, b_in, a_log, dt_bias, gate.decay_mult, gate.beta_bias, gate.c_eff,
-        g_out, beta_out, M);
+    if (T <= 0) return;
+    photon_gdn_gates_kernel<<<static_cast<int>((T * hv + 255) / 256), 256, 0, stream>>>(
+        ab, dt, ssm_a, gate.decay_mult, gate.beta_bias, gate.c_eff, gate_out, beta_out, T, hv);
     PHOTON_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-// Post-conv, pre-sweep per-V-head value write scale (columns 4096..8191 of [M, 8192]).
-void launch_photon_gdn_scale_v(float* qkv_conv, const float* v_scale, int M, cudaStream_t stream)
+// Post-conv, pre-sweep per-V-head value write scale (the last C - v_start columns).
+void launch_photon_gdn_scale_v(
+    float* qkv_conv, const float* v_scale, int64_t M,
+    int64_t c_channels, int64_t v_start, int64_t v_head_dim, cudaStream_t stream)
 {
     if (M <= 0) return;
-    const size_t total = static_cast<size_t>(M) * 4096;
-    photon_gdn_scale_v_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
-        qkv_conv, v_scale, M);
+    const int64_t vdim = c_channels - v_start;
+    photon_gdn_scale_v_kernel<<<static_cast<int>((M * vdim + 255) / 256), 256, 0, stream>>>(
+        qkv_conv, v_scale, M, c_channels, v_start, v_head_dim);
     PHOTON_CUDA_CHECK(cudaPeekAtLastError());
 }
 
-// The analytical chunk-averaged 2-tap causal conv over the coarse QKV sequence
-// (state_in seeds coarse chunk 0 from the exact pass's conv state).
-void launch_photon_gdn_coarse_conv(
-    const half* qkv_in, const half* conv_w, const half* state_in,
-    float* qkv_out, int M_c, cudaStream_t stream)
+// The analytical chunk-averaged 2-tap causal conv over the coarse QKV sequence: a
+// drop-in for the stock gdn_conv (same buffer roles, FP32); hist seeds coarse chunk
+// 0 from the exact pass's conv state and carries to the next window in place.
+void launch_photon_coarse_conv(
+    float* hist, const float* qkv, const float* conv_w, float* h,
+    int64_t T, int64_t c_channels, cudaStream_t stream)
 {
-    if (M_c <= 0) return;
-    photon_gdn_coarse_conv_silu_kernel<<<dim3(kGdnQkvDim / 256, M_c), 256, 0, stream>>>(
-        qkv_in, conv_w, state_in, qkv_out, M_c);
+    if (T <= 0) return;
+    photon_gdn_coarse_conv_kernel<<<static_cast<int>((c_channels + 127) / 128), 128, 0, stream>>>(
+        hist, qkv, conv_w, h, T, c_channels);
     PHOTON_CUDA_CHECK(cudaPeekAtLastError());
 }
 

@@ -5662,7 +5662,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    if (photon_phase_ == PhotonPhase::CoarseSweep) {
+                        // PHOTON coarse sweep: Strata's stock gate formula (the GGUF weights are
+                        // calibrated for it) with the adapter's multiplicative jump-step correction --
+                        // equivalent to nefon's formula when the model semantics agree -- read from the
+                        // interleaved [T, 2*HV] ab the stock kernel reads.
+                        const auto& photon_gate = strata::kernels::photon_adapter_weights().gdn_gates[gdn_index];
+                        strata::kernels::launch_photon_gdn_gates(m.ab, (const float*) wdt->data,
+                                                                 (const float*) wsa->data, photon_gate, m.gate,
+                                                                 m.beta, T, g.ssm_v_heads, (cudaStream_t) m.cs);
+                    } else {
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    }
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
 #if defined(STRATA_USE_HIP)
@@ -5671,7 +5682,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (photon_phase_ == PhotonPhase::CoarseSweep) {
+                        // PHOTON coarse sweep: the analytical chunk-averaged 2-tap conv (the chunker's
+                        // C=8 pooling already collapsed the tokens), updating the conv history inline so
+                        // the next window's chunk 0 seeds from this window's end -- then the adapter's
+                        // per-V-head value write scale, post-conv and pre-recurrence exactly as nefon's.
+                        const auto& photon_gate = strata::kernels::photon_adapter_weights().gdn_gates[gdn_index];
+                        strata::kernels::launch_photon_coarse_conv(conv, m.qkv, (const float*) wc->data, m.hbuf,
+                                                                   T, g.ssm_conv_channels, (cudaStream_t) m.cs);
+                        if (photon_gate.v_scale)
+                            strata::kernels::launch_photon_gdn_scale_v(m.hbuf, photon_gate.v_scale, T,
+                                                                        g.ssm_conv_channels,
+                                                                        2 * g.ssm_state_size * g.ssm_k_heads,
+                                                                        g.ssm_state_size, (cudaStream_t) m.cs);
+                    } else if (!fused_gdn) {
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    }
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization

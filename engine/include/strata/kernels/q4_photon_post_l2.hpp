@@ -153,32 +153,39 @@ void launch_photon_chunk_post_l2(
 );
 
 // ----------------------------------------------------------------------------
-// GDN coarse jump-step kernels (ported from nefon gated_deltanet_verify.cu). The
-// coarse sweep runs L3..L39's GDN layers on M_c coarse chunks; these launchers are
-// the photon-adjusted gate math, the V write scale, and the chunk-averaged conv.
-// The model parameters (a_log, dt_bias, conv weights, conv state) are Strata's GDN
-// weights/state; the gate arrays are the adapter's per-head [32] values.
+// GDN coarse jump-step kernels (adapted from nefon's gated_deltanet_verify.cu to
+// Strata's GDN buffers: FP32, the interleaved [T, 2*HV] a/b projection layout,
+// and the geometry passed in from the loaded model). The coarse sweep runs
+// L3..L39's GDN layers on M_c coarse chunks; these launchers are the photon-
+// adjusted gate math, the V write scale, and the chunk-averaged conv. The gate
+// arrays are the adapter's per-head values; the model parameters (dt_bias, ssm_a,
+// conv weights) and the conv state are Strata's.
 // ----------------------------------------------------------------------------
 
-// One coarse GDN step's decay/write gates:
-//   g    = -exp(a_log[h]) * softplus(a_in + dt_bias[h]) * decay_mult[h]
-//   beta = 1 - (1 - sigmoid(b_in[h] + beta_bias[h])) ^ c_eff[h]
-void launch_photon_gdn_compute_ab_gates(
-    const float* a_in, const float* b_in,       // [M, 32] coarse-step inputs
-    const float* a_log, const float* dt_bias,   // [32] model GDN parameters
-    const PhotonGdnLayerGate& gate,
-    float* g_out, float* beta_out,              // [M, 32]
-    int M, cudaStream_t stream);
+// One coarse GDN step's decay/write gates: Strata's stock formula (softplus(a + dt)
+// * ssm_a -- the GGUF weights are calibrated for it) with the adapter's
+// multiplicative jump-step correction on top, and beta = 1 - (1 - sigmoid(b +
+// beta_bias)) ^ c_eff. Equivalent to nefon's formula when the model semantics
+// agree (both engines compute the same underlying gate from their own encoding).
+void launch_photon_gdn_gates(
+    const float* ab, const float* dt, const float* ssm_a,  // Strata's stock gate inputs
+    const PhotonGdnLayerGate& gate,                        // the adapter's corrections
+    float* gate_out, float* beta_out,                      // [T, HV]
+    int64_t T, int64_t hv, cudaStream_t stream);
 
-// Post-conv, pre-sweep per-V-head value write scale over the [M, 8192] post-conv
-// buffer (V occupies columns 4096..8191).
-void launch_photon_gdn_scale_v(float* qkv_conv, const float* v_scale, int M, cudaStream_t stream);
+// Post-conv, pre-sweep per-V-head value write scale over the last C - v_start
+// columns of the [M, C] post-conv buffer.
+void launch_photon_gdn_scale_v(
+    float* qkv_conv, const float* v_scale, int64_t M,
+    int64_t c_channels, int64_t v_start, int64_t v_head_dim, cudaStream_t stream);
 
-// The analytical chunk-averaged 2-tap causal conv over the coarse QKV sequence;
-// state_in (the exact pass's conv state, [8192, 3]) seeds coarse chunk 0.
-void launch_photon_gdn_coarse_conv(
-    const half* qkv_in, const half* conv_w, const half* state_in,
-    float* qkv_out, int M_c, cudaStream_t stream);
+// The analytical chunk-averaged 2-tap causal conv over the coarse QKV sequence --
+// a drop-in for the stock gdn_conv (same buffer roles, FP32). hist (the conv
+// state [C, 3]) seeds coarse chunk 0 from the exact pass's history and carries to
+// the next window in place, rolled exactly like the stock conv's write-back.
+void launch_photon_coarse_conv(
+    float* hist, const float* qkv, const float* conv_w, float* h,
+    int64_t T, int64_t c_channels, cudaStream_t stream);
 
 // ----------------------------------------------------------------------------
 // Mode A Skip-KV destination: a plain description of Strata's QSA pools. The
