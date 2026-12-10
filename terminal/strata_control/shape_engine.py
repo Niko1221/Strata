@@ -193,8 +193,12 @@ def installed_shapes(components: Path | None = None) -> list[str]:
     return [name for name in names if installed(name, components)]
 
 
-def newest_version(shape: str, components: Path | None = None) -> str | None:
+def newest_version(shape: str, components: Path | None = None, backend: str | None = None) -> str | None:
+    """The newest installed engine of `shape`. With `backend`, the newest of that card make only: a PC can hold the CUDA and the
+    HIP engine of one shape beside each other, and neither stands for the other (#8194)."""
     found = installed(shape, components)
+    if backend:
+        found = [item for item in found if item.backend == backend]
     return found[-1].version if found else None
 
 
@@ -224,14 +228,15 @@ class ShapeEngineMissing(ec.EngineMissing):
         self.command = "strata launch"
 
 
-def status(components: Path | None = None) -> list[dict]:
+def status(components: Path | None = None, *, backend: str | None = None) -> list[dict]:
     """The shape engines installed here, for `strata components engine` and the app: one row per shape with its packages. Empty when there are none (a PC that
-    never had a model of another shape reports exactly what it did before)."""
+    never had a model of another shape reports exactly what it did before). With `backend`, the row's engine and usable are the choice for that card make
+    (`strata components engine --backend amd` reports the HIP choice, not the installed CUDA one)."""
     rows = []
     for shape in installed_shapes(components):
         row = {"shape": shape, "component": component_id(shape), "installed": [item.to_dict() for item in installed(shape, components)], "usable": False, "engine": None}
         try:
-            chosen = find(shape, components)
+            chosen = find(shape, components, backend=backend)
             row["engine"], row["usable"] = chosen.to_dict(), True
         except ec.EngineMissing as exc:
             row["notice"] = str(exc)
@@ -350,22 +355,28 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
+    """Keep the newest `KEEP_VERSIONS` packages of EACH card make of the shape (backend and variant); remove the older ones unless a running engine uses them.
+    A CUDA update therefore never removes the HIP engine installed beside it, and a cuda13 update never removes a cuda12 (#8194)."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
-    ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    groups: dict[tuple, list] = {}
+    for item in found:
+        groups.setdefault((item.backend, item.variant or ""), []).append(item)
     removed = []
-    for item in ordered[KEEP_VERSIONS:]:
-        if item.root.name == keep_name or folder_use.in_use(item.root):
-            continue
-        shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
-        removed.append(item.root.name)
+    for items in groups.values():
+        ordered = sorted(items, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+        for item in ordered[KEEP_VERSIONS:]:
+            if item.root.name == keep_name or folder_use.in_use(item.root):
+                continue
+            shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
+            removed.append(item.root.name)
     return removed
 
 
 def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     """What an update would do for the engine of `shape`, from the feed alone (nothing is downloaded): ``status`` available, current or none-for-this-pc, with the
-    installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
+    installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes. The installed version, the status and
+    ``backend`` are about the offered package's card make: a PC that holds the CUDA engine of a shape is not told the HIP engine is up to date (#8194)."""
     from strata_control import feed as feedmod
     name = shown(shape, title or title_from_feed(feed, shape))
     have = newest_version(shape, ctx.components)
@@ -374,8 +385,9 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
-    row["offered"] = pkg.version
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    have_for = newest_version(shape, ctx.components, backend=pkg.backend)
+    row["installed"], row["backend"], row["offered"] = have_for, pkg.backend, pkg.version
+    if have_for and feedmod.version_key(pkg.version) <= feedmod.version_key(have_for):
         row["status"] = "current"
         return row
     row.update(status="available", download_bytes=pkg.size)
@@ -416,9 +428,9 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
     if why:
         raise updater.UpdateError("this file is not an engine for this PC: " + "; ".join(why), 5)
-    have = newest_version(shape, ctx.components)
+    have = newest_version(shape, ctx.components, backend=component.backend)      # the newest installed engine of THIS file's card make: a CUDA engine beside it neither
     result = {"component": comp, "shape": shape, "title": name, "status": "installed" if not have else "updated", "changed": False, "installed_before": have, "source": "file"}
-    if have and feedmod.version_key(have) >= feedmod.version_key(pkg.version) and not ctx.force:
+    if have and feedmod.version_key(have) >= feedmod.version_key(pkg.version) and not ctx.force:      # blocks nor satisfies the file (#8194)
         result.update(status="current", note=f"The engine for {name} {have} is already installed and is not older than this file ({pkg.version}); nothing was changed.")
         return result
     place = root(shape, ctx.components)
@@ -454,11 +466,12 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     """Bring the engine of `shape` up to the feed's: fetch the newest package that fits this PC (resumable download, archive SHA-256, the manifest hash the signed feed names,
     the package signature, every file's hash, the shape named in the manifest), put it NEXT TO the older ones, start it once (`--version`) and only then keep it. The Strata engine is
     never touched. `install_missing` False: nothing is done for a shape that has no engine installed yet (an explicit `strata update` only updates what is there).
-    Returns the result row (``status``: installed, updated, current, none-installed, none-for-this-pc)."""
+    The version check is against the newest installed engine of the OFFERED package's card make: a PC that holds the CUDA engine of a shape is not told the HIP engine is up to
+    date, and an update fetches the HIP one beside it (#8194). Returns the result row (``status``: installed, updated, current, none-installed, none-for-this-pc)."""
     from strata_control import feed as feedmod, longpath, updater
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
-    have = newest_version(shape, ctx.components)
+    have = newest_version(shape, ctx.components)                                 # any card make: the gate below is about the shape, not one make
     result = {"component": comp, "shape": shape, "title": name, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
     if not have and not install_missing:
         return result
@@ -466,7 +479,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if have and feedmod.version_key(pkg.version) <= feedmod.version_key(have):
+    have_for = newest_version(shape, ctx.components, backend=pkg.backend)        # the newest installed engine of the offered package's card make
+    if have_for and feedmod.version_key(pkg.version) <= feedmod.version_key(have_for):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
@@ -497,8 +511,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             raise refused
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
-        result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
+        result.update(status="updated" if have_for else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
+                      note=(WORDS["updated"].format(model=name, old=have_for, new=pkg.version) if have_for
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
     finally:
