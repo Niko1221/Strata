@@ -2962,7 +2962,7 @@
     ]
   },
   "sm_75@13.5": {
-    "measured_with": "Build cuda_13.5.r13.5/compiler.39125733_0; c77572806 (upstream), sm_75, Release, STRATA_MMQ, STRATA_MMQ_KQUANTS, STRATA_MMQ_TAB, STRATA_MMQ_TQ_OVERLAY and STRATA_NATIVE_EXPERTS on. The same build with the MMQ options off lists a subset at the same bytes, and a171bba3f (where the plain sm_75 entry was measured with CUDA 12.8) gives the same bytes as c77572806 on CUDA 13.5",
+    "measured_with": "Build cuda_13.5.r13.5/compiler.39125733_0; c77572806 (upstream), sm_75, Release, STRATA_MMQ, STRATA_MMQ_KQUANTS, STRATA_MMQ_TAB, STRATA_MMQ_TQ_OVERLAY and STRATA_NATIVE_EXPERTS on. The same build with the MMQ options off lists a subset at the same bytes, and a171bba3f (where the plain sm_75 entry was measured with CUDA 12.8) gives the same bytes as c77572806 on CUDA 13.5; plus the default-geometry build of this branch on CUDA 13.5 (Build cuda_13.5.r13.5/compiler.39125733_0), which gives the same bytes as upstream 7db50583b for every instance both builds have",
     "instances": [
       {
         "name": "q36k::k_route_group<false>",
@@ -2973,6 +2973,36 @@
       {
         "name": "q36k::k_route_group<true>",
         "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_down_lds_kernel<11, 256, false, false, false>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_down_lds_kernel<12, 512, false, false, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_down_lds_kernel<14, 256, false, false, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_down_lds_kernel<21, 256, false, false, false>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_down_lds_kernel<22, 256, false, false, false>",
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3043,8 +3073,20 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::block_scores_slot_groups_multi_kernel",
+        "stack": 136,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::block_topk_reg_kernel<33>",
         "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::copy_groups_kernel",
+        "stack": 88,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3128,19 +3170,19 @@
       },
       {
         "name": "strata::kernels::{anonymous}::expdec_gu_kernel<16, 2, 4>",
-        "stack": 40,
+        "stack": 32,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
         "name": "strata::kernels::{anonymous}::expdec_gu_kernel<17, 1, 4>",
-        "stack": 16,
+        "stack": 8,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
         "name": "strata::kernels::{anonymous}::expdec_gu_kernel<17, 2, 4>",
-        "stack": 48,
+        "stack": 56,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3182,7 +3224,7 @@
       },
       {
         "name": "strata::kernels::{anonymous}::expdec_gu_kernel<22, 2, 4>",
-        "stack": 56,
+        "stack": 64,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3200,7 +3242,7 @@
       },
       {
         "name": "strata::kernels::{anonymous}::gemm4_rows_kernel<4, 4, 2>",
-        "stack": 24,
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3213,6 +3255,12 @@
       {
         "name": "strata::kernels::{anonymous}::gemm8_kernel<4, true, 4>",
         "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_rows_kernel<4, 2, 4>",
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3253,6 +3301,48 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::k_qsa_ward_cluster_window",
+        "stack": 512,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<10, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<10, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<11, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<11, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<12, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<12, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_down_multi_kernel<13, false, false>",
         "stack": 8,
         "local": 0,
@@ -3265,6 +3355,18 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<14, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<14, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_down_multi_kernel<144, false, true>",
         "stack": 8,
         "local": 0,
@@ -3272,7 +3374,7 @@
       },
       {
         "name": "strata::kernels::{anonymous}::native_down_multi_kernel<144, true, false>",
-        "stack": 24,
+        "stack": 8,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3337,6 +3439,54 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<16, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<16, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<17, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<17, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<18, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<18, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<19, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<19, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_down_multi_kernel<20, false, false>",
         "stack": 16,
         "local": 0,
@@ -3344,7 +3494,31 @@
       },
       {
         "name": "strata::kernels::{anonymous}::native_down_multi_kernel<20, true, false>",
-        "stack": 64,
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<21, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<21, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<22, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<22, true, false>",
+        "stack": 8,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3361,8 +3535,20 @@
         "reason": "inherited, not yet fixed"
       },
       {
-        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<40, false, false>",
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<29, false, false>",
         "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<29, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<40, false, false>",
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3397,13 +3583,55 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<10, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<10, false, true, false>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<11, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<11, false, true, false>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, false>",
         "stack": 96,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<13, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3415,7 +3643,31 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<13, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<13, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<14, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<14, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3427,8 +3679,20 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, false, true>",
         "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, false, false>",
+        "stack": 96,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3439,13 +3703,37 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, true, false>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, true, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "new in the Qwen4 trellis work: stack only, no local memory; the kernels are tuned for sm_89, and the <true, true, true> gu instances match the bytes of their <true, true, false> sibling"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, true>",
         "stack": 144,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3457,10 +3745,28 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, false, false>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, false>",
         "stack": 96,
         "local": 0,
         "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, true, false>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, true, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "new in the Qwen4 trellis work: stack only, no local memory; the kernels are tuned for sm_89, and the <true, true, true> gu instances match the bytes of their <true, true, false> sibling"
       },
       {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, true>",
@@ -3469,7 +3775,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<147, false, false, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<147, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<147, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3481,7 +3799,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<148, false, false, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<148, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<148, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3493,7 +3823,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<149, false, false, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<149, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<149, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3505,13 +3847,31 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, true, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3523,7 +3883,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, true, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3535,7 +3907,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, false, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, true, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3547,7 +3931,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, true, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3559,7 +3955,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, false, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, true, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3571,7 +3979,55 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, true, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<19, false, false, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<19, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<19, true, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<19, true, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<20, false, false, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<20, false, true, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3583,7 +4039,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, true, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3595,7 +4063,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, true, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3607,7 +4087,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, false, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, true, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3619,7 +4111,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, true, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<23, false, false, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3631,8 +4135,20 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<23, false, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<23, false, true>",
         "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, false, false, false>",
+        "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3643,13 +4159,31 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, false, true, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, false, true>",
         "stack": 64,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, true, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, true, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3661,8 +4195,20 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<40, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<40, false, false>",
         "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<40, false, true, false>",
+        "stack": 96,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3673,7 +4219,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<42, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<42, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<42, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3685,7 +4243,19 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, true, false>",
         "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
@@ -3693,6 +4263,18 @@
       {
         "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, true>",
         "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<11, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<18, false>",
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -3705,6 +4287,12 @@
       {
         "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, true>",
         "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<40, false>",
+        "stack": 16,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -5395,6 +5983,30 @@
         "reason": "inherited, not yet fixed"
       },
       {
+        "name": "strata::kernels::{anonymous}::tq_down_sub8_k32_kernel<144>",
+        "stack": 48,
+        "local": 0,
+        "reason": "new in the Qwen4 trellis work: stack only, no local memory; the kernels are tuned for sm_89, and the <true, true, true> gu instances match the bytes of their <true, true, false> sibling"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::tq_down_sub8_k32_kernel<146>",
+        "stack": 48,
+        "local": 0,
+        "reason": "new in the Qwen4 trellis work: stack only, no local memory; the kernels are tuned for sm_89, and the <true, true, true> gu instances match the bytes of their <true, true, false> sibling"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<12, false, 2, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<12, false, 4, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
         "name": "strata::prefill::fused::{anonymous}::native_kernel<12, true, 2, 512, false>",
         "stack": 24,
         "local": 0,
@@ -5415,6 +6027,18 @@
       {
         "name": "strata::prefill::fused::{anonymous}::native_kernel<13, true, 4, 512, false>",
         "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<14, false, 2, 512, false>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<14, false, 4, 512, false>",
+        "stack": 24,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -5565,6 +6189,18 @@
       {
         "name": "strata::prefill::fused::{anonymous}::native_kernel<8, false, 4, 512, false>",
         "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<12, false, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<12, false, 4, 512, false>",
+        "stack": 48,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -6320,7 +6956,7 @@
       },
       {
         "name": "strata::prefill::{anonymous}::gr_write_norm_rs_kernel",
-        "stack": 40,
+        "stack": 96,
         "local": 0,
         "reason": "inherited, not yet fixed"
       },
@@ -6362,6 +6998,24 @@
       },
       {
         "name": "{anonymous}::k_attn_prep",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "{anonymous}::k_attn_prep_h",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "{anonymous}::k_attn_prep_q4",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "{anonymous}::k_attn_prep_q8",
         "stack": 32,
         "local": 0,
         "reason": "inherited, not yet fixed"

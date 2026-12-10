@@ -47767,7 +47767,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:486"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -47800,7 +47802,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:488"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -47833,7 +47837,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:487"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -47866,7 +47872,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:487"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -52881,7 +52889,13 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:489",
+    "docs/QWEN4_35B.md:491",
+    "docs/QWEN4_35B.md:496",
+    "docs/QWEN4_35B.md:508",
+    "docs/QWEN4_35B.md:527"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -79447,7 +79461,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:485",
+    "docs/QWEN4_35B.md:511",
+    "docs/QWEN4_35B.md:533"
+   ],
    "status": "default",
    "owner": "kernels/cuda",
    "note": "8-lane trellis rows for the Qwen4-35B-A3B type-144 (TQ2_T) experts, Gyro-M: gate/up at n_embd 2048 and a down kernel at n_ff 512 (iq_kernels.cu); bitwise equal to the old rows. 0 = the old rows.",

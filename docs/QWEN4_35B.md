@@ -448,3 +448,87 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+
+## 16. agentionai Gyro-M and Gyro-L (trellis experts) on RTX 2080 Ti and RTX 4090
+
+[agentionai's](https://huggingface.co/agentionai/Qwen4-35B-A3B-Gyro-GGUF) Gyro files store the routed experts in the trellis types
+the engine already reads for the Qwen3.8-Flash-Next Gyro files; everything else is Q8_0 and the MTP block `blk.40` is in the file.
+The n-gram table is not: it is the Q8_0 PLE file of the same publisher, read with `--ple-gguf` like the other GGUF builds.
+
+| File | Revision | Size | SHA-256 | Routed experts |
+| --- | --- | ---: | --- | --- |
+| `Qwen4-35B-A3B-Gyro-M-noPLE.gguf` | `a57d7346c7` | 12,194,528,352 B | `74bea632...4ed413f7` | TQ2_T (type 144) gate/up and down |
+| `Qwen4-35B-A3B-Gyro-L-noPLE.gguf` | `a4e9c3a7c6` | 16,892,148,832 B | `fd928f4f...dd42a312` | TQP6 gate/up, TQP7 down (types 148 / 149) |
+| `Qwen4-35B-A3B-Q8_0-PLE.gguf` ([AP-GGUF](https://huggingface.co/agentionai/Qwen4-35B-A3B-AP-GGUF) `09d02f7f34`) | | 21,760,490,368 B | `6b2add01...4e84512f1c` | n-gram table |
+
+Gyro-M `a57d7346c7` (2026-12-09) changed only `blk.40`, so its trunk view and pack are byte-identical to the earlier revision's; only the
+drafter has to be rebuilt.  Gyro-L got the same `blk.40` update later; the numbers below are from `a4e9c3a7c6`.
+
+**Preparing them** is section 2 plus the drafter of section 14, with the Gyro file as the source:
+
+```sh
+python terminal/tools/qwen4_split_gguf.py --gguf Qwen4-35B-A3B-Gyro-M-noPLE.gguf --out gyro-m-trunk40.gguf
+python terminal/tools/iq_pack.py --gguf gyro-m-trunk40.gguf --out pack-gyro-m --compat-bf16
+python terminal/tools/qwen4_mtp_rt.py --gguf Qwen4-35B-A3B-Gyro-M-noPLE.gguf --out mtp-gyro-m-blk40 --experts native
+cp terminal/data/draft_vocab.bin mtp-gyro-m-blk40/
+python terminal/tools/qwen4_neutral_profile.py expert-profile-40x256.bin
+```
+
+Run them with section 3's config and `--pack pack-gyro-m`, `--native` / `--native-dense-gguf gyro-m-trunk40.gguf`,
+`--ple-gguf Qwen4-35B-A3B-Q8_0-PLE.gguf`, `--mtp mtp-gyro-m-blk40 --spec 3 --spec-min-p 0.5`.  A drafter with native experts needs
+`--spec 2` or more.  On two 2080 Ti (`"gpu": [0, 1]`, `"layer_split": "auto"`) all 10,240 experts of either file stay in VRAM.
+
+**Switches for these files.**  All of them are read by the engine only on the card named; elsewhere they do nothing.
+
+| Switch | Card | Default | What it does | Exact? |
+| --- | --- | --- | --- | --- |
+| `STRATA_TQ_SUB8_Q4` | sm_89 (RTX 4090) | on (`0` turns it off) | 8-lane trellis rows for the type-144 experts at n_embd 2048 (gate/up) and a down kernel for n_ff 512 | yes, bitwise |
+| `STRATA_NEON_EXPERT=3` | sm_75 | off | trellis expert decode kernels for TQ2_T, TQK6 and TQK7 | yes, bitwise |
+| `STRATA_NEON_MMVQ=1` with `STRATA_NEON_Q8=1` | sm_75 | off | interleaved Q8_0 matrix-vector kernels, only for the shapes `mmvq_il_parity --bench` measured faster | yes, bitwise |
+| `STRATA_NEON_GR_Q8=1` | sm_75 | off | one Q8_0 read for the hyper-connection and its inject copy | yes, bitwise |
+| `STRATA_PF_FUSED_SM75_TQ=1` | sm_75 | off | the trellis expert pairs read prompts on the fused int8 kernels | no (int8 activations) |
+
+`STRATA_PF_FUSED_SM75_TQ` is the only one that changes numbers, so it is a separate switch instead of riding on `STRATA_PF_FUSED_SM75`.
+
+**Measured: drift** (`kldrun2`, 12,288 tokens of mixed text in 256-token steps = the prompt path, and 4,096 tokens in
+32-token steps = decode windows; KL divergence and top-1 agreement against the same engine with `--kv fp16`):
+
+| Card | File | Path | upstream main | PR, all switches off | PR, defaults | PR, `STRATA_PF_FUSED_SM75_TQ=1` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2080 Ti | Gyro-M | prompt | KLD 0.00415, PPL 2.3126 | identical to main | identical to main | KLD 0.00748, PPL 2.3516 (+1.7%) |
+| 2080 Ti | Gyro-M | decode | KLD 0.00590, PPL 2.0281 | identical | identical | KLD 0.00621, PPL 2.0113 |
+| 2080 Ti | Gyro-L | prompt | KLD 0.00774, PPL 2.2715 | identical | identical | identical |
+| 2080 Ti | Gyro-L | decode | KLD 0.00676, PPL 2.0290 | identical | identical | identical |
+| 4090 | Gyro-M | prompt | KLD 0.01165, top-1 92.51% | KLD 0.01162, 92.51% | KLD 0.01113, 92.51% | (sm_75 only) |
+| 4090 | Gyro-M | decode | KLD 0.01096, top-1 95.62% | KLD 0.01150, 95.21% | KLD 0.01112, 95.62% | (sm_75 only) |
+| 4090 | Gyro-L | prompt | KLD 0.01621, top-1 95.19% | KLD 0.01408, 96.79% | KLD 0.01782, 94.65% | (sm_75 only) |
+| 4090 | Gyro-L | decode | KLD 0.01008, top-1 95.00% | KLD 0.01070, 96.67% | KLD 0.01228, 94.38% | (sm_75 only) |
+
+"Identical" means the same log-probabilities to the last digit.  On the 2080 Ti the Gyro-L experts are TQP6/TQP7, which
+`STRATA_PF_FUSED_SM75_TQ` does not take, so all four columns match.  The 4090 runs do not repeat themselves exactly, even with all of Gyro-M's 10,240 experts in VRAM
+(not traced; Gyro-L kept 7,624 in VRAM).  upstream main
+against a second run of itself differs by KLD 0.0002 (Gyro-M, both paths), the PR with all switches off against itself by up
+to 0.0023, and on Gyro-L, where the two PR columns run the same kernels (`STRATA_TQ_SUB8_Q4` takes type 144 only), they
+still differ by 0.0037.  Every 4090 difference in the table is inside that spread.
+
+**Measured: speed** (2x RTX 2080 Ti 22 GB, layer split, all experts in VRAM, `--kv int8`, `--spec 3`, `--batch 16`;
+upstream main against the PR with every switch above on and `--mtp-q4 head`, same run config otherwise; order main, PR,
+main, PR for each file; decode tok/s, one chat = median of 16 agentic tasks, two passes per start, mean of 4):
+
+| | Gyro-M main | Gyro-M PR | | Gyro-L main | Gyro-L PR | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 chat, decode | 121.7 | 156.5 | +29% | 108.3 | 118.4 | +9% |
+| decode after 12 long prompts | 113.3 | 138.4 | +22% | 92.7 | 96.8 | +4% |
+| reading a ~150-token prompt | 698 ms | 452 ms | -35% | | | |
+| reading a ~1,000-token prompt | 687 ms | 358 ms | -48% | 763 ms | 757 ms | -1% |
+| reading a ~22k-token prompt | 5,124 ms | 3,785 ms | -26% | 5,731 ms | 5,493 ms | -4% |
+| reading a ~61k-token prompt | 15,294 ms | 12,051 ms | -21% | 16,276 ms | 16,123 ms | -1% |
+
+The prompt gain on Gyro-M is `STRATA_PF_FUSED_SM75_TQ` (main reads every chunk on the FP16 path, the PR's log says
+"chunks of 64 tokens or more run 40 of 40 layers on the fused kernels"); Gyro-L's TQP6/TQP7 experts are not on those
+kernels, so its prompts read at main's speed.  4 and 8 chats were measured too, but those runs last 5 to 30 seconds and
+the same build moved up to 40% between its two starts (Gyro-M 4 chats: main 146.6 / 167.5, PR 127.6 / 138.0 tok/s; 8 chats:
+main 88.2 / 121.4, PR 161.7 / 168.0), so they show no clear difference either way.
+
+On the RTX 4090 laptop (16 GB, one card) `STRATA_TQ_SUB8_Q4` measured +4% at one chat and +8% at four chats on Gyro-M
+(same binary, the switch off and on, ABAB: 152.2-159.9 to 159.2-165.7 and 256.5-285.3 to 275.6-309.2 tok/s).
