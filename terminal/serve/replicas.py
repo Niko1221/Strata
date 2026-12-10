@@ -12,6 +12,15 @@ Opt-in, in the run config:
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.
 
+Different engine families on one PC.  An entry may name its own "backend" - an engine family ("cuda", "hip", "sycl")
+or a make ("nvidia", "amd", "intel") - and that replica then runs that family's engine package beside the others: an
+NVIDIA card and an AMD card on one PC, each with its own engine, answering as two replicas (docs/REPLICAS.md).  The
+cards of an entry are numbered as that family's own runtime numbers them (CUDA: nvidia-smi; HIP: HIP_VISIBLE_DEVICES /
+strata-device; SYCL: Level Zero), so the same number can name a different card in two entries.  An entry may also name
+its own "exe" (a path or a "component:" reference) instead of the config's engine.  Every family's engine package must
+be installed (`strata update --backend amd` adds one beside the first); a missing package is a refusal that names it,
+never a download.  The routing below is unchanged and already prices replicas of different speeds.
+
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
 conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
@@ -74,17 +83,96 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
         n = len(cards) // spec
         return [cards[i * n:(i + 1) * n] for i in range(spec)]
     groups = []
+    spaces = []
+    inherited = _family_or_none(cfg.get("backend"))      # an entry with no "backend" numbers as the config's engine does
     for e in spec:
+        backend = None
+        if isinstance(e, dict):
+            if e.get("backend"):
+                backend = _family(e["backend"])          # a name that is not an engine family stops here
+            if "exe" in e and (not isinstance(e["exe"], str) or not e["exe"].strip()):
+                raise ReplicaConfigError('an entry\'s "exe" must be a path or a "component:" reference, not empty')
         g = e.get("gpus") if isinstance(e, dict) else e
         groups.append(_cards(g))
+        spaces.append(backend or inherited)
     if any(not g for g in groups):
         raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
-    flat = [c for g in groups for c in g]
-    if len(set(flat)) != len(flat):
-        raise ReplicaConfigError(f"a card is in two replicas: {groups}")
+    # A card in two replicas is a mistake - but the numbers of two engine families are two numberings: card "0" of the
+    # CUDA engine and card "0" of the HIP engine are different cards on a PC that has both (docs/REPLICAS.md).  Within
+    # one numbering a card is still in one replica only.
+    seen: dict = {}
+    for k, g in enumerate(groups):
+        for c in g:
+            key = (spaces[k], c)
+            if key in seen:
+                raise ReplicaConfigError(f"a card is in two replicas: {groups}")
+            seen[key] = k
     if len(groups) < 2:
         return []
     return groups
+
+
+def _family_or_none(value):
+    """The engine family a name says ("amd" -> hip, "nvidia" -> cuda, "hip-rdna2" -> hip), or None when it names none
+    or a name that is not a family."""
+    from strata_control.engine_component import split_backend
+    from strata_control.targets import BACKEND_MATRIX
+    name = split_backend(str(value or "").strip())[0]
+    return name if name in BACKEND_MATRIX else None
+
+
+def _family(value) -> str:
+    """"_family_or_none", but ReplicaConfigError for a name that is not an engine family."""
+    family = _family_or_none(value)
+    if family is None:
+        from strata_control.targets import BACKEND_MATRIX
+        raise ReplicaConfigError(f'"backend" must be an engine family ({", ".join(sorted(BACKEND_MATRIX))}) or a make '
+                                 f'(nvidia, amd, intel), not {value!r}')
+    return family
+
+
+def replica_backends(cfg: dict) -> list:
+    """The engine family of each replica, aligned with gpu_groups: the entry's "backend" (a family or a make's name),
+    else None - that replica runs the engine the config's own choice resolves, as before.  [] when there are no
+    replicas (a number or one group).  Also validates the entries' "backend" names."""
+    groups = gpu_groups(cfg)
+    if not groups:
+        return []
+    spec = cfg.get("replicas")
+    if not isinstance(spec, list):
+        return [None] * len(groups)
+    out = []
+    for e in spec:
+        b = e.get("backend") if isinstance(e, dict) else None
+        out.append(_family(b) if b else None)
+    return out
+
+
+def check_backends(backends: list, *, makes=None, platform: str | None = None, say=print) -> None:
+    """Every family the replicas name is committed to on this platform and - when the PC's cards can be read - this PC
+    has a card of that make: ReplicaConfigError naming the first replica that asks for it.  When the cards cannot be
+    read (`makes` empty), one line through `say` and the start goes on: the engine package's own checks are the
+    refusal then.  `makes` and `platform` are test seams."""
+    from strata_control import engine_component as ec
+    from strata_control import targets
+    platform = platform or targets.host_platform()
+    here = ec.gpu_makes_present() if makes is None else makes
+    first: dict[str, int] = {}
+    for k, family in enumerate(backends):
+        if family and family not in first:
+            first[family] = k
+    for family, k in first.items():
+        ok, why = targets.backend_supported(family, platform)
+        if not ok:
+            raise ReplicaConfigError(f"replica {k}: {why}")
+        if family in ec.MAKE_NAMES:
+            if here and family not in here:
+                raise ReplicaConfigError(f"replica {k} asks for the {family} engine, but this PC has no "
+                                         f"{ec.MAKE_NAMES[family]} card (Strata has engines for "
+                                         f"{', '.join(ec.MAKE_NAMES[f] for f in ec.MAKE_NAMES if f in here) or 'no make it can read'})")
+            elif not here:
+                say(f"[strata] replicas: this PC's graphics cards cannot be read; the {family} replica starts if its "
+                    "engine package fits")
 
 
 def _cards(g) -> list[int]:
@@ -95,6 +183,32 @@ def _cards(g) -> list[int]:
         return [int(str(x).strip()) for x in items if str(x).strip() != ""]
     except ValueError:
         raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+
+
+def parse_replicas_spec(value) -> int | list:
+    """The `--replicas` flag's value as the config's "replicas": a number (the "gpu" list cut into equal groups, as
+    before), or a spec of entries "family:cards" separated by "|" - "cuda:0|hip:0" runs one replica on the config's
+    NVIDIA engine and one on its AMD engine.  The family is optional ("0|1": every replica on the config's engine) and
+    the cards of one entry are comma-separated ("cuda:0,1").  Two or more entries; ReplicaConfigError otherwise."""
+    v = str(value).strip()
+    if v.isdigit():
+        return int(v)
+    entries = []
+    for part in v.split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, cards = part.partition(":")
+        if sep:
+            gpus = _cards(cards)
+            if not gpus:
+                raise ReplicaConfigError(f'--replicas: every replica needs its cards: "{part}"')
+            entries.append({"gpus": gpus, "backend": _family(name)})
+        else:
+            entries.append({"gpus": _cards(part)})
+    if len(entries) < 2:
+        raise ReplicaConfigError('--replicas needs two or more replicas: a number, or "cuda:0|hip:0" (docs/REPLICAS.md)')
+    return entries
 
 
 ARENA_PREFIX = "strata-replicas-"
@@ -255,13 +369,18 @@ def _suffixed(path, i: int):
 
 
 def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
-    """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
+    """The config of replica i: its own cards, log and learned-profile file; the entry's "backend" (its engine family,
+    normalized), "exe" (its own engine), "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
     c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
+    if entry.get("backend"):
+        c["backend"] = _family(entry["backend"])
+    if entry.get("exe"):
+        c["exe"] = str(entry["exe"])
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)

@@ -1,0 +1,122 @@
+# Data-parallel replicas
+
+This page is for people who want several conversations answered at once on one PC: copies of the whole model, each on its
+own cards, behind one address. It is opt-in. Nothing changes until the run config or the `--replicas` flag says otherwise.
+
+> **On this page:** [What replicas do](#what-replicas-do) · [Turning it on](#turning-it-on) ·
+> [NVIDIA with AMD on one PC](#nvidia-with-amd-on-one-pc) · [How requests are routed](#how-requests-are-routed) ·
+> [Memory and CPU cores](#memory-and-cpu-cores) · [Limits](#limits)
+
+## What replicas do
+
+A layer split ([MULTI_GPU.md](MULTI_GPU.md)) cuts one model into pieces and every card works on the one pipeline; the
+stages wait on each other. Replicas do the opposite: each replica holds the whole model on its own cards, and the
+replicas run independent pipelines. A model that fits two cards runs as two whole copies better than as one split across
+four cards, because nothing waits on another card.
+
+The server keeps its one address, its one API and its one set of endpoints. A router in front of the engines spreads
+requests over the replicas: different conversations go to different replicas at the same time, and one conversation's
+turns go back to the same replica while it is the cheaper choice.
+
+Replicas add throughput for several conversations. They do not make one request faster than the model runs on one card
+group.
+
+## Turning it on
+
+In the run config (`strata-*.json`), merge one of these fields:
+
+```json
+{
+  "gpu": [0, 1],
+  "replicas": 2
+}
+```
+
+A number cuts the `gpu` list into that many equal card groups (`[0, 1]` with `"replicas": 2` is one replica per card).
+Named groups work too, and an entry may add its own `"env"` and `"args"`:
+
+```json
+{
+  "replicas": [{"gpus": [0, 1]}, {"gpus": [2, 3]}]
+}
+```
+
+Or on the command line: `python terminal/serve/server.py --config strata-example.json --replicas 2`. The startup line
+names the cards each replica got. Each replica writes its own engine log (the config's log with `.r0`, `.r1` ... added).
+
+`strata launch` and the desktop app have no replica picker yet: edit the run config, or start the server with
+`--replicas`. Two models, one per card, is a different feature ([MULTI_GPU.md](MULTI_GPU.md), "Two models on two cards").
+Split-serving and replicas are different features and cannot be combined in one config ([SPLIT_SERVE.md](SPLIT_SERVE.md)).
+
+## NVIDIA with AMD on one PC
+
+One engine drives one make of card. An entry may name its own `"backend"` - an engine family (`cuda`, `hip`, `sycl`) or
+a make (`nvidia`, `amd`, `intel`) - and that replica then runs that family's engine package beside the others. A PC with
+an RTX 4070 Ti and an RX 7900 XTX can answer as two replicas:
+
+```json
+{
+  "exe": "component:strata-engine",
+  "replicas": [
+    {"gpus": [0], "backend": "cuda"},
+    {"gpus": [0], "backend": "hip"}
+  ]
+}
+```
+
+or `--replicas cuda:0|hip:0` (entries separated by `|`, the family optional - `0|1` - the cards of one entry
+comma-separated). The startup line says which family runs on which cards.
+
+**Each family numbers its own cards.** A CUDA entry's card `0` is the first NVIDIA card, numbered as `nvidia-smi`
+numbers them; a HIP entry's card `0` is the first AMD card, numbered as the HIP runtime numbers them. The same number
+can name a different physical card in two entries. A card cannot be in two replicas of its own family; the server
+refuses at start and says which.
+
+**Both engine packages must be installed.** `strata update --backend amd` adds the AMD package beside the NVIDIA one
+(and `--backend nvidia` the other way round). A replica whose family's package is missing is a refusal that names the
+replica and the family, before any engine starts - so a good replica never loads a model for a start that cannot
+finish. Nothing is downloaded at serve time.
+
+This combination is new and has not been measured on real hardware at the time of writing (0.2.29); the start, the
+card numbering and the refusals are covered by tests with stand-in engines. The routing below already prices replicas
+of different speeds, so an unequal pair needs no extra setting.
+
+## How requests are routed
+
+Each request goes to the replica with the lowest cost: the prompt tokens that replica would have to read again (it
+holds the start of a conversation in its cache) plus 3000 tokens for every request already running there. A
+conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
+reading the prompt again is cheaper than waiting.
+
+With replicas of different speeds - an NVIDIA card and an AMD card are that - the measured prefill rates price the
+prompt cost, the measured decode rates break ties, and a replica with a free slot goes ahead of full ones. No setting
+names the cards' speeds; the engines report them.
+
+A replica that dies is started again, at most once a minute. Conversations have no hand-over between replicas: a turn
+runs on the replica the router picked, and its state stays there.
+
+## Memory and CPU cores
+
+Host RAM: every engine keeps its own copy of the experts, so two replicas need two copies. `"replica_shared_arena":
+true` (opt-in) backs all replicas' expert arenas with one shared memory object, so the experts are in RAM once; the
+first engine to start reads them in and the others skip the read. Without it each replica's start reads its own copy.
+
+Graphics memory: each replica holds the whole model plus its own session state, as one engine on one card group does.
+
+CPU cores: on Linux the replicas get disjoint physical cores, so the engines' host threads do not compete.
+`"replica_cpus": false` turns that off.
+
+## Limits
+
+- No `strata launch` or app picker yet: the run config and `--replicas` are the way in.
+- The Monitor samples the per-card graphs with the primary engine family's tool. On a mixed pair the AMD card's graph
+  stays empty, because its card number belongs to the HIP runtime's numbering. The per-replica rows the server reports
+  are correct.
+- The image reader (`strata-vision`) is the server's own one process, whatever the number of replicas; a request with
+  pictures goes through the same router as any other.
+- The two engines can answer the same prompt differently. Builds for different card families are not bit-identical;
+  that is expected, not a defect to report.
+- No session hand-over between replicas (unlike split-serving, [SPLIT_SERVE.md](SPLIT_SERVE.md)): a conversation stays
+  on the replica the router picked for it.
+- Every replica serves the one configured model. Several different models on several cards is the app's feature
+  ([MULTI_GPU.md](MULTI_GPU.md)).

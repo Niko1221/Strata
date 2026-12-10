@@ -9539,40 +9539,99 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
-def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
-    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
-    and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
+def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_base: list):
+    """The engine program of replica i, and its config with that program's library path.  The entry's own "exe" (a path
+    or a "component:" reference) wins; then a replica that names a "backend" resolves the config's engine reference for
+    that family - the CUDA and the HIP package of one PC side by side - and takes that package's library path and its
+    hipBLASLt table; a replica with neither keeps `exe`, the engine the server resolved for the config (byte-identical
+    to before).  EngineMissing (the family's package is not installed) is a refusal that names the fix, never a fetch."""
+    spec = cfg.get("replicas")
+    entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
+    own = entry.get("exe")
+    ref = own if isinstance(own, str) and own.strip() else None
+    if ref is None and entry.get("backend") and isinstance(exe_ref, str) and engine_component.is_reference(exe_ref):
+        from serve import replicas as _rp
+        # the entry names an engine family: resolve the config's engine reference for that family, unless the config's
+        # own choice already is it - then the engine the server resolved is this family's, and every replica shares it
+        if _rp._family_or_none(entry["backend"]) != _rp._family_or_none(cfg.get("backend")):
+            ref = exe_ref
+    if ref is None:
+        return exe, rc
+    if engine_component.is_reference(ref):
+        rc = {**rc, "exe": ref}
+        # every file's hash; the replica's "backend" picks the package.  expand, not _component_exe: a missing package of
+        # one family must reach the start's refusal, which names the replica, instead of _component_exe's bare exit 5.
+        exe_i = engine_component.expand(ref, rc)
+    else:
+        exe_i = ref if os.path.isabs(ref) else os.path.abspath(os.path.join(rc.get("cwd") or ".", ref))
+    rc = dict(rc, exe=exe_i, lib_dirs=[*engine_component.package_lib_dirs(Path(exe_i).parent), *(lib_dirs_base or [])])
+    if rc.get("backend") == "hip":
+        rc = hipblaslt_tuning.apply(rc, Path(exe_i).parent, say=lambda line: print(line, flush=True))
+    return exe_i, rc
+
+
+def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, offline: bool = False,
+                   exe_ref=None, lib_dirs_base: list | None = None, tok=None):
+    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log,
+    engine package and CPU cores, started together; the ReplicaEngine in front spreads the requests.  An entry may name
+    its own "backend" (a different engine family: an NVIDIA and an AMD card on one PC, each with its own engine) or its
+    own "exe".  Every engine is resolved before any starts: a replica whose package is not installed must not leave
+    another replica's model loaded."""
     from serve import replicas as rp
     n = len(groups)
-    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
-    print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
-          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
-          flush=True)
-    engines: list = [None] * n
+    backends = rp.replica_backends(cfg)
+    plans: list = []
     errors: list = []
+    for i in range(n):
+        try:
+            rc = rp.replica_cfg(cfg, i, groups[i])
+            exe_i, rc = _replica_engine(cfg, i, rc, exe, exe_ref, lib_dirs_base or [])
+            extra = [*(effort_end_args(rc, exe_i, tok) or []), *loop_think_id_args(rc, exe_i, tok)]
+        except (engine_component.EngineMissing, OSError, ValueError, RuntimeError) as e:
+            errors.append((i, e))
+            continue
+        if exe_i != exe and qwen4_kind.is_qwen4(rc):         # a .strata build the other engine cannot serve (main checked the config's own engine)
+            blocked = qwen4_kind.serve_blocked(rc, exe_i)
+            if blocked:
+                errors.append((i, RuntimeError(blocked)))
+                continue
+        plans.append((i, rc, exe_i, extra))
+    if errors:
+        i, e = errors[0]
+        raise SystemExit(f"[strata] replica {i}" + (f" (the {backends[i]} engine)" if backends[i] else "") + f" cannot start: {e}")
+    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
+    if any(backends):
+        cards = ' | '.join(f"{(backends[k] or cfg.get('backend') or 'engine').upper()} on card "
+                           f"{','.join(map(str, groups[k]))}" for k in range(n))
+        print(f"[strata] {n} replicas ({cards}){' (own CPU cores each)' if cpus else ''}: requests go to the least busy "
+              f"one, a conversation back to its own", flush=True)
+    else:
+        print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
+              f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
+              flush=True)
+    engines: list = [None] * n
+    errors = []
     arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
 
-    def one(i: int):
-        rc = rp.replica_cfg(cfg, i, groups[i])
+    def one(i: int, rc: dict, exe_i: str, extra: list):
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+            engines[i] = StrataEngine(exe_i, engine_args(rc, exe_i) + extra, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      retry_args=mtp_retry_args(rc, exe_i, extra), retry_vram_args=nodraft_retry_args(rc, exe_i, extra),
                                       inkling=inkling_kind.is_inkling(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
-    rc0 = rp.replica_cfg(cfg, 0, groups[0])
+    _, rc0, _, _ = plans[0]
     warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
     if os.environ.get("STRATA_REPLICA_START", "") == "serial":
-        for i in range(n):
-            one(i)
+        for plan in plans:
+            one(*plan)
     else:
-        ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        ts = [threading.Thread(target=one, args=plan) for plan in plans]
         for t in ts:
             t.start()
         for t in ts:
@@ -9585,8 +9644,9 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         errors.clear()
         print(f"[strata] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
               flush=True)
+        by_i = {plan[0]: plan for plan in plans}
         for i in failed:
-            one(i)
+            one(*by_i[i])
     if errors:
         for e in engines:
             if e is not None:
@@ -9599,7 +9659,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
             print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, lazy, offline=offline,
+                                  exe_ref=exe_ref, lib_dirs_base=lib_dirs_base, tok=tok)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
@@ -9967,10 +10028,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
-    ap.add_argument("--replicas", type=int, default=None, metavar="N",
-                    help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
-                         "each, requests spread over them (also \"replicas\" in the config: a number, or "
-                         "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
+    ap.add_argument("--replicas", default=None, metavar="N|SPEC",
+                    help="data-parallel replicas (opt-in): N cuts the \"gpu\" list into N equal groups and runs one "
+                         "engine on each, requests spread over them; a SPEC names each replica's cards and engine "
+                         "family, e.g. cuda:0|hip:0 (entries separated by |, the family optional - 0|1 - and the cards "
+                         "of one entry comma-separated). Also \"replicas\" in the config: a number, or "
+                         "[{\"gpus\": [0], \"backend\": \"cuda\"}, {\"gpus\": [0], \"backend\": \"hip\"}] "
+                         "(docs/REPLICAS.md)")
     ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
@@ -10056,7 +10120,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
     lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
-        cfg["replicas"] = a.replicas
+        from serve import replicas as _rp
+        try:
+            cfg["replicas"] = _rp.parse_replicas_spec(a.replicas)     # a number, or "cuda:0|hip:0" (docs/REPLICAS.md)
+        except _rp.ReplicaConfigError as e:
+            ap.error(f"--replicas {e}")
     if a.split_serve is not None:
         pair = [x.strip() for x in a.split_serve.split(",")]
         if len(pair) != 2 or not all(x.isdecimal() for x in pair):
@@ -10134,6 +10202,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        exe_ref = cfg.get("exe")                          # the engine reference the replicas resolve per family (a plain path stays as it is)
+        lib_dirs_base = [str(d) for d in (cfg.get("lib_dirs") or [])]    # the library path from before the primary package's own folders
         cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
@@ -10178,6 +10248,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         from serve import replicas as rp
         try:
             groups = rp.gpu_groups(cfg)
+            backends = rp.replica_backends(cfg)
+            if groups:
+                rp.check_backends(backends)               # every family the replicas name is committed here, and this PC has its cards
         except rp.ReplicaConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         if cfg.get("arch") == "hy4-flash" and groups:
@@ -10233,7 +10306,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
         if groups:
-            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, lazy, offline=a.offline, exe_ref=exe_ref,
+                                    lib_dirs_base=lib_dirs_base, tok=tok)
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:

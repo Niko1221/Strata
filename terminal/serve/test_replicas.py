@@ -1,6 +1,11 @@
 """Data-parallel replicas (serve/replicas.py): the config, the router, and the real Service over HTTP with two fake
-engines (the fake of test_parallel.py) behind a ReplicaEngine."""
+engines (the fake of test_parallel.py) behind a ReplicaEngine.  Also the replicas over different engine families (an
+NVIDIA and an AMD card on one PC): the config's "backend", the per-replica engine resolution and the card variables."""
+import contextlib
+import hashlib
+import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -11,10 +16,13 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
-                            replica_cfg, shared_arena_plan, sweep_stale_arenas)
+from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, check_backends, cpu_sets, gpu_groups,
+                            parse_replicas_spec, remove_arena, replica_backends, replica_cfg, shared_arena_plan,
+                            sweep_stale_arenas)
 from serve.server import ByteTokenizer, Service, StrataEngine, serve
 from serve.test_parallel import FAKE_BATCH
+from strata_control import engine_component as ec
+from strata_control import targets
 
 
 class Config(unittest.TestCase):
@@ -629,6 +637,256 @@ class SharedArena(unittest.TestCase):
             r.__dict__["arena_file"] = str(f)
             r.close()
             self.assertFalse(f.exists())
+
+
+def fake_package(root: Path, backend: str, *, version="0.1.45") -> Path:
+    """A fake engine package the way packaging lays one out (as tests/terminal/test_engine_component.py does): a manifest
+    and the files it hashes.  Never run: the tests resolve it and start a fake engine in its place."""
+    pc = targets.host_platform()
+    exe = "strata.exe" if os.name == "nt" else "strata"
+    folder = root / "engine" / f"{version}-{pc}-{backend}"
+    folder.mkdir(parents=True, exist_ok=True)
+    payload = {exe: b"not-a-real-engine-" + version.encode(), "BUILD.json": json.dumps({"version": version}).encode()}
+    files = []
+    for name, data in payload.items():
+        (folder / name).write_bytes(data)
+        files.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+    manifest = {"schema_version": 1, "id": "strata-engine", "version": version, "platform": pc,
+                "backend": backend, "entrypoint": exe, "files": files}
+    (folder / ec.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+class MixedBackendConfig(unittest.TestCase):
+    """The config's "backend" per replica (docs/REPLICAS.md): an NVIDIA and an AMD card on one PC, each replica on its
+    own engine family."""
+
+    def test_entries_may_name_their_engine_family(self):
+        cfg = {"replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "amd"}]}
+        self.assertEqual(gpu_groups(cfg), [[0], [0]])          # card 0 of each family: two cards on a mixed PC
+        self.assertEqual(replica_backends(cfg), ["cuda", "hip"])
+
+    def test_a_variant_word_names_its_family(self):
+        cfg = {"replicas": [{"gpus": [0], "backend": "hip-rdna2"}, {"gpus": [1], "backend": "nvidia"}]}
+        self.assertEqual(replica_backends(cfg), ["hip", "cuda"])
+
+    def test_a_name_that_is_not_a_family_stops_the_start(self):
+        for bad in ("tpu", "vulkan"):
+            with self.assertRaises(ReplicaConfigError, msg=bad):
+                gpu_groups({"replicas": [{"gpus": [0], "backend": bad}, {"gpus": [1]}]})
+
+    def test_an_entry_exe_must_not_be_empty(self):
+        with self.assertRaises(ReplicaConfigError):
+            gpu_groups({"replicas": [{"gpus": [0], "exe": ""}, {"gpus": [1]}]})
+
+    def test_a_card_is_still_one_replica_within_its_numbering(self):
+        with self.assertRaises(ReplicaConfigError):
+            gpu_groups({"replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "nvidia"}]})
+        with self.assertRaises(ReplicaConfigError):
+            gpu_groups({"replicas": [{"gpus": [0]}, {"gpus": [0]}]})
+        with self.assertRaises(ReplicaConfigError):            # the config's engine is CUDA: entry 0 numbers as it does
+            gpu_groups({"backend": "cuda", "replicas": [{"gpus": [0]}, {"gpus": [0], "backend": "cuda"}]})
+
+    def test_replica_backends_without_replicas(self):
+        self.assertEqual(replica_backends({"gpu": [0, 1]}), [])
+        self.assertEqual(replica_backends({"gpu": [0, 1], "replicas": 2}), [None, None])
+        self.assertEqual(replica_backends({"replicas": [{"gpus": [0]}]}), [])     # one group: no replicas
+
+    def test_replica_cfg_carries_the_backend_and_exe(self):
+        cfg = {"gpu": [0, 1], "replicas": [{"gpus": [0], "backend": "amd"}, {"gpus": [1], "exe": "/e/strata"}]}
+        a, b = replica_cfg(cfg, 0, [0]), replica_cfg(cfg, 1, [1])
+        self.assertEqual(a["backend"], "hip")
+        self.assertEqual(b["exe"], "/e/strata")
+        self.assertNotIn("backend", b)
+        self.assertNotIn("replicas", a)
+        self.assertEqual(cfg["replicas"][0]["backend"], "amd")          # the original is untouched
+
+    def test_check_backends(self):
+        check_backends(["cuda", "hip"], makes={"cuda", "hip"}, platform="windows-x86_64")       # committed, cards here
+        check_backends([None, "cpu"], makes={"cuda"}, platform="windows-x86_64")
+        with self.assertRaises(ReplicaConfigError) as caught:
+            check_backends([None, "hip"], makes={"cuda"}, platform="windows-x86_64")
+        self.assertIn("replica 1", str(caught.exception))
+        self.assertIn("AMD", str(caught.exception))
+        with self.assertRaises(ReplicaConfigError):
+            check_backends(["sycl"], makes={"sycl"}, platform="macos-arm64")     # not committed on a Mac
+        with self.assertRaises(ReplicaConfigError):
+            check_backends(["metal"], makes=set(), platform="windows-x86_64")    # a Mac family on Windows
+        lines = []                                                              # cards that cannot be read: a line, and on
+        check_backends(["hip"], makes=set(), platform="windows-x86_64", say=lines.append)
+        self.assertEqual(len(lines), 1)
+        check_backends(["metal"], makes=set(), platform="macos-arm64")          # no card make to check
+
+    def test_parse_replicas_spec(self):
+        self.assertEqual(parse_replicas_spec("2"), 2)
+        self.assertEqual(parse_replicas_spec("cuda:0|hip:0"),
+                         [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "hip"}])
+        self.assertEqual(parse_replicas_spec("0|1"), [{"gpus": [0]}, {"gpus": [1]}])
+        self.assertEqual(parse_replicas_spec("cuda:0,1|hip:2"),
+                         [{"gpus": [0, 1], "backend": "cuda"}, {"gpus": [2], "backend": "hip"}])
+        self.assertEqual(parse_replicas_spec("amd:0|nvidia:1"),
+                         [{"gpus": [0], "backend": "hip"}, {"gpus": [1], "backend": "cuda"}])
+        for bad in ("cuda:0", "hip:|cuda:1", "tpu:0|cuda:1", "cuda:x|hip:1", "cuda"):
+            with self.assertRaises(ReplicaConfigError, msg=bad):
+                parse_replicas_spec(bad)
+
+
+class ReplicaEngineResolution(unittest.TestCase):
+    """_replica_engine (serve/server.py): the entry's own "exe" wins; a replica that names a "backend" resolves the
+    config's engine reference for that family - the CUDA and the HIP package of one PC side by side; a replica with
+    neither keeps the engine the server resolved for the config."""
+
+    def setUp(self):
+        import serve.server as S
+        self.S = S
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.exe = "strata.exe" if os.name == "nt" else "strata"
+        self.cuda = fake_package(self.root, "cuda")
+        self.hip = fake_package(self.root, "hip", version="0.1.46")
+        env = mock.patch.dict(os.environ, {ec.ENV_DIR: str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def resolve(self, cfg, i, gpus, primary="/e/primary-strata"):
+        rc = replica_cfg(cfg, i, gpus)
+        return self.S._replica_engine(cfg, i, rc, primary, cfg.get("exe"), [])
+
+    def test_a_replica_with_a_backend_resolves_that_families_package(self):
+        cfg = {"exe": "component:strata-engine", "gpu": [0], "args": [],
+               "replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "hip"}]}
+        exe0, rc0 = self.resolve(cfg, 0, [0])
+        exe1, rc1 = self.resolve(cfg, 1, [0])
+        self.assertEqual(Path(exe0), self.cuda / self.exe)
+        self.assertEqual(Path(exe1), self.hip / self.exe)
+        self.assertEqual((rc0["backend"], rc1["backend"]), ("cuda", "hip"))
+        self.assertEqual(rc1["lib_dirs"][0], str(self.hip))            # the package's own folders ride along
+        self.assertNotIn("replicas", rc1)
+
+    def test_the_entries_own_exe_wins(self):
+        cfg = {"exe": "component:strata-engine", "gpu": [0],
+               "replicas": [{"gpus": [0], "exe": str(self.hip / self.exe)}, {"gpus": [1]}]}
+        exe, rc = self.resolve(cfg, 0, [0])
+        self.assertEqual(exe, str(self.hip / self.exe))
+        self.assertEqual(rc["lib_dirs"][0], str(self.hip))
+
+    def test_a_replica_with_no_backend_keeps_the_resolved_engine(self):
+        cfg = {"exe": "component:strata-engine", "gpu": [0, 1], "replicas": 2}
+        exe, rc = self.resolve(cfg, 0, [0])
+        self.assertEqual(exe, "/e/primary-strata")
+        self.assertNotIn("backend", rc)
+
+    def test_an_entry_whose_backend_is_the_configs_own_shares_the_engine(self):
+        cfg = {"exe": "component:strata-engine", "backend": "cuda", "gpu": [0, 1],
+               "replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [1], "backend": "cuda"}]}
+        exe, rc = self.resolve(cfg, 1, [1])
+        self.assertEqual(exe, "/e/primary-strata")                    # the config's engine already is cuda: no second resolution
+        self.assertEqual(rc["backend"], "cuda")                       # the entry still names its family (the cards' numbers)
+
+    def test_an_entry_of_another_family_resolves_its_own_package(self):
+        cfg = {"exe": "component:strata-engine", "backend": "hip", "gpu": [0],
+               "replicas": [{"gpus": [0], "backend": "hip"}, {"gpus": [0], "backend": "cuda"}]}
+        exe, rc = self.resolve(cfg, 1, [0])
+        self.assertEqual(Path(exe), self.cuda / self.exe)             # the config says AMD; this entry says CUDA
+        self.assertEqual(rc["backend"], "cuda")
+
+    def test_a_plain_path_config_is_shared_by_every_replica(self):
+        cfg = {"exe": "/e/strata", "gpu": [0, 1], "replicas": [{"gpus": [0], "backend": "hip"}, {"gpus": [1]}]}
+        exe, rc = self.resolve(cfg, 1, [1])
+        self.assertEqual(exe, "/e/primary-strata")                    # a fixed binary: the server's engine, for every replica
+        self.assertNotIn("backend", rc)                               # this entry names none
+
+    def test_a_missing_package_is_a_refusal_that_names_the_fix(self):
+        import shutil
+        shutil.rmtree(self.hip)                                       # only the CUDA package is installed
+        cfg = {"exe": "component:strata-engine", "gpu": [0],
+               "replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "hip"}]}
+        with self.assertRaises(ec.EngineMissing) as caught:
+            self.resolve(cfg, 1, [0])
+        text = str(caught.exception)
+        self.assertIn("hip", text)
+        self.assertIn("strata install", text)                        # the fix is named; nothing is fetched
+
+
+class StartReplicasMixed(unittest.TestCase):
+    """start_replicas over the fake packages: each replica starts its own family's engine with its own cards' numbers,
+    and a replica whose package is missing refuses before any engine starts."""
+
+    def setUp(self):
+        import serve.server as S
+        self.S = S
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.exe = "strata.exe" if os.name == "nt" else "strata"
+        self.cuda = fake_package(self.root, "cuda")
+        self.hip = fake_package(self.root, "hip", version="0.1.46")
+        env = mock.patch.dict(os.environ, {ec.ENV_DIR: str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.started = []
+        outer = self
+
+        class FakeEngine:
+            def __init__(self, exe, args, cwd=None, log=None, env=None, lazy=False, **kw):
+                outer.started.append((exe, dict(env or {})))
+                self.info = {}
+                self.batch = 0
+
+        self.engine_patch = mock.patch.object(S, "StrataEngine", FakeEngine)
+        self.engine_patch.start()
+        self.addCleanup(self.engine_patch.stop)
+
+    def cfg(self):
+        return {"exe": "component:strata-engine", "gpu": [0], "args": ["--pack", "/p"], "port": 8080,
+                "replicas": [{"gpus": [0], "backend": "cuda"}, {"gpus": [0], "backend": "hip"}]}
+
+    def test_each_replica_starts_its_own_engines_package(self):
+        cfg = self.cfg()
+        groups = gpu_groups(cfg)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine = self.S.start_replicas(cfg, groups, "/e/primary", False, exe_ref=cfg["exe"])
+        self.assertEqual(sorted(exe for exe, _ in self.started),          # the engines start in threads: no order to assert
+                         sorted([str(self.cuda / self.exe), str(self.hip / self.exe)]))
+        self.assertIsInstance(engine, ReplicaEngine)
+        self.assertEqual(len(engine.engines), 2)
+        text = out.getvalue()
+        self.assertIn("CUDA on card 0", text)
+        self.assertIn("HIP on card 0", text)
+
+    def test_each_engine_gets_its_own_families_card_variables(self):
+        cfg = self.cfg()
+        groups = gpu_groups(cfg)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.S.start_replicas(cfg, groups, "/e/primary", False, exe_ref=cfg["exe"])
+        by_exe = {exe: env for exe, env in self.started}              # threads: pick each family's engine by its program
+        env0, env1 = by_exe[str(self.cuda / self.exe)], by_exe[str(self.hip / self.exe)]
+        self.assertEqual(env0.get("CUDA_VISIBLE_DEVICES"), "0")       # numbered as nvidia-smi numbers them
+        self.assertEqual(env0.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+        self.assertEqual(env1.get("HIP_VISIBLE_DEVICES"), "0")        # numbered as HIP numbers them
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", env1)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", env0)
+
+    def test_a_missing_package_refuses_before_any_engine_starts(self):
+        import shutil
+        shutil.rmtree(self.hip)
+        cfg = self.cfg()
+        groups = gpu_groups(cfg)
+        with self.assertRaises(SystemExit) as caught:
+            self.S.start_replicas(cfg, groups, "/e/primary", False, exe_ref=cfg["exe"])
+        self.assertEqual(self.started, [])                            # nothing started: no model loaded for nothing
+        text = str(caught.exception)
+        self.assertIn("replica 1", text)
+        self.assertIn("hip", text)
+
+    def test_without_a_backend_every_replica_keeps_the_one_engine(self):
+        cfg = {"exe": "component:strata-engine", "gpu": [0, 1], "args": ["--pack", "/p"], "port": 8080, "replicas": 2}
+        groups = gpu_groups(cfg)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.S.start_replicas(cfg, groups, "/e/primary", False, exe_ref=cfg["exe"])
+        self.assertEqual([exe for exe, _ in self.started], ["/e/primary", "/e/primary"])
 
 
 if __name__ == "__main__":
