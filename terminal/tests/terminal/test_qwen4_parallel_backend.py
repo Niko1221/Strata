@@ -110,6 +110,30 @@ class LaunchProfile(unittest.TestCase):
         self.assertEqual(self.overrides("hip", hw=HW_HALO, parallel=4, detected="hip").get("parallel"), 4)
 
 
+class LaunchNotices(unittest.TestCase):
+    def test_cuda_gguf_reports_the_requested_slots_and_the_memory_cost(self):
+        for build in ("GSQ-RCO-IQ3_XXS", "UD-Q4_K_XL"):
+            with self.subTest(build=build):
+                settings = S.LaunchSettings(family="qwen4-35b-a3b", model=build, context=1048576, parallel=3)
+                note, = S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia")
+                self.assertIn("requests 3 concurrent slots", note.line())
+                self.assertIn("shorter context", note.line())
+
+    def test_cuda_gguf_loop_and_parallel_are_incompatible(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", loop="on", parallel=3)
+        note, = S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia")
+        self.assertIn("unavailable with Loop", note.line())
+        self.assertIn("--parallel 1", note.line())
+
+    def test_single_slot_gguf_and_standalone_host_keep_their_own_notices(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="UD-Q4_K_XL", parallel=1)
+        self.assertEqual(S.check_parallel(settings, vram_gb=16, ram_gb=64, vendor="nvidia"), [])
+        with ready():
+            standalone = settings.copy(model="Compact", parallel=3, loop="on")
+            note, = S.check_parallel(standalone, vram_gb=16, ram_gb=64, vendor="nvidia")
+        self.assertIn("--parallel 3 is not used while Loop is on.", note.line())
+
+
 class ServerSide(unittest.TestCase):
     """The server's own rule (serve/qwen4_kind.py _with_parallel) already reads the config's backend: no --parallel unless asked on a card that is not NVIDIA."""
 
