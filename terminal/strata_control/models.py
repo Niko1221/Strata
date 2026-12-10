@@ -838,9 +838,9 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
     return shards, readers, cut
 
 
-def _folders_with_models(root: Path) -> list[Path]:
+def _folders_with_models(root: Path, *, skip_root: bool = False) -> list[Path]:
     """The folders under `root` (a Strata data folder, a whole Hugging Face repository, a drive's model folder) that hold model files,
-    breadth first, `TREE_DEPTH` levels deep. A folder with models is not searched further."""
+    breadth first, `TREE_DEPTH` levels deep. A folder with models is not searched further, unless it is the root and `skip_root` is set."""
     found: list[Path] = []
     seen: set[str] = set()
     queue = [(root, 0)]
@@ -858,10 +858,12 @@ def _folders_with_models(root: Path) -> list[Path]:
                 entries = sorted(scan, key=lambda e: e.name.lower())
         except OSError:
             continue
-        if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
-                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
-               or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
-               for e in entries):
+        if (depth > 0 or not skip_root) and any(
+            (e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
+             and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
+            or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
+            for e in entries
+        ):
             found.append(folder)
             continue
         if depth >= TREE_DEPTH:

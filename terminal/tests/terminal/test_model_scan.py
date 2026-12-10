@@ -151,6 +151,34 @@ class BalancedFolder(Base):
         self.assertEqual(r["builds"], [])
         self.assertTrue(any("companion" in p for p in r["problems"]))
 
+    def test_parent_companion_does_not_hide_a_nested_model(self):
+        contents = self.files()
+        nested = self.folder / "Balanced"
+        nested.mkdir()
+        for name, data in contents.items():
+            (nested / name).write_bytes(data)
+        self.put(q4.MTP_FILE, contents[q4.MTP_FILE])
+
+        r = model_scan.scan(self.folder, registry=scaled_registry(contents))
+
+        self.assertEqual(r["folder"], str(nested))
+        self.assertEqual([b["model"] for b in r["builds"]], ["Balanced"])
+        self.assertEqual(r["use"]["files"]["model"], str(nested / q4.MODEL_FILES["Balanced"]))
+
+    def test_parent_companion_does_not_hide_nested_folder_choices(self):
+        contents = self.files()
+        name = q4.MODEL_FILES["Balanced"]
+        folders = [self.folder / child for child in ("first", "second")]
+        for folder in folders:
+            folder.mkdir()
+            (folder / name).write_bytes(contents[name])
+        self.put(q4.MTP_FILE, contents[q4.MTP_FILE])
+
+        r = model_scan.scan(self.folder, registry=scaled_registry(contents))
+
+        self.assertEqual(r["choices"], [str(folder) for folder in folders])
+        self.assertIsNone(r.get("use"))
+
     def test_picking_the_model_file_takes_its_companions(self):
         contents = self.files()
         for name, data in contents.items():
