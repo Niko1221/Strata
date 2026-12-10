@@ -9,9 +9,13 @@ import json
 import re
 from pathlib import Path
 
+import zh_tw_sync  # scripts/zh_tw_sync.py: zh-TW follows zh
+
 APP = Path(__file__).resolve().parent.parent
 LANGS = re.findall(r"\{value:'([a-z]{2,3}(?:-[A-Za-z]+)?)'", re.search(r"export const LANGUAGES=\[(.*?)\] as const", (APP / "src" / "lib" / "i18n.ts").read_text(encoding="utf-8")).group(1))
 assert LANGS and LANGS[0] == "en", LANGS
+# zh-TW is not written here: scripts/zh_tw_sync.py derives it from the zh texts (follow() below).
+LANGS = [lang for lang in LANGS if lang != "zh-TW"]
 S = []
 
 
@@ -886,6 +890,8 @@ for lang in LANGS:
         text = entry[lang]
         assert sorted(re.findall(r"\{\d+\}", entry["en"])) == sorted(re.findall(r"\{\d+\}", text)), (lang, entry["en"], text)
         data[f"guic{i + 1:02d}"] = french(text) if lang == "fr" else text
+    if lang == "zh":
+        zh_tw_sync.follow("guic", data)  # before guic-zh.json changes: keeps reviewed zh-TW texts
     with (here / f"guic-{lang}.json").open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
 print("written", len(S), "strings in", len(LANGS), "languages")
