@@ -1,0 +1,25 @@
+═══ parallel=8 (engine-<N>.log excerpts)
+[InkCUDA] Elastic global KV grown: 4096 -> 16384 tokens (max_ctx=32768)
+[InkCUDA] Loaded /home/suffie/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata (SQ-20): trunk=3.67 GB (2.11s), experts=3072 VRAM / 0 host (9.18s, hyb=0, promo=0, pf_buf=0MB), sm120_tc=1, screen=1
+[InkCUDA] prefill chunk 1024 (auto: 12232 MiB free after the experts, 3696 MiB of K/V still to grow, 8 slot(s); --chunk N sets it)
+[InkDFlash2] DFlash 2 drafter on: /home/suffie/Strata-data/models/inkling-2-mini/dflash2.safetensors, 8 slot(s), weights 943 MiB + scratch 32 MiB (GPU memory taken 1378 MiB), codebooks on the GPU, bf16 block weights, loaded in 0.45 s
+
+═══ parallel=16 (engine-<N>.log excerpts)
+[InkCUDA] Auto Host KV Offload (kv_fmt=1, 11.72 GiB free VRAM): global KV = 14592 VRAM + 18176 mapped host tokens (4686.0 MiB host RAM, max_ctx=32768)
+[InkCUDA] Loaded /home/suffie/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata (SQ-20): trunk=3.67 GB (2.01s), experts=3072 VRAM / 0 host (9.06s, hyb=0, promo=0, pf_buf=0MB), sm120_tc=1, screen=1
+[InkCUDA] prefill chunk 512 (auto: 12232 MiB free after the experts, 7392 MiB of K/V still to grow, 16 slot(s); --chunk N sets it)
+[InkDFlash2] DFlash 2 drafter on: /home/suffie/Strata-data/models/inkling-2-mini/dflash2.safetensors, 16 slot(s), weights 943 MiB + scratch 50 MiB (GPU memory taken 1398 MiB), codebooks on the GPU, bf16 block weights, loaded in 0.46 s
+
+═══ parallel=32 (engine-<N>.log excerpts)
+[InkCUDA] Auto Host KV Offload (kv_fmt=1, 11.72 GiB free VRAM): global KV = 5376 VRAM + 27392 mapped host tokens (14124.0 MiB host RAM, max_ctx=32768)
+[InkCUDA] Loaded /home/suffie/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata (SQ-20): trunk=3.67 GB (2.02s), experts=3072 VRAM / 0 host (4.20s, hyb=0, promo=0, pf_buf=0MB), sm120_tc=1, screen=1
+[InkCUDA] prefill chunk 512 (auto: 12232 MiB free after the experts, 14784 MiB of K/V still to grow, 32 slot(s); --chunk N sets it)
+[InkDFlash2] DFlash 2 drafter on: /home/suffie/Strata-data/models/inkling-2-mini/dflash2.safetensors, 32 slot(s), weights 943 MiB + scratch 89 MiB (GPU memory taken 1452 MiB), codebooks on the GPU, bf16 block weights, loaded in 0.13 s
+
+═══ parallel=64 (engine-<N>.log excerpts)
+[InkCUDA] Auto Host KV Offload (kv_fmt=1, 11.96 GiB free VRAM): global KV = 1792 VRAM + 30976 mapped host tokens (31944.0 MiB host RAM, max_ctx=32768)
+[InkCUDA] DFlash 2 not loaded: it would move part of the model off the card (the experts need 14.6 GiB, 14.4 GiB fit with the drafter's 1003 MiB, 15.4 GiB without it): decode and prompt reading get slower than the drafter's gain. `--draft on` loads it anyway.
+[InkCUDA] Loaded /home/suffie/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata (SQ-20): trunk=3.67 GB (0.37s), experts=3013 VRAM / 59 host (14.70s, hyb=1, promo=0, pf_buf=64MB), sm120_tc=1, screen=1
+[InkCUDA] prefill chunk 512 (auto: 12472 MiB free after the experts, 29568 MiB of K/V still to grow, 64 slot(s); --chunk N sets it)
+[InkDFlash2] this run has no drafter (DFlash 2 is the only drafter and it is not used here: no sidecar file, 2..15 slots on a card below 24 GiB, or it could not start; STRATA_INK_DRAFTER=dspark selects the dormant DSpark)
+
