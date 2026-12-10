@@ -519,13 +519,16 @@ def installed_cards(base: dict | None, usable: list[dict] | None = None) -> list
     return cards or None
 
 
-def engine_backend() -> str | None:
-    """The engine backend of this computer ("cuda" / "hip" / "metal" / "sycl") as engine_component detects it; None when it cannot be told (that counts as cuda)."""
+def engine_backend(*, explicit: bool = False) -> str | None:
+    """The detected engine backend, or only the configured backend when explicit is requested."""
     try:
         from strata_control import engine_component
-        return engine_component.detect_backend()[0]
+        backend, how = engine_component.detect_backend()
+        if not explicit or how in ("environment", "saved choice"):
+            return backend
     except Exception:                                        # noqa: BLE001 - no tool to ask: the default
-        return None
+        pass
+    return None
 
 
 def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backend: str | None = None) -> int:
@@ -1657,7 +1660,10 @@ class Runner:
             args += ["--drafter", "off"]
         if self.is_inkling() and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
-        if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
+        backend = engine_backend(explicit=True)
+        if backend in ("cuda", "hip"):
+            args += ["--backend", backend]
+        elif self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
                 if engine_component.detect_backend()[0] == "sycl":
@@ -1737,6 +1743,9 @@ class Runner:
             base = read_config(path) if path is not None else None
             if not isinstance(base, dict):
                 return []
+            backend = engine_backend()
+            if backend in ("cuda", "hip") and backend != (base.get("backend") or "cuda"):
+                return []  # GPU ordinals are local to the backend.
             roles = base.get("gpu_roles")
             if isinstance(roles, dict) and roles:
                 return ["--gpu-roles", ",".join(f"{k}={v}" for k, v in sorted(roles.items(), key=lambda kv: int(kv[0])))]
@@ -2030,12 +2039,16 @@ class Runner:
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
                 and not getattr(self, "_layer_fetch", False):
-            if self.installed_serves_request(path):
+            backend = engine_backend()
+            if backend in ("cuda", "hip") and backend != (read_config(path).get("backend") or "cuda"):
+                self.emit("model", f"Preparing the installed model for the {backend.upper()} backend.", 0)
+            elif self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
-            self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
-                               "and points this launch at it.", 0)
+            else:
+                self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
+                                   "and points this launch at it.", 0)
         title = f"{s.family} {s.model}"
         try:                                                 # the name on screen
             title = getattr(pick_row(self.catalog.rows(), s), "title", title)
