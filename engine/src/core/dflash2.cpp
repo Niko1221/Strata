@@ -374,8 +374,19 @@ bool Dflash2Drafter::make_streams(std::string& err) {
 #else
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
     cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+    const int dprio = hi_prio ? prio_hi : 0;
+    bool made_green = false;
+    if (green_ != nullptr && green_->active()) {
+        if (green_->create_decode_stream(&cs_, dprio) && green_->create_decode_stream(&cs2_, dprio)) {
+            made_green = true;
+        } else {
+            if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
+            if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+        }
+    }
+    if (!made_green &&
+        (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio) != cudaSuccess ||
+         cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio) != cudaSuccess)) {
 #endif
         err = "dflash2: stream";
         return false;
@@ -915,6 +926,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
+    if (green_ == nullptr) green_ = parent.green_;
     return make_streams(err) && alloc(err);
 }
 

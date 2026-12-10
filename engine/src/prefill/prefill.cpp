@@ -1952,6 +1952,16 @@ void Prefill::clear_taps() {
     on_taps = nullptr;
 }
 
+void Prefill::set_compute_stream(void* stream, void* side_stream) {
+#if !defined(STRATA_GPU_METAL)
+    if (impl_ == nullptr) return;
+    impl_->cs = (cudaStream_t) stream;
+    impl_->gemm.set_stream(stream, side_stream);
+#else
+    (void) stream; (void) side_stream;
+#endif
+}
+
 void Prefill::reset() {
     release();
     impl_.reset(new Impl);

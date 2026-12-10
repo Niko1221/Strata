@@ -969,7 +969,7 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
         if (!v->tap_layers_.empty() && v->tap_on_) {
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess)) ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;
@@ -1056,7 +1056,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             }
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess)) ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;
@@ -1597,6 +1597,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
         }();
         int lo = 0, top = 0;
+        if (green_ != nullptr && green_->active()) {
+            int prio = 0;
+            if (hi && cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess) prio = top;
+            else if (gprio) prio = gp;
+            if (green_->create_decode_stream(s, prio)) return cudaSuccess;
+        }
         if (hi) {
             if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
                 cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess)
@@ -1649,7 +1655,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
             for (int i = 0; i < 2 && okb; ++i)
-                okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
+                okb = ((green_ != nullptr && green_->active()) ? make_stream(&df_side_[i], 0) : cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking)) == cudaSuccess &&
                       cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
             if (!okb) { cudaGetLastError(); df_branch_ = false; }
         }
@@ -1682,10 +1688,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
-        ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
+        (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
+        ((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
