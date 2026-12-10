@@ -190,3 +190,34 @@ test('sweep closes only old flagged items', async () => {
   await bot.sweep({ github: gh, context: { repo }, core });
   assert.deepStrictEqual(calls.map((c) => c[0]), ['comment', 'update']);
 });
+
+test('scheduled scan applies the pull-request rules once per pull request', async () => {
+  const calls = [];
+  const prs = [
+    { number: 7, title: 'fix decode', body: '', labels: [], author_association: 'NONE' },
+    { number: 8, title: 'fix bot', body: '', labels: [], user: { type: 'Bot' } },
+    { number: 9, title: '[Docs] typo', body: '### Problem and result\n\nThe table said the wrong flag, now it says the right one.\n\n### Validation\n\nBuilt the site and read the page on Windows 11, passed.', labels: [{ name: 'needs-format' }], author_association: 'NONE' },
+    { number: 10, title: 'fix decode', body: '', labels: [{ name: 'needs-format' }], author_association: 'NONE' },
+  ];
+  const github = {
+    paginate: async () => prs,
+    rest: {
+      pulls: { list: async () => ({ data: prs }) },
+      issues: {
+        getLabel: async () => ({ data: { name: 'needs-format' } }),
+        createLabel: async (args) => calls.push(['createLabel', args]),
+        addLabels: async (args) => calls.push(['addLabels', args.issue_number]),
+        removeLabel: async (args) => calls.push(['removeLabel', args.issue_number]),
+        createComment: async (args) => calls.push(['createComment', args.issue_number]),
+      },
+    },
+  };
+  const core = { info: () => {} };
+  await bot.intakePullRequests({ github, context: { repo: { owner: 'o', repo: 'r' } }, core });
+  assert.deepStrictEqual(calls, [
+    ['addLabels', 7],
+    ['createComment', 7],
+    ['removeLabel', 9],
+    ['createComment', 9],
+  ]);
+});
