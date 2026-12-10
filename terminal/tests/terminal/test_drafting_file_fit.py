@@ -153,6 +153,17 @@ class ARenamedFileAtStart(unittest.TestCase):
                     self.assertEqual(cfg["args"], original, "the MTP's own arguments")
                     self.assertNotIn("--draft", cfg["args"])
 
+    def test_a_family_file_with_the_mtp_named_says_nothing_more(self):
+        """The MTP chosen by name on such a file: it runs, and the start line gives no reason (the reason belongs to a choice that was not honoured)."""
+        for header in (gguf_header(hidden=4096), gguf_header(layers=36)):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg, data = self.config(tmp, "my-copy", header, "mtp")
+                original = list(cfg["args"])
+                decision = drafting.apply(cfg, data_dir=data, backend="cuda", archs=["sm_120"])
+                self.assertEqual((decision.drafter, decision.note), ("mtp", ""))
+                self.assertEqual(drafting.summary_line(decision), "Drafting: MTP")
+                self.assertEqual(cfg["args"], original, "the MTP's own arguments")
+
     def test_another_model_is_not_this_choices_business(self):
         """A Qwen3.6 or Llama file under an unknown name: the MTP as before, no line (the drafter was never an option for it, so nothing is lost)."""
         for arch in ("qwen35moe", "llama"):

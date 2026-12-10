@@ -110,8 +110,17 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run, arch)
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
-            # Pre-Turing NVIDIA (V100 sm_70) and AMD/Metal backends are never offered
-            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
+            # The measured AMD cards (R9700 gfx1201, 7900 XTX gfx1100) on the GGUF build: offered, as tested; its .strata tiers stay MTP-only
+            for arch in ("gfx1201", "gfx1100"):
+                sup_g = drafting.qwen4_hardware_support("hip", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
+                self.assertEqual((sup_g.can_run, sup_g.level), (True, "tested"), arch)
+                self.assertFalse(drafting.qwen4_hardware_support("hip", [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, arch)
+            self.assertFalse(drafting.qwen4_hardware_support("hip", ["gfx1201"], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run)
+            self.assertFalse(drafting.qwen4_hardware_support("hip", ["gfx1201"], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run)
+            self.assertFalse(drafting.qwen4_hardware_support("hip", [], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run)
+
+            # Pre-Turing NVIDIA (V100 sm_70), AMD cards not measured and Apple are never offered
+            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1151"), ("hip", "gfx1200"), ("metal", "apple")):
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))

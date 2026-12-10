@@ -318,8 +318,14 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
-AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
-UI and fall back cleanly to MTP if a config requests it.
+On AMD, the GGUF builds (the `strata` engine) on a Radeon AI PRO R9700 (`gfx1201`) are offered DFlash2 too, as tested:
+UD-Q5_K_M at 262K context, DFlash2 `--spec 6 --draft-conf 0.35` decoded 126 / 142 / 142 tok/s after a short / 21K / 95K
+prompt against 119 / 113 / 108 with the MTP (`--spec 3`), the same greedy text. The Radeon RX 7900 XTX / XT (`gfx1100`)
+is offered it on the same terms after two reports: UD-IQ4_XS on Windows, 182 / 157 / 144 tok/s against 159 / 129 / 130
+with the card's production MTP flags (`--spec 4 --spec-min-p 0.5`), and +12 % at 80-128K in an agentic UD-Q8_K_XL
+workload (`QWEN4_HIP_GGUF_ARCHS` in `strata_control/drafting.py`). The other AMD cards, the `.strata` tiers on AMD, Mac
+(`metal`) and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the UI and fall back cleanly to MTP if a
+config requests it.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
 `"drafting": "dflash2"` with either `"draft_model": "<path>"` or
