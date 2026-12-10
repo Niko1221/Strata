@@ -35,7 +35,12 @@ def header(n_tensors: int, kv: bytes = b"", n_kv: int = 0) -> bytes:
 
 
 def tensor(name: bytes, n: int, type_id: int, offset: int) -> bytes:
-    return gstr(name) + struct.pack("<IQIQ", 1, n, type_id, offset)
+    return tensor_shape(name, [n], type_id, offset)
+
+
+def tensor_shape(name: bytes, shape: list[int], type_id: int, offset: int) -> bytes:
+    dims = b"".join(struct.pack("<Q", n) for n in shape)
+    return gstr(name) + struct.pack("<I", len(shape)) + dims + struct.pack("<IQ", type_id, offset)
 
 
 def pad(b: bytes, data: int) -> bytes:
@@ -170,6 +175,31 @@ class ReaderCompatibility(unittest.TestCase):
     def test_unsupported_array_and_impossible_dimension_count_are_named(self):
         self.refused(header(0, gstr(b'k') + struct.pack('<IIQ', 9, 9, 0), 1))
         self.refused(header(1) + gstr(b'w') + struct.pack('<I', 2**32 - 1) + bytes(12))
+
+
+    def test_invalid_tensor_dimensions_are_refused(self):
+        for shape in ([], [32, 32, 32, 32, 32], [0]):
+            with self.subTest(shape=shape):
+                raw = pad(header(1) + tensor_shape(b'w', shape, 0, 0), 0)
+                self.assertIn('dimension', self.refused(raw))
+
+    def test_a_quantized_row_outside_whole_blocks_is_refused(self):
+        raw = pad(header(1) + tensor_shape(b'w', [33, 32], 8, 0), 1122)
+        self.assertIn('whole number of Q8_0 blocks', self.refused(raw))
+        self.path.write_bytes(raw)
+        self.assertFalse(S.whole_shard(self.path))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            S.check_shards([self.path])
+        self.assertIn(self.path.name + ' is not a whole GGUF shard', out.getvalue())
+
+    def test_a_valid_quantized_matrix_keeps_its_payload_size(self):
+        raw = pad(header(1) + tensor_shape(b'w', [32, 32], 8, 0), 1088)
+        self.path.write_bytes(raw)
+        g = GGUFFile(self.path)
+        self.assertEqual(g.tensors[0].expected_bytes(), 1088)
+        self.assertTrue(S.whole_shard(self.path))
+        S.check_shards([self.path])
 
 
 if __name__ == "__main__":
