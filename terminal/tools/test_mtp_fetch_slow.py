@@ -274,7 +274,8 @@ class Sources(unittest.TestCase):
                 mock.patch.object(qwen4_family, "sources", lambda: []):
             urls = setup.qwen4_gguf_urls("shard1", "UD-Q4_K_XL")
         self.assertEqual(len(urls), 2)
-        self.assertTrue(urls[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), urls)
+        ms_rev = setup.MS_REVISIONS[qwen4_family.GGUF_REPO]
+        self.assertTrue(urls[0].startswith(f"https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/{ms_rev}/UD-Q4_K_XL/"), urls)
         self.assertTrue(urls[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), urls)         # Hugging Face stays as the fallback
 
     def test_a_slow_fetch_leaves_the_build_without_mtp_and_does_not_stop_the_install(self):

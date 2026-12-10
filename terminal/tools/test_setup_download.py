@@ -37,9 +37,9 @@ NAME = "t.gguf"
 class Server:
     """A threaded HTTP server for one file.  `faults(path, start, end, nth)` may answer a request with an error."""
 
-    def __init__(self, data=DATA, ranges=True, length=True, redirect=False, delay=0.002, faults=None, hold_from=None):
+    def __init__(self, data=DATA, ranges=True, length=True, redirect=False, delay=0.002, faults=None, hold_from=None, linked_etag=None, head_status=200):
         self.data, self.ranges, self.length, self.redirect, self.delay = data, ranges, length, redirect, delay
-        self.faults = faults
+        self.faults, self.linked_etag, self.head_status = faults, linked_etag, head_status
         # hold_from: a body byte at this file offset or later is not sent until the "release" event is set (the headers and every byte before it are):
         # a client is at a known place, with no timing in it, until the test lets go (a kill test; release.set() also frees the handlers)
         self.hold_from, self.release = hold_from, threading.Event()
@@ -97,9 +97,12 @@ class Server:
         if head:
             with self.lock:
                 self.heads += 1
-            h.send_response(200)
-            if self.length:
-                h.send_header("Content-Length", str(size))
+            h.send_response(self.head_status)
+            if self.head_status == 200:
+                if self.length:
+                    h.send_header("Content-Length", str(size))
+                if self.linked_etag:
+                    h.send_header("X-Linked-ETag", self.linked_etag)
             h.send_header("Content-Type", "application/octet-stream")
             h.end_headers()
             return
@@ -127,6 +130,8 @@ class Server:
             else:
                 h.send_response(200)
             h.send_header("Content-Length", str(len(body)))
+            if self.linked_etag:
+                h.send_header("X-Linked-ETag", self.linked_etag)
             h.end_headers()
             cut = fault[1] if fault and fault[0] == "cut" else None
             slow = fault[1] if fault and fault[0] == "slow" else None     # ("slow", seconds per 16 KiB): a throttled connection (a real wait: the tests patch time.sleep out)

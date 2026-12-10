@@ -233,7 +233,8 @@ class Plan(unittest.TestCase):
         urls = self.urls()
         with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 6 * MB if "huggingface" in url else 104 * MB):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
-        self.assertTrue(order[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), order)
+        ms_rev = setup.MS_REVISIONS[qwen4_family.GGUF_REPO]
+        self.assertTrue(order[0].startswith(f"https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/{ms_rev}/UD-Q4_K_XL/"), order)
         self.assertTrue(order[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), order)
         self.assertEqual(set(mirrors), set(order))                                           # a .part continues from either
         self.assertIsNone(switch)                                                            # the fast one is first: no switch toward the slow one
@@ -277,6 +278,15 @@ class Plan(unittest.TestCase):
         with clean_env(STRATA_SOURCE="modelscope"), fresh_choice():
             self.assertEqual(setup.qwen4_mtp_repos(), [ms, hf])
 
+    def test_modelscope_pins_unsloth_qwen4_revision(self):
+        ms_rev = setup.MS_REVISIONS[qwen4_family.GGUF_REPO]
+        self.assertEqual(ms_rev, "0cf55b45d14d0748b18b60b317acef3f8acf6091")
+        with clean_env():
+            self.assertIn(f"/resolve/{ms_rev}/UD-Q8_K_XL/", setup.qwen4_ms_url("shard1", "UD-Q8_K_XL"))
+            self.assertIn(f"/resolve/{ms_rev}/mmproj-BF16.gguf", setup.qwen4_ms_url("mmproj", "UD-Q8_K_XL"))
+            self.assertEqual(setup.ms_url("someone/other", "a.gguf"), "https://www.modelscope.cn/models/someone/other/resolve/master/a.gguf")
+            self.assertEqual(setup.ms_url("someone/other", "a.gguf", revision="abc123"), "https://www.modelscope.cn/models/someone/other/resolve/abc123/a.gguf")
+
 
 class Fetch(unittest.TestCase):
     """qwen4_gguf_fetch with download() replaced: the order of the sources, the fallback on an error, the switch on a crawl."""
@@ -319,6 +329,14 @@ class Fetch(unittest.TestCase):
         self.assertEqual(calls[0][3], 30 * MB)
         self.assertIsNone(calls[1][3])                                                       # one switch only
         self.assertTrue(any("gives only 2.0 MB/s now; continuing from www.modelscope.cn" in w for w in warned), warned)
+
+    def test_a_crawl_switch_returns_to_the_working_source_if_the_other_fails(self):
+        calls, warned = self.run_fetch([setup.SourceTooSlow(2 * MB), SystemExit(1), None], rates=(50 * MB, 60 * MB))
+        self.assertEqual([c[0] for c in calls], ["huggingface.co", "www.modelscope.cn", "huggingface.co"])
+        self.assertEqual(calls[0][3], 30 * MB)
+        self.assertIsNone(calls[1][3])
+        self.assertIsNone(calls[2][3])                                                       # no second switch loop
+        self.assertTrue(any("trying the next one (huggingface.co)" in w for w in warned), warned)
 
     def test_both_failing_is_the_error_it_always_was(self):
         with self.assertRaises(SystemExit):
@@ -426,6 +444,47 @@ class PinOnBothSources(unittest.TestCase):
             code, out = self.pinned_run(b, d, good)
             self.assertIsNone(code, out)
             self.assertEqual(self.covered(b), list(range(41)))                                    # no mirrors named: the old rule, the file starts over
+
+    def test_a_same_size_mismatched_linked_etag_stops_before_downloading(self):
+        good = base.pin_of(base.DATA)
+        wrong = bytearray(base.DATA)
+        wrong[-100] ^= 0xFF
+        wrong_sha = hashlib.sha256(wrong).hexdigest()
+        for head_status in (200, 403):
+            with base.small_pieces(), base.Server(data=bytes(wrong), linked_etag=wrong_sha, head_status=head_status) as srv, \
+                    tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+                code, out = self.pinned_run(srv, d, good)
+                self.assertEqual(code, 1, out)
+                self.assertIn("not the pinned", out)
+                self.assertEqual(self.covered(srv), [], f"no piece fetched on mismatch (head_status={head_status})")
+                self.assertFalse((Path(d) / base.NAME).exists())
+
+    def test_a_crawl_switch_to_a_drifted_mirror_keeps_the_part_uncorrupted(self):
+        slow_flag = [True]
+        slow = lambda path, start, end, nth: ("slow", 0.4) if slow_flag[0] and end - start > 1 else None
+        good = base.pin_of(base.DATA)
+        wrong = bytearray(base.DATA)
+        wrong[-100:] = bytes(x ^ 0xFF for x in wrong[-100:])                                 # same size, different tail (like an updated blk.40)
+        wrong_sha = hashlib.sha256(wrong).hexdigest()
+        with base.small_pieces(DL_RUN=4, SWITCH_AFTER_S=0.6, SWITCH_WINDOW_S=0.5, SWITCH_MIN_LEFT=1), \
+                base.Server(delay=0.0, faults=slow, linked_etag=good[1]) as a, \
+                base.Server(data=bytes(wrong), delay=0.0, linked_etag=wrong_sha) as b, \
+                tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+            mirrors = (a.url, b.url)
+            dst = Path(d) / base.NAME
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(setup.SourceTooSlow):
+                setup.download(a.url, dst, "the model", mirrors=mirrors, expect=good, switch_below=10 * MB)
+            had = len(setup._load_pieces(dst.with_name(dst.name + ".part"), len(base.DATA)))
+            code, out = self.pinned_run(b, d, good, mirrors=mirrors)
+            self.assertEqual(code, 1, out)
+            self.assertEqual(self.covered(b), [], "drifted mirror must be rejected before writing to .part")
+            self.assertEqual(len(setup._load_pieces(dst.with_name(dst.name + ".part"), len(base.DATA))), had)
+            slow_flag[0] = False
+            a.gets.clear()
+            code2, out2 = self.pinned_run(a, d, good, mirrors=mirrors)
+            self.assertIsNone(code2, out2)
+            self.assertEqual(dst.read_bytes(), base.DATA)
+            self.assertLessEqual(len(self.covered(a)), 41 - had)
 
 
 if __name__ == "__main__":

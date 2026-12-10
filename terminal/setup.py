@@ -181,6 +181,9 @@ def file_pin(url: str):
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
+MS_REVISIONS = {
+    "unsloth/Qwen4-35B-A3B-GGUF": "0cf55b45d14d0748b18b60b317acef3f8acf6091",  # 2026-12-04 (matches qwen4_family.GGUF_REVISION)
+}
 SOURCES = ("auto", "modelscope", "huggingface")
 HF_FILE = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
 _sources = {}                                      # model_source()'s answer per (STRATA_SOURCE, HF_ENDPOINT, host)
@@ -272,15 +275,18 @@ def ms_file(url: str):
     return m.group("repo"), m.group("path")
 
 
-def ms_url(repo: str, path: str) -> str:
-    return f"{ms_endpoint()}/models/{repo}/resolve/master/{path}"
+def ms_url(repo: str, path: str, revision: str | None = None) -> str:
+    rev = revision or MS_REVISIONS.get(repo) or "master"
+    return f"{ms_endpoint()}/models/{repo}/resolve/{rev}/{path}"
 
 
 def ms_meta(repo: str, path: str):
     """(size, sha256) ModelScope publishes for a file, or None when it cannot be asked."""
     if repo not in _ms_files:
         try:
-            api = f"{ms_endpoint()}/api/v1/models/{repo}/repo/files?Recursive=true"
+            rev = MS_REVISIONS.get(repo)
+            qs = f"Recursive=true&Revision={rev}" if rev else "Recursive=true"
+            api = f"{ms_endpoint()}/api/v1/models/{repo}/repo/files?{qs}"
             with _urlopen(urllib.request.Request(api, headers={"User-Agent": "strata-setup"}),
                                         timeout=60) as r:
                 files = json.loads(r.read())["Data"]["Files"]
@@ -3013,6 +3019,17 @@ def _etag(headers) -> str | None:
     return raw.strip('"') or None
 
 
+def _hex64(value) -> str | None:
+    """A 64-character lowercase hex SHA-256 string, else None."""
+    raw = str(value or "").strip().strip('"').lower()
+    return raw if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw) else None
+
+
+def _linked_sha256(headers) -> str | None:
+    """The LFS SHA-256 a host advertises in X-Linked-ETag (Hugging Face / ModelScope); None when absent or not 64 hex chars."""
+    return _hex64(headers.get("X-Linked-ETag")) if headers else None
+
+
 def _check_ranged(r, pos: int, end: int, total: int, etag: str | None):
     """A ranged answer is trusted only when it is exactly the bytes asked for: status 206, Content-Range `pos-end/total`
     (a 200 with the whole file, another range or another total is the server not honouring the request), a Content-Length
@@ -3098,6 +3115,7 @@ class _Source:
         self.url, self.total = url, total
         self.final, self.deadline = None, None
         self.etag = None                                 # the object the first answer named; every later answer must match
+        self.linked_sha = None                           # LFS SHA-256 advertised in X-Linked-ETag when present
         self.lock = threading.Lock()
 
     def resolve(self, stale=None) -> str:
@@ -3113,6 +3131,10 @@ class _Source:
                 if self.etag and tag and tag != self.etag:
                     raise _Changed(f"the file on the server changed while it was downloaded ({self.etag[:12]} -> {tag[:12]})")
                 self.etag = self.etag or tag
+                lsha = _linked_sha256(r.headers)
+                if self.linked_sha and lsha and lsha != self.linked_sha:
+                    raise _Changed(f"the file on the server changed while it was downloaded ({self.linked_sha[:12]} -> {lsha[:12]})")
+                self.linked_sha = self.linked_sha or lsha
                 r.read(1)
                 final = r.geturl() or self.url
             ttl = _url_ttl(final)
@@ -3624,7 +3646,7 @@ def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> boo
     return False
 
 
-def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None) -> bool:
+def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None, expected_sha: str | None = None) -> bool:
     """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
     does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
     last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
@@ -3632,6 +3654,9 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     src = _Source(url, total)
     if not _probe_ranges(src):
         return False                                    # the one-stream path has its own retries and messages
+    if expected_sha and src.linked_sha and src.linked_sha != expected_sha.lower():
+        fail(f"{name} on {url.split('/')[2]} has SHA-256 {src.linked_sha[:12]}..., not the pinned {expected_sha[:12]}...",
+             "update Strata (the file there has changed since this version pinned it)")
     part.parent.mkdir(parents=True, exist_ok=True)
     _claim_part(part, url, src.etag, mirrors)           # a .part from another address or version is dropped here
     done = _load_pieces(part, total)
@@ -3979,7 +4004,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
             ms = None
     part = dst.with_name(dst.name + ".part")
-    total = 0
+    total, remote_sha = 0, None
     # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
     pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(url)
     if pin is None and expect:                         # a file with its own pin (the Qwen4 GGUFs: Hugging Face or ModelScope, the same bytes)
@@ -3989,6 +4014,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"})
             with _open_net(req) as r:
                 total = int(r.headers.get("Content-Length", 0) or 0)
+                remote_sha = _linked_sha256(r.headers)
             break
         except urllib.error.HTTPError as e:
             if e.code == 404 and hf_unpinned(url) != url:  # the pinned revision is gone from the repository
@@ -4014,10 +4040,15 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     if not total:
         total = range_total(url)
     meta = ms_meta(*ms) if ms is not None else None
+    if not remote_sha and meta is not None and meta[1]:
+        remote_sha = _hex64(meta[1])
     if not total:                                  # published size also governs partial-file completion
         total = pin[0] if pin else (meta[0] if meta else 0)
     if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
         fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
+             "update Strata (the file there has changed since this version pinned it)")
+    if pin and remote_sha and remote_sha != pin[1].lower():  # same size, different file (e.g. an updated mirror): stop before downloading or mixing a .part
+        fail(f"{what or dst.name} on {url.split('/')[2]} has SHA-256 {remote_sha[:12]}..., not the pinned {pin[1][:12]}...",
              "update Strata (the file there has changed since this version pinned it)")
     label = what or dst.name
     if bad.is_file() and not dst.exists() and total:
@@ -4038,7 +4069,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             mark(dst)
         ok(f"{what or dst.name} already downloaded")
         return
-    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
+    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below, expected_sha=pin[1] if pin else None)):
         _claim_part(part, url, None, mirrors)
         download_single(url, part, total, label)
     if total and part.stat().st_size != total:
@@ -11885,21 +11916,26 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         elif not mirrors and source_setting()[0] == "huggingface":
             say(f"  Download source: Hugging Face (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}).")
         last = None
-        for i, url in enumerate(urls):
+        plan = list(urls)
+        i = 0
+        while i < len(plan):
+            url = plan[i]
             try:
                 download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept
-                nxt = urls[i + 1]
+                nxt = plan[i + 1]
                 warn(f"{base}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {nxt.split('/')[2]} "
                      f"(the same file, checked against the same SHA-256)")
+                if url not in plan[i + 1:]:            # a slow source is still a working one: keep it as a fallback if the faster source fails
+                    plan.append(url)
                 last = None
-                continue
             except SystemExit as e:                    # fail() ended this source: the next one gets its turn
                 last = e
-                if i + 1 < len(urls):
-                    warn(f"{base}: that source did not work; trying the next one ({urls[i + 1].split('/')[2]})")
+                if i + 1 < len(plan):
+                    warn(f"{base}: that source did not work; trying the next one ({plan[i + 1].split('/')[2]})")
+            i += 1
         if last is not None:
             raise last
     if size is not None and sha:
