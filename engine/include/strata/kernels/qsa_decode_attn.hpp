@@ -59,6 +59,13 @@ static_assert(sizeof(QsaAttnPoolsRows) <= 2048, "sm_86 4KB kernel param limit");
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
+void q4_photon_configure(bool residual, float alpha, int topk);
+void q4_photon_register_pool(const int32_t* page_table, int n_kv_heads, int head_dim,
+                             const uint16_t* host_k_f16, const uint16_t* host_v_f16, int64_t page_size);
+void q4_photon_invalidate_pool(const int32_t* page_table, void* stream);
+int q4_photon_topk_override();
+bool q4_photon_active();
+
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
