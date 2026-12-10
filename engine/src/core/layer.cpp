@@ -671,18 +671,25 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
+        const bool all = p.range.map_range(c0, c1, take);
+        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is.  Also
+        // the chunks mapped before a failure: they stay mapped, and a retry of the grow counts them as K/V already
+        for (size_t k = 0; k < fresh.size(); ++k) {
+            if (!p.range.mapped(fresh[k])) continue;
+            if (cudaMemset(p.range.base() + (uint64_t) fresh[k] * G, 0, (size_t) G) != cudaSuccess) {
+                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                             cudaGetErrorString(cudaGetLastError()));
+                // a chunk not cleared is not K/V: unmapped, so a retry maps and clears it again
+                for (size_t j = k; j < fresh.size(); ++j)
+                    if (const strata::core::VmmChunk h = p.range.unmap(fresh[j])) strata::core::vmm_chunk_free(h);
+                return false;
+            }
+        }
+        if (!all) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
     }
     return true;
 }
