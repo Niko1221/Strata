@@ -1629,6 +1629,12 @@ class Runner:
             self.notices.append(note)
             self.emit("model", note, 100, level="warn")
 
+    def local_qwen4_gguf_mtp_requested(self, build: str) -> bool:
+        from strata_control import qwen4_family
+        s = self.s
+        return bool(self.is_qwen4() and s.model_path and qwen4_family.is_gguf_build(build)
+                    and (s.mtp == "on" or (s.mtp is None and str(s.drafting or "").strip().lower() == "mtp")))
+
     def setup_args(self) -> list[str]:
         cat, s = self.catalog, self.s
         fam, model = s.family, s.model
@@ -1677,6 +1683,8 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if mtp_word is None and self.local_qwen4_gguf_mtp_requested(model):
+                mtp_word = "on"                              # setup must see the explicit request for local GGUF files
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -3568,6 +3576,21 @@ class Runner:
         intel = self.intel_chosen()
         if intel:                                            # the Intel route builds the pack from the files and fetches no draft layer or picture reader; its tuned drafter (0.52 GB) IS fetched (S5: p1006 did, the plan said nothing)
             parts = [p for p in parts if p["kind"] not in ("mtp", "mmproj")]
+        local_setup = st.own_files and not st.installed and sys.platform != "darwin" and not intel
+        if local_setup and self.is_qwen4() and self.loop_backend() in (None, "cuda", "hip"):
+            from strata_control import qwen4_family, qwen4_fit
+            try:
+                _fam, build = self.catalog.resolve(str(s.model), s.family)
+            except Exception:                                # noqa: BLE001 - a plan must still work without a catalog
+                build = s.model
+            if self.local_qwen4_gguf_mtp_requested(build) and not qwen4_family.gguf_mtp_in_file(build):
+                own = Path(s.model_path).expanduser()
+                own = own if own.is_dir() else own.parent
+                data = Path(s.data_dir).expanduser() if s.data_dir else (self.existing_data_dir() or self.catalog.data_dir())
+                prep = qwen4_family.gguf_prepared_folder(own, True, Path(data), build)
+                if not any(p["kind"] == "mtp" for p in parts) and not any((p / qwen4_family.gguf_mtp_rt_name(build) / "dense.bin").is_file() for p in (own, prep)):
+                    parts.append({"kind": "mtp", "label": "the draft layer (less if already partly downloaded)",
+                                  "gb": round(qwen4_fit.gguf_mtp_fetch_bytes(build) / 1e9, 1)})
         gb = round(sum(p["gb"] for p in parts), 1)
         engine, here = True, []
         try:

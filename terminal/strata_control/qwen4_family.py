@@ -1573,6 +1573,13 @@ def gguf_mtp_rt_name(build=None) -> str:
     return GGUF_MTP_RT_FILE if gguf_mtp_in_file(build) else GGUF_MTP_RT
 
 
+def gguf_prepared_folder(folder: Path, own: bool, data: Path, build, beside: bool = False) -> Path:
+    """The folder where setup writes the GGUF trunk and runtime."""
+    if not own or beside or (folder / gguf_trunk_view(build)).is_file():
+        return folder
+    return data / "models" / FAMILY / "prepared" / _quant(build)
+
+
 def gguf_split_args(build=None) -> list[str]:
     """Extra arguments of tools/qwen4_split_gguf.py for this build ([] for every build today; a GSQ-RCO row's "split_args" is where `--iq1s-as-iq1m` goes if an engine needs IQ1_S written as IQ1_M)."""
     return [str(a) for a in GGUF_QUANTS[_quant(build)].get("split_args") or []]
