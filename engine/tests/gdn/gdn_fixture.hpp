@@ -1,4 +1,4 @@
-// tests/gdn/gdn_fixture.hpp - backend-independent fixtures and an FP64 oracle for the Flash-Next GDN prompt path.
+// tests/gdn/gdn_fixture.hpp - backend-independent fixtures and an FP64 oracle for the GDN prompt path of the compiled geometry.
 //
 // Plain C++17, no GPU headers: the CUDA harness (src/prefill/gdn_harness.cu) uses it today; the HIP and Metal/SYCL
 // harnesses are meant to include the same file, so every backend is judged against the same inputs and the same
@@ -21,9 +21,16 @@
 #include <thread>
 #include <vector>
 
+#include "strata/core/geometry.hpp"   // plain C++: the compiled model geometry
+
 namespace gdnfx {
 
-constexpr int S = 128, HK = 16, HV = 48, VPK = HV / HK, C = 2 * HK * S + HV * S;   // C = 10240
+// The shapes of the geometry the engine is built for (-DSTRATA_GEOMETRY): the harness calls the compiled kernels, so a
+// fixture of another model's shape (Flash-Next's 48 value heads against q4_lite's 32) compares unrelated numbers.
+constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = strata::core::kCompiledGeometry.ssm_v_heads, VPK = HV / HK, C = 2 * HK * S + HV * S;
+static_assert(HV % HK == 0, "gdn_fixture: value heads must be a multiple of key heads");
+static_assert(C == strata::core::kCompiledGeometry.ssm_conv_channels, "gdn_fixture: q|k|v channel layout");
 constexpr float EPS = 1e-6f;                                                      // the engine's L2 / RMS epsilon
 
 struct Rng {   // splitmix64: identical on every platform and compiler
