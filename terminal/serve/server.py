@@ -348,6 +348,9 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+
+#: strata-q4-lite: at most this many tokens made after a budget's STOP are kept before the wrap-up (Service._q4s_overrun); more is not a STOP's lag
+Q4S_OVERRUN_MAX = 32
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -586,6 +589,41 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
     # must not call it a GPU runtime start (#2324: an old CPU's illegal instruction was retried 3 times as "GPU
     # runtime" and the real reason never shown)
     return not engine_lines and rc != 1 and not engine_crashed(rc)
+
+
+def common_prefix(a: list, b: list) -> int:
+    """How many leading tokens two id lists share (slice compares: prompts reach hundreds of thousands of tokens)."""
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def qwen4_reuse_on() -> bool:
+    """STRATA_QWEN4_REUSE=1 (or true / yes / on): Qwen4 on strata-q4-lite puts the engine's own reply turns back into a client's history so the prompt
+    extends what the engine holds (Service._q4s_resume_ids), keeps the tokens made after a budget's STOP for the answer pass (Service._q4s_overrun),
+    records what each batch slot holds for that (StrataEngine.generate_batched) and writes one `qwen4 reuse:` line per request in the engine's log.
+    Opt-in: unset, every prompt goes to the engine as the template renders it, as before.  Read at each request, so a restart is not needed."""
+    return os.environ.get("STRATA_QWEN4_REUSE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def q4s_dump(ids, held, out, why) -> None:
+    """STRATA_Q4S_DUMP=<folder> (diagnosis only, off when unset): one JSON file per Qwen4 request on strata-q4-lite with the prompt as rendered, what the engine
+    held, the prompt sent and the reason (Service._q4s_resume_ids), to find where a client's history parts from the engine's."""
+    folder = os.environ.get("STRATA_Q4S_DUMP")
+    if not folder:
+        return
+    try:
+        os.makedirs(folder, exist_ok=True)
+        name = os.path.join(folder, f"q4s-{time.strftime('%Y%m%d-%H%M%S')}-{time.monotonic_ns() % 10**9:09d}.json")
+        with open(name, "w", encoding="utf-8") as f:
+            json.dump({"why": why, "ids": list(ids), "held": list(held[1]) if held and held[1] is not None else None, "out": list(out)}, f)
+    except (OSError, TypeError, ValueError):
+        pass
 
 
 def echo_requests(log_path: str, offset: int) -> None:
@@ -840,6 +878,7 @@ class StrataEngine:
     """
     silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
     silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
+
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
@@ -849,6 +888,9 @@ class StrataEngine:
     _last_done = _RequestOwned()
     _ctl_erred = _RequestOwned(False)
     _ctl_held = _RequestOwned(False)     # this thread already holds the control lines (Service.vram takes them itself)
+    # strata-q4-lite: (prompt length, reason) decided for the request on its way (Service._q4s_resume_ids, _q4s_note), for the `qwen4 reuse:` line (_q4s_log);
+    # with batch slots several requests are on their way at once, each on its own thread (a request is prepared and read there)
+    q4s_why = _RequestOwned()
     CONTROL_WAIT_S = 300.0               # how long vram() / session_file() wait for the control lines of a batch engine
     DRAIN_TIMEOUT_S = 300.0              # how long an interrupted request waits, with no line from its engine, for DONE / BADM
     QUARANTINE_S = 600.0                 # ... and how long a slot or the control lines stay held after that with no line
@@ -915,6 +957,10 @@ class StrataEngine:
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+        self.q4s_resident = None         # strata-q4-lite: (process, the last request's prompt + the tokens it made) - what the engine holds for the next one (Service._q4s_resume_ids)
+        self.q4s_why = None              # ... and what the server decided for the request on its way (the engine log's "qwen4 reuse:" line, _q4s_log)
+
+
         self.silent_note = None
         self.last_err = None
         self._last_exit_code = None
@@ -1138,6 +1184,10 @@ class StrataEngine:
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        # strata-q4-lite (the Qwen4 reuse check, Service._q4s_splice): the last token of the stream slot_held[b] was cut from - the engine holds it too, but has
+        # not fed it.  (slot_held[b] as it was set, that token): valid only while slot_held[b] is that very list, so every place that sets or clears slot_held
+        # without _slot_hold leaves it stale, never wrong (_slot_streams).
+        self.slot_last: list[tuple | None] = [None] * self.batch
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -1864,7 +1914,7 @@ class StrataEngine:
         f = (getattr(self, "_last_done", None) or "").split()
         return f[5] if len(f) > 5 else None
 
-    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None):
+    def _drain_control(self, until: str, timeout: float | None = None, born: int | None = None, lines_q=None, tokens: list | None = None):
         """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
         request does not read this one's leftovers.  Returns that line (None: the engine ended or never answered).
         `born`: the engine process (self.gen) the request started on; once that one is gone there is nothing to
@@ -1886,6 +1936,11 @@ class StrataEngine:
             if line is None:
                 return None
             end = time.monotonic() + wait_s                  # any line is progress
+            if tokens is not None and line.startswith("T "):   # (strata-q4-lite: what a stopped request made after its STOP, held by the engine too)
+                try:
+                    tokens.append(int(line[2:]))
+                except ValueError:
+                    pass
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):
@@ -1922,6 +1977,29 @@ class StrataEngine:
         self.last_err = text
         self.ended = True
         raise EngineDied("the GPU reported a fatal error and the engine ended: " + text[len("fatal GPU error:"):].strip()[:200])
+
+    @staticmethod
+    def _slot_hold(held: list, last: list, b: int, stream: list) -> None:
+        """Slot b's sessions hold `stream` (a prompt and the tokens made after it) but its last token, which the engine has not fed: slot_held[b], and that
+        token in slot_last[b] for the Qwen4 reuse check (Service._q4s_splice).  An empty stream: the slot holds nothing.  `held` / `last`: the tables of
+        the engine process the slot belongs to (restart() replaces them)."""
+        if b >= len(held):
+            return
+        h = list(stream[:-1]) if stream else []
+        held[b] = h
+        if b < len(last):
+            last[b] = (h, stream[-1]) if h else None
+
+    def _slot_streams(self) -> list[tuple[int, list[int]]]:
+        """strata-q4-lite with batch slots: [(slot, what its sessions hold: the prompt and every token made, its last one too)] for the slots whose
+        stream is known (_slot_hold set it and nothing has changed slot_held since).  Copies, taken under slot_cv."""
+        out = []
+        with self.slot_cv:
+            for b in range(min(len(self.slot_held), len(getattr(self, "slot_last", ())))):
+                h, t = self.slot_held[b], self.slot_last[b]
+                if h and t is not None and t[0] is h:
+                    out.append((b, h + [t[1]]))
+        return out
 
     def _bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
@@ -1963,7 +2041,7 @@ class StrataEngine:
             self._send(f"BSTOP {slot}")
         except EngineDied:
             pass
-        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        q, busy, held, last = self.slot_q[slot], self.slot_busy, self.slot_held, self.slot_last   # this process's: restart() replaces them
         releasing, claims = self.slot_releasing, self.slot_claims
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
             return               # do): these sets may be the NEW engine's, whose request holds this slot number now
@@ -2003,7 +2081,7 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
-            held[slot] = tail[:-1] if stream and tail else []
+            self._slot_hold(held, last, slot, tail if stream else [])
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -2360,6 +2438,8 @@ class StrataEngine:
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
+        q4s_leg = None      # strata-q4-lite: the same for the solo leg being read; slot 0's stream is written once its DONE is read (_slot_hold)
+        q4s_reused = None   # strata-q4-lite: the prompt tokens the engine resumed on this request's first read (its DONE), for the `qwen4 reuse:` line
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2388,6 +2468,12 @@ class StrataEngine:
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
                         solo_leg = (list(prompt), len(out), self.gen)
+                    elif getattr(self, "q4s_engine", False) is True and qwen4_reuse_on():
+                        # strata-q4-lite (STRATA_QWEN4_REUSE): the single request runs on slot 0's conversation and leaves it there (q4_serve_batch.hpp: solo); a picture request
+                        # leaves nothing the next one can use (the engine starts slot 0 over after it).  Written at the leg's DONE (below, and in `finally`)
+                        self._slot_hold(self.slot_held, self.slot_last, 0, [])
+                        self.slot_used[0] = time.time()
+                        q4s_leg = None if (pic_solo or embeddings) else (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2427,6 +2513,15 @@ class StrataEngine:
                         if x is None:                       # a heartbeat (False: a token, flushed above)
                             give_way()
                             yield None
+                    if q4s_reused is None and getattr(self, "q4s_engine", False) is True:
+                        q4s_reused = (self.last or {}).get("reused") if isinstance(self.last, dict) else None
+                    if q4s_leg is not None:
+                        # its DONE is read (the control lines are still this request's): slot 0 holds the prompt and every token the leg made, also those
+                        # not yet passed on (`pending`); not after a read that gave way (the part read waits in another slot) or a non-finite end (#879)
+                        made = out[q4s_leg[1]:] + pending
+                        if made and q4s_leg[2] == self.gen and self._yielded is None and self._done_finish() != "nonfinite":
+                            self._slot_hold(self.slot_held, self.slot_last, 0, q4s_leg[0] + made)
+                        q4s_leg = None
                     phase = "none"                          # its DONE is read
                     while pending:
                         t = pending.pop(0)
@@ -2595,6 +2690,8 @@ class StrataEngine:
                         self._park_slot(slot)
                         slot = None
                         continue
+                    if q4s_reused is None and getattr(self, "q4s_engine", False) is True:
+                        q4s_reused = (self.last or {}).get("reused") if isinstance(self.last, dict) else None
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
                     phase = "slot" if cont else "none"
@@ -2657,7 +2754,7 @@ class StrataEngine:
                         self._apply_bdone(f)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        self._slot_hold(self.slot_held, self.slot_last, slot, list(prompt) + out[gen0:] if len(out) > gen0 else [])
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -2692,8 +2789,18 @@ class StrataEngine:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send_for(born, "STOP")
-                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                    drained = [] if q4s_leg is not None else None     # strata-q4-lite: the tokens made after the STOP, which slot 0 holds too
+                    end_line = self._drain_control("DONE", born=born, lines_q=lines_q, **({"tokens": drained} if drained is not None else {}))
+                    if end_line is None and self.gen == born and self.alive():
                         undrained = "DONE"
+                    elif (q4s_leg is not None and end_line is not None and end_line.startswith("DONE") and q4s_leg[2] == self.gen == born
+                            and self._yielded is None and (self.last or {}).get("finish") != "nonfinite"):
+                        if q4s_reused is None:
+                            q4s_reused = (self.last or {}).get("reused")
+                        made = out[q4s_leg[1]:] + pending + drained
+                        if made:            # (none: it was stopped inside its prompt read, of which the engine may have fed only a part)
+                            self._slot_hold(self.slot_held, self.slot_last, 0, q4s_leg[0] + made)
+                    q4s_leg = None
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
@@ -2725,6 +2832,8 @@ class StrataEngine:
                 self.last = {**self.last, "generated": None, "decode_ms": None}
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
+            if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and q4s_reused is not None:
+                self._q4s_log(len(ids), len(out), reused=q4s_reused)   # (as generate() writes it: one line per request)
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
@@ -2737,8 +2846,8 @@ class StrataEngine:
                     self.admitting = max(0, self.admitting - 1)
             # #4451 / #5657: capture this generation's slot tables before checking self.gen == born, after the drains and
             # waits above (a restart advances self.gen before replacing these objects for the new engine's requests)
-            busy, claims, held, used, live_slots = (
-                self.slot_busy, self.slot_claims, self.slot_held, self.slot_used, self.slot_live,
+            busy, claims, held, used, live_slots, last = (
+                self.slot_busy, self.slot_claims, self.slot_held, self.slot_used, self.slot_live, self.slot_last,
             )
             same = self.gen == born
             if solo_leg is not None and same and solo_leg[2] == self.gen and slot != 0 and len(held):
@@ -2758,7 +2867,7 @@ class StrataEngine:
                 used[slot] = time.time()
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    self._slot_hold(held, last, slot, stream or [])     # as the BDONE wait leaves it
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -2941,6 +3050,9 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        # strata-q4-lite keeps this prompt and the tokens it makes for the next request (q4_serve.hpp: prefix reuse); an ERR or a non-finite end leaves nothing known
+        held = list(ids) if getattr(self, "q4s_engine", False) is True and qwen4_reuse_on() and not embeddings and not prefill_only else None
+        self.q4s_resident = (proc0, held) if held is not None else None
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -2991,6 +3103,7 @@ class StrataEngine:
                     continue
                 if line is None:
                     done = True
+                    self.q4s_resident = None
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
@@ -2998,6 +3111,8 @@ class StrataEngine:
                     stall_state.clear()
                 if line.startswith("T "):
                     allow = silence
+                    if held is not None:
+                        held.append(int(line[2:]))
                     if cancel.is_set():
                         return
                     t = int(line[2:])
@@ -3035,12 +3150,16 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
+                    if held is not None:
+                        self._q4s_log(len(ids), len(held) - len(ids))
                     if self.last.get("finish") == "nonfinite":   # #879
+                        self.q4s_resident = None
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
                 elif line.startswith("ERR"):
                     done = True
+                    self.q4s_resident = None
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
@@ -3075,14 +3194,36 @@ class StrataEngine:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
+                        self.q4s_resident = None
                         break
+                    if held is not None and line.startswith("T "):
+                        held.append(int(line[2:]))   # made after the STOP: the engine holds it too
                     if line.startswith("STAT "):
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        if held is not None:
+                            self._q4s_log(len(ids), len(held) - len(ids))
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    def _q4s_log(self, n_prompt: int, made: int, reused: int | None = None) -> None:
+        """strata-q4-lite: one line per request in the engine's log - how much of the prompt the engine resumed (its RESUME) and why the server's prompt does or does
+        not continue what the engine held (Service._q4s_resume_ids).  Other engines never get here."""
+        why, self.q4s_why = getattr(self, "q4s_why", None), None
+        # (the prompt length it was decided for, the reason): only for this request's prompt (a forced call's opening may follow it), never another request's
+        why = why[1] if isinstance(why, tuple) and len(why) == 2 and why[0] <= n_prompt <= why[0] + 64 else None
+        log = getattr(self, "log", None)
+        if log is None or not hasattr(log, "write"):
+            return
+        n_reused = int((self.reused if reused is None else reused) or 0)   # (`reused`: the batch path's own figure, from its DONE - self.reused is the engine's last RESUME)
+        try:
+            log.write(f"[strata] {time.strftime('%H:%M:%S')} qwen4 reuse: {n_reused} of {n_prompt} prompt tokens resumed, "
+                      f"{n_prompt - n_reused} read, {made} made; {why or 'no reason recorded for this prompt (a call path that sets none)'}\n")
+            log.flush()
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -5065,10 +5206,10 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -6044,6 +6185,103 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
+    def _q4s_resume_ids(self, ids, kwargs, note=True, tools=None):
+        """Qwen4 on strata-q4-lite: the prompt with the engine's own reply turns put back where the client sent them without their reasoning
+        (qwen4_dialect.splice_resident), so it extends what the engine holds and the conversation is not read again from its first token.  Every
+        other model, engine, a client that asks for preserve_thinking false, or a prompt that does not continue the engine's: `ids` unchanged.
+        `note` False (a token count): no log line, nothing printed.  `tools`: the request's (as its reply is read), so that a turn whose text differs but
+        whose tool calls are the same is put back too (qwen4_dialect.calls_differ); None: by its text only."""
+        eng = self.engine
+        if getattr(self, "family", None) != "qwen4" or getattr(eng, "q4s_engine", False) is not True or not qwen4_reuse_on():
+            return ids
+        out, why = self._q4s_splice(ids, kwargs, eng, tools)
+        if not note:
+            return out
+        eng.q4s_why = (len(out), why)    # StrataEngine.generate writes it with the engine's own RESUME count: the log line (_q4s_log)
+        q4s_dump(ids, getattr(eng, "q4s_resident", None), out, why)
+        if out is not ids:
+            print(f"[strata] Qwen4: the client's history continues what the engine holds once its reply turns keep their reasoning "
+                  f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
+        return out
+
+    def _q4s_note(self, prompt, why):
+        """strata-q4-lite: the reason the engine log's `qwen4 reuse:` line gives for a prompt the reuse check never sees (a pass the server
+        starts itself, a request with pictures). Without one the line says no reason was recorded (StrataEngine._q4s_log). Other engines: nothing."""
+        eng = self.engine
+        if getattr(eng, "q4s_engine", False) is True:
+            eng.q4s_why = (len(prompt), why)
+
+    def _q4s_overrun(self, prompt, seg):
+        """strata-q4-lite: the tokens the engine made after the STOP that cut a thinking at its budget or pass limit (StrataEngine.generate appends them to
+        q4s_resident), when the engine holds exactly `prompt` + `seg` + those tokens - else [].  The next pass's prompt must start with all it holds or the
+        engine reads it again from token 0 (q4_serve.hpp: prefix reuse); the server's cut is a few tokens behind the engine.  Not used when one of them
+        ends the turn or the thinking (a stop id, </think>), or past Q4S_OVERRUN_MAX; drafted tokens the engine fed but never sent cannot be known here."""
+        eng = self.engine
+        if getattr(eng, "q4s_engine", False) is not True or not qwen4_reuse_on():
+            return []
+        held = getattr(eng, "q4s_resident", None)
+        if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
+            return []
+        ids, p, k = held[1], len(prompt), len(prompt) + len(seg)
+        if len(ids) <= k or len(ids) - k > Q4S_OVERRUN_MAX or ids[:p] != list(prompt) or ids[p:k] != list(seg):
+            return []
+        over = list(ids[k:])
+        ends = set(self.stop_ids or ()) | set(self.tok.encode(getattr(self, "think_end", THINK_END), parse_special=True))
+        return [] if any(t in ends for t in over) else over
+
+    #: a prompt that agrees with what the engine holds up to this many tokens before its own end, and is shorter than it, is the same request sent again
+    Q4S_RETRY_SLACK = 16
+
+    def _q4s_splice(self, ids, kwargs, eng, tools=None):
+        """-> (ids, why) for _q4s_resume_ids.  (Replicas are not looked at: a prompt put together for one engine and sent to another is only read in full there.)
+
+        With batch slots ("parallel" 2 or more) every slot keeps its own conversation (q4_serve_batch.hpp) and StrataEngine.generate_batched records what each
+        holds (_slot_streams; q4s_resident is the single-request loop's): the prompt is checked against each, and the one it continues furthest is used - pick_slot
+        then sends it to that slot, as it does any prompt that extends a slot's stream.  The reason names the slot."""
+        if getattr(eng, "batch", 0):
+            streams = eng._slot_streams() if hasattr(eng, "_slot_streams") else []
+            if not streams:
+                return ids, "nothing held in any batch slot"
+        else:
+            held = getattr(eng, "q4s_resident", None)
+            if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
+                return ids, "nothing held" if not held else "the engine started again"
+            streams = [(None, held[1])]
+        if (kwargs or {}).get("preserve_thinking") is False:
+            return ids, "the client asks for preserve_thinking false"
+        marks = getattr(self, "_q4s_marks", None)
+        if marks is None:
+            one = lambda s: self.tok.encode(s, parse_special=True)   # noqa: E731
+            ims, ime, te = one("<|im_start|>"), one(IM_END), one(THINK_END)
+            marks = self._q4s_marks = (ims[0], ime[0], te[0], one("assistant\n"), one("user\n")) if len(ims) == len(ime) == len(te) == 1 else ()
+        if not marks:
+            return ids, "the tokenizer has no single-token turn marks"
+        calls = None
+        if tools:                    # the same reading of a reply as Service._run's parser: the template's parser class, the request's tools, the recovery setting
+            cls, recover = getattr(self, "parser_cls", None) or OutputParser, getattr(self, "tool_call_recovery", True)
+            calls = lambda text: qwen4_dialect.read_calls(text, cls, tools, recover)   # noqa: E731
+        src, best = list(ids), None  # best: (taken, score, slot, out, why)
+        for b, stream in streams:
+            stream = list(stream)    # (a copy: a request still running appends to it)
+            out, why = qwen4_dialect.splice_resident_why(src, stream, im_start=marks[0], im_end=marks[1], think_end=marks[2], assistant=marks[3],
+                                                         user=marks[4], decode=self.tok.decode, calls=calls)
+            taken = out != src or why == "extends what is held"
+            agree = common_prefix(src, stream)
+            if not taken and len(stream) > len(src) > self.Q4S_RETRY_SLACK and agree >= len(src) - self.Q4S_RETRY_SLACK:
+                why += ("; the prompt is the start of what the engine holds (the same request sent again, e.g. after a cancel): the engine "
+                        "cannot go back to an earlier point, so it reads the prompt again")
+            key = (taken, len(stream) if taken else agree)
+            if best is None or key > best[:2]:
+                best = (taken, key[1], b, out, why)
+        _, _, b, out, why = best
+        if b is not None:
+            why = f"slot {b}: {why}"
+        if out == src:
+            return ids, why
+        ctx = int(getattr(eng, "max_context", 0) or 0)
+        if ctx > 0 and len(out) > ctx - CTX_SLACK - fit_floor(ctx):     # the reasoning put back must not cost the answer its room: read it again instead
+            return ids, f"{why}, but {len(out)} tokens leave the reply too little room in the context"
+        return out, why
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
@@ -6073,6 +6311,10 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        if getattr(self, "family", None) == "qwen4" and not images_of(messages):
+            ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
+        elif getattr(self, "family", None) == "qwen4":
+            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)")
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6906,6 +7148,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                self._q4s_note(prompt, "the server's own pass: the answer opened after the reply ended in its thinking")
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -6928,6 +7171,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                self._q4s_note(prompt, "the server's own pass: the thinking closed after the reply stopped inside it")
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -6982,6 +7226,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    self._q4s_note(prompt, "the server's own pass: the reply's end written again after tool-call markup that was no call")
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7023,6 +7268,10 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
+                        # strata-q4-lite cannot pause at a token: the STOP that ended this pass let it make a few more, and it holds them.  They go
+                        # into the next pass's prompt before the wrap-up (never streamed: the client sees the thinking end where it was cut), so
+                        # that prompt extends what the engine holds and it continues instead of reading the whole prompt again (_q4s_overrun).
+                        over = self._q4s_overrun(prompt, seg) if wrap else []
                         if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
@@ -7038,7 +7287,11 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = list(prompt) + seg + over + extra
+                        self._q4s_note(prompt, (f"the thinking was cut by its limit: the {len(over)} token(s) the engine made after the STOP "
+                                                "stay before the wrap-up, so it continues") if over else
+                                       "the server's own pass: the answer after the thinking was cut by its limit" if wrap else
+                                       "the server's own pass: the forced tool call opened after the thinking")
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -9220,7 +9473,10 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            ids = svc.encode_prompt(messages, tools, kw, store=False)
+            if getattr(svc, "family", None) == "qwen4" and not images_of(messages):     # the prompt the request itself would send (prepare): its prompt_tokens
+                ids = svc._q4s_resume_ids(ids, kw, note=False, tools=with_history_tools(tools, req))
+            self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
             svc.load()
