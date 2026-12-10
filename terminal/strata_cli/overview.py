@@ -148,6 +148,11 @@ def build(metrics: dict | None) -> dict | None:
             speed, speed_note = (request_speed(last) if last else None), "last request"
     slots, total_slots = _num(engine.get("expert_slots")), _num(engine.get("experts"))
     cache_mib = _num(engine.get("expert_cache_mib"))
+    vram_experts, host_experts = _num(engine.get("vram_experts")), _num(engine.get("host_experts"))
+    if vram_experts is not None and vram_experts < 0:
+        vram_experts = None
+    if host_experts is not None and host_experts < 0:
+        host_experts = None
     gen, genmax, width = _num(hw.get("gpu_pcie_gen")), _num(hw.get("gpu_pcie_gen_max")), _num(hw.get("gpu_pcie_width"))
     width_cap = _num(hw.get("gpu_pcie_width_max"))     # how wide this card could go: x8 under x16 means the slot or the board capped it
     model = {
@@ -171,7 +176,8 @@ def build(metrics: dict | None) -> dict | None:
                 "numa": _num(static.get("numa_nodes"))},
         "disk": {"read": _num(hw.get("disk_read_mb")), "write": _num(hw.get("disk_write_mb")), "hist": _series(history, "disk_read_mb")},
         "ram": (_gib(hw.get("ram_used")), _gib(hw.get("ram_total"))),
-        "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None)},
+        "experts": {"slots": slots, "total": total_slots, "gb": (cache_mib / 1024.0 if cache_mib is not None else None),
+                    "vram": vram_experts, "host": host_experts},
         "recent": [{"time": _num(r.get("time")), "state": ("Error" if r.get("error") else
                                                            {"stop": "Done", "length": "Done", "tool_calls": "Done"}.get(r.get("finish_reason") or r.get("finish"), "Done")
                                                            if (r.get("finish_reason") or r.get("finish")) not in ("cancelled", "error", "abort") else "Stopped"),
@@ -501,7 +507,17 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     lines += [t, bar(used_ctx, left_w, glyphs, accent)]
     t = Text(no_wrap=True, overflow="crop")
     t.append("Experts in VRAM   ")
-    t.append(f"{fmt(e['slots'])}" + (f" {dot} {e['gb']:.1f} GB" if e["gb"] is not None else ""), style="dim")
+    if not e["slots"] and e["vram"] is not None:
+        residency = fmt(e["vram"])
+        e_frac = None
+        if e["host"] is not None:
+            total = e["vram"] + e["host"]
+            e_frac = e["vram"] / total if total else None
+            counts = f"{residency} {dot} {fmt(e['host'])} RAM"
+            residency = counts if len(t) + len(counts) <= left_w else f"{residency}/{fmt(total)}"
+        t.append(residency, style="dim")
+    else:
+        t.append(f"{fmt(e['slots'])}" + (f" {dot} {e['gb']:.1f} GB" if e["gb"] is not None else ""), style="dim")
     lines += [t, bar(e_frac, left_w, glyphs, accent)]
     t = Text(no_wrap=True, overflow="crop")
     t.append("System RAM        ")
