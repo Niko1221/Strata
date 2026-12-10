@@ -140,7 +140,9 @@ export class HarnessProcess {
   /** Stop this process and its children. Only ever touches the PID this object started. */
   async stop({ graceMs = 3000 } = {}) {
     const child = this.#child;
-    if (!child || this.exited) return;
+    if (!child) return;
+    // A Harness that ended by itself keeps no process to stop, but its PID record must still go (#7633).
+    if (this.exited) { if (this.pidFile) rmSync(this.pidFile, { force: true }); return; }
     const done = new Promise(r => child.once('exit', r));
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.

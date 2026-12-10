@@ -2264,6 +2264,13 @@ ${note.text}
       }
       const harness = rt?.hp;
       await close();
+      // #7633: a record left by a Harness that is already gone (a crash, a reboot, a host closed with its window) is not a running Harness. Without
+      // this, every update failed until a chat started a Harness again (startRuntime clears the record). Clear it the same way: a recorded PID is
+      // stopped only when it is still a dsh web launch, never a reused PID.
+      if (!harness?.running) {
+        const stale = stopStaleAgent(join(root, 'harness.pid'));
+        if (stale) log(`agent · stopped a leftover Harness process (pid ${stale}) before the update`);
+      }
       if (harness?.running || existsSync(join(root, 'harness.pid'))) throw new Error('The Harness process has no confirmed exit.');
       const checkpoint = await saveCheckpoint(checkpointDir, 'ready', { at: new Date().toISOString(), chats: snapshot(), workspaces: await gitState(), receipts });
       return { checkpoint, receipts };
