@@ -2972,6 +2972,31 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
+
+// PHOTON coarse sweep (q4_photon_post_l2): chunk-center rope for the query rows --
+// rope_kernel's analytic path with each query's position replaced by
+// pos0 + pos_scale*t + pos_bias (one query per 8-token coarse chunk, at its center)
+// instead of the consecutive pos0 + t.  No table path (the session table only holds
+// integer positions); text-prompt mrope (identity); the scaling constants ride in
+// exactly as rope() passes them.  32 threads per head-row, one per (pair, pair+32),
+// rotating the first 64 dims -- rope_kernel's own geometry.
+__global__ void rope_chunk_center_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld,
+                                          double pos0, double pos_scale, double pos_bias,
+                                          float theta_scale, float freq_scale, float corr_low, float corr_high,
+                                          float ext_factor, float mscale) {
+    const int64_t row = blockIdx.x;             // t * heads + h
+    const int pair = threadIdx.x;               // 0..31
+    const int64_t t = row / heads, h = row % heads;
+    float* p = x + t * ld + h * dim;
+    const float theta_extrap =
+        (float)(pos0 + pos_scale * (double)t + pos_bias) * powf(theta_scale, (float)pair);
+    float c, s;
+    strata::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                        pair, c, s);
+    const float a = p[pair], b = p[pair + 32];
+    p[pair] = a * c - b * s;
+    p[pair + 32] = a * s + b * c;
+}
 // STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
 // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
 // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
@@ -3804,6 +3829,9 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
     check("gdn_conv");
 }
+void gdn_l2(float* h, int64_t T, float eps, void* stream) {   // the q/k L2 norm the PHOTON coarse conv must match
+    gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
+}
 // The recurrence dispatch, shared by the two entry points below so the state-only form cannot drift from the full
 // one.  `with_out` false runs exactly the same kernels minus the output normalization (the CUDA-only KVA path).
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
@@ -4305,6 +4333,27 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
             strata::kernels::mrope_table(), rt);
     check("rope");
+}
+
+// PHOTON coarse sweep (q4_photon_post_l2): chunk-center rope -- rope() with each
+// query's position replaced by pos0 + pos_scale*t + pos_bias (pos_scale=8, pos_bias=3.5:
+// one query per 8-token coarse chunk, at its center).  Analytic path only (the session
+// table holds integer positions); text-prompt mrope (identity); the scaling constants
+// ride in exactly as rope() passes them.
+void rope_chunk_center(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
+                       double pos_scale, double pos_bias,
+                       const strata::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0) return;
+    if (const char* why = strata::kernels::rope_scaling_invalid(scaling)) {
+        std::fprintf(stderr, "prefill rope: invalid rope scaling: %s\n", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    rope_chunk_center_kernel<<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
+        x, heads, dim, ld, (double) pos0, pos_scale, pos_bias, theta_scale,
+        k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor);
+    check("rope_chunk_center");
 }
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
