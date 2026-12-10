@@ -265,3 +265,8 @@ if(NOT Q4LITE_HIP)
   set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
 endif()
+
+# C1-04: the elastic KV grows in 4-cell pages, so the mapping must be a function of the page (issue #8713).
+add_executable(q4_kv_page_test "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/q4lite/q4_kv_page_test.cpp")
+target_link_libraries(q4_kv_page_test PRIVATE q4lite)
+add_test(NAME q4_kv_page_test COMMAND q4_kv_page_test)

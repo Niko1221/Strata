@@ -1,6 +1,7 @@
 // src/q4lite/q4_kv_elastic.cu - see q4_kv_elastic.hpp.
 #include "q4_kv_elastic.hpp"
 #include "q4_halo.hpp"
+#include "q4_kv_page.hpp"
 
 #include "strata/core/vmm.hpp"
 
@@ -22,8 +23,7 @@ struct KvElastic::Impl {
         uint64_t per_cell = 0, full = 0, extra = 0;
         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
         int64_t chunks_for(int64_t cells, uint64_t gran) const {
-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
-            return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
+            return kv_chunks_for(cells, per_cell, extra, gran, total_chunks);
         }
     };
     std::vector<std::unique_ptr<P>> pools;
