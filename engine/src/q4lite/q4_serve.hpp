@@ -17,10 +17,12 @@
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
 //
 // Prefix reuse (always on): the KV caches and the GDN / conv state stay between requests.  A prompt that extends the resident tokens (the previous prompt plus what it generated, minus the
-// last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.
+// last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.  When the
+// resident conversation is thrown away instead, a line on stderr says why (the reuse is all-or-nothing: a client whose re-sent text re-tokenises to one other id loses the whole prefix).
 #pragma once
 
 #include "q4_dflash2_bw.hpp"
+#include "q4_reuse_reason.hpp"
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -431,6 +433,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
+            // #9193: say WHY the resident conversation was thrown away.  Reuse is all-or-nothing (the recurrent state cannot be
+            // rewound), so one token id the client's re-tokenised history spells differently resets the whole prompt and the
+            // request silently shows reused=0.  The prompt is read from the start either way; this line is the diagnosis only.
+            if (!mm_req && fed > 0) {
+                std::fprintf(stderr, "q4-lite: no prefix reuse: %s (common %d of %d resident, prompt %d tokens); the prompt is read from the start\n",
+                             q4_reuse_reset_why(E.pos() != fed, bypass != res_bypass, common, fed, T0), common, fed, T0);
+            }
             E.reset();
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());

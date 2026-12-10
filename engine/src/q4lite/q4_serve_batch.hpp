@@ -20,6 +20,8 @@
 #include "q4_serve.hpp"
 #include "../program/prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS: the pass's tokens beside decoding slots
 
+#include <algorithm>
+#include <cstdio>
 #include <functional>
 
 namespace strata::q4lite {
@@ -227,7 +229,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
-        if (start == 0) { E.reset(); s.fed = 0; }
+        if (start == 0) {
+            // #9193: the same diagnosis as the single request (q4_serve.hpp): reuse is all-or-nothing, so one re-tokenised
+            // id resets the slot's whole prompt and the request quietly reports reused=0.
+            if (s.fed > 0) {
+                std::fprintf(stderr, "q4-lite: slot %d: no prefix reuse: %s (common %d of %d resident, prompt %d tokens); the prompt is read from the start\n",
+                             k, q4_reuse_reset_why(E.slot_pos(k) != s.fed, false, common, s.fed, T0), common, s.fed, T0);
+            }
+            E.reset();
+            s.fed = 0;
+        }
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
         s.start = start;
