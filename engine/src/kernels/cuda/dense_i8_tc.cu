@@ -2560,10 +2560,24 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if (ggml_type == kTypeQ6_K) {
         const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, n_in);
         if (q6mode > 0) {
+            static const bool q6_bm64_dec = [] {
+                const char* e = std::getenv("STRATA_Q6K_BM64_DEC");
+                return e != nullptr && e[0] != '\0' && e[0] != '0';
+            }();
             if (T <= 8) {
-                dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                if (q6_bm64_dec && n_out >= 16384) {
+                    const unsigned g64 = (unsigned) ((n_out + 63) / 64);
+                    dense_i8_tc_q6k_bm64_t8_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                } else {
+                    dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                }
             } else if (T <= 16) {
-                dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                if (q6_bm64_dec && n_out >= 16384) {
+                    const unsigned g64 = (unsigned) ((n_out + 63) / 64);
+                    dense_i8_tc_q6k_bm64_t16_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                } else {
+                    dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                }
             } else if (T <= 24) {
                 if (n_out >= 16384) {
                     const unsigned gy = (unsigned) std::min<int64_t>(((int64_t) n_out + 31) / 32, 65535LL);
