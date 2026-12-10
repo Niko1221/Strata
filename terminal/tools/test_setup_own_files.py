@@ -34,6 +34,7 @@ class PreparedFolder(unittest.TestCase):
         two = setup.qwen4_prepared_folder(a, self.mine, True, self.data, "UD-Q4_K_XL")
         self.assertEqual(one, two)                                        # the same folder every attempt
         self.assertEqual(one, self.data / "models" / qwen4_family.FAMILY / "prepared" / "UD-Q4_K_XL")
+        self.assertEqual(setup.qwen4_gguf_install_folder(a, self.mine, True, self.data, "UD-Q4_K_XL", "stock"), one)
         self.assertNotEqual(one, self.mine)
         other = setup.qwen4_prepared_folder(a, self.mine, True, self.data, "UD-IQ4_XS")
         self.assertNotEqual(one, other)                                   # one folder per build
@@ -41,6 +42,29 @@ class PreparedFolder(unittest.TestCase):
     def test_beside_their_files_when_asked(self):
         a = argparse.Namespace(prepared_beside_files=True)
         self.assertEqual(setup.qwen4_prepared_folder(a, self.mine, True, self.data, None), self.mine)
+
+    def test_custom_builds_of_the_same_quant_have_their_own_prepared_folders(self):
+        family, build = qwen4_family.FAMILY, "UD-Q4_K_XL"
+        quant = self.data / "models" / family / "prepared" / build
+        first = argparse.Namespace(custom_label="Tune", gguf_dir=str(self.mine / "first.gguf"))
+        second = argparse.Namespace(custom_label="Tune", gguf_dir=str(self.mine / "second.gguf"))
+        first_tag = setup.custom_models.run_tag(family, first.custom_label, first.gguf_dir, {})
+        second_tag = setup.custom_models.run_tag(family, second.custom_label, second.gguf_dir, {first_tag: first.gguf_dir})
+        first_folder = setup.qwen4_gguf_install_folder(first, self.mine, True, self.data, build, first_tag)
+        second_folder = setup.qwen4_gguf_install_folder(second, self.mine, True, self.data, build, second_tag)
+        self.assertNotEqual(first_folder, second_folder)
+        self.assertEqual((first_folder, second_folder), (quant / first_tag, quant / second_tag))
+        self.assertEqual(setup.qwen4_gguf_install_folder(first, self.mine, True, self.data, build, first_tag), first_folder)
+
+    def test_custom_build_does_not_adopt_a_trunk_beside_its_source_unless_asked(self):
+        family, build = qwen4_family.FAMILY, "UD-Q4_K_XL"
+        (self.mine / qwen4_family.gguf_trunk_view(build)).write_bytes(b"earlier prepared view")
+        a = argparse.Namespace(custom_label="Tune", gguf_dir=str(self.mine))
+        tag = setup.custom_models.run_tag(family, a.custom_label, a.gguf_dir, {})
+        self.assertEqual(setup.qwen4_gguf_install_folder(a, self.mine, True, self.data, build, tag),
+                         self.data / "models" / family / "prepared" / build / tag)
+        a.prepared_beside_files = True
+        self.assertEqual(setup.qwen4_gguf_install_folder(a, self.mine, True, self.data, build, tag), self.mine)
 
     def test_a_download_into_strata_s_own_folder_keeps_them_beside_the_files(self):
         a = argparse.Namespace(prepared_beside_files=False)
