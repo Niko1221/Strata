@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight, hy4_flash, hy4_gguf
+from strata_control import gguf_preflight, hy4_flash, hy4_gguf, run_context
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -143,14 +143,6 @@ def _short(value: object) -> str | None:
     return "".join(char if char.isprintable() and char not in "\x1b\x7f" else " " for char in value)[:120]
 
 
-def _arg(args: list[str], flag: str) -> str | None:
-    try:
-        index = args.index(flag)
-        return args[index + 1] if index + 1 < len(args) else None
-    except ValueError:
-        return None
-
-
 def _missing_parts(report: dict) -> list[dict]:
     """The required parts a model's run config names that are not there: {"part": the component, "file": its file or folder name,
     "status": "missing" | "invalid"}. The app names them so a person is not told only that "some files are missing" (#3478)."""
@@ -164,9 +156,7 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
-    context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
-        context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
+    context_tokens = run_context.context_tokens(cfg)    # each engine spells its context its own way (#7981: the app compares it with the chosen one at Load)
     backend = cfg.get("backend")
     row = {"id": model_id, "name": _short(cfg.get("model_name")) or model_id,
            "source_config": str(path), "source_sha256": hashlib.sha256(raw).hexdigest(),
