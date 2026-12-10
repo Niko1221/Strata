@@ -380,6 +380,18 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             for (size_t i = 0; i < extra.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", extra[i].c_str() + 7);
             std::fprintf(stderr, "\n");
         }
+        std::vector<std::string> par12;
+        for (const auto& kv : gfx12_parallel_env(gcn_arch, batch_slots)) {
+            if (std::getenv(kv.first.c_str()) != nullptr) continue;
+            set_default(kv);
+            par12.push_back(kv.first);
+        }
+        if (!par12.empty()) {
+            std::fprintf(stderr, "strata: gfx12 (RDNA4): exact parallel-request switches on for %d batch slots (STRATA_GFX12_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                         batch_slots);
+            for (size_t i = 0; i < par12.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", par12[i].c_str() + 7);
+            std::fprintf(stderr, "\n");
+        }
     }
     {   // gfx12 defaults that change the answers (gfx12_extra.hpp): the matrix-core QSA scorer from 28,672 tokens; its own line
         const auto vc = gfx12_value_changing_env(gcn_arch);
