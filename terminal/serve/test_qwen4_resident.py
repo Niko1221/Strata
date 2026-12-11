@@ -74,6 +74,19 @@ RESULT = [NL, S, TOOL] + w("file text") + [E, NL, S, A, T]
 
 
 class Splice(unittest.TestCase):
+    def test_equal_input_turn_with_an_alternate_tokenization(self):
+        for role in (USR, TOOL, SYS):
+            resident = [S, role] + w("a", "b") + [E, NL, S, A, T] + REPLY
+            prompt = [S, role] + w("ab") + [E, NL, S, A, T] + SENT + RESULT
+            self.assertEqual(splice(prompt, resident), resident + RESULT)
+            prompt[2] = w("a b")[0]
+            self.assertIs(splice(prompt, resident), prompt)
+
+    def test_edit_to_whitespace_inside_answer_is_not_a_cache_hit(self):
+        resident = HEAD + w("think") + [TE] + w("a b") + [E]
+        prompt = HEAD + [TE] + w("ab") + [E] + RESULT
+        self.assertIs(splice(prompt, resident), prompt)
+
     def test_a_turn_sent_back_without_its_reasoning_takes_the_engines_tokens(self):
         resident = HEAD + REPLY
         prompt = HEAD + SENT + RESULT
@@ -290,7 +303,7 @@ class SameCalls(unittest.TestCase):
         prompt, resident = self.turns(self.DOUBLE, sent)
         out, reason = self.splice(prompt, resident, calls=False)                                       # by the text alone (no tools): read again, as before
         self.assertIs(out, prompt)
-        self.assertIn("'=run_build></function></function></tool_call>'", reason)
+        self.assertNotIn("run_build", reason)
 
     def test_a_python_false_sent_back_as_json_false_is_the_same_reply(self):
         sent = self.client_copy(self.LIST)

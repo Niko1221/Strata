@@ -74,10 +74,18 @@ _PARAMETER = re.compile(r"<parameter=[^>]*>.*?</parameter>", re.S)
 
 
 def _canonical_answer(text: str) -> str:
-    """A reply's answer for comparing the engine's with a client's copy: no whitespace, and each call's parameters in one order (a client's JSON arguments may
-    come back in another key order than the model wrote them)."""
-    flat = "".join(str(text).split())
-    return _FUNCTION.sub(lambda m: m.group(1) + _PARAMETER.sub("", m.group(2)) + "".join(sorted(_PARAMETER.findall(m.group(2)))) + m.group(3), flat)
+    """Normalize argument order, retaining whitespace in the prose and argument values."""
+    def ordered(match):
+        body = match.group(2)
+        if _PARAMETER.sub("", body).strip():
+            return match.group(0)
+        parts = sorted(_PARAMETER.findall(body))
+        names = [part.partition(">")[0] for part in parts]
+        if len(set(names)) != len(names):
+            return match.group(0)
+        values = iter(parts)
+        return match.group(1) + _PARAMETER.sub(lambda _: next(values), body) + match.group(3)
+    return _FUNCTION.sub(ordered, text)
 
 
 def _same_value(a, b) -> bool:
@@ -104,7 +112,7 @@ def read_calls(text: str, parser_cls, tools, recover: bool = True):
     calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call" and e.call is not None]
     if not calls:
         return None
-    return "".join("".join(e.text or "" for e in events if e.kind != "tool_call").split()), calls
+    return "".join(e.text or "" for e in events if e.kind != "tool_call").strip(), calls
 
 
 def calls_differ(held: str, client: str, read) -> str | None:
@@ -157,12 +165,14 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
     src, prompt = prompt, list(prompt)          # `prompt` changes only where a held user turn is moved back; `src` is what a refusal returns
     i = j = run = turns = moved = by_calls = 0  # run: where the stretch the two share since the last turn put back starts (in `prompt`)
     spliced = False
+    retokenized = 0
     n_p, n_r, head = len(prompt), len(resident), len(assistant)
     user = list(user) if user else None
 
     def done():
         return (f"{turns} reply turn(s) put back" + (f" ({by_calls} matched by their tool calls)" if by_calls else "")
-                + (f", {moved} user turn(s) the client moved kept where they were" if moved else ""))
+                + (f", {moved} user turn(s) the client moved kept where they were" if moved else "")
+                + (f", {retokenized} text-identical input turn(s) retokenized" if retokenized else ""))
 
     def moved_turn(s_p, s_r):                   # -> where the held user turn at s_r is in prompt[s_p:] (once, word for word), or None
         if not user or resident[s_r + 1:s_r + 1 + len(user)] != user or im_end not in resident[s_r:]:
@@ -179,7 +189,8 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
         return None if k < 0 else decode(body[k + 1:])
 
     def role(at, ids=None):                    # the role a turn starts with (`at`: its <|im_start|>), for the reason
-        return decode((prompt if ids is None else ids)[at + 1:at + 3]).split("\n")[0].strip() or "?"
+        name = decode((prompt if ids is None else ids)[at + 1:at + 3]).split("\n")[0].strip()
+        return name if name in ("user", "system", "tool", "assistant", "developer") else "unknown"
 
     def where(k):
         return f"token {k} of {n_p}" + (f" ({n_r - 1 - j} held after it)" if j < n_r - 1 else "")
@@ -207,6 +218,20 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
             continue
         if prompt[s_p + 1:s_p + 1 + head] != list(assistant) or resident[s_r + 1:s_r + 1 + head] != list(assistant):
             held = role(s_r, resident)
+            if held in ("user", "tool", "system", "developer") and held == role(s_p):
+                # Only restore an entire closed, byte-for-byte equivalent input turn.
+                # Never carry a changed instruction, result, or replacement character across a boundary.
+                try:
+                    p_end = prompt.index(im_end, i)
+                    r_end = resident.index(im_end, j)
+                except ValueError:
+                    p_end = r_end = -1
+                if p_end >= i and r_end >= j and im_start not in prompt[s_p+1:p_end] and im_start not in resident[s_r+1:r_end]:
+                    before = decode(resident[s_r+1:r_end])
+                    if "\ufffd" not in before and before == decode(prompt[s_p+1:p_end]):
+                        retokenized += 1
+                        i, j, run, spliced = p_end + 1, r_end + 1, p_end + 1, True
+                        continue
             return src, f"they part at {where(i)}, in a {role(s_p)} turn" + (f" where the engine holds a {held} turn" if held != role(s_p) else "")
         try:
             e_p = prompt.index(im_end, i)
@@ -216,13 +241,14 @@ def splice_resident_why(prompt: list, resident: list, *, im_start: int, im_end: 
         held_text, client_text = text(resident[s_r:e_r]), text(prompt[s_p:e_p])
         if held_text is None or client_text is None:
             return src, f"they part at {where(i)}, in a reply without </think> ({'held' if held_text is None else 'client'})"
-        mine, theirs = _canonical_answer(held_text), _canonical_answer(client_text)
+        # Qwen4's chat template trims completed assistant content before rendering it.
+        # Match that operation on the held side only; never collapse internal whitespace.
+        mine, theirs = _canonical_answer(held_text.strip()), _canonical_answer(client_text)
         if mine != theirs:
             differ = calls_differ(held_text, client_text, calls) if calls is not None else ""
             if differ is not None:
                 k = next((n for n, (a, b) in enumerate(zip(mine, theirs)) if a != b), min(len(mine), len(theirs)))
-                return src, (f"they part at {where(i)}, in a reply the client sent back changed: its answer differs at character {k} "
-                             f"(held {mine[max(0, k - 24):k + 24]!r}, client {theirs[max(0, k - 24):k + 24]!r})" + (f"; by its tool calls: {differ}" if differ else ""))
+                return src, (f"they part at {where(i)}, in a reply the client sent back changed at character {k}" + (f"; {differ}" if differ else ""))
             by_calls += 1
         turns += 1
         if e_r == n_r:                         # the engine's reply ended without <|im_end|> (stopped, cut): it is all a prefix, the prompt's end of turn follows
