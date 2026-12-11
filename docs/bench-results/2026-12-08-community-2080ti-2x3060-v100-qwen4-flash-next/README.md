@@ -38,7 +38,8 @@ Two kinds of measurement on my own server:
   (`engine/src/prefill/prefill.cpp`, +18/-2). It decides the fused prompt kernel per card, so the RTX 3060s no
   longer use a buffer layout sized for the RTX 2080 Ti's plan. On this mixed split, stock 0.2.27 stops prompt reading
   with "the fused layout's MoE buffers are too small" unless `STRATA_PF_FUSED=0` is set. Upstream fixed the same bug
-  differently in #7836 (v0.2.29). This run is not a stock engine.
+  differently in #7836 (v0.2.29), going by its code; I have not run that version on this split. This run is not a
+  stock engine.
 
   | File | sha256 | Used by |
   | --- | --- | --- |
