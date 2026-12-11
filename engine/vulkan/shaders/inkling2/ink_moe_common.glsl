@@ -6,7 +6,11 @@
 // buffer count - is what the array must hold (<=64, checked at load).
 // Divergent per-invocation index: requires nonuniformEXT + descriptorIndexing.
 layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[64];
+// u32 view of the same binding (B2/B2v precedent): INK_SEC4_U32 turns each weight word into one
+// u32 load instead of 4 byte loads + shifts/ors. Same bytes, same little-endian value - bit-exact.
+layout(set=0, binding=0) readonly buffer Sec4UB { uint u[]; } sec4u[64];
 #define S4C(c) sec4[nonuniformEXT(c)]
+#define S4U(c) sec4u[nonuniformEXT(c)]
 // buffer(2): x_in for gu_situ, topk_w for moe_dn - same float SSBO slot.
 // Kernels refer to it via #define (x_in / topk_w) set in each .comp.
 layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
@@ -19,7 +23,13 @@ layout(set=0, binding=2) readonly buffer B2v { vec4 x4[]; };
 layout(set=0, binding=8) readonly buffer B8v { vec4 h4[]; };
 
 #define LDU32(b, i) (uint(b[i]) | (uint(b[i + 1]) << 8) | (uint(b[i + 2]) << 16) | (uint(b[i + 3]) << 24))
+// Every SEC4U32 offset is body/dn_off-derived + a multiple of 4; the runner defines INK_SEC4_U32 only
+// when all expert body_off/dn_off are 4-aligned, else the byte path below runs (identical result).
+#ifdef INK_SEC4_U32
+#define SEC4U32(c, i) S4U(c).u[(i) >> 2]
+#else
 #define SEC4U32(c, i) LDU32(S4C(c).d, i)
+#endif
 #define SEC4F32(c, i) uintBitsToFloat(SEC4U32(c, i))
 #define SEC4HF(c, i) unpackHalf2x16(uint(S4C(c).d[i]) | (uint(S4C(c).d[i + 1]) << 8)).x
 
