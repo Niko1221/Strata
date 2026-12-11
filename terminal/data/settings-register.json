@@ -17632,6 +17632,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_SOA128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 7273,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1563"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in CUDA sm_80+ q4_lite 16B SoA HC Q8_0 decode kernel (requires STRATA_HC_Q8_TC=1)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_SPLIT",
    "backends": [
     "cuda-hip",
