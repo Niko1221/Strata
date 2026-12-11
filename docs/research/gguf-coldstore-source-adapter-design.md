@@ -328,3 +328,45 @@ This finding supersedes any implication in Section 15 that the current GGUF load
 The CUDA backend passes `opts.ssd_experts` and `opts.ram_experts_gb` into `InkCudaModel::load_from_model_file()`. In the inspected GGUF/HF host-spill branch, however, if `safe_host_ram_cap()` is below the planned host bytes, the code emits a note that the soft RAM cap is exceeded and then still calls `hybrid.alloc_host_arena(uh)` for the full host-tier budget. The subsequent expert loop copies each complete `layer_bodies[r]` into that arena and stores a non-null `host_meta[key].body`.
 
 Therefore, for this current GGUF/HF CUDA path, do not interpret `--ssd-experts` or a zero RAM cap as evidence that expert bodies are actually left on disk or that host RAM is bounded. The source-backed CPU path in `ink_cpu_backend.cpp` is a separate implementation and must not be conflated with CUDA GGUF loading. A future CUDA GGUF ColdStore implementation must change the residency planner and arena sizing as well as add the reader callback; merely toggling `cold_ssd` after the current allocation would not solve the memory problem.
+
+
+
+## 17. Residency planner and host-arena split: exact GGUF CUDA insertion point
+
+The current upstream audit of `engine/src/inkling2/cuda/ink_runner.cuh` (main at the implementation base) narrows the planner change to a specific sequence. The existing `target_tier` pass is already the correct place to choose VRAM/peer/host placement, but its tier-2 accounting currently assumes every host expert will have a materialized body.
+
+### Existing planner behavior
+
+- `safe_host_ram_cap(ram_experts_gb, ssd_experts)` returns zero for `ssd_experts == true` or `ram_experts_gb == 0.0` (unless the elastic override is active).
+- The GGUF/HF placement pass assigns tier 0/1 when VRAM placement succeeds and tier 2 when it does not. In the one-GPU case, tier 2 contributes an aligned full body to `uh`; `n_host_experts` counts all tier-2 entries.
+- The later host-arena allocation compares `ram_cap` with `uh`, but for non-native formats it only prints a soft-cap warning and still calls `hybrid.alloc_host_arena(uh)`.
+- The `dst_off` pass then assigns every tier-2 expert an offset in that host arena.
+- Finally, every layer is eagerly materialized by `mf.read_expert_body()`; the tier-2 upload branch copies the full body to the arena and records a non-null `host_meta[key].body` plus `orig_host_off[key]`.
+
+This means `target_tier == 2` currently means “host-resident hybrid body”, not “disk-backed”. The planner must distinguish those two residency classes without changing the existing `InkExpertDev::tier == 2` execution contract.
+
+### Minimal planner algorithm
+
+For the first implementation, retain the current GPU placement decisions and add a separate per-expert residency classification after the existing target-tier decision:
+
+1. Build/validate GGUF source descriptors for candidates before any call to `mf.read_expert_body()`. Eligibility must include: GGUF_RAW representation, no `need_sf4_repack`, supported `ink_gguf_has_gpu_kernel()` type IDs for the actual host/CUDA consumer path, validated fused/separate gate-up geometry, exact canonical body sizing, and all source spans in bounds.
+2. Keep tier 0 and tier 1 unchanged. For tier 2, classify each entry as either host-RAM resident (existing behavior) or GGUF ColdStore-backed (eligible, and selected by the configured SSD/RAM policy). Ineligible entries remain on the existing resident/repack path; do not silently make unsupported formats cold.
+3. Split the current `uh` total into at least `uh_ram` and `uh_cold`. Only `uh_ram` contributes to `hybrid.alloc_host_arena()`, pinned/pageable arena sizing, and host `dst_off`. Cold entries still contribute to canonical metadata, descriptor/cache sizing and maximum-body staging requirements, but not to a full-body host arena reservation.
+4. Build host destination offsets only for tier-2 RAM-resident entries. Cold entries must not receive a fabricated arena offset. Keep a distinct residency flag/table (or a strongly typed enum) so the code cannot confuse “tier 2, RAM body” with “tier 2, cold source”.
+5. In the layer loop, branch before both the parallel `raw_bodies` read and the ordinary `mf.read_expert_body()` call. For cold entries, synthesize the canonical 32-byte GGUF header and queue the validated projection spans; do not create a full `layer_bodies[r]` vector. The existing resident/repack logic remains the control path for all other entries.
+6. Initialize cold `InkHostExpertMeta` with `body = nullptr`, `cold_ssd = true`, exact canonical `body_bytes`, `dn_off`, `gu_code` and `dn_code`. Keep the device descriptor at tier 2 so GPU expert kernels continue to skip it.
+7. Make `orig_host_off` explicitly nonresident-aware. Promotion may demand the cold body and pin its slot through H2D; eviction must restore a tier-2 descriptor without treating `orig_host_off` as a valid host-arena address. Audit every promotion, copyback, eviction and fallback consumer before enabling this state.
+
+The policy choice must be explicit: `ssd_experts`/zero RAM cap should select cold residency only for eligible GGUF entries after the source reader exists. Until then, preserve today's resident fallback or fail clearly; never silently exceed the requested RAM policy while claiming SSD residency.
+
+### First implementation cut and exclusions
+
+The smallest safe code slice is one GPU, static tier-2 residency, no EP2 and no Layer-Split. Keep adaptive `tier_mode` disabled for cold-backed entries because `tier_round()` currently assumes `im.body` is non-null for its ordinary promotion route. Keep exact graph disabled because `exact_prepare()` returns early under `ssd_only` and its staging table is built from resident pinned bodies. The initial validation target should be the M=1 decode doorbell path; enable the M>1 ping-pong path only after proving its separate source-read/staging/pinning contract with GGUF descriptors. Promotion/eviction should follow only after the static cold path passes parity and lifetime tests.
+
+### API and ownership detail still required
+
+The planner receives an `InkModelFile` abstraction (`mf`), while source descriptors belong to the GGUF adapter/model. Add a narrow, capability-checked metadata API on that abstraction (or a GGUF-specific accessor guarded by `is_gguf`) that can return a validated per-expert descriptor without materializing the body. It must not expose raw pointers as durable source identifiers. The GGUF adapter must retain the owning `GgufModel` and shard file handles until the ColdStore worker pool has stopped. The normal `read_expert_body()` API remains unchanged for resident experts.
+
+### Evidence boundary
+
+The audited source locations are the current upstream `ink_runner.cuh` planner and load loop (including `safe_host_ram_cap`, `target_tier`, `uh`, `alloc_host_arena`, `dst_off`, `mf.read_expert_body` and the tier-2 host metadata branch), plus `GgufAdapter::LayerExpertMeta` and `read_expert_body()` in `ink_gguf_loader.h`. This is a source-level design audit only. No runtime code, tests, MSI validation or performance result is claimed.
