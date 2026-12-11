@@ -4074,11 +4074,32 @@ bool tq_sub8_on() {
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
-// STRATA_TQ_SUB8_Q4 (default on, 0 off): the 8-lane trellis rows at Qwen4-35B-A3B's expert shape too (gate/up at n_embd
-// 2048, down at n_ff 512), where tq_sub8_on() holds; bitwise the full-warp rows' sums
+// STRATA_TQ_SUB8_Q4: the 8-lane trellis rows at Qwen4-35B-A3B's expert widths too (gate/up rows of 128 packed blocks, as
+// TQ2_T / TQK6 at n_embd 2048; down at n_ff 512 for TQ2_T and TQK7), where tq_sub8_on() holds; bitwise the full-warp rows'
+// sums.  Default on only on sm_75 and sm_89, the cards it was measured faster on (RTX 2080 Ti, RTX 4090); 1 turns it on
+// on any other card, 0 off.
 bool tq_sub8_q4_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TQ_SUB8_Q4"); return !(v != nullptr && v[0] == '0'); }();
-    return on && tq_sub8_on();
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_TQ_SUB8_Q4");
+        return v != nullptr && v[0] != '\0' ? (v[0] == '0' ? 0 : 1) : -1;
+    }();
+    if (env == 0 || !tq_sub8_on()) return false;
+    if (env == 1) return true;
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = ok && (maj * 10 + mnr == 75 || maj * 10 + mnr == 89) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
 }
 // row chunks per block of the staged trellis gate/up and down kernels (STRATA_TQ_ROWCH, default 4)
 int tq_row_chunks() {

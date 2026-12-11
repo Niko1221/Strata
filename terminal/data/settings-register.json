@@ -2743,23 +2743,27 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19064,
+     "line": 19059,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "default",
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:490",
+    "docs/QWEN4_35B.md:543",
+    "docs/QWEN4_35B.md:553"
+   ],
+   "status": "opt-in",
    "owner": "core/mtp",
-   "note": "--batch drafting: queue every slot drafter, then wait once, instead of waiting per slot (mtp.cpp). 0 = wait per slot.",
+   "note": "--batch drafting: queue every slot drafter, then wait once, instead of waiting per slot (mtp.cpp). 1 = on; measured inside noise on an RTX 4090 and two RTX 2080 Ti, so off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47768,7 +47772,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:486"
+    "docs/QWEN4_35B.md:493",
+    "docs/QWEN4_35B.md:512"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47803,7 +47808,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:488"
+    "docs/QWEN4_35B.md:487",
+    "docs/QWEN4_35B.md:540",
+    "docs/QWEN4_35B.md:549"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47838,7 +47845,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:487"
+    "docs/QWEN4_35B.md:486",
+    "docs/QWEN4_35B.md:540",
+    "docs/QWEN4_35B.md:549"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47873,7 +47882,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:487"
+    "docs/QWEN4_35B.md:486"
    ],
    "first_commit": null,
    "first_date": null,
@@ -52890,11 +52899,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:489",
-    "docs/QWEN4_35B.md:491",
-    "docs/QWEN4_35B.md:496",
-    "docs/QWEN4_35B.md:508",
-    "docs/QWEN4_35B.md:527"
+    "docs/QWEN4_35B.md:488",
+    "docs/QWEN4_35B.md:492",
+    "docs/QWEN4_35B.md:525",
+    "docs/QWEN4_35B.md:541",
+    "docs/QWEN4_35B.md:550"
    ],
    "first_commit": null,
    "first_date": null,
@@ -79464,7 +79473,9 @@
    "doc_mentions": [
     "docs/QWEN4_35B.md:485",
     "docs/QWEN4_35B.md:511",
-    "docs/QWEN4_35B.md:533"
+    "docs/QWEN4_35B.md:520",
+    "docs/QWEN4_35B.md:539",
+    "docs/QWEN4_35B.md:557"
    ],
    "status": "default",
    "owner": "kernels/cuda",

@@ -6051,7 +6051,7 @@ int main(int argc, char** argv) {
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            o.peer_device < 0) {   // (also --batch: the batch windows plan their hits on the device too)
+            o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
@@ -16337,13 +16337,8 @@ int main(int argc, char** argv) {
 #else
         constexpr bool rdna23_no_pcie = false;
 #endif
-        // STRATA_VERIFY_DEVICE_HITS=1 with --batch: the batch windows plan their hits on the device, so the share without PCIe
-        // may go on although --batch is the only reason against it; fetch admission stays off (fetch_off still names --batch)
-        const bool dh_batch_ok = !rdna23_no_pcie && o.batch > 0 && no_pcie_block != nullptr && std::strcmp(no_pcie_block, "--batch") == 0 &&
-                                 !adapt_overlap() && std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
-                                 std::atoi(std::getenv("STRATA_VERIFY_DEVICE_HITS")) != 0;
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
-                                               : (fetch_off == nullptr || dh_batch_ok);
+                                               : (fetch_off == nullptr);
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -19061,8 +19056,8 @@ int main(int argc, char** argv) {
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
             static const bool draft_overlap = [] {
-                const char* v = std::getenv("STRATA_BATCH_DRAFT_OVERLAP");
-                return v == nullptr || v[0] != '0';
+                const char* v = std::getenv("STRATA_BATCH_DRAFT_OVERLAP");   // opt-in: 1 on
+                return v != nullptr && v[0] == '1';
             }();
             std::vector<int> overlap_launched;
             for (int t = 0; t < A; ++t) {

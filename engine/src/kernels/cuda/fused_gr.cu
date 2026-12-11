@@ -4777,7 +4777,8 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
 //      VRAM), assigns 8 contiguous rows/warp, and runs a coalesced 16-col epilogue with explicit __fmul_rn/__fadd_rn.
 constexpr bool kNeonGrQ8Ok =
     (LR >= 128) && (LR % 64 == 0) && ((HC * UPM_COLS) % WARPS == 0) && (UPM_COLS % ((HC * UPM_COLS) / WARPS) == 0) &&
-    (Q8_NKC * (PR + 1) + LR + HC <= D);
+    (Q8_NKC * (PR + 1) + LR + HC <= D) &&
+    ((D / 32) % 2 == 0);   // the 32-bit row loads: a Q8_0 row is (D/32) blocks of 34 bytes, 4-byte aligned only for even D/32
 
 __device__ __forceinline__ void neon_q8_load4_raw(const uint8_t* __restrict__ p, int lane,
                                                   uint32_t& w_main, uint32_t& w_tail) {
