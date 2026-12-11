@@ -19,11 +19,22 @@ engine binary is the untouched prebuilt component. Background load is the one re
 
 ## Model and configuration
 
-- Model and quantization: a **trunk-40 derivative** of Qwen4-35B-A3B, served as a Strata pack: `trunk40-UD-IQ3_XXS.gguf`
-  (16.7 GB, used as both `--native` and `--native-dense-gguf`), a PLE/engram table in **Q8_0**
-  (`Qwen4-35B-A3B-PLE-Q8_0.gguf`, 21.8 GB — the upstream pack ships it as Q4_K_XL, 10.7 GB), a custom
-  `expert-profile-40x256.bin`, and an MTP draft layer (`mtp-rt`, `--spec 3 --spec-min-p 0.5`). Not the unmodified
-  upstream `UD-IQ3_XXS` GGUF, so the numbers are not directly comparable with plain-UD-IQ3_XXS reports.
+- Model and quantization: `Qwen4-35B-A3B`, `UD-IQ3_XXS` trunk (40 layers, 256 experts per layer) with the PLE/engram
+  table in **Q8_0**. **Every model file here comes from the installer** (`./setup.sh --setup`, model-menu option 12): it
+  downloads the GGUF shards and writes `terminal/strata-qwen4-35b-a3b-ud-iq3_xxs.json` and `run-...sh`; Strata's own
+  preparation tools then build the files the engine reads, each with a `.prepared.json` beside it —
+  `trunk40-UD-IQ3_XXS.gguf` (16.7 GB, `qwen4_split_gguf` v1 from `Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf`,
+  17,214,963,808 bytes, sha256 `bbec94bf…`) and the pack `packs/qwen4-35b-a3b-ud-iq3_xxs` (`iq_pack` v1, source sha256
+  `5803586…`). The installer also supplies the vision encoder `mmproj-BF16.gguf` (run on the CPU), the MTP draft layer
+  `mtp-rt`, and the expert routing profile `expert-profile-40x256.bin` (10240 ranked pairs, shipped with the model — not
+  hand-made).
+- **The only change from the installer's configuration is one `--ple-gguf` path.** The generated JSON pointed that flag
+  at `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` (11.5 GB, PLE table in Q4_K_XL, 10.7 GiB); this run points it at
+  `Qwen4-35B-A3B-PLE-Q8_0.gguf` (21.8 GB, ~21 GiB table), which the installer had also downloaded. A `sed` changed the
+  two occurrences (`args` and `args_written`), the original is kept as `strata-...json.bak-ple`, and the swap, its RAM
+  cost and the rollback are documented in the operator's `TUTORIAL-PLE-Q8_0.md`. Nothing else in the JSON or in the run
+  script was edited. The intent was accuracy, not speed: the table is one quantization step higher, which is why the
+  RAM figure differs from a stock install of the same menu choice.
 - Context: 131072 tokens; parallel slots: 1; `--kv int8 --kv-resident 32768 --prefill 4096 --max-context 131072
   --vram-reserve-mib 512 --expert-cache auto`; vision on, on the CPU (`mmproj-BF16.gguf`, 0.9 GB).
 - PLE residency: `--ple-io ram`, and the 20.3 GiB table is **pinned with mlock** (`ulimit -l unlimited` through
@@ -80,8 +91,14 @@ Per-request data: `results.json`. Engine log lines from the start: `engine-log-e
 Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded by the tool and is listed above by hand. Total time of the suite: 64 s.
 
 Not tested here: long-context recall, coding tasks with tests, image questions, concurrency (`--clients`), the 32K
-prompt (`--long`), and any before/after comparison of the Q8_0 PLE against the Q4_K_XL it replaces. The numbers are one
-configuration measured once, three runs per test; the ranges are run-to-run spread, not a confidence interval.
+prompt (`--long`), and any before/after comparison of the Q8_0 PLE against the Q4_K_XL table the installer's config
+points at. The numbers are one configuration measured once, three runs per test; the ranges are run-to-run spread, not a
+confidence interval.
+
+Comparability: this is the installer's own model choice (menu option 12) with one flag changed, so a stock install of
+that choice on similar hardware should be close except where the larger PLE table costs RAM; a report on a different
+trunk quantization (UD-Q4_K_XL, Compact/Balanced `.strata`) is a different configuration and its decode numbers are not
+interchangeable with these.
 
 The GPU is a 16 GB card with the experts split between VRAM and RAM: the model's experts are 13.2 GiB, of which
 9.61 GiB are resident in VRAM at start and the rest is routed over PCIe **gen3 x8**. Prompt throughput here is therefore

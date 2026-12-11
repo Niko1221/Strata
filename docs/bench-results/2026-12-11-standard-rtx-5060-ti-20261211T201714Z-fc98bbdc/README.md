@@ -103,13 +103,26 @@ short 152.6 tok/s (133.7-163.0); 4K prompt 134.7 / 143.9 / 130.8; 16K prompt 152
 requests (the warm-up excluded) took 2 min 32 s. Requests capped at 512 tokens are `truncated`, which is a cap
 truncation, not an answer: every performance case hit the cap with reasoning still running.
 
-**What the model is.** `results.json` says `quantization: Q8_0`, read from the file name of the PLE/engram table; the
-trunk is `UD-IQ3_XXS` in a trunk-40 derivative pack, with a custom `expert-profile-40x256.bin` and an MTP draft layer
-(`--mtp mtp-rt --spec 3 --spec-min-p 0.5`). The three hashed files are those three pieces. Configuration detail:
+**What the model is, and what was changed.** `results.json` reports `quantization: Q8_0` because it reads the file name
+of the PLE/engram table; the trunk is `UD-IQ3_XXS` (40 layers, 256 experts per layer). Everything comes from the
+installer (`./setup.sh --setup`, model-menu option 12), which downloads the GGUF shards, writes this config, and runs
+Strata's own preparation: `qwen4_split_gguf` produced `trunk40-UD-IQ3_XXS.gguf` from
+`Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` (17,214,963,808 bytes, sha256 `bbec94bf…`), and `iq_pack` produced the
+pack from that trunk (sha256 `5803586…`), each recorded in a `.prepared.json` beside it. Two corrections to the
+track-notes text recorded in `results.json`: the model is not a "trunk-40 derivative" of anyone's, it is the installer's
+own split of the UD-IQ3_XXS shard; and `expert-profile-40x256.bin` is not a "custom" profile — it is the one setup ships
+(10240 ranked pairs) and the engine reads it unchanged.
+
+The operator changed **exactly one thing** in the generated configuration: `--ple-gguf`, from
+`Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` (Q4_K_XL table, 10.7 GiB) to `Qwen4-35B-A3B-PLE-Q8_0.gguf` (Q8_0, ~21
+GiB), in the two places the JSON holds it (`args`, `args_written`), with the original kept as `.bak-ple` and the swap,
+its RAM cost and its rollback documented in `TUTORIAL-PLE-Q8_0.md`. Nothing else in the JSON or in the run script was
+edited. Other settings: `--mtp mtp-rt --spec 3 --spec-min-p 0.5`,
 `--kv int8 --kv-resident 32768 --max-context 131072 --prefill 4096 --vram-reserve-mib 512 --expert-cache auto`, vision
-on the CPU, PLE `--ple-io ram` **pinned with mlock** (memlock unlimited via `limits.conf`). It is not the upstream
-`UD-IQ3_XXS` GGUF, and it is not the `qwen3.8-flash-next-thinking` profile the draft protocol pins, so this run cannot
-become a standard Flash-Next result even if it were complete; it is pilot evidence for a Qwen4 pack.
+on the CPU, PLE `--ple-io ram` **pinned with mlock** (memlock unlimited via `limits.conf`, an OS setting the operator
+applied). It is not the `qwen3.8-flash-next-thinking` profile the draft protocol pins, so this run cannot become a
+standard Flash-Next result even if it were complete; it is pilot evidence for a Qwen4 configuration.
+
 
 **The single sanity failure is formatting, not reasoning.** I2 asked for one strict JSON value and the model answered
 `[-4, 1, 2, 9]` inside a ```` ```json ```` fence — the correct value, wrapped. That is the same failure mode reported
