@@ -11811,6 +11811,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
     PLE table that Strata keeps under the Q4_K_XL name; the picture reader may be mmproj-F16.gguf or mmproj-F32.gguf.  The build's own name wins, then another quant's.  None when there is none."""
     try:
         if role == "shard2":
+            if build in qwen4_family.qwen4_atomic.BUILDS:
+                return None  # These builds require their own per-layer embeddings.
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
             if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo

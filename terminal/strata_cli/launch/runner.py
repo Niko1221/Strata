@@ -2462,12 +2462,13 @@ class Runner:
             from strata_control import model_scan, qwen4_family
             scan = model_scan.scan(path)
             choices = [b for b in scan["builds"] if b["can_start"] and b["family"] == qwen4_family.FAMILY
-                       and b["model"] in qwen4_family.GGUF_BUILDS]
+                       and b["model"] in qwen4_family.qwen4_atomic.BUILDS]
             if len(choices) == 1:
                 build = choices[0]
                 roles = {f["role"]: Path(f["path"]) for f in build["files"]}
                 files = qwen4_family.gguf_files(build["model"])
-                if all(role in roles and roles[role].name == files[role][0] for role in ("shard1", "shard2")):
+                if all(role in roles and roles[role].name == files[role][0] and roles[role].stat().st_size == files[role][1]
+                       for role in ("shard1", "shard2")):
                     s.family, s.model = build["family"], build["model"]
                     s.model_path = str(roles["shard1"].parent)
                     return

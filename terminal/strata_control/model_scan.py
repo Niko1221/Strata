@@ -225,7 +225,7 @@ def build_sets(setup=None) -> list[dict]:
             quant = q4.GGUF_QUANTS[build]
             # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
             ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
-            if build not in q4.GSQ_BUILDS:
+            if build not in q4.GSQ_BUILDS and "shard2" not in quant:
                 # Unsloth publishes its per-layer table in three precisions (IQ4_NL, Q5_1, Q8_0) that go with any quant: a Q4_K_XL folder with the Q8_0 table
                 # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
                 have = {p["name"] for p in ple_pins}
