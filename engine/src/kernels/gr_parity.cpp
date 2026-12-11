@@ -690,6 +690,92 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             std::printf("  fused GR Q8_0 multi PDL+graph replay+DSM q8_1, T 1..8: %s\n", q8g_bad ? "FAIL" : "pass");
             bad += q8g_bad;
         }
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        // Default AoS path (STRATA_HC_SOA128=0, STRATA_HC_Q8_FAST=0): the T=1 serial read must be bit-identical to
+        // token 0 of every T=2..8 window. Each token of a window is computed independently, so any per-field diff
+        // here is contraction drift between gr_down_q8_fast_kernel<1, 1, true> and the <T, 4, true> instantiations
+        // in one process (CUDA 13.2/13.3 flipped only T=1 by an ulp in rs). Runs every T and both qinj to
+        // completion, so one width cannot hide the rest.
+        {
+            int t1_bad = 0;
+            const char* prev_soa_x = std::getenv("STRATA_HC_SOA128");
+            const std::string saved_soa_x = prev_soa_x ? prev_soa_x : "";
+            const char* prev_fast_x = std::getenv("STRATA_HC_Q8_FAST");
+            const std::string saved_fast_x = prev_fast_x ? prev_fast_x : "";
+            auto set_soa_x = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_SOA128", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_SOA128", val, 1);
+                else unsetenv("STRATA_HC_SOA128");
+#endif
+            };
+            auto set_fast_x = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
+                else unsetenv("STRATA_HC_Q8_FAST");
+#endif
+            };
+            set_soa_x("0");
+            set_fast_x("0");
+            const size_t q1_bytes = (size_t) (N / 32) * 36;   // one token's q8_1 image
+            auto max_diff_x = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                float md = 0.0f;
+                for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
+                return md;
+            };
+            auto run_read_x = [&](int tt, int qinj) {
+                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                for (int t = 0; t < tt; ++t) {
+                    qa[t].q8_down = d_qd;
+                    qa[t].q8_up = d_qu;
+                    qa[t].w_inject = qinj ? nullptr : d_inject;
+                    qa[t].q8_inject = qinj ? d_qi : nullptr;
+                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                    qa[t].q8_cnt = d_cnt;
+                }
+                check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "t1 R");
+                check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "t1 q poison");
+                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                check(cudaStreamSynchronize(stream), "t1 sync");
+                Snapshot s = snapshot();
+                std::vector<uint8_t> q((size_t) tt * (N / 32) * 36);
+                check(cudaMemcpy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost), "t1 q read");
+                if (!wrote) {
+                    std::printf("    *** AoS default read did not write at T=%d qinj=%d ***\n", tt, qinj);
+                    ++t1_bad;
+                }
+                return std::make_pair(std::move(s), std::move(q));
+            };
+            for (int qinj = 0; qinj < 2; ++qinj) {
+                auto base = run_read_x(1, qinj);
+                for (int tt = 2; tt <= T; ++tt) {
+                    auto win = run_read_x(tt, qinj);
+                    const bool d_ro = std::memcmp(base.first.r_out.data(), win.first.r_out.data(), (size_t) D * 4) != 0;
+                    const bool d_rs = std::memcmp(base.first.rs.data(), win.first.rs.data(), (size_t) HC * 4) != 0;
+                    const bool d_inj = std::memcmp(base.first.inject.data(), win.first.inject.data(), (size_t) HC * 4) != 0;
+                    const bool d_mx = std::memcmp(base.first.mixed.data(), win.first.mixed.data(), (size_t) N * 4) != 0;
+                    const bool d_qimg = std::memcmp(base.second.data(), win.second.data(), q1_bytes) != 0;
+                    if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
+                        std::printf("    *** AoS default T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                    tt, qinj,
+                                    max_diff_x(base.first.r_out, win.first.r_out, (size_t) D),
+                                    max_diff_x(base.first.rs, win.first.rs, (size_t) HC),
+                                    max_diff_x(base.first.inject, win.first.inject, (size_t) HC),
+                                    max_diff_x(base.first.mixed, win.first.mixed, (size_t) N),
+                                    d_qimg);
+                        ++t1_bad;
+                    }
+                }
+            }
+            set_soa_x(prev_soa_x ? saved_soa_x.c_str() : nullptr);
+            set_fast_x(prev_fast_x ? saved_fast_x.c_str() : nullptr);
+            std::printf("  fused GR AoS default T=1 vs T=2..8 token 0, both qinj: %s\n", t1_bad ? "FAIL" : "pass");
+            bad += t1_bad;
+        }
+#endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
         // Opt-in STRATA_HC_SOA128=1 parity:
         //   1. fused_gr_dequant_q8_0 bijection (0-ULP vs AoS for both q8_down and q8_up)
@@ -745,9 +831,11 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     }
                     cudaFree(d_bf_aos); cudaFree(d_bf_soa);
 
-                    // 2. T=1..8 0-ULP decode/verify parity vs AoS (both w_inject and q8_inject)
-                    for (int tt = 1; tt <= T && !soa_bad; ++tt) {
-                        for (int qinj = 0; qinj < 2 && !soa_bad; ++qinj) {
+                    // 2. T=1..8 0-ULP decode/verify parity vs AoS (both w_inject and q8_inject).
+                    //    Every T and qinj runs to completion (no early exit) and every field is reported, so one
+                    //    width cannot hide the others.
+                    for (int tt = 1; tt <= T; ++tt) {
+                        for (int qinj = 0; qinj < 2; ++qinj) {
                             Snapshot s_aos, s_soa;
                             std::vector<uint8_t> q_aos((size_t) tt * (N / 32) * 36);
                             std::vector<uint8_t> q_soa(q_aos.size());
@@ -775,13 +863,26 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                                     check(cudaMemcpy(q_soa.data(), d_q, q_soa.size(), cudaMemcpyDeviceToHost), "soa qsoa");
                                 }
                             }
-                            if (!soa_bad &&
+                            // compare only when both modes produced snapshots (!wrote breaks with empty vectors);
+                            // soa_bad stays counted so every T and qinj still reports its own diff
+                            if (!s_aos.rs.empty() && !s_soa.rs.empty() &&
                                 (std::memcmp(s_soa.r_out.data(), s_aos.r_out.data(), (size_t) tt * D * 4) != 0 ||
                                  std::memcmp(s_soa.rs.data(), s_aos.rs.data(), (size_t) tt * HC * 4) != 0 ||
                                  std::memcmp(s_soa.inject.data(), s_aos.inject.data(), (size_t) tt * HC * 4) != 0 ||
                                  std::memcmp(s_soa.mixed.data(), s_aos.mixed.data(), (size_t) tt * N * 4) != 0 ||
                                  std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0)) {
-                                std::printf("    *** STRATA_HC_SOA128 vs AoS T=%d qinj=%d DIFFER ***\n", tt, qinj);
+                                auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                                    float md = 0.0f;
+                                    for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
+                                    return md;
+                                };
+                                std::printf("    *** STRATA_HC_SOA128 vs AoS T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            tt, qinj,
+                                            max_diff(s_soa.r_out, s_aos.r_out, (size_t) tt * D),
+                                            max_diff(s_soa.rs, s_aos.rs, (size_t) tt * HC),
+                                            max_diff(s_soa.inject, s_aos.inject, (size_t) tt * HC),
+                                            max_diff(s_soa.mixed, s_aos.mixed, (size_t) tt * N),
+                                            std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0);
                                 ++soa_bad;
                             }
                         }
