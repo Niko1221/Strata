@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
+import { externalEnvironment } from './external-env.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
 import {
   DESIGN_AUDIT_EXPRESSION,
@@ -438,7 +439,7 @@ export function createVisualBrowserManager({
       '--disable-gpu-sandbox',
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(found.path, args, { env: externalEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     sess.proc = proc;
     sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
     proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
