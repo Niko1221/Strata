@@ -75,10 +75,19 @@ Two kinds of measurement on my own server:
   No weights were changed beyond these steps.
 - **Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S** (two-shard GGUF) with a native-experts pack, the shipped expert profile and
   Strata's Q2_0 MTP drafter with its default draft vocabulary. About 16,800 of 24,576 expert pairs fit in VRAM. The
-  files came from a ukisai repository that is no longer public, so I cannot give a revision. The standard run hashed
-  them: `9cdb79ad99ef066064628f13b67ace8ef077d02d9d3848a53b11d5c3cbe94332` and
-  `04e1f010edbeacbce3a8948abf0044e858d73a37fc74a0e58abeeff98cbe4f0f`. Before that they were checked only against their
-  own tensor directories, not against the publisher's hashes.
+  files were downloaded on 2026-10-16, and I cannot name their source revision. Their sha256s are
+  `9cdb79ad99ef066064628f13b67ace8ef077d02d9d3848a53b11d5c3cbe94332` and
+  `04e1f010edbeacbce3a8948abf0044e858d73a37fc74a0e58abeeff98cbe4f0f`. They are **not** the IQ3_S files in the public
+  [`ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF):
+  - The file names, sizes and tensor layout are the same.
+  - The sha256s match none of that repository's commits (there it is `46cb3996...` and `70ce6fb4...`).
+  - In a byte comparison at 1,000 places per shard, the routed gate/up experts and the other sampled tensors match.
+    Every sample in the expert down projections (`ffn_down_exps`) differs, and so does every sample in `ssm_out` and
+    `attn_output`.
+
+  So the Swift rows measure another build of this quant, not the published one. The Swift standard run's
+  `model.revision` text says the files came from "a ukisai Swift repo that is no longer public". That was my
+  guess when I started the run, and I have not confirmed it.
 - **Qwen3.8-Flash-Next UD-IQ4_XS** (standard runs only),
   [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) at revision
   `f5d175de2cf7f720d45d6064019a81fcf056e986`: the four `UD-IQ4_XS` shards and the repository's Q8_0 engram table
