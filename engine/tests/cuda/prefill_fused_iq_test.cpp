@@ -76,10 +76,12 @@ struct Pair {
 bool nvfp4_pair(const Pair& p) { return p.gu == GGML_TYPE_NVFP4 && p.d == GGML_TYPE_NVFP4; }
 bool mmq_ok(const Pair& p) { return !nvfp4_pair(p) && mmq::supported((int) p.gu) && mmq::supported((int) p.d); }
 
-// The trellis types (Gyro: TQ2_T 144, TQK6 145, TQK7 146; agentionai's ids) are outside the pinned ggml's type table: their sizes and their
+// The trellis types (Gyro: TQ2_T 144, TQK6 145, TQK7 146, Gyro-L's TQP6 148 and TQP7 149; agentionai's ids) are outside the pinned ggml's type table: their sizes and their
 // dequantization here, from the format definition (third_party/ggml/ggml-common-tq.h's header comment), not from the kernels' code.
-bool tq_type(ggml_type t) { return (int) t >= 144 && (int) t <= 146; }
-size_t type_size(ggml_type t) { return (int) t == 144 ? 34 : (int) t == 145 ? 26 : (int) t == 146 ? 30 : ggml_type_size(t); }
+bool tq_type(ggml_type t) { return ((int) t >= 144 && (int) t <= 146) || (int) t == 148 || (int) t == 149; }
+size_t type_size(ggml_type t) {
+    return (int) t == 144 ? 34 : (int) t == 145 ? 26 : (int) t == 146 ? 30 : (int) t == 148 ? 50 : (int) t == 149 ? 58 : ggml_type_size(t);
+}
 int64_t blck_size(ggml_type t) { return tq_type(t) ? 128 : ggml_blck_size(t); }
 size_t row_size(ggml_type t, int64_t n) { return (size_t) (n / blck_size(t)) * type_size(t); }
 float fp16_bits(uint16_t h) {   // IEEE half -> float
@@ -100,6 +102,19 @@ void tq_block(int t, const uint8_t* b, float* out, bool int8cb) {
     std::memcpy(&dh, b, 2);
     const float d = fp16_bits(dh);
     const uint8_t* qs = b + 2;
+    if (t == 148 || t == 149) {   // Gyro-L's pair trellis (TQP6 / TQP7): 64 steps of 2 weights; step t's state is the 16 stream bits from bit
+                                  // (63 - t) K of the circular stream of 64 K bits; its two weights the first pair of the TQ2_T entry, point x >> 21
+        const int Kp = t == 148 ? 6 : 7, nb = 64 * Kp;
+        auto pbit = [&](int i) { i %= nb; return (qs[i >> 3] >> (i & 7)) & 1; };
+        for (int st = 0; st < 64; ++st) {
+            uint32_t s = 0;
+            for (int k = 0; k < 16; ++k) s |= (uint32_t) pbit((63 - st) * Kp + k) << k;
+            const uint32_t pt = ((s & 0x7fffu) * 0x9e3779b1u) >> 21;
+            for (int c = 0; c < 2; ++c)
+                out[2 * st + c] = int8cb ? d * TQ_LUT_I8_SCALE * (float) (int8_t) (tq_lut_i8[pt] >> (8 * c)) : d * fp16_bits(tq_lut_f16[2 * pt + c]);
+        }
+        return;
+    }
     const int K = t == 145 ? 6 : t == 146 ? 7 : 8, nbits = 32 * K;
     auto bit = [&](int i) { i %= nbits; return (qs[i >> 3] >> (i & 7)) & 1; };
     for (int st = 0; st < 32; ++st) {
@@ -1124,9 +1139,9 @@ int main(int argc, char** argv) {
             return 77;
         }
         if (turing_only && !sm75_tq_on) {
-            if (fused::native_supported(145, 146) || fused::native_supported(144, 144))
+            if (fused::native_supported(145, 146) || fused::native_supported(144, 144) || fused::native_supported(148, 149))
                 throw std::runtime_error("--turing: trellis pairs must not be taken on 7.5 when STRATA_PF_FUSED_SM75_TQ is unset");
-            std::printf("--turing: STRATA_PF_FUSED_SM75_TQ unset -> TQK6 + TQK7 and TQ2_T + TQ2_T not taken (checked)\n");
+            std::printf("--turing: STRATA_PF_FUSED_SM75_TQ unset -> TQK6 + TQK7, TQ2_T + TQ2_T and TQP6 + TQP7 not taken (checked)\n");
         }
         // --no-kq (the STRATA_PF_FUSED_Q8D entry): a device or build where the i-quant / Q8_0 pairs are not covered without the K-quant switch
         // (gfx11, or the switch unset) skips instead of failing
@@ -1198,6 +1213,10 @@ int main(int argc, char** argv) {
             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},
+#if !defined(__HIPCC__)
+            // Gyro-L (TQP6 gate/up, TQP7 down: the pair trellis): STRATA_PF_FUSED_TQ=1 only, CUDA (sm_80+, and Turing with STRATA_PF_FUSED_SM75_TQ=1)
+            {(ggml_type) 148, (ggml_type) 149, "TQP6 + TQP7"},
+#endif
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS, "IQ down IQ2_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XS, "IQ down IQ2_XS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "IQ down IQ2_S"},
