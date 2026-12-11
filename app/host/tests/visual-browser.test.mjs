@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
@@ -25,6 +26,41 @@ test('a browser that hands its start to a new process (pending update) is found 
     const src = readFileSync(new URL('../server/visual-browser.mjs', import.meta.url), 'utf8');
     assert.match(src, /if \(code === 0\) return;/, 'an exit with code 0 is a hand-over, not a failure');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a system browser inherits the environment recorded before AppImage hooks', { skip: process.platform !== 'linux' }, async (t) => {
+  const browser = findBrowser();
+  if (!browser.found) return t.skip('No system browser is installed');
+
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-env-'));
+  const page = join(dir, 'index.html');
+  writeFileSync(page, '<h1>External environment probe</h1>');
+  const wrapper = join(dir, 'browser');
+  writeFileSync(wrapper, `#!/bin/sh
+[ -z "$APPDIR" ] && [ "$STRATA_TEST_BROWSER_ENV" = original ] || exit 127
+exec "$STRATA_TEST_BROWSER" "$@"
+`, { mode: 0o700 });
+
+  const original = { PATH: process.env.PATH, HOME: process.env.HOME, STRATA_TEST_BROWSER: browser.path, STRATA_TEST_BROWSER_ENV: 'original' };
+  const changed = {
+    APPDIR: dir,
+    STRATA_TEST_BROWSER_ENV: 'appimage',
+    STRATA_ORIGINAL_ENV: Buffer.from(Object.entries(original).map(([k, v]) => `${k}=${v}\0`).join('')).toString('base64'),
+  };
+  const saved = Object.fromEntries(Object.keys(changed).map(key => [key, process.env[key]]));
+  Object.assign(process.env, changed);
+  const manager = createVisualBrowserManager({ findBrowserImpl: () => ({ ...browser, path: wrapper }) });
+  try {
+    const result = await manager.open('appimage-env', { url: pathToFileURL(page).href, workspacePath: dir });
+    assert.match(result.text, /External environment probe/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await manager.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('validateBrowserTarget blocks cloud metadata, internal Strata ports, and outside-workspace file:// URLs', () => {
