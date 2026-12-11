@@ -113,6 +113,13 @@ measured requests took 1 min 50 s, against 2 min 32 s for the Q8_0 run of the sa
 of the individual cases, and both runs are `truncated` on every performance case (the 512-token cap with reasoning still
 running).
 
+**Hardware that explains these numbers.** The card sits on a **Gen3 x8** link (the engine's own probe: 6.9 GB/s
+host-to-device), the RAM is 2 x 32 GB DDR4 ECC **running at 2133 MT/s** in 2 of the platform's 4 channels, and
+95.7-97.8 % of the expert lookups came from the 9.36 GiB VRAM expert cache. The full part list, and which part
+contributes to which number, is in [the community report of this configuration](../2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl/README.md#cpu-memory-and-the-pcie-link-detail-the-generated-block-does-not-carry).
+
+
+
 **Provenance and integrity.** All model files come from the installer (`./setup.sh --setup`, option 12); Strata's own
 `qwen4_split_gguf` and `iq_pack` produced `trunk40-UD-IQ3_XXS.gguf` and the pack, with the digests in the `.prepared.json`
 files beside them, and `expert-profile-40x256.bin` is the profile setup ships. The engine is the untouched prebuilt

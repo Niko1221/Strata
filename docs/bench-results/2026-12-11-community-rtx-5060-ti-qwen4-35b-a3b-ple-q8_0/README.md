@@ -17,6 +17,23 @@ the commit is known — `2b280a170` on 0.2.29 — but the tree is a git **worktr
 reported "not a git checkout". The tree carries local patches on `terminal/serve/` (streaming tool-call parser only); the
 engine binary is the untouched prebuilt component. Background load is the one recorded above, not "not recorded".
 
+### CPU, memory and the PCIe link (detail the generated block does not carry)
+
+| Part | What it is |
+| --- | --- |
+| GPU | NVIDIA GeForce RTX 5060 Ti 16 GB, compute capability 12.0, 180 W power limit, max graphics clock 3090 MHz, driver 595.112.07, CUDA 13.2. The engine gave 9.36 GiB of VRAM to the expert cache (7264 slots) and reported 771 MiB free after the cache was written. |
+| PCIe link | **Gen3 x8** negotiated, with the engine's own probe measuring **6.9 GB/s** host-to-device. The card is a PCIe 5.0 x8 part, so on this board it runs at roughly a quarter of its interface. (`nvidia-smi` reads Gen1 x8 when the card is idle - that is ASPM downclocking, not the working link.) |
+| CPU | Intel Xeon E5-2699 v3: 18 cores / 36 threads, one socket, one NUMA node, 2.3 GHz base (lscpu reports 1.2-3.6 GHz), 45 MiB L3, 18 x 256 KiB L2, AVX2 but **no AVX-512**. It also runs the vision encoder (mmproj, 16 threads) and the engine's host-side work. |
+| RAM | 64 GB, i.e. 2 x 32 GB Samsung M393A4K40BB2-CTD DDR4 **ECC RDIMM**, rated 2667 MT/s but **running at 2133 MT/s** (the E5 v3 ceiling), one module in each of two bank groups (`NODE 1`, `NODE 2`), i.e. two of the platform's four channels: ~34 GB/s theoretical instead of ~68. 20.3 GiB of it holds the pinned PLE table and 13.2 GiB the expert arena. |
+| Storage | SanDisk SSD PLUS 2000GB, SATA 3.2 at 6.0 Gb/s (SATA III, ~550 MB/s class), holding the 16.7 GB trunk, the PLE file and the pack. |
+
+**What each part shows up in** (reasoning from the engine's own counters, not isolated experiments - one machine cannot separate CPU from memory bandwidth):
+
+- **Decode**, the 134-138 tok/s above: GPU compute plus the **95.7-97.8 %** of expert lookups the engine served from the 9.36 GiB VRAM cache in these runs; the 2.2-4.3 % misses are what put the link and the RAM on the path. Nothing is CPU-bound, which is why a 2.3 GHz Haswell with half the memory channels populated does not visibly lose decode against faster hosts.
+- **Prompt/prefill**, 2734-3037 tok/s: 16358 tokens at 3037 tok/s is 5.39 s, which is exactly the 5.35 s first-token time - the prompt read *is* the latency. This is where PCIe and RAM bandwidth matter most, because every miss crosses them; a Gen5 x8 slot (32 GB/s) would give the miss path about four times the width.
+- **PLE lock**, 68.3 s for the 21.8 GB table (~320 MB/s) and 34.0 s for the 11.5 GB one (~338 MB/s): disk-bound, i.e. the SATA SSD. That is the clearest single-part contribution in this dataset.
+- **Capacity, not speed**, is what the RAM partly decides here: 20.3 GiB locked plus a 13.2 GiB arena leaves about 11 GiB free, and the Q4_K_XL partner table frees 9.6 GiB of that.
+
 ## Model and configuration
 
 - Model and quantization: `Qwen4-35B-A3B`, `UD-IQ3_XXS` trunk (40 layers, 256 experts per layer) with the PLE/engram
