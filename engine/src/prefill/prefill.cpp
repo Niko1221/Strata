@@ -73,6 +73,9 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_engine.hpp"
+#endif
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -1629,6 +1632,9 @@ struct Prefill::Impl {
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
+#ifdef STRATA_HAVE_FITQ
+    const strata::kernels::FitqMoeStore* fitq_moe = nullptr;
+#endif
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
@@ -1878,6 +1884,9 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
+#ifdef STRATA_HAVE_FITQ
+void Prefill::set_fitq_moe(const strata::kernels::FitqMoeStore* m) { impl_->fitq_moe = m; }
+#endif
 Prefill::~Prefill() {
     clear_taps();
     release();
@@ -2730,7 +2739,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+#ifdef STRATA_HAVE_FITQ
+    if (!m.stager && (src != nullptr || m.fitq_moe == nullptr)) {
+#else
     if (!m.stager) {
+#endif
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
         const char* stv = std::getenv("STRATA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
@@ -2764,7 +2777,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
     }
-    pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
+    if (m.stager) pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
     if (!m.warmer && src != nullptr && src->warms()) {
         const char* wv = std::getenv("STRATA_PREFILL_WARM");
         if (wv != nullptr && std::atoi(wv) != 0) {
@@ -6258,9 +6271,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         return true;
                     };
-                    // Only the router needs to finish before readback. Queue the shared expert afterwards
-                    // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
-                    const bool defer_shared = !stream_all && stream_ahead_enabled();
+                    const bool defer_shared =
+#ifdef STRATA_HAVE_FITQ
+                        m.fitq_moe == nullptr &&
+#endif
+                        !stream_all && stream_ahead_enabled();
                     if (!defer_shared && !shared_expert()) return false;
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -6349,6 +6364,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool cpu_cold = false;                // auto: one-time costs in the window (no reading)
 #if STRATA_EXPERT_NIBBLE_BUILT
                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
+#endif
+#ifdef STRATA_HAVE_FITQ
+                    if (m.fitq_moe != nullptr) {
+                        if (m.f16_io) m.fitq_moe->run_prefill_f32((int) l, (int) T, m.mixed, m.ids, m.Dm, m.slot_dev, m.cs);
+                        else m.fitq_moe->run_prefill((int) l, (int) T, m.mixed_bf, m.ids, m.Dm, m.slot_dev, m.cs);
+                    } else
 #endif
                     if (fused_l) {
                         constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;

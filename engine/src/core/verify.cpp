@@ -74,6 +74,9 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_engine.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -1155,7 +1158,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
         return false;
     }
+#ifdef STRATA_HAVE_FITQ
+    if (fitq_moe_ == nullptr && (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr))) {
+#else
     if (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr)) {
+#endif
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with "
               "--expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above "
               "says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, "
@@ -1624,6 +1631,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     all_resident_ = false;
     ar_off_ = false;
     h_res_ = hits.h_res;
+#ifdef STRATA_HAVE_FITQ
+    if (fitq_moe_ != nullptr && fitq_moe_->loaded()) {
+        all_resident_ = true;
+    }
+#endif
     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -3388,7 +3400,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ == nullptr && ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+#else
             if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+#endif
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
                 lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
@@ -3496,7 +3512,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+                    #ifdef STRATA_HAVE_FITQ
+                    if (fitq_moe_ == nullptr && ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+#else
                     if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+#endif
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
@@ -3549,12 +3569,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               strata::core::tail_skip_rank(), cs);
         }
         if (ar_on()) {
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ == nullptr) {
+#endif
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+#ifdef STRATA_HAVE_FITQ
+            }
+#endif
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -3673,6 +3699,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
         }
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe_ != nullptr) {
+            // FITQ fuses FWHT + int8 activation quantization inside FitqMoeStore::run_decode
+        } else
+#endif
         if (strata::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
@@ -3801,6 +3832,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                     return false;
                 }
+            } else
+#endif
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ != nullptr) {
+                fitq_moe_->run_decode((int) l, n, mixed_ + (size_t) tb * N, ids_ + (size_t) tb * K, parts_out, cs);
             } else
 #endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);

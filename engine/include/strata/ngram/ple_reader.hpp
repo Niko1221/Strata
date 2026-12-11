@@ -61,6 +61,16 @@ public:
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+
+    struct ShardSpan {
+        uint64_t row_start = 0;
+        uint64_t row_count = 0;
+        uint64_t file_offset = 0;
+    };
+    /// Open a sharded table (e.g. FITQ 1.0 int8row PLE shards inside a .fitq container) for direct O_DIRECT reads.
+    bool open_sharded(const std::string& path, const std::vector<ShardSpan>& shards, uint64_t n_rows,
+                      uint32_t max_inflight, uint64_t cache_rows, std::string& err,
+                      bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

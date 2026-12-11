@@ -110,6 +110,10 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/core/fitq_reader.hpp"
+#include "strata/kernels/fitq_engine.hpp"
+#endif
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
@@ -841,6 +845,7 @@ struct Options {
     /// combination recorded in bench/results/2026-09-23-attention-ple plus the native indexer, and never the
     /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
     std::string native_preset;
+    std::string fitq;                  ///< --fitq PATH: native FITQ 1.0 checkpoint
     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
     std::string embd_gguf;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
@@ -1265,6 +1270,7 @@ void usage() {
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --fitq PATH          native FITQ 1.0 model file (replaces --pack and --native)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -4067,6 +4073,7 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--fitq") o.fitq = next("--fitq");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -5562,6 +5569,30 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    const bool fitq_mode = !o.fitq.empty();
+    if (fitq_mode) {
+#ifndef STRATA_HAVE_FITQ
+        std::fprintf(stderr, "strata generate: --fitq requires a CUDA build with FITQ support\n");
+        return 2;
+#else
+        if (o.pack == "pack/full") o.pack.clear();
+        o.native_preset.clear();
+        o.native_head_gguf.clear();
+        o.native_dense_gguf.clear();
+        o.stream_token = true;
+        o.gr_native_mmvf = true;
+        o.native_bf16 = o.native_bf16_extra = true;
+        o.native_ple_key = false;
+        o.native_moe_combine = o.native_gdn = o.native_router = true;
+        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        o.expert_cache = 0;
+        o.mmap_experts = false;
+        o.expert_profile.clear();
+        o.adapt_every = 0;
+        o.adapt_swaps = 0;
+        o.no_pool = true;
+#endif
+    }
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -5663,7 +5694,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
-    if (!o.no_ple && o.ple_gguf.empty()) {
+    if (!o.no_ple && o.ple_gguf.empty() && !fitq_mode) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
@@ -5854,7 +5885,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
+    if (!fitq_mode) {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -5913,7 +5944,7 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const bool native_pack = fitq_mode || strata::kernels::cpu::expert_layout().native;
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -6249,8 +6280,111 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+#ifdef STRATA_HAVE_FITQ
+    strata::core::FitqFile fitq_file;
+    strata::kernels::FitqMoeStore fitq_moe;
+    std::vector<strata::kernels::PleTable::FitqShard> fitq_ple_shards;
+    uint64_t fitq_ple_rows = 0;
+    std::string fitq_ple_shm_key;
+    bool fitq_native_ple = false;
+    if (fitq_mode) {
+        const auto ft0 = std::chrono::steady_clock::now();
+        if (!fitq_file.open(o.fitq, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ opened %s (%zu tensors, %.0f ms)\n",
+                     o.fitq.c_str(), fitq_file.tensors().size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count());
+        // Load PLE hash constants directly from the FITQ container
+        {
+            auto read_u64 = [&](const char* name, std::vector<uint64_t>& out) -> bool {
+                const auto* rec = fitq_file.find(name);
+                if (!rec || !rec->data.present() || rec->data.size % 8 != 0) return false;
+                std::string perr;
+                const uint8_t* ptr = fitq_file.part_ptr(rec->data, perr);
+                if (!ptr) return false;
+                const size_t n = static_cast<size_t>(rec->data.size / 8);
+                out.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t v = 0;
+                    std::memcpy(&v, ptr + i * 8, 8);
+                    out[i] = static_cast<uint64_t>(v);
+                }
+                return true;
+            };
+            std::vector<uint64_t> pm, pv, po;
+            if (read_u64("model.language_model.layers.1.ple.ple_embedding.layer_multipliers", pm) &&
+                read_u64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes", pv) &&
+                read_u64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets", po)) {
+                std::string perr;
+                if (!strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
+                    std::fprintf(stderr, "strata generate: FITQ PLE hash constants unusable: %s\n", perr.c_str());
+                    return 1;
+                }
+            }
+        }
+        // Discover embedded int8row PLE shards so --ple-gguf is optional in --fitq mode
+        if (o.ple_gguf.empty() && !o.no_ple) {
+            std::vector<std::pair<int, const strata::core::FitqTensor*>> found;
+            for (const auto& kv : fitq_file.tensors()) {
+                const std::string& nm = kv.first;
+                const size_t pos = nm.find("ngram_embedding.shard_");
+                if (pos != std::string::npos && nm.ends_with(".weight") &&
+                    kv.second.kind == strata::core::FitqKind::Int8Row &&
+                    kv.second.shape.size() == 2 && kv.second.shape[1] == (int64_t) strata::kernels::PLE_HEAD_DIM &&
+                    kv.second.u8.present() && kv.second.scale.present()) {
+                    const int sidx = std::atoi(nm.c_str() + pos + 22);
+                    found.emplace_back(sidx, &kv.second);
+                }
+            }
+            if (!found.empty()) {
+                std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                uint64_t row_cur = 0;
+                const uint64_t base = fitq_file.payload_base();
+                fitq_ple_shards.reserve(found.size());
+                for (const auto& kv : found) {
+                    const auto* t = kv.second;
+                    const uint64_t rc = (uint64_t) t->shape[0];
+                    fitq_ple_shards.push_back(strata::kernels::PleTable::FitqShard{
+                        row_cur, rc, base + t->u8.offset, base + t->scale.offset});
+                    row_cur += rc;
+                }
+                fitq_ple_rows = row_cur;
+                fitq_native_ple = true;
+                std::error_code ec;
+                const auto canon = std::filesystem::weakly_canonical(o.fitq, ec).string();
+                const auto mt = std::filesystem::last_write_time(o.fitq, ec).time_since_epoch().count();
+                uint64_t h = 14695981039346656037ull;
+                auto mix = [&](const void* ptr, size_t len) {
+                    const auto* b = static_cast<const uint8_t*>(ptr);
+                    for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+                };
+                mix(canon.data(), canon.size());
+                const uint64_t fsz = fitq_file.file_size();
+                mix(&fsz, sizeof fsz);
+                mix(&mt, sizeof mt);
+                char hex[20];
+                std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) h);
+                fitq_ple_shm_key = hex;
+            }
+        }
+    }
+#endif
     strata::core::NativeEmbed native_embed;
-    if (native_pack) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        const auto embed_t0 = std::chrono::steady_clock::now();
+        if (!native_embed.load_fitq(fitq_file, g.n_embd, g.n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::set_native_embed(&native_embed);
+        std::fprintf(stderr, "strata generate: FITQ token embedding Q8_0 in mapped host memory (%.0f MiB, %.2f s)\n",
+                     (double) native_embed.bytes() / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+#endif
+    } else if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -6285,7 +6419,7 @@ int main(int argc, char** argv) {
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
-        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+        if (native_pack && !fitq_mode && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6486,10 +6620,17 @@ int main(int argc, char** argv) {
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    const bool hc_q8 = !fitq_mode && hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        if (!strata::core::WeightTable::fitq_pool_bytes(fitq_file, (int) g.n_layers, pool_bytes, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+#endif
+    } else if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6540,7 +6681,14 @@ int main(int argc, char** argv) {
         return s;
     };
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        if (!wt.load_fitq(fitq_file, arena, pool_bytes, (int) g.n_layers, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+#endif
+    } else if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6764,6 +6912,38 @@ int main(int argc, char** argv) {
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    const bool use_fitq_native_ple =
+#ifdef STRATA_HAVE_FITQ
+        fitq_native_ple;
+#else
+        false;
+#endif
+    const bool use_ple = !o.ple_gguf.empty() || use_fitq_native_ple;
+    strata::kernels::PleIoOptions fitq_ple_pio;
+    if (use_ple && use_fitq_native_ple) {
+        fitq_ple_pio.mode = strata::kernels::PleIo::Direct;
+        fitq_ple_pio.max_inflight = (uint32_t) o.ple_inflight;
+        fitq_ple_pio.cache_rows = (uint64_t) o.ple_row_cache;
+        fitq_ple_pio.io_thread = !o.ple_sync_submit;
+        const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
+        const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
+        fitq_ple_pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+        fitq_ple_pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+        if (!fitq_ple_pio.io_thread) fitq_ple_pio.keepalive_ms = 0;
+        if (!wire_ple(wt)) return 1;
+        ss.ple.consts = ple_consts_run;
+        ss.ple.table = &ple_table;
+        ss.ple.token = &ss.ple_token;
+        ss.ple.prev = ss.ple_prev;
+        ss.ple.emb_host = ple_emb_host.data();
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+            return 1;
+        }
+        ss.ple.emb_dev = ple_emb_dev;
+        ss.ple.scratch = ple_scratch;
+    }
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -7017,7 +7197,7 @@ int main(int argc, char** argv) {
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
-    } else {
+    } else if (!use_fitq_native_ple) {
         std::fprintf(stderr,
                      "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
@@ -9115,7 +9295,54 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (fitq_mode && !multi_gpu) {
+#ifdef STRATA_HAVE_FITQ
+        const auto head_t0 = std::chrono::steady_clock::now();
+        if (!native_head.load_fitq(fitq_file, g.n_embd, n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ native Q8_0 head, %llu bytes, in %.2f s\n",
+                     (unsigned long long) native_head.weight_bytes(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+        const auto moe_t0 = std::chrono::steady_clock::now();
+        if (!fitq_moe.load(fitq_file, (int) g.n_layers, (int) g.n_expert, (int) g.n_expert_used,
+                           (int) g.n_embd, (int) g.n_ff, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ routed MoE (%d layers x %d experts) loaded: %.2f GiB weights + %.1f MiB work in %.1f s\n",
+                     (int) g.n_layers, (int) g.n_expert,
+                     (double) fitq_moe.weight_bytes() / 1073741824.0,
+                     (double) fitq_moe.work_bytes() / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - moe_t0).count());
+        fitq_file.close();
+        if (fitq_native_ple) {
+            const auto ple_t0 = std::chrono::steady_clock::now();
+            if (!ple_table.open_fitq_sharded(o.fitq, fitq_ple_shards, fitq_ple_rows, fitq_ple_shm_key, err, fitq_ple_pio)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
+                if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                    std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but FITQ table has %llu rows\n",
+                                 h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]),
+                                 (unsigned long long) ple_table.rows());
+                    return 1;
+                }
+            }
+            if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+            const double ple_open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count();
+            if (std::getenv("STRATA_PLE_PROBE") == nullptr) {
+                const double rps = ple_direct_rows_per_s(ple_table);
+                std::fprintf(stderr, "strata generate: PLE native FITQ direct read probe: %.0f rows/s (%.2f s open, %s)\n",
+                             rps, ple_open_s, rps >= 15000.0 ? "fine" : "slow");
+            }
+            std::fprintf(stderr, "strata generate: PLE on (native FITQ int8row, shared /dev/shm scales), table %llu rows (%zu shards) of %s\n",
+                         (unsigned long long) ple_table.rows(), fitq_ple_shards.size(), o.fitq.c_str());
+        }
+#endif
+    } else if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -9413,7 +9640,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    for (bool again = true; again;) {
+    for (bool again = !fitq_mode; again;) {
     again = false;
 #if defined(STRATA_HAVE_Q4S)
     if (strata::kernels::cpu::expert_layout().sk) {
@@ -14149,7 +14376,10 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe.loaded()) sp.set_fitq_moe(&fitq_moe);
+#endif
+            if (!sp.init(wt, g, ss, prefill_src, fitq_mode ? nullptr : &xcache, host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
@@ -14652,6 +14882,9 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe.loaded()) ver_b.set_fitq_moe(&fitq_moe);
+#endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -14669,6 +14902,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) ver.set_fitq_moe(&fitq_moe);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -15167,7 +15403,7 @@ int main(int argc, char** argv) {
                 in.native_dense = o.native_dense_gguf;
                 in.native_head = o.native_head_shards;
                 in.embedding = o.embd_gguf;
-                in.ple = o.ple_gguf;
+                in.ple = !o.ple_gguf.empty() ? o.ple_gguf : (use_fitq_native_ple ? o.fitq : std::string{});
                 in.pack = o.pack;
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
@@ -26394,6 +26630,9 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) prefill.set_fitq_moe(&fitq_moe);
+#endif
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -26780,7 +27019,7 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (thits.d_res == nullptr && !fitq_mode) {
             std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
@@ -26801,6 +27040,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) ver.set_fitq_moe(&fitq_moe);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -28097,7 +28339,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) (srcp ? srcp->reads() : 0));
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());

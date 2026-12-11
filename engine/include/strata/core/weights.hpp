@@ -34,6 +34,7 @@
 #include <vector>
 
 namespace strata::core {
+class FitqFile;
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
@@ -155,6 +156,10 @@ public:
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
+    static bool fitq_pool_bytes(const FitqFile& file, int n_layers, uint64_t& out, std::string& err,
+                                int layer_lo = 0, int layer_hi = -1);
+    bool load_fitq(const FitqFile& file, void* arena_base, uint64_t arena_bytes, int n_layers,
+                   std::string& err, int layer_lo = 0, int layer_hi = -1);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
