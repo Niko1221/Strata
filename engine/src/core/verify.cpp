@@ -288,6 +288,23 @@ inline bool g_qfuse_hc() {
     return on;
 #endif
 }
+
+// STRATA_FITQ_SHARED_OVERLAP (default ON on CUDA FITQ builds; =0 disables): fork the dense shared
+// expert onto a dedicated high-priority non-blocking side stream (`fitq_sh_cs_`) via CUDA-graph-safe
+// fork/join events so it overlaps concurrently with FitqMoeStore::run_decode on the main stream.
+// Residual accumulation runs strictly after the join event, keeping outputs bit-identical to =0.
+// Overlap pattern inspired by GPTware TensorFold (Copyright 2026 GPTware / TensorFold contributors, Apache-2.0).
+[[maybe_unused]] inline bool fitq_shared_overlap_on() {
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FITQ_SHARED_OVERLAP");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -833,6 +850,9 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (fitq_sh_cs_) cudaStreamSynchronize(fitq_sh_cs_);
+#endif
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -893,6 +913,9 @@ Verifier::~Verifier() {
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (fitq_sh_cs_) cudaStreamDestroy(fitq_sh_cs_);
+#endif
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
@@ -1607,6 +1630,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    {
+        int f_lo = 0, f_hi = 0;
+        const bool f_has_prio = cudaDeviceGetStreamPriorityRange(&f_lo, &f_hi) == cudaSuccess && f_lo != f_hi;
+        if (!f_has_prio) (void) cudaGetLastError();
+        if (cudaStreamCreateWithPriority(&fitq_sh_cs_, cudaStreamNonBlocking, f_has_prio ? f_hi : 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            fitq_sh_cs_ = nullptr;
+        }
+    }
+#endif
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -1880,6 +1914,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+    bool sh_forked_[2] = {false, false};   // per group: shared expert (or l2pf) forked onto side stream
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     struct Sh9State {
         bool active = false;
@@ -3512,20 +3547,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         sh9_[grp] = {};
 #endif
-        const bool sh_fork =
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            !sh9_want &&
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool fitq_sh_fork = fitq_moe_ != nullptr && fitq_shared_overlap_on() && !prof_on_ &&
+                                  fitq_sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+#else
+        const bool fitq_sh_fork = false;
 #endif
-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+        const bool sh_fork =
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            (fitq_moe_ != nullptr) ? fitq_sh_fork :
+#endif
+            (
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                !sh9_want &&
+#endif
+                sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr);
+        sh_forked_[grp] = sh_fork;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp].forked = sh_fork;
 #endif
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        cudaStream_t sh_stream = sh_fork ? (fitq_sh_fork ? fitq_sh_cs_ : sh_cs_) : cs;
+#else
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
+#endif
         if (sh_fork && !sh_fork_late) {
             note_prio_fork(cs);
             cudaEventRecord(ev_fork_, cs);
-            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            cudaStreamWaitEvent(sh_stream, ev_fork_, 0);
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
@@ -3696,7 +3746,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (sh_fork_late) {
                 note_prio_fork(cs);
                 cudaEventRecord(ev_fork_, cs);
-                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+                cudaStreamWaitEvent(sh_stream, ev_fork_, 0);
             }
         }
         stamp(l, 17, grp);
@@ -3773,8 +3823,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
             if (sh_fork) {
-                note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
+                note_prio_tail(sh_stream, fitq_sh_fork ? 1 : -1);
+                cudaEventRecord(ev_join_, sh_stream);
             }
         }
 #ifdef STRATA_HAVE_FITQ
@@ -3932,6 +3982,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
+                sh_forked_[grp] = true;
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
@@ -4001,6 +4052,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
+                sh_forked_[grp] = true;
             }
             if (device_plan_ && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -4039,12 +4091,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            sh9_[grp].forked &&
-#endif
-            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+        if (sh_forked_[grp]) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
+            sh_forked_[grp] = false;
         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp] = {};
@@ -4604,7 +4653,7 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     unsigned long long iflags = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
+    if (use_graph_node_prio()) {   // STRATA_GRAPH_PRIO or FITQ high-priority shared-expert side stream
         apply_node_priorities(graph, T);
         iflags = cudaGraphInstantiateFlagUseNodePriority;
     }
@@ -6818,9 +6867,19 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
 // STRATA_GRAPH_PRIO: the capture-time notes.  A fork note keeps cs's current tail (the node the branch's first kernel
 // will depend on); a tail note keeps a priority stream's current tail and the priority its nodes should run at
 // (1 = the device's highest, -1 = its lowest).  No-ops with the switch off, outside a capture, and on HIP / Metal.
+bool Verifier::use_graph_node_prio() const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (graph_prio_on()) return true;
+#ifdef STRATA_HAVE_FITQ
+    if (fitq_moe_ != nullptr && fitq_shared_overlap_on() && fitq_sh_cs_ != nullptr) return true;
+#endif
+#endif
+    return false;
+}
+
 void Verifier::note_prio_fork(cudaStream_t from) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
+    if (!use_graph_node_prio()) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     size_t nd = 0;
@@ -6836,7 +6895,7 @@ void Verifier::note_prio_fork(cudaStream_t from) {
 
 void Verifier::note_prio_tail(cudaStream_t on, int prio) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
+    if (!use_graph_node_prio()) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
     size_t nd = 0;

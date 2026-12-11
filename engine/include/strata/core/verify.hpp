@@ -639,6 +639,7 @@ private:
 #endif
     void note_prio_fork(cudaStream_t from);
     void note_prio_tail(cudaStream_t on, int prio);
+    bool use_graph_node_prio() const;
     void apply_node_priorities(cudaGraph_t graph, int T);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);
@@ -797,6 +798,9 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    cudaStream_t fitq_sh_cs_ = nullptr;  ///< High-priority non-blocking side stream overlapping dense shared expert with FitqMoeStore
+#endif
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
