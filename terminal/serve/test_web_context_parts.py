@@ -22,11 +22,15 @@ def function_source(text: str, name: str) -> str:
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class ContextParts(unittest.TestCase):
-    def run_js(self, body: str):
+    def run_js(self, body: str, *, formatters: bool = False):
         app = (WEB / "app.js").read_text(encoding="utf-8")
+        if formatters:
+            prelude = app[app.index("const fmt = "):app.index("const gb = ")]
+        else:
+            prelude = "const kfmt = (n) => String(n); const ctxfmt = (n) => String(n);\n"
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, textContent: '', hidden: false, dataset: {}, style: {}, attrs: {},\n"
                   "  setAttribute(k, v) { this.attrs[k] = v; }, classList: {set: new Set(), toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); }}});\n"
-                  "const kfmt = (n) => String(n); const ctxfmt = (n) => String(n);\n"
+                  + prelude
                   + function_source(app, "contextParts") + function_source(app, "renderContext") + body)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "context_parts.js"
@@ -84,6 +88,15 @@ process.stdout.write(JSON.stringify({cached: seg('cached'), read: seg('read'), a
         self.assertEqual(got["read"], [94.2, -47.1])
         self.assertEqual(got["answer"], [47.1, -141.4])
         self.assertEqual((got["pct"], got["sub"], got["now"], got["legend"], got["note"]), ("80%", "800 / 1000", ["answer"], ["200", "400", "200", "200"], True))
+
+    def test_the_fraction_uses_one_thousand_on_both_sides(self):
+        # 524288 is 512 x 1024. A decimal "520k" next to that binary "512K" reads as past the window.
+        got = self.run_js("""renderContext({state: "idle"}, {max_context: 524288, gen: 1},
+{prompt_tokens: 520138, output_tokens: 29, gen: 1}, "idle");
+process.stdout.write(JSON.stringify({sub: els['ctx-sub'].textContent, pct: els['ctx-pct'].textContent,
+  tone: els['ctx-pct'].dataset.tone}));""", formatters=True)
+        self.assertEqual(got["sub"], "520k / 524k")
+        self.assertEqual((got["pct"], got["tone"]), ("99%", "warn"))
 
     def test_the_legend_and_its_words(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
