@@ -43,6 +43,7 @@ class Ctx:
     move_data: bool = False
     retune: bool = False
     restart: bool = False
+    guided_extra: dict[str, str] = field(default_factory=dict)
     pending_save: str | None = None          # the preset name "Save as a preset and launch" saves once nothing blocks the launch
     notes: list[str] = field(default_factory=list)
     start_own_files: bool = False
@@ -453,14 +454,15 @@ class LaunchApp(App):
         self.current = step_id
         self.show(SCREENS[step_id]())
 
+    def _choose_settings(self, settings: S.LaunchSettings) -> None:
+        guided = self.ctx.guided_extra
+        settings.extra = {key: value for key, value in settings.extra.items() if key not in guided} | guided
+        self.ctx.settings = settings
+
     def begin_setup(self, *, preset: str | None = None, own_files: bool = False) -> None:
         self.ctx.tune_chosen = False
         self.ctx.fresh_setup = not preset
-        if preset:
-            s = store.load(preset)
-            self.ctx.settings = s
-        else:
-            self.ctx.settings = S.LaunchSettings()
+        self._choose_settings(store.load(preset) if preset else S.LaunchSettings())
         self.ctx.start_own_files = own_files
         self.ctx.picked_in_list = False
         self.ctx.invalidate_rows()
@@ -484,8 +486,7 @@ class LaunchApp(App):
 
     # ---- starting
     def start_preset(self, name: str) -> None:
-        s = store.load(name)
-        self.ctx.settings = s
+        self._choose_settings(store.load(name))
         self.run_launch()
 
     def show(self, screen) -> None:
@@ -624,8 +625,16 @@ class LaunchApp(App):
         self._save_pending()                         # a runner that never asked (nothing was running) still saves what was chosen
         s = self.ctx.settings
         try:
-            if s.name and store.load(s.name, missing_ok=True) is not None:
-                store.save(s, s.name)
+            saved = store.load(s.name, missing_ok=True) if s.name else None
+            if saved is not None:
+                # Command-line choices are for this start. Explicit saves above have already captured the chosen settings.
+                extra = dict(s.extra)
+                for key, value in self.ctx.guided_extra.items():
+                    if extra.get(key) == value:
+                        extra.pop(key)
+                        if key in saved.extra:
+                            extra[key] = saved.extra[key]
+                store.save(s.copy(extra=extra), s.name)
                 store.touch_used(s.name)
         except Exception:                                # noqa: BLE001
             pass
@@ -695,7 +704,7 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
 
 def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None, feed: str | None = None, auto_run: bool = False,
             save: bool = False, open_page: bool = False, move_data: bool = False, retune: bool = False,
-            restart: bool = False) -> int:
+            restart: bool = False, guided_extra: dict[str, str] | None = None) -> int:
     """Open the launch screens. `settings` given and `auto_run`: skip the questions and go straight to the run."""
     catalog = catalog or Catalog()
     print("Looking at this computer…", flush=True)
@@ -711,6 +720,7 @@ def run_tui(settings: S.LaunchSettings | None, *, catalog: Catalog | None = None
         if save:
             store.save(s, s.name)
     ctx = Ctx(catalog=catalog, computer=computer, rows=rows, settings=s, glyphs=Glyphs(), feed=feed, move_data=move_data, retune=retune, restart=restart,
+              guided_extra=dict(guided_extra or {}),
               probe_offline=True)
     app = LaunchApp(ctx, auto_run=auto_run)
     result = app.run()

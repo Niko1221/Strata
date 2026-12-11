@@ -530,6 +530,23 @@ class WddmReserve(unittest.TestCase):
         self.assertEqual(args.count("--vram-reserve"), 1)
         self.assertEqual(args[args.index("--vram-reserve") + 1], "2048")
 
+    def test_the_reserve_alias_and_native_spelling_share_one_override(self):
+        for saved, chosen in (("--vram-reserve", "--vram-reserve-mib"), ("--vram-reserve-mib", "--vram-reserve")):
+            with self.subTest(saved=saved, chosen=chosen):
+                cfg = {**self.CFG, "args": [*self.CFG["args"], saved, "4096"], "user_args": [chosen, "8192"]}
+                args = self.start(cfg, windows=True, models=["WDDM"])
+                self.assertNotIn("--vram-reserve-mib", args)
+                self.assertEqual(args.count("--vram-reserve"), 1)
+                self.assertEqual(args[args.index("--vram-reserve") + 1], "8192")
+
+    def test_invalid_reserve_alias_keeps_the_automatic_value(self):
+        for value in ([], ["on"], ["-1"]):
+            with self.subTest(value=value):
+                cfg = {**self.CFG, "args": [*self.CFG["args"], "--vram-reserve-mib", *value]}
+                args = self.start(cfg, windows=True, models=["WDDM"])
+                self.assertNotIn("--vram-reserve-mib", args)
+                self.assertEqual(args[-2:], ["--vram-reserve", "1536"])
+
     def test_the_engine_takes_the_flag(self):
         self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
