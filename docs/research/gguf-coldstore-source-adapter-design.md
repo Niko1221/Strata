@@ -512,7 +512,7 @@ The scheduler currently continues later spans after an earlier span fails. That 
 
 ### Generation and slot-reuse contract
 
-The slot readiness state records `active_key`, but not a request generation. Demand requests carry `gen`, and prefetch staleness uses layer/generation metadata, yet the demand worker does not check cancellation or generation between spans. The current ColdStore's `io_active` counter prevents LRU reuse while a request is executing, and the completion callback decrements it only after the worker finishes. Preserve that invariant for the GGUF path.
+The slot readiness state records `active_key`, but not a request generation. Demand requests carry `gen`, and prefetch staleness uses layer/generation metadata, yet the demand worker does not check cancellation or generation between spans. Through the current InkColdStore::demand_begin() wrapper, a second lookup of a key already present in where_ reuses and pins the same slot instead of enqueueing another demand; the slot's io_active counter prevents LRU reuse while the original request is executing, and the completion callback decrements it only after the worker finishes. This is a wrapper-level property, not a general scheduler guarantee: TwoPriorityExpertScheduler::enqueue_demand() resets the supplied slot readiness before inspecting inflight_, and its duplicate handling is designed around prefetch promotion rather than deduplicating an already-running demand. A direct duplicate scheduler submission can therefore reset readiness and enqueue another demand for the same key. Keep scheduler submission encapsulated, and add an explicit duplicate-demand regression test before exposing a GGUF request API.
 
 For the first implementation:
 
@@ -536,3 +536,41 @@ A stronger scheduler API may later add a per-slot request epoch checked before e
 - Shutdown joins all workers before releasing the shard-reader owner.
 
 This is a source-level contract and risk finding only. It does not claim that these safeguards exist in the current implementation or that GGUF ColdStore is enabled. No runtime code, tests, MSI validation or performance measurements were performed.
+
+
+## 21. Corrected duplicate-demand scope and evaluator error propagation
+
+A final cross-check of the scheduler wrapper and the CPU GGUF_RAW evaluator identifies two important boundaries that must be explicit in the implementation plan.
+
+### Duplicate demand: wrapper protection, not scheduler deduplication
+
+There are two different APIs and they must not be conflated:
+
+- The current public InkColdStore::demand_begin() first checks where_ under the ColdStore mutex. If the key is already mapped, it increments that slot's pin count, calls promote_to_demand() and returns the same slot pointer. It does not enqueue a second demand or reset the readiness flags. Combined with io_active, this protects the existing public wrapper path from reusing a slot while the original read is active.
+- The lower-level TwoPriorityExpertScheduler::enqueue_demand() calls reset_for_load(req.key) before taking its queue mutex and checking inflight_. Its in-flight branch handles a prefetch by promoting it or cancelling it when the requested slot differs; it does not return early for an already-running demand. A second direct demand submission for the same key can therefore reset readiness and enqueue another request. The worker's inflight_ map is keyed by expert key, so concurrent duplicate demands can also overwrite/erase one another's metadata.
+
+The GGUF API must not expose arbitrary scheduler submission. Keep slot lookup, reservation, and enqueue under one controlled ColdStore operation. If the implementation needs direct scheduler submission, first change the scheduler contract so duplicate demand is detected before any slot readiness mutation, and ensure the in-flight map can represent or reject the duplicate deterministically. Test both the public same-key reuse path and the scheduler's duplicate-submission rejection.
+
+### Down-projection failure is currently not propagated to the GGUF_RAW evaluator
+
+The current callback contract is void (*wait_down)(void*). The CPU GGUF_RAW evaluator invokes it immediately before consuming the down projection, but it cannot observe whether InkColdStore::wait_down(slot) returned false. Thus an I/O error in the down span can be lost at the evaluator boundary.
+
+This is not merely a GGUF descriptor concern: it is an existing mismatch between the scheduler's boolean readiness/error result and the evaluator callback's void contract. Before enabling cold GGUF on the M=1 CPU-evaluation path:
+
+1. Change the wait callback/result contract to carry success or failure.
+2. Make the evaluator abort that expert's contribution when down readiness fails; do not continue with partially initialized or zero-filled bytes.
+3. Propagate the failure to the dispatch/aggregation layer so the caller can reject or safely skip the expert deterministically.
+4. Ensure the gate/up path also rejects the expert if either readiness flag reports an error.
+5. Fault-inject read failures independently in gate, up and down, and assert that no partial expert output is accepted.
+
+The current M>1 CUDA staging route checks the boolean results of both wait_gate_up() and wait_down() before staging. Do not assume that this protects the M=1 CPU evaluator; they are separate consumers with different error contracts.
+
+### Required API and test boundary
+
+- Keep the existing native .strata demand API and behavior unchanged while adding a descriptor-driven GGUF entry point.
+- Keep the GGUF source-reader callback private to the ColdStore-owned reader state; do not let callers bypass slot ownership or submit duplicate scheduler demands.
+- Add a boolean completion/error path from the CPU GGUF_RAW evaluator through its caller before selecting M=1 as the first enabled runtime path.
+- Test: same-key concurrent demand_begin() shares one slot/read and preserves readiness; direct duplicate scheduler demand is rejected without resetting readiness; gate/up/down read failures all reach the top-level dispatch; and retry after a failed read obtains a clean slot state.
+- Keep model epoch/source-set identity validation separate from scheduler gen, which is currently a prefetch staleness token rather than a slot ownership epoch.
+
+This is a source-level correction and implementation requirement. It does not claim that these protections or evaluator changes have been implemented. No runtime code, tests, MSI validation or performance measurements were performed.
