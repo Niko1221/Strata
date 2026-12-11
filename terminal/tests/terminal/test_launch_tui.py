@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
+import io
 import json
 import os
 import threading
@@ -110,6 +113,26 @@ class Base(unittest.TestCase):
 
 
 class StartScreenTests(Base):
+    def test_command_line_overrides_are_forwarded_to_the_guided_launch(self):
+        from strata_cli.launch import cmd
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        parser = argparse.ArgumentParser()
+        cmd.add_parsers(parser.add_subparsers(dest="command"))
+        for flags, expected in ((["--set", "vram-reserve=8192"], "--vram-reserve"),
+                                (["--vram-reserve-mib", "8192"], "--vram-reserve-mib")):
+            with self.subTest(flags=flags), contextlib.redirect_stdout(Terminal()), \
+                    mock.patch.object(cmd.sys, "stdin") as stdin, \
+                    mock.patch("strata_cli.launch.catalog.Catalog", return_value=catalog()), \
+                    mock.patch.object(cmd, "_screens_missing", return_value=None), \
+                    mock.patch("strata_cli.launch.app.run_tui", return_value=0) as guided:
+                stdin.isatty.return_value = True
+                self.assertEqual(cmd.run_launch(parser.parse_args(["launch", *flags])), 0)
+                self.assertEqual(guided.call_args.kwargs["guided_extra"], {expected: "8192"})
+
     def test_no_presets_offers_the_two_ways_in(self):
         async def case(app, pilot, ctx):
             t = text_of(app)
@@ -145,6 +168,21 @@ class StartScreenTests(Base):
             self.assertEqual(FakeRunner.instances[0].s.name, "Office")
             self.assertEqual(app.result.profile, "launch-x")
         self.run_app(case)
+
+    def test_selecting_a_preset_uses_command_line_overrides_for_this_start(self):
+        original = {"--vram-reserve": "4096", "--vram-reserve-mib": "4096", "--chunk": "1024"}
+        store.save(S.LaunchSettings(name="Office", family="qwen", model="IQ3_XXS", context=65536, extra=original))
+        ctx = make_ctx()
+        ctx.guided_extra = {"--vram-reserve": "8192", "STRATA_PIN_BY_NEED": "1"}
+
+        async def case(app, pilot, screen_ctx):
+            await press(pilot, "enter")
+            await pilot.pause(0.6)
+            self.assertEqual(FakeRunner.instances[0].s.extra, {**original, **screen_ctx.guided_extra})
+            self.assertEqual(list(FakeRunner.instances[0].s.extra)[-2:], list(screen_ctx.guided_extra))
+            self.assertEqual(store.load("Office").extra, original)
+
+        self.run_app(case, ctx=ctx)
 
     def test_a_model_that_is_not_here_asks_before_downloading(self):
         store.save(S.LaunchSettings(name="Big", family="qwen", model="IQ3_XXS", context=65536))
