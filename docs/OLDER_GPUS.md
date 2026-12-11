@@ -272,7 +272,7 @@ Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA
 
 ## Quadro RTX 8000 and other Turing cards
 
-Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
+Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Three existing, opt-in switches are worth comparing
 on your own workload:
 
 - `STRATA_BF16_TC=1` converts BF16 projection operands to FP16 and uses FP16 tensor cores with FP32 accumulation. Default on sm_75
@@ -280,6 +280,8 @@ on your own workload:
   differently.
 - `STRATA_SELECT_SIMT=1` uses the tiled FP32 QSA block scorer on the pre-sm_80 CUDA path instead of the warp scorer. `=0` keeps
   the warp scorer. It does not enable TF32 and its summation order differs.
+- `STRATA_Q8_V70=1` runs the dense Q8_0 GEMV of 2-4 columns (speculative decoding's verify windows) with its block loop
+  unrolled, as on a V100 ([NVIDIA_V100.md](NVIDIA_V100.md)). Bitwise the default kernel. Not taken with `STRATA_TSUM=1`.
 
 Set the variables before starting the engine, or in the model config's `env` object, then restart. Merge these fields into the
 existing config; this is not a complete run config:
