@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -66,6 +67,49 @@ inline int cuda_cc_major(int dev) {
         }
     }
     return v;
+#endif
+}
+
+inline int cuda_cc_minor(int dev) {
+#if defined(STRATA_USE_HIP)
+    (void)dev;
+    return 0;
+#else
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    }
+    int mn = 0;
+    if (cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return 0;
+    return mn;
+#endif
+}
+
+// P1 (sm_89 profile): on compute capability 8.9 (RTX 40 / Ada) the exact tier STRATA_Q4_ARCH_EXACT=1 is the default of strata-q4-lite.
+// Only a variable that is not set (or empty) is filled in: an explicit STRATA_Q4_ARCH_EXACT=0 or =1 is kept as the user wrote it.
+// Pure decision (no GPU, no environment access) so that it can be tested on any machine.
+inline bool sm89_exact_default_applies(int cc_major, int cc_minor, const char* arch_exact_env) {
+    if (cc_major != 8 || cc_minor != 9) return false;
+    return arch_exact_env == nullptr || arch_exact_env[0] == '\0';
+}
+
+// Call once, early in main() (before the first arch:: switch is read: master_on() / master_exact() cache their value).
+// Only STRATA_Q4_ARCH_EXACT is set here; STRATA_Q4_MONOMOE(_EXACT) stays explicit opt-in (monomoe_on) and is not touched.
+// Returns true when the default was applied.  CUDA only: a HIP build and a machine without a CUDA device do nothing.
+inline bool apply_sm89_default(int dev) {
+#if defined(STRATA_USE_HIP)
+    (void)dev;
+    return false;
+#else
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0 || dev < 0 || dev >= count) return false;
+    if (!sm89_exact_default_applies(cuda_cc_major(dev), cuda_cc_minor(dev), std::getenv("STRATA_Q4_ARCH_EXACT"))) return false;
+#ifdef _WIN32
+    _putenv_s("STRATA_Q4_ARCH_EXACT", "1");
+#else
+    setenv("STRATA_Q4_ARCH_EXACT", "1", 0);
+#endif
+    std::fprintf(stderr, "[strata] sm_89 default: STRATA_Q4_ARCH_EXACT=1 (set env to override)\n");
+    return true;
 #endif
 }
 

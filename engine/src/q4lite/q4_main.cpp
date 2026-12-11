@@ -16,6 +16,7 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_arch_switches.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
@@ -368,6 +369,8 @@ int main(int argc, char** argv) {
 #else
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
 #endif
+    // P1: compute capability 8.9 (RTX 40 / Ada) runs the exact tier STRATA_Q4_ARCH_EXACT=1 unless the user set the variable (0 or 1).  Before any arch:: switch is read.
+    strata::q4lite::arch::apply_sm89_default(o.device);
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
