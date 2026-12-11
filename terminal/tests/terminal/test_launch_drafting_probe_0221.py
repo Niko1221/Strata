@@ -73,6 +73,13 @@ class ProbeWiring(unittest.TestCase):
         self.run_probe(self.runner(cfg))                             # the second start of the same placement: no probe
         self.assertEqual(self.started, [])
 
+    def test_lazy_load_skips_drafting_probe(self):
+        cfg = dict(CFG, drafting="auto", lazy_load=True)
+        self.assertTrue(inkling_kind.needs_drafting_probe(cfg))
+        self.run_probe(self.runner(cfg))
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.saved(), cfg)
+
     def test_a_card_where_drafting_loses_is_saved_as_off(self):
         self.run_probe(self.runner(), {"off": {"code": 11.0, "chat": 11.0}, "on": {"code": 9.5, "chat": 6.3}})
         self.assertEqual(self.saved()["drafting_probe"]["decision"], "off")

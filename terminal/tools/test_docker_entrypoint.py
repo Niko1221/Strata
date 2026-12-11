@@ -55,7 +55,10 @@ class Entrypoint(unittest.TestCase):
         self.script.write_text(text, encoding="utf-8")
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY")}
+        env = {k: v for k, v in os.environ.items() if k not in (
+            "MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY",
+            "STRATA_SET", "STRATA_LAZY_LOAD", "STRATA_IDLE_UNLOAD_S",
+        )}
         env.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), **extra)
         (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
         return env
@@ -105,6 +108,27 @@ class Entrypoint(unittest.TestCase):
         self.assertIn("--draft-vocab latin", line)
         code, _out, err = self.stop(p)
         self.assertEqual(code, 0, err)
+
+    def test_explicit_load_settings_override_the_advanced_table(self):
+        p = self.start(STUB_PRESET="1", STRATA_SET="lazy-load=true idle-unload=90",
+                       STRATA_LAZY_LOAD="false", STRATA_IDLE_UNLOAD_S="0")
+        try:
+            line = self.launch_line(self.wait_for("--show-key"))
+            self.assertLess(line.index("--set lazy-load=true"), line.index("--set lazy-load=false"))
+            self.assertLess(line.index("--set idle-unload=90"), line.index("--set idle-unload=0"))
+            self.assertIn("--save-preset docker", line)
+        finally:
+            self.stop(p)
+
+    def test_omitted_load_settings_leave_the_preset_alone(self):
+        p = self.start(STUB_PRESET="1")
+        try:
+            line = self.launch_line(self.wait_for("--show-key"))
+            self.assertNotIn("lazy-load", line)
+            self.assertNotIn("idle-unload", line)
+            self.assertNotIn("--save-preset", line)
+        finally:
+            self.stop(p)
 
     def test_loop_on_and_off_reach_strata_launch_as_loop(self):
         """LOOP=on|off becomes `launch --loop on|off` (the path the app and the Terminal use, so Off clears an earlier On); the usual spellings work; unset passes nothing"""

@@ -656,18 +656,30 @@ EFFORT_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no
 #: "--idle-unload" and exits with "unknown argument: --idle-unload", restart and exit again.
-SERVER_CONFIG_OPTIONS = {"--idle-unload": "idle_unload_s"}
+SERVER_CONFIG_OPTIONS = {
+    "--idle-unload": "idle_unload_s",
+    "--lazy-load": "lazy_load",
+}
 
 
 def take_server_options(a_changes: dict) -> dict:
     """The command-line choices that are server behavior, not engine options: taken out of the engine changes here,
     written as config keys after the carried values (what this command line says beats what an earlier start saved).
-    Values arrive as words; they become numbers, and one that cannot be is refused in plain words."""
-    out: dict[str, float | None] = {}
+    Values arrive as words (or parsed booleans/None) and become numbers or booleans; invalid ones are refused in plain words."""
+    out: dict[str, float | bool | None] = {}
     for flag, key in SERVER_CONFIG_OPTIONS.items():
         if flag not in a_changes:
             continue
         value = a_changes.pop(flag)
+        if flag == "--lazy-load":
+            if value is True or value == "1":
+                out[key] = True
+            elif value is None or value is False or value == "0":
+                out[key] = False
+            else:
+                raise LaunchError(f"lazy-load={value} is not a boolean setting.",
+                                  "Use 'on' or 'off' (or 'true'/'false', 'yes'/'no', '1'/'0').")
+            continue
         if value is None:
             out[key] = None                                   # "--idle-unload off": remove the key (the server never unloads)
             continue
@@ -1025,6 +1037,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     for key, value in server_set.items():                    # an explicit value from this command line beats what an earlier start saved
         if value is None:
             cfg.pop(key, None)
+        elif key == "lazy_load":
+            from serve import runconfig
+            try:
+                cfg[key] = runconfig.check(key, value, cfg)
+            except ValueError as exc:
+                raise LaunchError(str(exc), "Use --vision off or turn lazy-load off.") from exc
         else:
             cfg[key] = value
     return cfg
@@ -3261,10 +3279,13 @@ class Runner:
                                             shared_memory=self.shares_memory())
             self.end_failed_start()
             raise LaunchError(text, nxt, 6)
-        # 0217 item 15: the start's own one-token answer (strata_control/readiness.py generation_ready) already built the graphics code, so the first answer of a person is not slow
-        # (m1002: 0.9 s); the note is only for a start that did not make one
-        warmed = bool(r.get("generation_ready"))
-        self.emit("start", "The model is loaded and answering." + (MAC_FIRST_ANSWER if not warmed and self.mac_first_start() else ""), 100)
+        if r.get("model_state") == "unloaded":
+            self.emit("start", "The API is ready. The model will load on the first inference request.", 100)
+        else:
+            # 0217 item 15: the start's own one-token answer (strata_control/readiness.py generation_ready) already built the graphics code, so the first answer of a person is not slow
+            # (m1002: 0.9 s); the note is only for a start that did not make one
+            warmed = bool(r.get("generation_ready"))
+            self.emit("start", "The model is loaded and answering." + (MAC_FIRST_ANSWER if not warmed and self.mac_first_start() else ""), 100)
         self.report_drafting()
 
     def probe_drafting(self) -> None:
@@ -3280,7 +3301,7 @@ class Runner:
             if needs is None:
                 return
             cfg = read_config(self.config_path)
-            if not needs(cfg):
+            if cfg.get("lazy_load") is True or not needs(cfg):
                 return
             from strata_control import inkling_probe
             from serve.server import _component_exe, child_env
