@@ -233,8 +233,50 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < y1.size(); ++i) max_1_vs_8 = std::max(max_1_vs_8, (double)std::fabs(y1[i] - y8[i]));
     std::printf("[PASS] T=1 vs T=8 max_abs_diff=%.6f\n", max_1_vs_8);
 
-    // CUDA Graph capture test for T=1 and T=8!
-    for (int gt : {1, 8}) {
+    // Dedicated T=1, 2, 4, 8, 16 parity check: baseline (u1f=0,planrot=0) vs planrot (u1f=0,planrot=1) vs u1f (u1f=16,planrot=1)
+    std::printf("--- FITQ verify fusion parity (T=1, 2, 4, 8, 16; u1f_max_ctas=%d) ---\n", moe.u1f_max_ctas());
+    for (int vt : {1, 2, 4, 8, 16}) {
+        const size_t n_out = (size_t) vt * (size_t) K * (size_t) D;
+        std::vector<float> y_base(n_out), y_pr(n_out), y_u1f(n_out);
+
+        moe.set_verify_overrides(0, 0);
+        moe.run_decode(0, vt, d_x, d_ids, d_y, cs);
+        cudaStreamSynchronize(cs);
+        cudaMemcpy(y_base.data(), d_y, n_out * 4, cudaMemcpyDeviceToHost);
+
+        moe.set_verify_overrides(0, 1);
+        moe.run_decode(0, vt, d_x, d_ids, d_y, cs);
+        cudaStreamSynchronize(cs);
+        cudaMemcpy(y_pr.data(), d_y, n_out * 4, cudaMemcpyDeviceToHost);
+
+        moe.set_verify_overrides(16, 1);
+        // Run twice to verify self-resetting sync barriers across back-to-back launches!
+        moe.run_decode(0, vt, d_x, d_ids, d_y, cs);
+        moe.run_decode(0, vt, d_x, d_ids, d_y, cs);
+        cudaStreamSynchronize(cs);
+        cudaMemcpy(y_u1f.data(), d_y, n_out * 4, cudaMemcpyDeviceToHost);
+
+        double max_pr = 0.0, max_u1f = 0.0;
+        for (size_t i = 0; i < n_out; ++i) {
+            if (!std::isfinite(y_pr[i]) || !std::isfinite(y_u1f[i])) {
+                std::fprintf(stderr, "FAIL T=%d nonfinite output at idx %zu\n", vt, i);
+                return 1;
+            }
+            max_pr = std::max(max_pr, (double) std::fabs(y_pr[i] - y_base[i]));
+            max_u1f = std::max(max_u1f, (double) std::fabs(y_u1f[i] - y_base[i]));
+        }
+        std::printf("[PASS] T=%2d parity vs baseline: planrot max_diff=%.6g, u1f(2nd run) max_diff=%.6g\n",
+                    vt, max_pr, max_u1f);
+        if (max_pr > 1e-4 || max_u1f > 1e-4) {
+            std::fprintf(stderr, "FAIL T=%d fusion parity exceeded tolerance (planrot=%.6g u1f=%.6g)\n",
+                         vt, max_pr, max_u1f);
+            return 1;
+        }
+    }
+    moe.set_verify_overrides(-1, -1);
+
+    // CUDA Graph capture test for T=1, 2, 4, 8, 16 (double replay bit-exactness)!
+    for (int gt : {1, 2, 4, 8, 16}) {
         cudaGraph_t gr = nullptr;
         cudaGraphExec_t exec = nullptr;
         cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal);
@@ -250,11 +292,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL CUDA Graph T=%d: %s\n", gt, cudaGetErrorString(ce));
             return 1;
         }
-        std::vector<float> yg(K * D);
-        cudaMemcpy(yg.data(), d_y, K * D * 4, cudaMemcpyDeviceToHost);
+        const size_t n_out = (size_t) gt * (size_t) K * (size_t) D;
+        std::vector<float> yg(n_out), yref(n_out);
+        cudaMemcpy(yg.data(), d_y, n_out * 4, cudaMemcpyDeviceToHost);
+        moe.run_decode(0, gt, d_x, d_ids, d_y, cs);
+        cudaStreamSynchronize(cs);
+        cudaMemcpy(yref.data(), d_y, n_out * 4, cudaMemcpyDeviceToHost);
         double dmax = 0.0;
-        const auto& cmp = (gt == 1) ? y1 : y8;
-        for (size_t i = 0; i < yg.size(); ++i) dmax = std::max(dmax, (double)std::fabs(yg[i] - cmp[i]));
+        for (size_t i = 0; i < n_out; ++i) dmax = std::max(dmax, (double)std::fabs(yg[i] - yref[i]));
         std::printf("[PASS] CUDA Graph T=%d replay bit-exact max_diff=%.6f\n", gt, dmax);
         if (dmax > 0.0) return 1;
     }

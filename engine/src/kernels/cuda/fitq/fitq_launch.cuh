@@ -26,6 +26,20 @@ void launch_moe_u1_2phase_128(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::
                               const uint32_t* dn_isign, int dn_sstride,
                               int topk, int gu_sc, int dn_sc, int dn_rot_in, cudaStream_t s);
 
+int query_moe_u1f_max_ctas(int sms);
+
+void launch_moe_u1f(int grid_ctas, tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                    ::MoeMix gu_mx, ::MoeMix dn_mx, const uint16_t* x_bf16, const float* x_f32,
+                    const uint32_t* gu_isign, const uint32_t* dn_isign, int dn_sstride,
+                    int topk, int gu_sc, int dn_sc, int dn_rot_in, int tpp,
+                    float* y, int ldy, cudaStream_t s);
+
+void launch_moe_planrot_t16_fast(int rows, tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                                 ::MoeMix mx_gu, ::MoeMix mx_dn, int single_gu, int single_dn,
+                                 uint8_t* codes_gu, uint8_t* codes_dn, int* live_out,
+                                 const uint16_t* x_bf16, const float* x_f32,
+                                 const uint32_t* gu_isign, cudaStream_t s);
+
 void launch_moe_selfplan_t16_fast(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
                                   ::MoeMix mx_gu, ::MoeMix mx_dn,
                                   int single_gu, int single_dn,

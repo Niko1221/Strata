@@ -15,6 +15,35 @@ void launch_moe_u1_2phase_128(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::
         p, gu, dn, y, ldy, gu_mx, dn_mx, x_in, gu_isign, dn_isign, dn_sstride, topk, gu_sc, dn_sc, dn_rot_in);
 }
 
+int query_moe_u1f_max_ctas(int sms) {
+    int occ = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, tf_fitq_moe_u1f, 256, 0) != cudaSuccess || occ <= 0) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return occ * sms;
+}
+
+void launch_moe_u1f(int grid_ctas, tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                    ::MoeMix gu_mx, ::MoeMix dn_mx, const uint16_t* x_bf16, const float* x_f32,
+                    const uint32_t* gu_isign, const uint32_t* dn_isign, int dn_sstride,
+                    int topk, int gu_sc, int dn_sc, int dn_rot_in, int tpp,
+                    float* y, int ldy, cudaStream_t s) {
+    tf_fitq_moe_u1f<<<grid_ctas, 256, 0, s>>>(
+        p, gu, dn, gu_mx, dn_mx, x_bf16, x_f32, gu_isign, dn_isign, dn_sstride,
+        topk, gu_sc, dn_sc, dn_rot_in, tpp, y, ldy);
+}
+
+void launch_moe_planrot_t16_fast(int rows, tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                                 ::MoeMix mx_gu, ::MoeMix mx_dn, int single_gu, int single_dn,
+                                 uint8_t* codes_gu, uint8_t* codes_dn, int* live_out,
+                                 const uint16_t* x_bf16, const float* x_f32,
+                                 const uint32_t* gu_isign, cudaStream_t s) {
+    tf_fitq_moe_planrot_t16_fast<<<1 + rows, 256, 0, s>>>(
+        p, gu, dn, mx_gu, mx_dn, single_gu, single_dn, codes_gu, codes_dn, live_out,
+        x_bf16, x_f32, gu_isign, rows);
+}
+
 void launch_moe_selfplan_t16_fast(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
                                   ::MoeMix mx_gu, ::MoeMix mx_dn,
                                   int single_gu, int single_dn,

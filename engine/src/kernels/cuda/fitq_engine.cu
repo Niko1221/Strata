@@ -760,7 +760,7 @@ bool FitqMoeStore::load(const strata::core::FitqFile& file,
     }
     const size_t pairs = static_cast<size_t>(max_chunk_) * static_cast<size_t>(topk_);
     max_nseg_ = static_cast<int>(std::min<size_t>(pairs, static_cast<size_t>(n_experts_ + 1)) + pairs / 16u);
-    constexpr size_t kKsSlots = 1024;
+    constexpr size_t kKsSlots = 2048;
     const size_t ld_in = strata::core::fitq_row_pitch(static_cast<uint32_t>(dims_));
     const size_t ld_dn = strata::core::fitq_row_pitch(static_cast<uint32_t>(width_));
 
@@ -820,6 +820,7 @@ bool FitqMoeStore::load(const strata::core::FitqFile& file,
         unload();
         return false;
     }
+    u1f_max_ctas_ = fitq_detail::query_moe_u1f_max_ctas(sms_);
     return true;
 }
 
@@ -918,33 +919,74 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
         p.picks = p_ids;
         p.npairs = npairs;
 
+        static const int env_u1f_max_t = []() -> int {
+            const char* e = std::getenv("STRATA_FITQ_U1F");
+            if (!e || !e[0]) return 8;  // default ON for T=2..8 verify windows
+            const int v = std::atoi(e);
+            if (v <= 0) return 0;
+            if (v == 1) return 8;
+            return std::min(v, 16);
+        }();
+        static const bool env_planrot = []() -> bool {
+            const char* e = std::getenv("STRATA_FITQ_PLANROT");
+            return !e || !e[0] || std::atoi(e) != 0;
+        }();
+        const int u1f_max_t = (override_u1f_max_t_ >= 0) ? override_u1f_max_t_ : env_u1f_max_t;
+        const bool planrot_on = (override_planrot_ >= 0) ? (override_planrot_ != 0) : env_planrot;
+        const float* x_f32_ptr = (g_moe_x_f32 != nullptr && dims_ == 2048)
+                                     ? (g_moe_x_f32 + static_cast<size_t>(t0) * static_cast<size_t>(dims_))
+                                     : nullptr;
+
+        // Compute power-of-2 CTAs-per-pair for u1f strictly within resident GPU CTA capacity (deadlock-free).
+        int u1f_tpp = 0;
+        if (m >= 2 && m <= u1f_max_t && topk_ == 8 && dims_ == 2048 && width_ == 512 &&
+            n_experts_ <= 256 && u1f_max_ctas_ >= npairs) {
+            for (int cand : {8, 4, 2, 1}) {
+                if (npairs * cand <= u1f_max_ctas_) { u1f_tpp = cand; break; }
+            }
+        }
+
         if (m == 1 && topk_ == 8 && dims_ == 2048 && width_ == 512 && sms_ * 2 >= 128) {
             fitq_detail::launch_moe_u1_2phase_128(
                 p, gu, dn, y_ptr, dims_, mx_gu, mx_dn, x_ptr,
                 reinterpret_cast<const uint32_t*>(ld.gu_signs),
                 reinterpret_cast<const uint32_t*>(ld.dn_signs), ld.dn_sstride,
                 topk_, ld.single_gu, ld.single_dn, ld.dn_rot_in, cs);
+        } else if (u1f_tpp > 0) {
+            fitq_detail::launch_moe_u1f(
+                npairs * u1f_tpp, p, gu, dn, mx_gu, mx_dn, x_ptr, x_f32_ptr,
+                reinterpret_cast<const uint32_t*>(ld.gu_signs),
+                reinterpret_cast<const uint32_t*>(ld.dn_signs), ld.dn_sstride,
+                topk_, ld.single_gu, ld.single_dn, ld.dn_rot_in, u1f_tpp,
+                y_ptr, dims_, cs);
         } else {
-            if (seg_tok == 16) {
-                fitq_detail::launch_moe_selfplan_t16_fast(
-                    p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
-                    d_codes_gu_, d_codes_dn_, d_live_, cs);
+            if (seg_tok == 16 && planrot_on && dims_ == 2048 && n_experts_ <= 256) {
+                fitq_detail::launch_moe_planrot_t16_fast(
+                    m, p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
+                    d_codes_gu_, d_codes_dn_, d_live_, x_ptr, x_f32_ptr,
+                    reinterpret_cast<const uint32_t*>(ld.gu_signs), cs);
             } else {
-                fitq_detail::launch_moe_selfplan_seg_fast(
-                    p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
-                    d_codes_gu_, d_codes_dn_, d_live_, seg_tok, cs);
-            }
+                if (seg_tok == 16) {
+                    fitq_detail::launch_moe_selfplan_t16_fast(
+                        p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
+                        d_codes_gu_, d_codes_dn_, d_live_, cs);
+                } else {
+                    fitq_detail::launch_moe_selfplan_seg_fast(
+                        p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
+                        d_codes_gu_, d_codes_dn_, d_live_, seg_tok, cs);
+                }
 
-            if (g_moe_x_f32 != nullptr && dims_ == 2048) {
-                fitq_rot_2048_f32(
-                    m, g_moe_x_f32 + static_cast<size_t>(t0) * static_cast<size_t>(dims_),
-                    reinterpret_cast<const uint32_t*>(ld.gu_signs),
-                    d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
-            } else {
-                fitq_detail::launch_rot_2048_16(
-                    m, x_ptr, dims_, dims_,
-                    reinterpret_cast<const uint32_t*>(ld.gu_signs),
-                    d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+                if (x_f32_ptr != nullptr) {
+                    fitq_rot_2048_f32(
+                        m, x_f32_ptr,
+                        reinterpret_cast<const uint32_t*>(ld.gu_signs),
+                        d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+                } else {
+                    fitq_detail::launch_rot_2048_16(
+                        m, x_ptr, dims_, dims_,
+                        reinterpret_cast<const uint32_t*>(ld.gu_signs),
+                        d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+                }
             }
 
             const int gu_per_u = gu_n128 / 128;

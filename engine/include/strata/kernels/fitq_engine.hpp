@@ -99,6 +99,13 @@ public:
     void run_bf16(int layer, int T, const uint16_t* x_bf16, const int32_t* ids,
                   float* parts_out, void* stream) const;
 
+    /// Test/A-B helper: override STRATA_FITQ_U1F max T (-1=env, 0=off, 2..16) and STRATA_FITQ_PLANROT (-1=env, 0/1).
+    void set_verify_overrides(int u1f_max_t, int planrot) {
+        override_u1f_max_t_ = u1f_max_t;
+        override_planrot_ = planrot;
+    }
+    int u1f_max_ctas() const { return u1f_max_ctas_; }
+
 private:
     struct LayerDesc {
         uint64_t gu_w = 0;         ///< device MoeW[n_experts]
@@ -153,6 +160,9 @@ private:
     int dims_ = 0;
     int width_ = 0;
     int sms_ = 0;
+    int u1f_max_ctas_ = 0;
+    int override_u1f_max_t_ = -1;
+    int override_planrot_ = -1;
     std::vector<LayerDesc> layers_;
 };
 
