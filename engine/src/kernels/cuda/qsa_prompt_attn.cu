@@ -107,6 +107,16 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // from E4M3 bytes x the group's fp16 scale; everything after the gather is mode 0's.
 __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_t* scale, long long r, int pc) {
     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes + r * HD) + pc);
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
+    const __half sc_h = __ushort_as_half(__ldg(scale + r * (HD / KV_Q8_GROUP) + (pc * 8) / KV_Q8_GROUP));
+    const __half2 sc2 = __half2half2(sc_h);
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
+    uint4 o;
+    __half2* h = reinterpret_cast<__half2*>(&o);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) h[j] = __hmul2(kv_fp8x2_to_half2(pairs[j]), sc2);
+    return o;
+#else
     const float sc = __half2float(__ushort_as_half(__ldg(scale + r * (HD / KV_Q8_GROUP) + (pc * 8) / KV_Q8_GROUP)));
     const uint8_t* c = reinterpret_cast<const uint8_t*>(&raw);
     uint4 o;
@@ -114,6 +124,7 @@ __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_
 #pragma unroll
     for (int j = 0; j < 4; ++j) h[j] = __floats2half2_rn(kv_fp8_to_f32(c[2 * j]) * sc, kv_fp8_to_f32(c[2 * j + 1]) * sc);
     return o;
+#endif
 }
 
 template <int KV_MODE, bool PF = false>
