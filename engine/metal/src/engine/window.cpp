@@ -2643,7 +2643,7 @@ static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mt
                      const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
                      int64_t cells) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
-    st.kv_int8 = true; st.kv_q4 = false; st.kv_hybrid = false; st.kv_rot = false;
+    st.kv_int8 = true; st.kv_q4 = false; st.kv_nvfp4 = false; st.kv_hybrid = false; st.kv_rot = false;
     st.k_q = (int8_t*) kq.ptr; st.v_q = (int8_t*) vq.ptr;
     st.k_scale = (uint16_t*) ksc.ptr; st.v_scale = (uint16_t*) vsc.ptr;
     st.k_pool = nullptr; st.v_pool = nullptr;
