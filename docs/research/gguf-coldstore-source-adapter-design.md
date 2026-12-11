@@ -476,3 +476,63 @@ The existing POSIX `pread_at()` path is positional buffered I/O; it is not evide
 - Extend demand cancellation/chunking as a distinct scheduler change with dedicated tests; until then, cancellation may only be relied upon at the existing scheduler stop/join boundary, not between projections.
 
 This section narrows the API design; it does not claim that GGUF source reading has been implemented. No runtime code, tests, MSI validation, or performance measurements were performed.
+
+
+## 20. Slot reservation, readiness errors and stale-request safety
+
+A final audit of the current slot lifecycle and hybrid consumers sharpens the implementation contract. Three distinct concerns must be handled separately: slot ownership, per-projection I/O failure, and request generation.
+
+### Slot allocation and zero-head-pad layout
+
+The current native demand path computes a sector-aligned file offset and stores a nonzero `head_pad` in the slot. It returns `pool + slot_base + head_pad`, and the contiguous scheduler request is built around the aligned file range. A GGUF request must not reuse that arithmetic.
+
+Add a dedicated descriptor-driven demand allocator which:
+
+1. Validates `body_bytes <= slot_stride_` with checked arithmetic before acquiring a slot.
+2. Uses the existing LRU/pin/io_active ownership rules to reserve a slot, removes the evicted key from `where_`, sets the new key, sets `head_pad = 0`, increments the pin and in-flight I/O count, and resets the slot readiness state.
+3. Returns the slot base (not a sector-adjusted pointer) as the canonical GGUF_RAW body address.
+4. Initializes the entire canonical body region deterministically before enqueue: write the 32-byte header and zero any required padding/gaps. Projection spans may write only their validated destination intervals.
+5. Enqueues `make_three_proj()` with the exact canonical body length and three independently validated spans. It must not pass a fabricated aligned file offset or invoke native `make_contiguous_split()`.
+
+The existing slot stride is computed from `max_expert_bytes` plus alignment allowance and is normally larger than the logical body. The new path should rely only on the explicit `body_bytes <= slot_stride_` check, not on the native head-pad allowance as proof of capacity.
+
+### What the current scheduler guarantees on failure
+
+`SlotProjState` has three states per projection: pending, ready and error. `wait_gate_up()`, `wait_down()` and `wait_all()` correctly return false when any requested projection is in error. The demand worker currently processes every span in order, publishes each span's ready/error state, continues to later spans after an earlier failure, and invokes the completion callback with aggregate `all_ok`.
+
+The ColdStore completion callback decrements `io_active`; on failure, it removes the failed key from the cache map and marks the slot key free. This happens after the scheduler has published projection states and completed the request. Pinned ownership prevents eviction while the consumer still holds the slot pointer.
+
+### Consumer-side error propagation gap
+
+The existing M=1 CPU cold-expert evaluation route waits for gate/up, then supplies a `void` down-wait callback to `eval_expert*_h()`. The GGUF_RAW evaluator calls that callback before consuming down bytes, but the callback discards the boolean returned by `InkColdStore::wait_down()`. Therefore a down-projection I/O error can be lost at the evaluator boundary; the evaluator may continue using a slot whose down bytes are not valid. The M>1 CUDA staging route does check both `wait_gate_up()` and `wait_down()` and skips staging when either fails, so the two consumers are not equivalent.
+
+Before enabling GGUF ColdStore in the CPU route, change the wait contract to propagate failure (for example, a boolean-returning callback/result) and make the evaluator abort that expert's contribution deterministically if down is not ready. Do not silently substitute zero-filled or partially written bytes as valid weights. The gate/up failure path must likewise avoid invoking the evaluator on a partially initialized body. Add fault-injection tests for read failure independently in span 0, span 1 and span 2, verifying no partial expert output is accepted.
+
+The scheduler currently continues later spans after an earlier span fails. That is acceptable only if the consumer treats the entire expert request as failed; it must not infer that a later READY flag makes the overall body usable. A future fail-fast policy may stop remaining spans, but should be a separately tested scheduler behavior.
+
+### Generation and slot-reuse contract
+
+The slot readiness state records `active_key`, but not a request generation. Demand requests carry `gen`, and prefetch staleness uses layer/generation metadata, yet the demand worker does not check cancellation or generation between spans. The current ColdStore's `io_active` counter prevents LRU reuse while a request is executing, and the completion callback decrements it only after the worker finishes. Preserve that invariant for the GGUF path.
+
+For the first implementation:
+
+- Do not permit a second independent request for the same key to replace an in-flight request or reset its slot state. Reuse/promotion must be explicit and must refer to the same slot and same immutable descriptor/model identity.
+- Do not recycle a slot until its in-flight request has completed and its I/O ownership count has been released.
+- Bind each descriptor to a model/source-set identity (or monotonically increasing model epoch) so stale descriptors cannot be submitted after model reload.
+- Keep the existing scheduler worker join before destroying the source-reader table and shard handles.
+- Treat `gen` as a scheduling/staleness token, not as a substitute for slot ownership or model identity.
+
+A stronger scheduler API may later add a per-slot request epoch checked before every readiness publication and destination write. That is useful defense in depth, but it does not replace the immediate `io_active`/pin ownership rules and must be designed without weakening native `.strata` behavior.
+
+### Required first-cut tests
+
+- Slot returns base pointer with `head_pad == 0`; header, padding and all destination spans remain within `slot_stride_`.
+- Oversized body and arithmetic overflow are rejected before mutating cache state.
+- Same-key in-flight demand is deduplicated without resetting readiness or changing destination.
+- Slot cannot be evicted/reused while `io_active > 0` or `pin > 0`.
+- Failure injected separately in gate, up and down propagates to the top-level evaluator and yields no accepted partial expert output.
+- A failed request releases I/O ownership, removes the cache mapping safely, and permits a later clean retry.
+- Model epoch/source identity mismatch is rejected before enqueue.
+- Shutdown joins all workers before releasing the shard-reader owner.
+
+This is a source-level contract and risk finding only. It does not claim that these safeguards exist in the current implementation or that GGUF ColdStore is enabled. No runtime code, tests, MSI validation or performance measurements were performed.
