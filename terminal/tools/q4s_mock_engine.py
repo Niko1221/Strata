@@ -21,6 +21,7 @@ import time
 #: flag -> number of values (the engine's list: SHIP's GATE-Q4-SERVE).  Anything else exits 2.
 KNOWN = {"--serve": 0, "--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
          "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--mtp": 1, "--spec": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,       # --kv fp16|int8|fp8|k8v4|q4_0 (Q4-KV, merged into int-0226)
+         "--expert-helper-device": 1, "--expert-helper-budget-mib": 1,       # E4a expert helper card (the tier's fourth home; taken by the real engine since the q4/expert-helper plumbing)
          "--script": 1, "--record": 1, "--delay": 1}
 #: accepted and ignored by the real engine (a stderr note)
 IGNORED_FLAGS = {"--vision": 1, "--loop-coda": 1, "--loop-direct-t1": 0, "--spec-min-p": 1,
