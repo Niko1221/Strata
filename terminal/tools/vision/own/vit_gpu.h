@@ -63,6 +63,18 @@ public:
     // needs more).  `g` must be supported().
     bool load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err);
 
+    // Stages the weights into host RAM only (0 bytes of VRAM, no CUDA/HIP context yet). Call attach_vram() (or encode()) to copy to VRAM on demand.
+    bool load_ram(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err);
+
+    // Allocates VRAM arena + work buffers and bulk-copies weights from host RAM to VRAM. No-op if already attached.
+    bool attach_vram(std::string& err);
+
+    // Frees all VRAM weight and work buffers while keeping the host RAM weight arena intact. If reset_ctx is true, also destroys BLAS and calls cudaDeviceReset().
+    bool detach_vram(bool reset_ctx = false);
+
+    bool is_vram_attached() const;
+    size_t ram_bytes() const;
+
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
