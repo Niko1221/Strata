@@ -754,6 +754,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       subscribers.add(onFrame);
       again?.addEventListener('abort', () => { subscribers.delete(onFrame); }, { once: true });
     };
+    const watchdogIntervalMs = Math.min(15_000, Math.max(200, Math.floor(stallMs / 4)));
+    // Give a configured remote provider time to report its own idle timeout.
+    const modelStallMs = route.streamIdleTimeoutMs
+      ? Math.max(stallMs, route.streamIdleTimeoutMs + watchdogIntervalMs) : stallMs;
     /**
      * A turn must always end. If the Harness sends nothing at all for a while (a tool that never returns, a model server that went
      * quiet, a lost event) the turn is stopped and ended with a plain message instead of showing "thinking" forever. A running tool gets
@@ -773,7 +777,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
       if (waitingForUser) { turn.lastActivity = Date.now(); return; }
       const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
-      const limit = toolRunning ? stallToolMs : stallMs;
+      const limit = toolRunning ? stallToolMs : modelStallMs;
       const endStalled = sinceMs => {
         turn.stalledFor = Math.round(sinceMs / 1000);
         turn.stopping = true;
@@ -800,7 +804,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (Date.now() - turn.lastActivity < limit) return;
       endStalled(Date.now() - turn.lastActivity);
-    },Math.min(15_000, Math.max(200, Math.floor(stallMs / 4))));
+    }, watchdogIntervalMs);
     turn.watchdog.unref?.();
     async function finishTurn(failure) {
       if (turn.finished) return;

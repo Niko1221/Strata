@@ -138,6 +138,11 @@ export function mcpSkippedNotices(skipped) {
   return out;
 }
 
+/** Custom connections store the editor's whole seconds in milliseconds. */
+export function validStreamIdleTimeoutMs(value) {
+  return Number.isInteger(value) && value >= 1000 && value <= 3600000 && value % 1000 === 0;
+}
+
 const slug = value => String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'x';
 
 /** Identity of one route's wire configuration, secret included by hash only. */
@@ -414,6 +419,9 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     let baseURL = conn.baseUrl;
     if (protocol === 'anthropic-messages') baseURL = baseURL.replace(/\/v1\/?$/, '');
     const format = connectionReasoningFormat(conn);
+    const streamIdleTimeoutMs = conn.kind === 'custom' && conn.protocol === 'openai-chat'
+      && validStreamIdleTimeoutMs(conn.streamIdleTimeoutMs) ? conn.streamIdleTimeoutMs : null;
+    const streamIdle = streamIdleTimeoutMs === null ? {} : { streamIdleTimeoutMs };
     // A private address may opt into local forwarding, but says nothing about its wire format.
     const ownServer = protocol === 'openai-completions' && format !== 'openrouter' && isPrivateHost(baseURL);
     // A model server on this computer or network has a window of its own size like a local model: the reply keeps half of it, so the Harness can compact the conversation
@@ -425,6 +433,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       baseURL,
       retryPolicy: AGENT_RETRY_POLICY,
       ...(conn.apiKey || keyless ? { apiKeyEnv: keyEnv } : {}),
+      ...streamIdle,
       ...(protocol === 'openai-completions' ? { compat: format === 'strata' ? THINKING_COMPAT : {
         ...storeCompat(baseURL),
         ...(format === 'openrouter' ? { thinkingFormat: 'openrouter' } : {}),
@@ -445,7 +454,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const fp = fingerprint(providers[route], conn.apiKey ?? '');
     const shaped = ownServer ? addShaped(route, providers[route], baseURL) : null;
     for (const m of conn.models) addCompaction(route, m.id, m.contextMax ?? ASSUMED_API_CONTEXT, reply(m));
-    for (const m of conn.models) routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: m.contextMax ?? ASSUMED_API_CONTEXT, ...(shaped ? { shaped } : {}) });
+    for (const m of conn.models) routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: m.contextMax ?? ASSUMED_API_CONTEXT, ...streamIdle, ...(shaped ? { shaped } : {}) });
   });
 
   // The model the chat really runs on is the default instance, not whichever one was loaded first (T5: with two models loaded, the tool servers of the
