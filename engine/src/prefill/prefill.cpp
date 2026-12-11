@@ -7174,6 +7174,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 else
                                     i8_l = strata::kernels::native_expert_i8_prompt(i8_L, i8_rows / i8_groups);
                             }
+                            // The peer's rows: the expert split gave the peer card its share because peer_layer_i8_ok said this layer runs on the int8
+                            // kernels, a check that leaves out the size floor.  On a short chunk (a small picture's 32-token read, a long prompt's last
+                            // few tokens) whose experts the few-rows route cannot take, the floor turns the int8 route off here while the peer still holds
+                            // rows that no other route computes, and the combine would add rows of Dm that nobody wrote.  The floor is a speed rule, not a
+                            // limit of the kernel, so with peer rows and no MMQ it gives way.
+                            if (!i8_l && !i8_few && i8_same && !order_peer.empty() && !use_mmq)
+                                i8_l = strata::kernels::native_expert_i8_prompt(i8_L, strata::kernels::kI8MinGroupEntries);
                             if (i8_count_on() && i8_groups > 0) {
                                 I8Count& c = i8_count();
                                 c.min_avg = std::min<int64_t>(c.min_avg, i8_rows / i8_groups);
@@ -7385,6 +7392,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
                         const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
                         peer_now = (use_mmq || peer_i8) && !order_peer.empty();
+                        if (!peer_now && !order_peer.empty()) {   // nothing computes the peer's rows: refuse the read rather than combine unwritten rows
+                            err = "prefill: layer " + std::to_string((long long) l) + ": the peer holds " + std::to_string((long long) rows_peer) +
+                                  " rows of " + std::to_string((long long) order_peer.size()) + " experts but neither MMQ nor the int8 kernels take this layer (T " +
+                                  std::to_string((long long) T) + ")";
+                            std::fprintf(stderr, "strata prefill: %s\n", err.c_str());
+                            return false;
+                        }
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
