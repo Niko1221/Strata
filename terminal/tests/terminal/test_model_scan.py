@@ -249,6 +249,23 @@ class OwnSplitSets(Base):
         self.assertTrue(b["custom"])
         self.assertIsNone(r["use"])
 
+    def test_uncensored_gguf_requires_its_own_per_layer_table(self):
+        build = "AD-Uncensored-IQ2_XXS"
+        files = q4.gguf_files(build)
+        trunk, ple = files["shard1"][0], files["shard2"][0]
+        other = q4.gguf_files("UD-Q4_K_XL")["shard2"][0]
+        contents = {trunk: gguf_bytes(split=(0, 2), extra=b"trunk"),
+                    ple: gguf_bytes(split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),)),
+                    other: gguf_bytes(split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),), extra=b"other")}
+        registry = scaled_registry(contents)
+        self.put(trunk, contents[trunk])
+        self.put(other, contents[other])
+        self.assertIsNone(model_scan.scan(self.folder, registry=registry)["use"])
+        self.put(ple, contents[ple])
+        use = model_scan.scan(self.folder, registry=registry)["use"]
+        self.assertEqual(use["model"], build)
+        self.assertEqual(use["files"]["shard2"], str(self.folder / ple))
+
     def test_a_published_build_takes_the_other_per_layer_table(self):
         """#8650: Unsloth's Q8_0 table under the UD-Q4_K_XL name (size of the Q6_K_XL table): the Q4_K_XL set is complete, setup is told that file."""
         files = q4.gguf_files("UD-Q4_K_XL")
