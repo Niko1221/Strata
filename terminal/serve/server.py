@@ -3332,6 +3332,9 @@ class Vision:
     sends the same picture again (every turn, with most clients) encodes it once."""
 
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
+    standby_mode = False
+    vram_attached = False
+    _standby_thread = None
 
     @staticmethod
     def work_dir() -> Path:
@@ -3378,13 +3381,20 @@ class Vision:
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
-        self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        self.elastic_idle_s = float(cfg["elastic_idle_s"]) if cfg.get("elastic_idle_s") is not None else 120.0
+        self.standby_mode = False
+        self.vram_attached = False
+        self._standby_thread = None
         if not lazy and not self.elastic:
             try:
                 self._start()
             except Exception:
                 self.shutdown()
                 raise
+        elif not lazy and self.elastic and not self.cpu_only:
+            t = threading.Thread(target=self._try_start_standby, daemon=True)
+            self._standby_thread = t
+            t.start()
 
     # What a picture may become when the config does not say (setup writes the same numbers, setup.VISION): an old, hand-edited or migrated
     # config without vision.max_tokens left the reader unclamped, and #3690 saw one picture become 93,700 image tokens (I7).  A key that is
@@ -3623,11 +3633,69 @@ class Vision:
                 pass
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
+    def _try_start_standby(self):
+        """Stage vision weights in host RAM (0 MiB VRAM) in the background when the binary supports --standby."""
+        with self.lock:
+            if self.proc is not None or self.cpu_only:
+                return
+            args, log, env = self.gpu_spawn
+            standby_args = list(args) + ["--standby"]
+            try:
+                self._ensure_dir()
+                proc = popen("the image encoder", standby_args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                             env=env, cwd=self.dir)
+                self.proc = proc
+                strays: list[str] = []
+                line = self._await_ready(VISION_READY_S, strays)
+                if line.startswith("READY"):
+                    words = line.split()
+                    self.reader = words[2] if len(words) > 2 else None
+                    self.standby_mode = True
+                    self.vram_attached = False
+                    self.stopped = False
+                    print("[strata] images: vision weights staged in RAM (standby, 0 MiB VRAM)", flush=True)
+                    return
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                self.proc = None
+                self.stopped = True
+            except Exception:
+                if self.proc is not None:
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
+                self.proc = None
+                self.stopped = True
+                self.standby_mode = False
+                self.vram_attached = False
+
     def alive(self) -> bool:
-        return self.proc is not None and not self.stopped and self.proc.poll() is None
+        if self.proc is None or self.stopped or self.proc.poll() is not None:
+            return False
+        if self.standby_mode:
+            return self.vram_attached
+        return True
 
     def unload(self):
-        """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
+        """Stop the encoder process (or detach VRAM in RAM-standby mode); encoded images stay cached on disk."""
+        if self.standby_mode and self.proc is not None and self.proc.poll() is None:
+            with self.lock:
+                try:
+                    self.proc.stdin.write("DETACH_RESET\n")
+                    self.proc.stdin.flush()
+                    resp = self._readline(30.0, "the vision encoder did not detach")
+                    if resp.startswith("OK"):
+                        self.vram_attached = False
+                        return
+                except Exception:
+                    pass
+                self.standby_mode = False
+                self.vram_attached = False
         self.close()
         self.stopped = True
         if self.elastic and self.on_cpu:                # the next start tries the card again
@@ -3645,7 +3713,26 @@ class Vision:
             return False                                # encode() says what is wrong with it
 
     def restart(self):
-        """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        """Attach VRAM in RAM-standby mode, or start the encoder again after an unload; the cache of encoded images is kept."""
+        t = getattr(self, "_standby_thread", None)
+        if t is not None and t.is_alive():
+            t.join(timeout=15.0)
+        if self.standby_mode and self.proc is not None and self.proc.poll() is None:
+            with self.lock:
+                try:
+                    if not self.vram_attached:
+                        self.proc.stdin.write("ATTACH\n")
+                        self.proc.stdin.flush()
+                        resp = self._readline(60.0, "the vision encoder did not attach VRAM")
+                        if not resp.startswith("OK"):
+                            raise RuntimeError(resp.strip() or "ATTACH failed")
+                        self.vram_attached = True
+                        self.stopped = False
+                    return
+                except Exception as e:
+                    print(f"[strata] images: standby ATTACH failed ({e}); falling back to cold start", flush=True)
+                    self.standby_mode = False
+                    self.vram_attached = False
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -5185,7 +5272,7 @@ class Service:
                 self._vision_room_check(v, note)
         elif self.vision_no_shrink:
             self._vision_room_check(v, "")
-        if self.vision_held:
+        if self.vision_held and not getattr(v, "standby_mode", False):
             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
         free0, t0 = self.free_vram_mib(), time.time()
         try:
@@ -5240,6 +5327,28 @@ class Service:
             return "down"
         finally:
             self.fifo.release()
+
+    def _vision_release_immediate(self):
+        """When elastic_idle_s <= 0, unload the GPU vision encoder and grow the expert cache back
+        immediately after image encoding (caller holds self._turn), so LLM prefill/decode runs
+        with 100% full GPU expert cache."""
+        v = self.vision
+        if not getattr(v, "elastic", False) or getattr(v, "elastic_idle_s", 1) > 0:
+            return
+        if not (self.vision_held or v.alive()):
+            return
+        try:
+            v.unload()
+            back = ""
+            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+                out = self.engine.vram(self._engine_reserve())
+                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                        f"{out.get('expert_cache_full_mib')} MiB)")
+            print(f"[strata] images: on-demand vision encoder released immediately{back}", flush=True)
+        except Exception as e:
+            print(f"[strata] images: immediate release warning ({e})", flush=True)
+        finally:
+            self.vision_held = False
 
     def start_vision_idle(self):
         v = self.vision
@@ -6029,7 +6138,11 @@ class Service:
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                try:
+                                    self.vision.encode(src)
+                                finally:
+                                    self.last_image_at = time.time()
+                                    self._vision_release_immediate()
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6161,6 +6274,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._vision_release_immediate()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
