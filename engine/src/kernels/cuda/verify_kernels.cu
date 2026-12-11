@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/uncert_gate.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
@@ -1584,6 +1585,330 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
         logits, n, per_block, flags);
     check("logits_nonfinite_rows");
 }
+
+#if !defined(STRATA_HIP_GFX906)
+namespace {
+
+__device__ __forceinline__ float uncert_neg_inf() { return __int_as_float(0xff800000); }
+__device__ __forceinline__ float uncert_pos_inf() { return __int_as_float(0x7f800000); }
+__device__ __forceinline__ float uncert_qnan() { return __int_as_float(0x7fc00000); }
+
+__device__ __forceinline__ float uncert_ld_volatile(const float* p) {
+    return *reinterpret_cast<const volatile float*>(p);
+}
+
+// 1-warp-per-token full-router Shannon entropy over all `n_expert` logits (NE=256 for Qwen4-35B-A3B).
+// Zero shared memory, zero local-memory arrays, exact cancellation-free form H = log(Z) + sum((-d)*exp(d))/Z.
+__global__ void __launch_bounds__(256) router_entropy_accum_kernel(const float* __restrict__ logits, int n_tok,
+                                                                   int n_expert, float* __restrict__ rsum_out,
+                                                                   int overwrite) {
+    const int lane = (int) threadIdx.x;
+    const int tk = (int) blockIdx.x * (int) blockDim.y + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    if (n_expert <= 0) {
+        if (lane == 0) {
+            if (overwrite) rsum_out[tk] = 0.0f;
+        }
+        return;
+    }
+    const float* row = logits + (size_t) tk * (size_t) n_expert;
+    const float ninf = uncert_neg_inf();
+    float mx = ninf;
+    int has_nan = 0;
+    for (int e = lane; e < n_expert; e += 32) {
+        const float x = row[e];
+        const uint32_t bits = __float_as_uint(x);
+        if (uncert_is_nan_bits(bits)) has_nan = 1;
+        else if (x > mx) mx = x;
+    }
+    has_nan = (__ballot_sync(0xffffffffu, has_nan != 0) != 0u) ? 1 : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    float h = 0.0f;
+    if (has_nan) {
+        h = uncert_qnan();
+    } else if (uncert_is_pos_inf_bits(__float_as_uint(mx))) {
+        int c_inf = 0;
+        for (int e = lane; e < n_expert; e += 32) {
+            if (uncert_is_pos_inf_bits(__float_as_uint(row[e]))) ++c_inf;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) c_inf += __shfl_xor_sync(0xffffffffu, c_inf, off);
+        h = c_inf > 1 ? logf((float) c_inf) : 0.0f;
+    } else if (mx > ninf) {
+        float z = 0.0f;
+        float neg_ed = 0.0f;
+        for (int e = lane; e < n_expert; e += 32) {
+            const float x = row[e];
+            if (x > ninf) {
+                const float d = x - mx;
+                const float ex = expf(d);
+                z += ex;
+                if (ex > 0.0f) neg_ed += (-d) * ex;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            z += __shfl_xor_sync(0xffffffffu, z, off);
+            neg_ed += __shfl_xor_sync(0xffffffffu, neg_ed, off);
+        }
+        h = z > 0.0f ? fmaxf(0.0f, logf(z) + neg_ed / z) : 0.0f;
+    }
+    if (lane == 0) {
+        if (overwrite) rsum_out[tk] = h;
+        else rsum_out[tk] += h;
+    }
+}
+
+// Register-only 32-lane warp bitonic primitives (1 scalar float per lane => 0 local-memory spills).
+__device__ __forceinline__ float bitonic_cmp_exch(float v, int lane, int dist, bool ascending) {
+    const float other = __shfl_xor_sync(0xffffffffu, v, dist);
+    const bool is_upper = (lane & dist) != 0;
+    const bool want_max = ascending ? is_upper : !is_upper;
+    return want_max ? fmaxf(v, other) : fminf(v, other);
+}
+
+__device__ __forceinline__ float warp_bitonic_sort_asc(float v, int lane) {
+    v = bitonic_cmp_exch(v, lane, 1, (lane & 2) == 0);
+
+    v = bitonic_cmp_exch(v, lane, 2, (lane & 4) == 0);
+    v = bitonic_cmp_exch(v, lane, 1, (lane & 4) == 0);
+
+    v = bitonic_cmp_exch(v, lane, 4, (lane & 8) == 0);
+    v = bitonic_cmp_exch(v, lane, 2, (lane & 8) == 0);
+    v = bitonic_cmp_exch(v, lane, 1, (lane & 8) == 0);
+
+    v = bitonic_cmp_exch(v, lane, 8, (lane & 16) == 0);
+    v = bitonic_cmp_exch(v, lane, 4, (lane & 16) == 0);
+    v = bitonic_cmp_exch(v, lane, 2, (lane & 16) == 0);
+    v = bitonic_cmp_exch(v, lane, 1, (lane & 16) == 0);
+
+    v = bitonic_cmp_exch(v, lane, 16, true);
+    v = bitonic_cmp_exch(v, lane, 8, true);
+    v = bitonic_cmp_exch(v, lane, 4, true);
+    v = bitonic_cmp_exch(v, lane, 2, true);
+    v = bitonic_cmp_exch(v, lane, 1, true);
+    return v;
+}
+
+// Merge sorted descending `a_desc` and sorted ascending `b_asc` into exact top-32 sorted descending.
+// [a_desc, b_asc] is a 64-element bitonic sequence; elementwise max is Batcher's half-cleaner producing
+// a 32-element bitonic sequence holding the exact top-32 multiset (preserving all tie multiplicities).
+__device__ __forceinline__ float warp_bitonic_merge_top32_desc(float a_desc, float b_asc, int lane) {
+    float v = fmaxf(a_desc, b_asc);
+    v = bitonic_cmp_exch(v, lane, 16, false);
+    v = bitonic_cmp_exch(v, lane, 8, false);
+    v = bitonic_cmp_exch(v, lane, 4, false);
+    v = bitonic_cmp_exch(v, lane, 2, false);
+    v = bitonic_cmp_exch(v, lane, 1, false);
+    return v;
+}
+
+// Fast 1-element insertion into descending 32-lane register vector `w_top` when `val > w_top[31]`.
+__device__ __forceinline__ float warp_insert_top32_desc(float w_top, float val, int lane) {
+    const unsigned gt = __ballot_sync(0xffffffffu, val > w_top);
+    const int pos = __ffs((int) gt) - 1;
+    const float up = __shfl_up_sync(0xffffffffu, w_top, 1);
+    if (lane == pos) return val;
+    if (lane > pos) return up;
+    return w_top;
+}
+
+struct UncertScratchRow {
+    unsigned counter;
+    unsigned nan_flag;
+    unsigned pad[2];
+    float top[kUncertBlocks][kUncertTopK];
+};
+
+// Cooperative exact top-32 reduction over `logits[row, 0..n_vocab)` writing 3 floats/tok to `out_3f`:
+//   out_3f[row*3 + 0] = H_vocab_top32 (renormalized Shannon entropy over exact top-32 logits, nats)
+//   out_3f[row*3 + 1] = margin_z1_z2  (exact z_(1) - z_(2), 0.0 on ties)
+//   out_3f[row*3 + 2] = mean_H_router_late (router_h_sum[row] / n_late_layers)
+// Self-resetting scratch (zero before first launch, left zero by the last block of each row): graph-safe.
+__global__ void __launch_bounds__(kUncertThreads) vocab_uncertainty_rows_kernel(
+    const float* __restrict__ logits, int n_vocab, int per_block, const float* __restrict__ router_h_sum,
+    int n_late_layers, UncertScratchRow* __restrict__ rows, float* __restrict__ out_3f) {
+    constexpr int kWarps = kUncertThreads / 32;
+    __shared__ float s_top[kWarps][kUncertTopK];
+    __shared__ int s_nan_w[kWarps];
+    __shared__ int s_last;
+
+    const int row = (int) blockIdx.y;
+    const int b = (int) blockIdx.x;
+    const int nb = (int) gridDim.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* l = logits + (size_t) row * (size_t) n_vocab;
+    const int lo = b * per_block;
+    const int hi = min(n_vocab, lo + per_block);
+    const int n_elem = hi > lo ? (hi - lo) : 0;
+    const int n_steps = (n_elem + (kUncertThreads - 1)) / kUncertThreads;
+
+    const float ninf = uncert_neg_inf();
+    float w_top = ninf;
+    int nan_flag = 0;
+
+    for (int s = 0; s < n_steps; ++s) {
+        const int idx = lo + s * kUncertThreads + tid;
+        float x = (idx < hi) ? l[idx] : ninf;
+        if (uncert_is_nan_bits(__float_as_uint(x))) {
+            nan_flag = 1;
+            x = ninf;
+        }
+        const float thresh = __shfl_sync(0xffffffffu, w_top, 31);
+        const unsigned mask = __ballot_sync(0xffffffffu, x > thresh);
+        if (mask == 0u) continue;
+        const int cnt = __popc(mask);
+        if (cnt == 1) {
+            const int src = __ffs((int) mask) - 1;
+            const float v = __shfl_sync(0xffffffffu, x, src);
+            w_top = warp_insert_top32_desc(w_top, v, lane);
+        } else {
+            float cand = (x > thresh) ? x : ninf;
+            cand = warp_bitonic_sort_asc(cand, lane);
+            w_top = warp_bitonic_merge_top32_desc(w_top, cand, lane);
+        }
+    }
+
+    // Stage 1b: reduce 8 warps -> 1 block top-32 in shared memory (reversing partner lane gives ascending order for free).
+    const int w_nan = (__ballot_sync(0xffffffffu, nan_flag != 0) != 0u) ? 1 : 0;
+    if (lane == 0) s_nan_w[warp] = w_nan;
+    s_top[warp][lane] = w_top;
+    __syncthreads();
+
+    if (warp < 4) {
+        w_top = warp_bitonic_merge_top32_desc(w_top, s_top[warp + 4][31 - lane], lane);
+        s_top[warp][lane] = w_top;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        w_top = warp_bitonic_merge_top32_desc(w_top, s_top[warp + 2][31 - lane], lane);
+        s_top[warp][lane] = w_top;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        w_top = warp_bitonic_merge_top32_desc(w_top, s_top[1][31 - lane], lane);
+        int b_nan = (lane < kWarps) ? s_nan_w[lane] : 0;
+        b_nan = (__ballot_sync(0xffffffffu, b_nan != 0) != 0u) ? 1 : 0;
+        rows[row].top[b][lane] = w_top;
+        if (lane == 0 && b_nan != 0) atomicOr(&rows[row].nan_flag, 1u);
+        // Formal PTX ISA §8.9 release ordering:
+        // 1) All 32 lanes drain their stores to rows[row].top[b][lane] at GPU scope before synchronizing.
+        // 2) __syncwarp() ensures lane 0 cannot issue atomicAdd until lanes 1..31 finished __threadfence().
+        // 3) Lane 0 executes a same-thread GPU fence before atomicAdd (release) and after observing nb-1 (acquire),
+        //    BEFORE __syncthreads() (bar.sync 0) publishes s_last to warps 1..7.
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) {
+            __threadfence();
+            const int is_last = (atomicAdd(&rows[row].counter, 1u) == (unsigned) (nb - 1)) ? 1 : 0;
+            if (is_last) __threadfence();
+            s_last = is_last;
+        }
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    // Stage 2: last finishing block merges all `nb <= 32` block top-32 lists into exact global top-32.
+    w_top = (warp < nb) ? uncert_ld_volatile(&rows[row].top[warp][lane]) : ninf;
+    for (int bb = warp + kWarps; bb < nb; bb += kWarps) {
+        const float other_asc = uncert_ld_volatile(&rows[row].top[bb][31 - lane]);
+        w_top = warp_bitonic_merge_top32_desc(w_top, other_asc, lane);
+    }
+    s_top[warp][lane] = w_top;
+    __syncthreads();
+
+    if (warp < 4) {
+        w_top = warp_bitonic_merge_top32_desc(w_top, s_top[warp + 4][31 - lane], lane);
+        s_top[warp][lane] = w_top;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        w_top = warp_bitonic_merge_top32_desc(w_top, s_top[warp + 2][31 - lane], lane);
+        s_top[warp][lane] = w_top;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+
+    w_top = warp_bitonic_merge_top32_desc(w_top, s_top[1][31 - lane], lane);
+
+    // Epilogue in warp 0: compute exact H_vocab_top32, margin_z1_z2, mean_H_router_late and reset scratch.
+    const unsigned any_nan = *reinterpret_cast<const volatile unsigned*>(&rows[row].nan_flag);
+    const float z1 = __shfl_sync(0xffffffffu, w_top, 0);
+    const float z2 = __shfl_sync(0xffffffffu, w_top, 1);
+
+    float h_vocab = 0.0f;
+    float margin = 0.0f;
+    if (any_nan != 0u) {
+        h_vocab = uncert_qnan();
+        margin = uncert_qnan();
+    } else if (uncert_is_pos_inf_bits(__float_as_uint(z1))) {
+        const int n_inf = __popc(__ballot_sync(0xffffffffu, uncert_is_pos_inf_bits(__float_as_uint(w_top))));
+        h_vocab = n_inf > 1 ? logf((float) n_inf) : 0.0f;
+        margin = n_inf >= 2 ? 0.0f : uncert_pos_inf();
+    } else if (z1 > ninf) {
+        margin = (z2 > ninf) ? (z1 - z2) : uncert_pos_inf();
+        float e_tail = 0.0f;
+        float neg_ed = 0.0f;
+        if (lane > 0 && uncert_is_finite_bits(__float_as_uint(w_top))) {
+            const float d = w_top - z1;
+            const float ex = expf(d);
+            e_tail = ex;
+            if (ex > 0.0f) neg_ed = (-d) * ex;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            e_tail += __shfl_xor_sync(0xffffffffu, e_tail, off);
+            neg_ed += __shfl_xor_sync(0xffffffffu, neg_ed, off);
+        }
+        h_vocab = fmaxf(0.0f, log1pf(e_tail) + neg_ed / (1.0f + e_tail));
+    }
+
+    if (lane == 0) {
+        *reinterpret_cast<volatile unsigned*>(&rows[row].counter) = 0u;
+        *reinterpret_cast<volatile unsigned*>(&rows[row].nan_flag) = 0u;
+        const float h_router =
+            (router_h_sum != nullptr && n_late_layers > 0) ? (router_h_sum[row] / (float) n_late_layers) : 0.0f;
+        out_3f[row * kUncertFloatsPerTok + 0] = h_vocab;
+        out_3f[row * kUncertFloatsPerTok + 1] = margin;
+        out_3f[row * kUncertFloatsPerTok + 2] = h_router;
+    }
+}
+
+}  // namespace
+
+void router_entropy_accum(const float* logits, int n_tok, int n_expert, float* rsum_out, bool overwrite, void* stream) {
+    if (n_tok <= 0 || logits == nullptr || rsum_out == nullptr) return;
+    const int warps_per_block = n_tok < 8 ? n_tok : 8;
+    const int blocks = (n_tok + warps_per_block - 1) / warps_per_block;
+    router_entropy_accum_kernel<<<dim3((unsigned) blocks), dim3(32u, (unsigned) warps_per_block), 0,
+                                  (cudaStream_t) stream>>>(logits, n_tok, n_expert, rsum_out, overwrite ? 1 : 0);
+    check("router_entropy_accum");
+}
+
+uint64_t vocab_uncertainty_scratch_bytes(int n_rows) {
+    return n_rows > 0 ? (uint64_t) n_rows * sizeof(UncertScratchRow) : 0ull;
+}
+
+void vocab_uncertainty_rows(const float* logits, int n_rows, int n_vocab, const float* router_h_sum, int n_late_layers,
+                            void* scratch, float* out_3f_per_row, void* stream) {
+    if (n_rows <= 0 || out_3f_per_row == nullptr) return;
+    if (logits == nullptr || scratch == nullptr || n_vocab <= 0) return;
+    const int nb = std::min(kUncertBlocks, std::max(1, (n_vocab + 4095) / 4096));
+    const int per_block = (n_vocab + nb - 1) / nb;
+    vocab_uncertainty_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kUncertThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, per_block, router_h_sum, n_late_layers, (UncertScratchRow*) scratch, out_3f_per_row);
+    check("vocab_uncertainty_rows");
+}
+#else
+void router_entropy_accum(const float*, int, int, float*, bool, void*) {}
+uint64_t vocab_uncertainty_scratch_bytes(int) { return 0ull; }
+void vocab_uncertainty_rows(const float*, int, int, const float*, int, void*, float*, void*) {}
+#endif
 
 namespace {
 __global__ void or_u32_rows_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int n) {

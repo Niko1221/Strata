@@ -296,6 +296,18 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+/// On-GPU 12-byte/tok uncertainty gate (opt-in via STRATA_UNCERT_GATE=1 / --uncert-gate):
+///   - `router_entropy_accum`: computes full-router Shannon entropy H_router(l, t) over all `n_expert` logits
+///     for `n_tok` rows and either overwrites (`overwrite == true` on the first late layer) or adds into
+///     `rsum_out[0..n_tok)`. Zero local memory, zero shared memory, CUDA Graph capturable.
+///   - `vocab_uncertainty_rows`: cooperative 32-block x 256-thread warp-bitonic exact top-32 reduction over
+///     `logits[n_rows, n_vocab]` writing ONLY 3 floats/tok (12 bytes/tok) directly into mapped pinned memory
+///     `out_3f_per_row[row * 3 + {0,1,2}] = {H_vocab_top32, margin_z1_z2, mean_H_router_late}`.
+///     `scratch`: `vocab_uncertainty_scratch_bytes(n_rows)`, zero before first launch (self-resetting).
+void router_entropy_accum(const float* logits, int n_tok, int n_expert, float* rsum_out, bool overwrite, void* stream);
+uint64_t vocab_uncertainty_scratch_bytes(int n_rows);
+void vocab_uncertainty_rows(const float* logits, int n_rows, int n_vocab, const float* router_h_sum, int n_late_layers,
+                            void* scratch, float* out_3f_per_row, void* stream);
 /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
 /// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
 bool multi_block_head_ops();

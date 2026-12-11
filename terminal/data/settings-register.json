@@ -80021,6 +80021,97 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_UNCERT_FILE",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 341,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7550,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Write raw 12-byte/tok float32 uncertainty records (H_vocab_top32, margin_z1_z2, mean_H_router_late) for emitted tokens (implies STRATA_UNCERT_GATE=1); default off",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UNCERT_GATE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7549,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Enable on-GPU 12-byte/tok uncertainty gate (H_vocab_top32, margin_z1_z2, mean_H_router_late) for speculative verify windows and --serve uncert=1 UG lines; default off (0 bytes, 0 graph nodes)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UNCERT_ROUTER_LAYERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1239,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Override half-open late MoE layer range lo-hi for mean_H_router_late when STRATA_UNCERT_GATE=1 (default final quarter [3*n_layers/4, n_layers))",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_UNIEP_COMM_COMP",
    "backends": [
     "cuda-hip"

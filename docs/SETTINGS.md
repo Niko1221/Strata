@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (619)
+## Switches you can turn on (622)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -621,6 +621,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_UMA_COHERENT` | number | AMD | - |
 | `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-01-community-rtx-5090-5950x/README.md) |
+| `STRATA_UNCERT_FILE` | text | NVIDIA and AMD | - |
+| `STRATA_UNCERT_GATE` | on / off | NVIDIA | - |
+| `STRATA_UNCERT_ROUTER_LAYERS` | text | NVIDIA and AMD | - |
 | `STRATA_UNIEP_COMM_COMP` | on / off | NVIDIA and AMD | - |
 | `STRATA_UNIEP_MULTICAST` | on / off | NVIDIA and AMD | - |
 | `STRATA_UNIEP_MULTICAST_EXACT` | on / off | NVIDIA and AMD | - |

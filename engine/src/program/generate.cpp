@@ -324,6 +324,42 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
     std::printf("\n");
 }
 
+// On-GPU 12-byte/tok uncertainty gate (default OFF = never called).
+// Emits one lightweight `UG <H_vocab_top32> <margin_z1_z2> <mean_H_router_late>` line after `T` (and `LP` if asked).
+static void emit_uncert_line(const strata::core::Verifier& ver, int t) {
+    float u[3] = {0.0f, 0.0f, 0.0f};
+    if (!ver.copy_uncertainty(t, u)) {
+        std::printf("UG nan nan nan\n");
+        return;
+    }
+    std::printf("UG %.6f %.6f %.6f\n", (double) u[0], (double) u[1], (double) u[2]);
+}
+
+struct UncertBinSink {
+    std::FILE* f = nullptr;
+    explicit UncertBinSink(const std::string& cli_path) {
+        const char* env_path = std::getenv("STRATA_UNCERT_FILE");
+        const std::string path = !cli_path.empty() ? cli_path : (env_path != nullptr ? std::string(env_path) : std::string());
+        if (path.empty()) return;
+        f = std::fopen(path.c_str(), "wb");
+        if (f == nullptr) std::fprintf(stderr, "strata: cannot open uncertainty telemetry file %s\n", path.c_str());
+    }
+    ~UncertBinSink() { if (f != nullptr) std::fclose(f); }
+    UncertBinSink(const UncertBinSink&) = delete;
+    UncertBinSink& operator=(const UncertBinSink&) = delete;
+    void write(const strata::core::Verifier& ver, int t) const {
+        if (f == nullptr) return;
+        float u[3] = {0.0f, 0.0f, 0.0f};
+        if (ver.copy_uncertainty(t, u)) std::fwrite(u, sizeof(float), 3, f);
+    }
+    void write_raw(const float u[3]) const {
+        if (f != nullptr) std::fwrite(u, sizeof(float), 3, f);
+    }
+    void flush() const {
+        if (f != nullptr) std::fflush(f);
+    }
+};
+
 namespace {
 namespace nib = strata::core::nibble;
 // llama.cpp's MMQ prompt kernels are in this build (STRATA_PREFILL_MMQ, defined on strata_prefill only): the start-up lines that name them ask
@@ -804,6 +840,8 @@ struct Options {
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
+    bool uncert_gate = false;         // on-GPU 12 B/tok uncertainty gate (H_vocab_top32, margin, H_router_late)
+    std::string uncert_file;          // optional raw 12 B/tok float32 binary sink (also STRATA_UNCERT_FILE)
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
     bool gr_native_mmvf = false;       // pinned projection reduction tree as well as FP32 inputs
     bool native_bf16 = false;          // SSM gates, router and indexer projections only
@@ -1299,6 +1337,8 @@ void usage() {
                  "                       allocated at start\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
+                 "  --uncert-gate        on-GPU 12 B/tok uncertainty gate: (H_vocab_top32, margin_z1_z2, mean_H_router_late) (also STRATA_UNCERT_GATE=1)\n"
+                 "  --uncert-file PATH   write raw 12 B/tok float32 uncertainty records for emitted tokens (implies --uncert-gate; also STRATA_UNCERT_FILE)\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
                  "  --gr-native-mmvf      experimental pinned GR norm/projections; implies FP32 activations\n"
                  "  --native-bf16         experimental CUDA-oracle SSM/router/indexer BF16 projections\n"
@@ -4127,6 +4167,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
+        else if (a == "--uncert-gate") o.uncert_gate = true;
+        else if (a == "--uncert-file") o.uncert_file = next("--uncert-file");
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
         else if (a == "--gr-native-mmvf") o.gr_native_mmvf = true;
         else if (a == "--native-bf16") o.native_bf16 = true;
@@ -6616,6 +6658,7 @@ int main(int argc, char** argv) {
     strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
+    if (o.uncert_gate || !o.uncert_file.empty()) strata::core::Verifier::set_uncert_gate(true);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);
@@ -17847,7 +17890,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        UncertBinSink serve_uncert_sink(o.uncert_file);
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    (strata::core::Verifier::uncert_gate_on() && o.batch <= 0) ? " uncert" : "");   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -20712,6 +20757,8 @@ int main(int argc, char** argv) {
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
             int req_logprobs = -1;
+            // uncert=1 (with --uncert-gate / STRATA_UNCERT_GATE=1): emit "UG H_top32 margin H_router_late" after T (and LP).
+            bool req_uncert = false;
             // allowed=a,b,c: with logprobs, print only these token ids (renormalized server-side).
             std::vector<int32_t> req_allowed;
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
@@ -20783,6 +20830,7 @@ int main(int argc, char** argv) {
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "uncert") req_uncert = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "allowed") {
                         const std::string csv = tok.substr(eq + 1);
                         size_t p = 0;
@@ -20844,6 +20892,18 @@ int main(int argc, char** argv) {
                 req_loop_cd_omega = 0.0f;
             }
 #endif
+            if (req_uncert) {
+                if (!strata::core::Verifier::uncert_gate_on()) {
+                    std::printf("ERR uncert: engine was started without --uncert-gate / STRATA_UNCERT_GATE=1\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (admit_slot >= 0 && admit_max_new > 1) {
+                    std::printf("ERR uncert: BGEN batch slots do not emit per-token UG lines (only GEN or BGEN max_new=1 supported)\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;
@@ -21307,7 +21367,7 @@ int main(int argc, char** argv) {
             // Only where the slot is the best source (nothing parked holds more) and the turn is short enough
             // (STRATA_SLOT_READ_MAX); pictures, logprobs and a pinned prefix take the usual path.
             if (slot_read && req_slot_read && admit_slot >= 0 && !geni && req_imgs.empty() && req_logprobs < 0 &&
-                req_pin == 0 && !bs[(size_t) admit_slot].partial) {
+                !req_uncert && serve_uncert_sink.f == nullptr && req_pin == 0 && !bs[(size_t) admit_slot].partial) {
                 const int b = admit_slot;
                 const ConvCheckpoint* rd_ck = nullptr;
                 int64_t rd_from = -1;
@@ -24568,12 +24628,15 @@ int main(int argc, char** argv) {
                         if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
                         if (dump_on) dump_ids.push_back(outp[(size_t) i]);
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
+                        if (req_uncert) emit_uncert_line(V1(A), i);
+                        serve_uncert_sink.write(V1(A), i);
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
+                    serve_uncert_sink.flush();
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -25331,6 +25394,8 @@ int main(int argc, char** argv) {
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                    if (req_uncert) emit_uncert_line(ver, i);
+                    serve_uncert_sink.write(ver, i);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -25338,6 +25403,7 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                serve_uncert_sink.flush();
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -26761,6 +26827,15 @@ int main(int argc, char** argv) {
     // round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were emitted.
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
+    if (strata::core::Verifier::uncert_gate_on()) {
+        if (o.spec <= 0) {
+            std::fprintf(stderr, "strata generate: WARNING: --uncert-gate/--uncert-file requires Verifier speculative decode (--spec >= 1); "
+                                 "--spec 0 runs per-token decode outside Verifier (0 uncertainty records emitted)\n");
+        } else if (!native_pack && !produced.empty()) {
+            std::fprintf(stderr, "strata generate: WARNING: --uncert-gate/--uncert-file on non-native pack skips token 0 "
+                                 "(decoded outside Verifier); binary records cover tokens 1..N-1 only\n");
+        }
+    }
     if (strata::spec::spec_loop_runs(spec_pos, (int64_t) produced.size(), o.max_new, ended)) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
             std::ifstream in(path);
@@ -27491,6 +27566,10 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
+        UncertBinSink cli_uncert_sink(o.uncert_file);
+        int64_t cli_uncert_n = 0;
+        int64_t cli_uncert_nf = 0;
+        double cli_uncert_sum[3] = {0.0, 0.0, 0.0};
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -27781,6 +27860,24 @@ int main(int argc, char** argv) {
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
+                if (ver.has_uncertainty()) {
+                    const int u_row = round_is_tree ? (int) tree_path[i] : i;
+                    float u[3] = {0.0f, 0.0f, 0.0f};
+                    if (ver.copy_uncertainty(u_row, u)) {
+                        cli_uncert_sink.write_raw(u);
+                        if (!ver.nonfinite_in(u_row) && std::isfinite(u[0]) && std::isfinite(u[1]) && std::isfinite(u[2])) {
+                            cli_uncert_sum[0] += (double) u[0];
+                            cli_uncert_sum[1] += (double) u[1];
+                            cli_uncert_sum[2] += (double) u[2];
+                            ++cli_uncert_n;
+                        } else {
+                            if (cli_uncert_nf == 0)
+                                std::fprintf(stderr, "strata generate: WARNING: non-finite logits in CLI uncertainty telemetry "
+                                                     "(excluded from summary mean)\n");
+                            ++cli_uncert_nf;
+                        }
+                    }
+                }
                 if (sfx_on) sfx.append(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
@@ -27851,6 +27948,20 @@ int main(int argc, char** argv) {
         }
         if (hashes != nullptr) std::fclose(hashes);
         if (spec_trace != nullptr) std::fclose(spec_trace);
+        cli_uncert_sink.flush();
+        if (cli_uncert_n > 0 || cli_uncert_nf > 0) {
+            if (cli_uncert_n > 0 && cli_uncert_nf > 0)
+                std::printf("%-24s %lld tokens, mean H_top32 %.4f, mean margin %.4f, mean H_router_late %.4f (12 B/tok, %lld nonfinite skipped)\n",
+                            "uncertainty gate", (long long) cli_uncert_n, cli_uncert_sum[0] / (double) cli_uncert_n,
+                            cli_uncert_sum[1] / (double) cli_uncert_n, cli_uncert_sum[2] / (double) cli_uncert_n,
+                            (long long) cli_uncert_nf);
+            else if (cli_uncert_n > 0)
+                std::printf("%-24s %lld tokens, mean H_top32 %.4f, mean margin %.4f, mean H_router_late %.4f (12 B/tok)\n",
+                            "uncertainty gate", (long long) cli_uncert_n, cli_uncert_sum[0] / (double) cli_uncert_n,
+                            cli_uncert_sum[1] / (double) cli_uncert_n, cli_uncert_sum[2] / (double) cli_uncert_n);
+            else
+                std::printf("%-24s 0 finite tokens (%lld nonfinite skipped)\n", "uncertainty gate", (long long) cli_uncert_nf);
+        }
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,

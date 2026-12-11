@@ -910,9 +910,9 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, h_uncert_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
 #else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, h_uncert_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -1234,6 +1234,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    uncert_on_ = uncert_gate_on() && last_stage();
+    if (ok && uncert_on_) {
+        strata::kernels::parse_uncert_router_layers(std::getenv("STRATA_UNCERT_ROUTER_LAYERS"), (int) g.n_layers,
+                                                    uncert_late_lo_, uncert_late_hi_);
+        const size_t u_bytes = std::max<size_t>(64u, (size_t) T * strata::kernels::kUncertFloatsPerTok * sizeof(float));
+        ok = mapped(u_bytes, (void**) &h_uncert_, (void**) &m_uncert_);
+        if (ok && h_uncert_ != nullptr) std::memset(h_uncert_, 0, u_bytes);
+    }
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
@@ -1464,6 +1472,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+        if (uncert_on_) {
+            uncert_rsum_ = b.take<float>(T);
+            uncert_scratch_ = b.take<uint8_t>(strata::kernels::vocab_uncertainty_scratch_bytes((int) T));
+        }
+#endif
         one_ = b.take<int32_t>(4);
         d_tree_parent_ = b.take<int32_t>(2 * strata::spec::TreePlan::kMaxT);
         d_tree_anc_ = b.take<uint32_t>(strata::spec::TreePlan::kMaxT);
@@ -1694,6 +1708,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+    if (uncert_on_)
+        std::fprintf(stderr, "strata verify: on-GPU uncertainty gate ON (12 B/tok pinned, top-%d vocab, router layers [%d,%d))\n",
+                     strata::kernels::kUncertTopK, uncert_late_lo_, uncert_late_hi_);
     return true;
 }
 
@@ -2072,6 +2089,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 #endif
 
+    int uncert_late_steps_grp[2] = {0, 0};
 #ifdef STRATA_WITH_LOOP
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -3525,6 +3543,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+        if (uncert_on_ && !batch_rec_ && uncert_rsum_ != nullptr && l >= uncert_late_lo_ && l < uncert_late_hi_) {
+            const bool first_late = (uncert_late_steps_grp[grp] == 0);
+            strata::kernels::router_entropy_accum(logits_ + (size_t) tb * NE, n, (int) NE, uncert_rsum_ + tb,
+                                                  first_late, cs);
+            ++uncert_late_steps_grp[grp];
+        }
+#endif
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
@@ -4092,14 +4118,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
+    bool bitplane_used = false;
+    if (!batch_rec_) head_bitplane_used_ = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
+                                  T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump &&
+                                  !uncert_on_;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
@@ -4192,7 +4220,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                        head_bitplane_used_ = true;
+                        bitplane_used = true;
+                        if (!batch_rec_) head_bitplane_used_ = true;
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -4212,7 +4241,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
+                    bitplane_used = true;
+                    if (!batch_rec_) head_bitplane_used_ = true;
                 } else {
                     native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
@@ -4224,7 +4254,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!bitplane_used && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -4235,6 +4265,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+            if (uncert_on_ && !batch_rec_ && uncert_scratch_ != nullptr && m_uncert_ != nullptr) {
+                strata::kernels::vocab_uncertainty_rows(head_logits_, T, (int) n_vocab_, uncert_rsum_,
+                                                        uncert_late_steps_grp[0], uncert_scratch_, m_uncert_, cs);
+            }
+#endif
+        }
+        if (uncert_on_ && !batch_rec_) {
+#ifdef STRATA_WITH_LOOP
+            uncert_late_steps_[bypass_loaded_ ? 1 : 0] = uncert_late_steps_grp[0];
+#else
+            uncert_late_steps_[0] = uncert_late_steps_grp[0];
+#endif
         }
     }
     stamp(g.n_layers, 1, 0);
@@ -5532,6 +5575,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (uncert_on_) collect_uncertainty(T);
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
@@ -7489,6 +7533,52 @@ bool Verifier::nan_guard_on() {
 }
 
 namespace {
+std::atomic<int> g_uncert_gate_override{-1};
+}  // namespace
+
+void Verifier::set_uncert_gate(bool on) {
+    g_uncert_gate_override.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool Verifier::uncert_gate_on() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    return strata::kernels::uncert_gate_resolve_enabled(
+        g_uncert_gate_override.load(std::memory_order_relaxed),
+        std::getenv("STRATA_UNCERT_GATE"),
+        std::getenv("STRATA_UNCERT_FILE"));
+#endif
+}
+
+bool verify_uncert_gate_on() { return Verifier::uncert_gate_on(); }
+
+void Verifier::collect_uncertainty(int T) {
+    if (!uncert_on_ || h_uncert_ == nullptr || !last_stage()) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
+    // 2-GPU P2P split head: full logits are materialized lazily outside the window graph.
+    if (head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t() &&
+        uncert_scratch_ != nullptr && m_uncert_ != nullptr) {
+        ensure_full_logits(T, false);
+#ifdef STRATA_WITH_LOOP
+        const int late_steps = uncert_late_steps_[bypass_loaded_ ? 1 : 0];
+#else
+        const int late_steps = uncert_late_steps_[0];
+#endif
+        strata::kernels::vocab_uncertainty_rows(head_logits_, T, (int) n_vocab_, uncert_rsum_,
+                                                late_steps, uncert_scratch_, m_uncert_, cs_);
+        (void) cudaStreamSynchronize(cs_);
+    }
+#endif
+    const volatile float* u = h_uncert_;
+    for (int t = 0; t < T && t < strata::kernels::kVerifyLongT; ++t) {
+        uncert_last_[t][0] = u[t * strata::kernels::kUncertFloatsPerTok + 0];
+        uncert_last_[t][1] = u[t * strata::kernels::kUncertFloatsPerTok + 1];
+        uncert_last_[t][2] = u[t * strata::kernels::kUncertFloatsPerTok + 2];
+    }
+}
+
+namespace {
 // STRATA_NAN_INJECT=<n>[,<n>...] (debug): the windows (counted from 1 over the process) the guard reports as non-finite
 const std::vector<long long>& nan_inject_list() {
     static const std::vector<long long> list = [] {
@@ -7867,6 +7957,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     }
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (uncert_on_) collect_uncertainty(T);
     note_nonfinite(T, nullptr);
     progress_beat();
     return true;

@@ -34,6 +34,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/uncert_gate.hpp"
 #include "strata/spec/ubtree.hpp"
 
 #include <cuda_runtime.h>
@@ -170,6 +171,23 @@ public:
         return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
     }
     static bool nan_guard_on();
+    /// On-GPU 12-byte/tok uncertainty gate (default OFF = bit-exact zero-overhead path).
+    /// Opt-in via --uncert-gate / STRATA_UNCERT_GATE=1 (must be set before init()).
+    static void set_uncert_gate(bool on);
+    static bool uncert_gate_on();
+    bool has_uncertainty() const {
+        if (next_ != nullptr && !last_stage()) return next_->has_uncertainty();
+        return uncert_on_ && h_uncert_ != nullptr;
+    }
+    /// Copy row `t` ({H_vocab_top32, margin_z1_z2, mean_H_router_late}, 12 bytes) of the last finished window.
+    bool copy_uncertainty(int t, float out[3]) const {
+        if (next_ != nullptr && !last_stage()) return next_->copy_uncertainty(t, out);
+        if (!uncert_on_ || t < 0 || t >= last_t_ || t >= strata::kernels::kVerifyLongT || out == nullptr) return false;
+        out[0] = uncert_last_[t][0];
+        out[1] = uncert_last_[t][1];
+        out[2] = uncert_last_[t][2];
+        return true;
+    }
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
     int max_t() const { return max_t_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
@@ -863,6 +881,13 @@ private:
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    // On-GPU 12-byte/tok uncertainty gate (null/false when OFF = 0 bytes, 0 graph nodes)
+    bool uncert_on_ = false;
+    int uncert_late_lo_ = 0, uncert_late_hi_ = 0;
+    int uncert_late_steps_[2] = {0, 0};   // [0]=normal/looped, [1]=loop-bypass (for split-head fallback)
+    float* h_uncert_ = nullptr;  float* m_uncert_ = nullptr;    // max_t * 3 floats (12 B/tok)
+    float uncert_last_[strata::kernels::kVerifyLongT][3] = {};
+    void collect_uncertainty(int T);
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
@@ -952,6 +977,8 @@ private:
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
+    float* uncert_rsum_ = nullptr;     ///< device [max_t] late-layer router entropy accumulator (null when OFF)
+    uint8_t* uncert_scratch_ = nullptr; ///< device cooperative top-32 scratch (null when OFF)
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
