@@ -91,7 +91,8 @@ def drive_launch(world: World, extra: tuple[str, ...] = (), setup_runs: bool | s
         runs = setup_runs
         if runs == "when_needed":                            # ensure_model's own test for reusing the installed copy
             path, desc = self.installed_state()
-            runs = not (path is not None and desc is not None and R.desc_matches(desc, self.s) and not R.files_present(R.read_config(path))
+            installed = R.read_config(path) if path is not None and desc is not None else {}
+            runs = not (path is not None and desc is not None and R.desc_matches(desc, self.s, arch=installed.get("arch")) and not R.files_present(installed)
                         and not self.layer_back(path) and self.installed_serves_request(path))
         seen["setup_ran"] = bool(runs)
         if runs:                                             # setup writes the config afresh and carries an earlier "mtp" over unless --mtp is given

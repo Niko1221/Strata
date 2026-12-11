@@ -54,6 +54,13 @@ DEFAULT_CONTEXT = 131072                                       # 128K (owner, 20
 MENU = [8192, 32768, 65536, 131072, 204800, 262144]           # setup's own-path context menu (setup.own_path_contexts(); a test keeps them equal)
 
 
+def kv_format(value: str | None) -> str | None:
+    """The qwen35moe engine's spelling for a Terminal KV format."""
+    if not isinstance(value, str):
+        return None
+    return {"fp32": "fp32", "fp16": "fp16", "fp8": "fp8", "fp4": "fp4", "int8": "fp8", "q4_0": "fp4"}.get(value)
+
+
 def fixed_gib(model: str | None, name: str | None = FAMILY_NAME) -> float | None:
     """What the card holds before the context for this size of this family (GiB), None for a size without figures."""
     fig = FAMILY_FIT.get(str(name or "").lower())
