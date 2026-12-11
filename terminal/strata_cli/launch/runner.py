@@ -1677,6 +1677,12 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
+                # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
+                # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
+                # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
+                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -1758,6 +1764,14 @@ class Runner:
             return None, None
         desc = self.catalog.strata.describe_config(path)
         return path, desc
+
+    def qwen4_first_install(self) -> bool:
+        """No run config of this Qwen4 model yet: the start that follows is its first install (setup decides what to fetch and build from the words it is given)."""
+        s = self.s
+        try:
+            return self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None))) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
+            return False
 
     def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
         """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is

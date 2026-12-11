@@ -88,6 +88,25 @@ class Which(unittest.TestCase):
         for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
             self.assertNotIn(flag, args)
 
+    def test_the_drafting_word_is_the_mtp_question_at_a_first_install(self):
+        """Docker's DRAFTING=mtp (`--drafting mtp`) with no --mtp and no run config yet: setup must hear --mtp on, or it reads auto and defers the draft layer
+        of a model whose main files are already on the disk (the start then said "Drafting: MTP" and ran with no drafter). Off is the same question the other way."""
+        def args_for(**kw):
+            r = runner_for(FAM, model="UD-Q4_K_XL", context=32768, vision="off", **kw)
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r._catalog.installed_config.return_value = None
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+                return r.setup_args()
+        self.assertEqual(value(args_for(drafting="mtp"), "--mtp"), "on")
+        self.assertEqual(value(args_for(drafting="off"), "--mtp"), "off")
+        self.assertIsNone(value(args_for(drafting="auto"), "--mtp"))            # Auto stays setup's own rule
+        self.assertEqual(value(args_for(drafting="mtp", mtp="off"), "--mtp"), "off")      # an explicit --mtp wins
+
 
 class Config(unittest.TestCase):
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
