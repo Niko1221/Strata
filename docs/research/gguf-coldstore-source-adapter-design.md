@@ -209,3 +209,12 @@ The initial streaming path should accept only raw expert payloads whose quantiza
 ### Source-table and lifetime invariant
 
 Assign source IDs by immutable shard-table position for the lifetime of one loaded model. The reader must reject negative/out-of-range IDs and check `offset <= file_size` and `bytes <= file_size - offset` before touching the mapping. A model reload creates a new source-table identity; requests/descriptors from the previous generation must be rejected or drained before the old model is destroyed. The reader's shared owner must outlive all scheduler callbacks, and shutdown order remains: stop new submissions, stop/join scheduler workers, then release the source table and mappings.
+
+
+## 13. Prefer the existing shard `pread_at()` API over pointer-based reads on POSIX
+
+A further reader audit found an existing capability that improves the proposed source adapter: `GgufFile::pread_at(offset, dst, bytes)` already performs bounds-checked reads against the owning shard. On POSIX it uses the shard's file descriptor with `pread()` (retrying `EINTR` and handling partial reads); its source comment explicitly describes this as reading into the owning pool without faulting the model mapping into RSS. On Windows it copies from the existing mapping.
+
+Therefore the first GGUF source reader should call the owning shard's `pread_at()` with the descriptor's absolute file offset, rather than dereferencing `tensor_data()` pointers. This avoids introducing a new pointer-copy path on Linux and reuses the reader's existing file-bound checks and thread-safe positional-read semantics. It is still buffered `pread()`, not `O_DIRECT`, and does not prove a hard bound on total host RAM or OS page-cache residency.
+
+This changes one implementation detail in Sections 11 and 12: retain the `GgufModel`/shard owners because `pread_at()` needs their open file handles (and Windows uses their mappings), but the POSIX hot path need not read by dereferencing mapped tensor pointers. The tensor metadata remains the authority for source offsets and payload bounds. Keep the existing mapped pointer path only as a documented platform fallback inherent in `GgufFile::pread_at()`, not as the primary POSIX design.
