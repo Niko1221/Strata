@@ -425,3 +425,54 @@ Consequently, a future mixed RAM + GGUF-ColdStore configuration must not claim g
 | Exact graph | Resident/pinned assumptions; SSD-only early-return | Exclude |
 
 This section is an implementation boundary, not a claim that the GGUF source adapter has been implemented. No runtime code or tests were changed or executed.
+
+
+## 19. GGUF request construction, three-span slot layout and cancellation boundary
+
+A focused audit of the current upstream `InkColdStore` and `TwoPriorityExpertScheduler` establishes that the scheduler's request type is already expressive enough for three GGUF projection spans, but the current ColdStore API is not wired to use that capability.
+
+### What the current interfaces actually support
+
+- `StreamExpertReq` contains three `ExpertProjSpan` entries. Each span carries its own `file_idx`, source `file_off`, destination `dst_off`, and byte count. `make_three_proj()` copies those spans and sets `n_spans = 3`; it does not validate their bounds, overlap, alignment, or destination layout.
+- `TwoPriorityExpertScheduler::ReadChunkFn` already receives `file_idx`. This is the natural stable source selector for a GGUF shard index. The current `InkColdStore::open()` callback explicitly ignores that argument and calls `read_raw()` against one native file descriptor/handle.
+- `run_demand()` processes the spans in array order. It reads span 0, publishes projection 0 readiness, then span 1 and publishes projection 1, then span 2 and publishes down readiness. Consequently, CPU gate/up work can overlap the down read once both first spans are ready, but the two gate/up reads themselves are currently serial on one scheduler worker.
+- For a three-span request, a zero-byte span is still published ready. This permits fused gate+up to be represented as the complete fused payload in span 0 and an empty span 1, while preserving the existing `wait_gate_up()` contract.
+- The scheduler's demand path does not split large spans into chunks and does not check cancellation between spans. The chunk-boundary cancellation/preemption logic exists in `run_prefetch()`, not `run_demand()`. Do not claim prompt cancellation or demand preemption between GGUF projections until that path is extended and tested.
+
+### Proposed GGUF demand request
+
+Keep the existing native `demand_begin()` and `make_contiguous_split()` behavior unchanged. Add a separate descriptor-driven GGUF request path which:
+
+1. Acquires and pins a slot using the same LRU/slot-state machinery, but uses a zero head-pad layout and validates that the canonical body fits the slot stride.
+2. Writes the synthesized 32-byte `GgufExpertHeader` into the slot before enqueueing the request. The header must contain the expert's actual type IDs and per-projection scales, not assumed defaults.
+3. Builds the three source spans from validated GGUF tensor descriptors. For each tensor, the source offset is the shard's `data_start() + TensorInfo::offset`; `file_idx` is the stable shard index; `dst_off` is the exact canonical body offset expected by the existing GGUF_RAW consumer.
+4. Calls `StreamExpertReq::make_three_proj()` and enqueues it as demand. The read callback dispatches `file_idx` to the corresponding live shard reader and performs a bounds-checked positional read (the existing `GgufFile::pread_at()` is the audited candidate).
+5. Returns the slot base as the body pointer, with readiness observed through the existing `wait_gate_up()`, `wait_down()` and `wait_all()` APIs. On any failed span, the caller must treat the body as unusable, release the pin, and propagate the read error.
+
+The descriptor validator, not `make_three_proj()`, must enforce: valid shard IDs; checked addition for absolute offsets and byte lengths; source ranges within each shard; destination ranges within `body_bytes`; non-overlapping destination ranges; expected tensor geometry and byte counts; and exact agreement with the resident loader's canonical offsets.
+
+### Slot destination layout
+
+The slot stores the same canonical GGUF_RAW body that the resident path currently emits:
+
+- Bytes 0–31: synthesized GGUF expert header.
+- Separate gate/up: gate payload at its canonical offset (normally 32), up payload immediately after the gate region at the exact resident-loader offset, and down payload at the canonical `dn_off`.
+- Fused gate/up: the complete fused GU tensor is one source span targeting its canonical GU destination; span 1 has zero bytes and is therefore marked ready by the scheduler. Do not invent separate gate and up source ranges inside a fused tensor.
+- Down: its independent tensor span targets the canonical `dn_off`, preserving any required gap/padding between GU and down.
+
+All offsets and padding must match the resident `emit_expert()` result byte-for-byte. The descriptor must not infer the destination layout solely from source tensor order. Header and any required padding must be initialized before readiness is published; the source reads must never overwrite the header.
+
+### Source-reader and lifetime contract
+
+The callback's `file_idx` must resolve through an owned shard-reader table, not a temporary vector or raw pointer into an adapter that may be destroyed. The source-reader state and every shard handle must outlive all scheduler workers and in-flight reads. Shutdown must stop/join the scheduler before releasing that state. Validate source bounds both when constructing descriptors and at the read boundary so stale/corrupt descriptors fail closed.
+
+The existing POSIX `pread_at()` path is positional buffered I/O; it is not evidence of `O_DIRECT`, bounded process RSS, or bounded OS page cache. The Windows implementation uses its mapping-copy path. Keep those memory and I/O claims separate from the bounded pinned ring.
+
+### First implementation boundary
+
+- Implement demand-only GGUF three-span requests first; leave GGUF speculative prefetch disabled. The prefetch binder and request construction currently assume one contiguous native-file range, even though the scheduler can iterate multiple spans.
+- Preserve the native contiguous path byte-for-byte and keep its current `.strata` alignment/direct-I/O behavior.
+- Add tests for separate and fused GU layouts, three different shard/source IDs, exact destination offsets, empty-span readiness, read failure in each projection, oversized spans, and shutdown while reads are in flight.
+- Extend demand cancellation/chunking as a distinct scheduler change with dedicated tests; until then, cancellation may only be relied upon at the existing scheduler stop/join boundary, not between projections.
+
+This section narrows the API design; it does not claim that GGUF source reading has been implemented. No runtime code, tests, MSI validation, or performance measurements were performed.
