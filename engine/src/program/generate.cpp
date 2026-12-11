@@ -9798,15 +9798,16 @@ int main(int argc, char** argv) {
         srcp = &arena_src;
     }
     }   // the arena / file pass loop (#4846)
-    // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
-    // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
-    // the cache is sized; the mode is not entered later.
-    if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
-                                                               o.resident_cpu_experts);
-        keep != o.vram_reserve_mib) {
-        std::fprintf(stderr, "strata generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
-                             "stay in the reserve (%d MiB asked)\n", keep, o.vram_reserve_mib);
-        o.vram_reserve_mib = keep;
+    // Elastic resident mode: `vram_command` backs up evicted GPU slots D2H into host RAM on shrink and restores them H2D on grow,
+    // so `--resident-experts` + `--vram-elastic` no longer needs to reserve 2,048 MiB up front for the picture reader.
+    if (!o.vram_elastic) {
+        if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
+                                                                   o.resident_cpu_experts);
+            keep != o.vram_reserve_mib) {
+            std::fprintf(stderr, "strata generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
+                                 "stay in the reserve (%d MiB asked)\n", keep, o.vram_reserve_mib);
+            o.vram_reserve_mib = keep;
+        }
     }
 #if defined(__linux__)
     // 0.1.43.1: on by default (STRATA_ADAPT_CALLBACK_WARMUP=0 turns it off).  Linux threads inherit the creator's CPU mask, and
@@ -18016,6 +18017,7 @@ int main(int argc, char** argv) {
         // again and puts each slot's expert back (or, when the adaptive tier already brought that one back, the
         // most-routed missing expert of the same layer); the adaptive tier carries on from there.
         std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
+        std::unordered_map<int32_t, std::vector<uint8_t>> vram_evicted_blobs;   // D2H host RAM backup for --resident-experts shrink/grow
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
         auto relend = [&]() {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (pf_parts.empty()) return;
@@ -18084,10 +18086,6 @@ int main(int argc, char** argv) {
                 e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
                 return false;
             }
-            if (src.complement_ready()) {
-                e = "VRAM: not with the resident low-RAM mode (the cache holds experts RAM does not)";
-                return false;
-            }
             if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
             for (const PfPart& p : pf_parts)
                 if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
@@ -18132,6 +18130,37 @@ int main(int argc, char** argv) {
                         keep = floor_b;
                         note = " (a cache keeps its smallest size: the prompt path's buffers)";
                     }
+                    if (src.complement_ready()) {
+                        const int64_t new_slots = cd.c->slots_after_shrink(keep);
+                        if (new_slots < cd.c->slots()) {
+                            const auto& lay = strata::kernels::cpu::expert_layout();
+                            const int64_t lo_i = cd.lo * g.n_expert;
+                            const int64_t hi_i = std::min<int64_t>(cd.hi * g.n_expert, (int64_t) host_res.size());
+                            for (int64_t i = lo_i; i < hi_i; ++i) {
+                                const int32_t slot = host_res[(size_t) i];
+                                if (slot >= new_slots) {
+                                    const int64_t layer = i / g.n_expert;
+#if defined(STRATA_HAVE_Q4S)
+                                    const size_t nbytes = (size_t) lay.blob_bytes(layer, i % g.n_expert);
+#else
+                                    const size_t nbytes = (size_t) lay.blob_bytes(layer);
+#endif
+                                    auto& buf = vram_evicted_blobs[(int32_t) i];
+                                    buf.resize(nbytes);
+                                    if (cudaMemcpyAsync(buf.data(), cd.c->device_slot(slot), nbytes,
+                                                        cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) {
+                                        e = std::string("VRAM: D2H backup failed: ") + cudaGetErrorString(cudaGetLastError());
+                                        vram_evicted_blobs.erase((int32_t) i);
+                                        return false;
+                                    }
+                                }
+                            }
+                            if (cudaDeviceSynchronize() != cudaSuccess) {
+                                e = std::string("VRAM: D2H backup sync failed: ") + cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                        }
+                    }
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
                     if (!shrunk) { relend(); res_upload(); return false; }
@@ -18140,6 +18169,7 @@ int main(int argc, char** argv) {
                     if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
                     const int64_t live = cd.c->slots();
                     std::vector<std::pair<int32_t, int32_t>> keep_out;
+                    std::vector<int32_t> restored_backups;
                     for (const auto& [i, slot] : vram_evicted) {
                         const int64_t layer = i / g.n_expert;
                         if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
@@ -18152,6 +18182,7 @@ int main(int argc, char** argv) {
 #else
                         if (host_res[(size_t) i] >= 0) {
 #endif
+                            vram_evicted_blobs.erase(i);
                             pick = -1;
                             float best = -1.0f;
                             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
@@ -18165,6 +18196,18 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (pick < 0) continue;
+                        if (auto it = vram_evicted_blobs.find((int32_t) pick); it != vram_evicted_blobs.end()) {
+                            if (!cd.c->fill_slot_queued(slot, it->second.data(), e, (int64_t) it->second.size())) {
+                                e = "VRAM: refilling a cache failed: " + e;
+                                vram_evicted.swap(keep_out);
+                                relend();
+                                res_upload();
+                                return false;
+                            }
+                            restored_backups.push_back((int32_t) pick);
+                            host_res[(size_t) pick] = slot;
+                            continue;
+                        }
 #if defined(STRATA_HAVE_Q4S)
                         const int64_t pex = pick % g.n_expert;
                         if (elay.sk) {
@@ -18199,6 +18242,7 @@ int main(int argc, char** argv) {
                     }
                     vram_evicted.swap(keep_out);
                     if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); res_upload(); return false; }
+                    for (int32_t idx : restored_backups) vram_evicted_blobs.erase(idx);
                 }
             }
             relend();
