@@ -9,6 +9,7 @@ What these tests pin:
     <components>/shapes/<shape>/engine/, started once, and the Strata engine's files are byte for byte what they were; a bad package or a failed start changes nothing;
   * use: component:strata-q4-lite resolves to that engine, component:strata-engine still to the Strata engine; a missing shape engine is a plain refusal, not a fetch;
   * update: `strata update` brings an installed shape engine up to date beside the older one and prunes beyond two; a PC with none has no such step;
+  * no update by itself: a launch (automatic=True) with an installed engine fetches nothing, and a pinned package is never pruned away;
   * older Controls: the feed.py of the Control before this (git) reads the same feed as one without the new member and does not offer the model.
 """
 from __future__ import annotations
@@ -538,6 +539,34 @@ class Update(Base):
             self.ensure()
         self.assertEqual(self.folders(), ["0.1.60", "0.1.61"])
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
+
+    def test_a_launch_does_not_fetch_a_newer_engine_for_an_installed_shape(self):
+        self.installed("0.1.59")
+        self.publish("0.1.59", "0.1.60", sequence=2)
+        self.server.requests.clear()
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")) as test_start:
+            exe = self.ensure(automatic=True)
+        self.assertTrue(exe.is_file())
+        self.assertEqual(self.folders(), ["0.1.59"], "the engine in the image / on this PC stays")
+        self.assertEqual([path for _, path, _ in self.server.requests if path.endswith(".tar.gz")], [], "no package was fetched")
+        test_start.assert_not_called()
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.ensure()                                                  # setup / the explicit update path still fetches it
+        self.assertEqual(self.folders(), ["0.1.59", "0.1.60"])
+
+    def test_a_pinned_engine_is_not_pruned_by_a_newer_install(self):
+        self.installed("0.1.59", "0.1.60")
+        place = shape_engine.root(SHAPE, self.comp)
+        pinned = next(p.name for p in ec.engine_dir(place).iterdir() if p.is_dir() and "0.1.59" in p.name)
+        state = updater.State(place)
+        state.section("engine")["pinned"] = pinned
+        state.save()
+        self.publish("0.1.59", "0.1.60", "0.1.61", sequence=3)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), \
+                mock.patch("strata_control.folder_use.in_use", return_value=False):
+            self.ensure()
+        self.assertEqual(self.folders(), ["0.1.59", "0.1.60", "0.1.61"], "the pinned package outlives the two-version rule")
+        self.assertEqual(ec.resolve(place, backend="cuda", component_id=COMP).root.name, pinned, "the pin still governs which engine starts")
 
     def test_an_older_package_in_the_feed_changes_nothing(self):
         self.installed("0.1.60")
