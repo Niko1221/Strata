@@ -43,6 +43,19 @@ def four_gpu_snapshot():
 
 
 class ContractTests(unittest.TestCase):
+    def test_model_vision_is_preserved_only_when_reported_as_a_boolean(self):
+        for enabled in (True, False, 1, "true", None):
+            with self.subTest(enabled=enabled):
+                status = {"model": "vision-model", "vision": {"enabled": enabled}}
+                for snapshot in (normalize_status_only(status), normalize_legacy({}, status)):
+                    model = sanitize_telemetry(snapshot)["model"]
+                    self.assertEqual(model["id"], "vision-model")
+                    if isinstance(enabled, bool):
+                        self.assertIs(model["vision"], enabled)
+                    else:
+                        self.assertNotIn("vision", model)
+        self.assertNotIn("vision", sanitize_telemetry({"model": {"vision": "true"}})["model"])
+
     def test_replica_slots_and_requests_keep_identity_without_aggregate_batch_claim(self):
         sample = four_gpu_snapshot()
         sample["topology"]["mode"] = "replicas (configured)"
