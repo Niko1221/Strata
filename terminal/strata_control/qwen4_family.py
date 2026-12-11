@@ -964,6 +964,7 @@ GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_X
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
 GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the four GSQ-RCO builds, appended after the six
+GGUF_BUILDS += ("AD-Uncensored-IQ2_XXS",)
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -973,6 +974,13 @@ GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
+    "AD-Uncensored-IQ2_XXS": {
+        "title": "AtomicChat Uncensored IQ2_XXS", "hint": "AtomicChat's uncensored GGUF",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "220263cd4e7087d6f95292b1facd6445b2326a07",
+        "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf", "shard1": ('Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf', 11619170592, '939428dc41eecfbc28140bf0890d91b1d0d8ef59f7c153491ec0048e85521fc8'),
+        "shard2": ('Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00002-of-00002.gguf', 11520258240, '49b857ad091ade192fedea77effbb613853803ec78cfef2a021d0502106ad089'), "mtp_in_file": True,
+        "vram_min_gib": 16.0, "extra_gb": 15.0, "top1": None, "kl": None,
+    },
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
     "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
@@ -1542,6 +1550,8 @@ def gguf_files(build=None) -> dict:
     if q != GGUF_BUILD:
         out["shard1"] = GGUF_QUANTS[q]["shard1"]
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
+    if "shard2" in GGUF_QUANTS[q]:
+        out["shard2"] = GGUF_QUANTS[q]["shard2"]
     return out
 
 
@@ -1551,6 +1561,8 @@ def gguf_remote(build=None) -> dict:
     out = dict(GGUF_REMOTE)
     out["shard1"] = GGUF_QUANTS[q].get("remote") or q + "/" + gguf_files(q)["shard1"][0]          # a GSQ-RCO file is in the root of ISTA's repo, an Unsloth quant in its own folder
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][3]
+    if "shard2" in GGUF_QUANTS[q]:
+        out["shard2"] = GGUF_QUANTS[q]["shard2"][0]
     return out
 
 
@@ -1558,7 +1570,7 @@ def gguf_source(build=None, role="shard1") -> tuple[str, str]:
     """(repo, revision) a file of a GGUF build is fetched from: a row's own for its shard 1 (the GSQ-RCO builds: ISTA-DASLab's repo), Unsloth's GGUF_REPO / GGUF_REVISION for everything else (the PLE table and the
     picture reader are Unsloth's files for every build)."""
     row = GGUF_QUANTS[_quant(build)]
-    if role == "shard1" and row.get("repo"):
+    if row.get("repo") and (role == "shard1" or (role == "shard2" and "shard2" in row)):
         return row["repo"], row.get("revision") or "main"
     return GGUF_REPO, GGUF_REVISION
 
@@ -1591,7 +1603,7 @@ RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("
 def gguf_ple_files_of(build=None) -> list[tuple]:
     """Every PLE table file the engine reads for this build, the pinned one first: [(name, bytes, sha256)] (the row's "ple" shard, then its "ple_extra" tables)."""
     q = _quant(build)
-    out = [GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]]
+    out = [gguf_files(q)["shard2"]]
     out += [GGUF_PLE_EXTRA[k][:3] for k in GGUF_QUANTS[q].get("ple_extra") or ()]
     return out
 
@@ -1612,6 +1624,8 @@ def gguf_title(build=None) -> str:
 
 def gguf_about(build=None) -> str:
     q = _quant(build)
+    if q == "AD-Uncensored-IQ2_XXS":
+        return GGUF_QUANTS[q]["hint"]
     if q in GSQ_BUILDS:
         return f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
