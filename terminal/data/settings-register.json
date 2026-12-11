@@ -2743,7 +2743,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19059,
+     "line": 19061,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2758,8 +2758,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:490",
-    "docs/QWEN4_35B.md:543",
-    "docs/QWEN4_35B.md:553"
+    "docs/QWEN4_35B.md:545",
+    "docs/QWEN4_35B.md:555"
    ],
    "status": "opt-in",
    "owner": "core/mtp",
@@ -47772,8 +47772,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_35B.md:493",
-    "docs/QWEN4_35B.md:512"
+    "docs/QWEN4_35B.md:494",
+    "docs/QWEN4_35B.md:513"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47809,8 +47809,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:487",
-    "docs/QWEN4_35B.md:540",
-    "docs/QWEN4_35B.md:549"
+    "docs/QWEN4_35B.md:542",
+    "docs/QWEN4_35B.md:551"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47846,8 +47846,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:486",
-    "docs/QWEN4_35B.md:540",
-    "docs/QWEN4_35B.md:549"
+    "docs/QWEN4_35B.md:542",
+    "docs/QWEN4_35B.md:551"
    ],
    "first_commit": null,
    "first_date": null,
@@ -52901,9 +52901,9 @@
    "doc_mentions": [
     "docs/QWEN4_35B.md:488",
     "docs/QWEN4_35B.md:492",
-    "docs/QWEN4_35B.md:525",
-    "docs/QWEN4_35B.md:541",
-    "docs/QWEN4_35B.md:550"
+    "docs/QWEN4_35B.md:526",
+    "docs/QWEN4_35B.md:543",
+    "docs/QWEN4_35B.md:552"
    ],
    "first_commit": null,
    "first_date": null,
@@ -79472,14 +79472,15 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:485",
-    "docs/QWEN4_35B.md:511",
-    "docs/QWEN4_35B.md:520",
-    "docs/QWEN4_35B.md:539",
-    "docs/QWEN4_35B.md:557"
+    "docs/QWEN4_35B.md:500",
+    "docs/QWEN4_35B.md:512",
+    "docs/QWEN4_35B.md:521",
+    "docs/QWEN4_35B.md:541",
+    "docs/QWEN4_35B.md:560"
    ],
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "8-lane trellis rows for the Qwen4-35B-A3B type-144 (TQ2_T) experts, Gyro-M: gate/up at n_embd 2048 and a down kernel at n_ff 512 (iq_kernels.cu); bitwise equal to the old rows. 0 = the old rows.",
+   "note": "8-lane trellis rows at the Qwen4-35B-A3B expert widths (gate/up at n_embd 2048, down at n_ff 512; iq_kernels.cu); bitwise equal to the old rows. Default on only for TQ2_T (type 144, Gyro-M) on sm_75; 1 = on for TQK6 / TQK7 and other cards, 0 = the old rows.",
    "retire_after": "",
    "retired_in": ""
   },

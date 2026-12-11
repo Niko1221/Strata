@@ -4076,15 +4076,16 @@ bool tq_sub8_on() {
 }
 // STRATA_TQ_SUB8_Q4: the 8-lane trellis rows at Qwen4-35B-A3B's expert widths too (gate/up rows of 128 packed blocks, as
 // TQ2_T / TQK6 at n_embd 2048; down at n_ff 512 for TQ2_T and TQK7), where tq_sub8_on() holds; bitwise the full-warp rows'
-// sums.  Default on only on sm_75 and sm_89, the cards it was measured faster on (RTX 2080 Ti, RTX 4090); 1 turns it on
-// on any other card, 0 off.
-bool tq_sub8_q4_on() {
+// sums.  Default on only for TQ2_T (type 144) on sm_75, the case measured faster (Gyro-M, RTX 2080 Ti); 1 turns it on for
+// TQK6 / TQK7 and on any other card (measured +4% at one chat on an RTX 4090), 0 off.
+bool tq_sub8_q4_on(int type) {
     static const int env = [] {
         const char* v = std::getenv("STRATA_TQ_SUB8_Q4");
         return v != nullptr && v[0] != '\0' ? (v[0] == '0' ? 0 : 1) : -1;
     }();
     if (env == 0 || !tq_sub8_on()) return false;
     if (env == 1) return true;
+    if (type != 144) return false;
 #if defined(__HIPCC__)
     return false;
 #else
@@ -4096,7 +4097,7 @@ bool tq_sub8_q4_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && (maj * 10 + mnr == 75 || maj * 10 + mnr == 89) ? 2 : 1;
+        per_dev[dev] = ok && maj * 10 + mnr == 75 ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
@@ -6117,7 +6118,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 native_gu_multi_kernel<TG, true, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
                 return;
             }
-            if (tq_sub8_q4_on() && (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb == 128) {
+            if (tq_sub8_q4_on(TG) && (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb == 128) {
                 dim3 g8 = grid;
                 g8.x = (unsigned) ((2 * L.n_ff + 31) / 32);
                 native_gu_multi_kernel<TG, true, true, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -6261,7 +6262,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                     return;
                 }
             }
-            if (tq_sub8_q4_on() && L.n_ff == 512 && L.n_embd % 32 == 0) {
+            if (tq_sub8_q4_on(TD) && L.n_ff == 512 && L.n_embd % 32 == 0) {
                 dim3 g8 = grid;
                 g8.x = (unsigned) (L.n_embd / 32);
                 tq_down_sub8_k32_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

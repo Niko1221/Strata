@@ -14823,6 +14823,8 @@ int main(int argc, char** argv) {
                 auto& d = *slot_df2[b];
                 if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
                 d.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+                if (!strata::core::Dflash2Drafter::shared_head_env() &&   // (with the shared head, after its init below)
+                    !d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
             }
             if (strata::core::Dflash2Drafter::shared_head_env()) {
                 std::vector<strata::core::Dflash2Drafter*> ptrs;
@@ -14833,10 +14835,10 @@ int main(int argc, char** argv) {
                 } else {
                     std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2_SHARED_HEAD: one head read a window for %zu slot drafters\n", slot_df2.size());
                 }
-            }
-            for (size_t b = 0; b < slot_df2.size(); ++b) {
-                auto& d = *slot_df2[b];
-                if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
+                for (size_t b = 0; b < slot_df2.size(); ++b) {
+                    auto& d = *slot_df2[b];
+                    if (!d.prepare(d.landing(), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
+                }
             }
             std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: %zu slot drafters ready (batch windows carry each slot's token and its spare-row drafts)\n", slot_df2.size());
         } else if (batch_df2) {   // the solo drafter did not start (a fallback is loaded): the slots decode without drafts
