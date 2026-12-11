@@ -3692,5 +3692,7 @@
   "s9215": "Retirer « {0} » de votre bibliothèque ?",
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
-  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez."
+  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
+  "Stream idle timeout (seconds)": "Délai sans données (secondes)",
+  "Leave blank to use the coding assistant’s default.": "Laissez vide pour utiliser le délai par défaut de l’assistant de programmation."
 }

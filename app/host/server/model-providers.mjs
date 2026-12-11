@@ -1,6 +1,6 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
 import { modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
-import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
+import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS, validStreamIdleTimeoutMs } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -123,6 +123,11 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     if (!PROTOCOLS.includes(protocol)) fail('Choose a supported API protocol.');
     const reasoningFormat = protocol === 'openai-chat' ? (body.reasoningFormat ?? existing?.reasoningFormat ?? 'auto') : 'auto';
     if (!REASONING_FORMATS.includes(reasoningFormat)) fail('Choose a supported reasoning format.');
+    const supportsStreamIdle = kind === 'custom' && protocol === 'openai-chat';
+    if (supportsStreamIdle && body.streamIdleTimeoutMs != null && !validStreamIdleTimeoutMs(body.streamIdleTimeoutMs)) {
+      fail('Use a whole number from 1 to 3600 seconds for the stream idle timeout.');
+    }
+    const streamIdleTimeoutMs = body.streamIdleTimeoutMs === undefined ? existing?.streamIdleTimeoutMs : body.streamIdleTimeoutMs;
     const name = text(body.name) || catalog?.name;
     if (!name) fail('Give this connection a display name.');
     const baseUrl = normalizeBaseUrl(body.baseUrl || catalog?.baseUrl);
@@ -138,7 +143,8 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       return { id, name: text(row.name) || id, contextMax: numeric(row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
     });
     if (new Set(models.map(m => m.id)).size !== models.length) fail('Each model ID must be unique within this connection.');
-    return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models, ...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}) };
+    return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models, ...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}),
+      ...(supportsStreamIdle && validStreamIdleTimeoutMs(streamIdleTimeoutMs) ? { streamIdleTimeoutMs } : {}) };
   }
   function save(body) {
     const connection = draft(body);

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModelProviders, normalizeBaseUrl, PROVIDER_CATALOG } from '../server/model-providers.mjs';
+import { buildProfile } from '../server/agent/profile.mjs';
 import { createMockModelApi } from './mock-model-api.mjs';
 import { assertPrivate } from './helpers/assert-private.mjs';
 
@@ -42,6 +43,36 @@ test('discovery uses provider auth, pagination, and avoids redirect/error creden
   await assert.rejects(service.discover({ ...draft, baseUrl: mock.baseUrl.replace('/v1', '/redirect') }), /Could not reach/);
   assert.equal(mock.requests.length, before + 1);
   await assert.rejects(service.discover({ ...draft, baseUrl: mock.baseUrl.replace('/v1', '/bad') }), err => !err.message.includes('test-key') && /credentials/.test(err.message));
+});
+
+
+test('a custom OpenAI connection keeps, reloads and clears its coding-agent stream timeout', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'strata-provider-idle-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const service = createModelProviders({ directory });
+  const draft = { kind: 'custom', name: 'Other PC', baseUrl: 'http://127.0.0.1:1234/v1', protocol: 'openai-chat', models: [{ id: 'my-model' }] };
+  const save = patch => service.save({ ...draft, ...patch }).connections[0];
+  const initial = save({});
+  assert.equal(initial.streamIdleTimeoutMs, undefined);
+  const makeProfile = (connection = service.withSecrets()[0]) => buildProfile({ connections: [connection], proxyBase: 'http://127.0.0.1:8791/api/internal/agent-llm' });
+  const original = makeProfile();
+  const saved = save({ id: initial.id, streamIdleTimeoutMs: 900000 });
+  assert.equal(saved.streamIdleTimeoutMs, 900000);
+  assert.equal(save({ id: saved.id }).streamIdleTimeoutMs, 900000);
+  for (const invalid of [-1, 0, 1001, 3601000, '600000']) {
+    assert.throws(() => save({ id: saved.id, streamIdleTimeoutMs: invalid }), /whole number/);
+    assert.equal(service.list().connections[0].streamIdleTimeoutMs, 900000);
+  }
+  const reopened = createModelProviders({ directory });
+  const profile = makeProfile(reopened.withSecrets()[0]);
+  assert.equal(profile.routes[0].streamIdleTimeoutMs, 900000);
+  assert.notEqual(profile.routes[0].fp, original.routes[0].fp);
+  assert.equal(Object.keys(profile.shapeTargets).length + 1, (profile.patch.match(/"streamIdleTimeoutMs": 900000/g) ?? []).length);
+  assert.equal(makeProfile({ ...saved, streamIdleTimeoutMs: 99 }).patch.includes('streamIdleTimeoutMs'), false);
+  assert.equal(save({ id: saved.id, protocol: 'openai-responses' }).streamIdleTimeoutMs, undefined);
+  save({ id: saved.id, streamIdleTimeoutMs: 3600000 });
+  assert.equal(save({ id: saved.id, streamIdleTimeoutMs: null }).streamIdleTimeoutMs, undefined);
+  assert.equal(makeProfile().signature, original.signature);
 });
 
 for (const protocol of ['openai-chat', 'openai-responses', 'anthropic']) test(`${protocol} forwards history, streams text, and records reported usage`, async t => {
