@@ -4,6 +4,7 @@
 #   TLA_DIR=/work/sycl-tla  a sycl-tla checkout: builds the FP32 TLA prompt attention (opt-in at run time: STRATA_SYCL_TLA_ATTN=1)
 #   IQ_DECODE_FAST=OFF  the earlier IQ/Q2 decode helpers (default ON: bit-exact packed arithmetic, PR #4185)
 #   I8_ESIMD=OFF        no fused int8 ESIMD expert kernels (stubs; the prompt's experts take the XMX path). AUTO (default) or ON otherwise.
+#   STRATA_GEOMETRY=q4_lite  configure a named model shape (unset: keep the cached or default geometry)
 #   ALLOW_BAD_OCLOC=1   build although this ocloc is known to crash on the Battlemage kernels (see below)
 set -uo pipefail
 set +u; source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true; set -u
@@ -38,10 +39,18 @@ fi
 
 repo=${REPO:-$(git rev-parse --show-toplevel)}
 b=${BUILD_DIR:-$repo/build-sycl}
-[ -f $b/build.ninja ] || cmake -S $repo/engine/sycl -B $b -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+geometry_args=()
+if [[ -n "${STRATA_GEOMETRY:-}" ]]; then
+  geometry_args+=("-DSTRATA_GEOMETRY=$STRATA_GEOMETRY")
+fi
+if [[ ! -f "$b/build.ninja" ]]; then
+  cmake -S "$repo/engine/sycl" -B "$b" -G Ninja -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
     -DSTRATA_SYCL_AOT="${AOT:-}" -DSTRATA_SYCL_SPIN_MAX="${SPIN_MAX:-}" -DSTRATA_SYCL_I8_ESIMD="${I8_ESIMD:-AUTO}" -DSTRATA_SYCL_IQ_DECODE_FAST="${IQ_DECODE_FAST:-ON}" \
-    -DSTRATA_SYCL_TLA_DIR="${TLA_DIR:-}" 2>&1 | tail -15
-# an existing build folder keeps its cache: a switch given now reaches it (only this one, so AOT and the rest stay as configured)
+    -DSTRATA_SYCL_TLA_DIR="${TLA_DIR:-}" "${geometry_args[@]}" 2>&1 | tail -15 || exit "$?"
+elif [[ -n "${STRATA_GEOMETRY:-}" ]]; then
+  cmake -S "$repo/engine/sycl" -B "$b" "${geometry_args[@]}" 2>&1 | tail -15 || exit "$?"
+fi
+# An existing build folder keeps its cache. Explicit switches reach it while AOT and the rest stay as configured.
 [ -z "${I8_ESIMD:-}" ] || cmake -S $repo/engine/sycl -B $b -DSTRATA_SYCL_I8_ESIMD="$I8_ESIMD" >/dev/null 2>&1
 [ -z "${TLA_DIR:-}" ] || cmake -S $repo/engine/sycl -B $b -DSTRATA_SYCL_TLA_DIR="$TLA_DIR" >/dev/null 2>&1
 cmake --build $b -j ${JOBS:-12} ${1:+--target "$@"} -- -k 0 2>&1 | tee $b/build.log | grep -E '^FAILED|error:|^ninja: build stopped|Linking|^\[[0-9]+/[0-9]+\] Linking' | tail -40
