@@ -7603,6 +7603,24 @@ bool Verifier::capture_all(std::string& err) {
         for (int T = 1; T <= max_t_; ++T)
             if (!capture(T, err)) return false;
     }
+    // A stage that starts with every expert in VRAM captured only the zero-doorbell graphs above.  A prompt loan, a
+    // shrink or a swap can take some of its experts out of VRAM while pipelined windows run (a prompt read beside them,
+    // STRATA_PIPED_CONCURRENT), and those windows then need the doorbell graph, as run() takes (exec_nr_).  Nothing can
+    // be captured once pipelined windows are in flight, so the doorbell variants are captured here too.
+    if (all_resident_) {
+        const bool off0 = ar_off_;
+        ar_off_ = true;
+        for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
+            sel_long_ = sl;
+            for (int T = 1; T <= max_t_; ++T)
+                if (!capture(T, err)) {
+                    ar_off_ = off0;
+                    sel_long_ = 0;
+                    return false;
+                }
+        }
+        ar_off_ = off0;
+    }
     sel_long_ = 0;
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
@@ -7659,7 +7677,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
-    if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+    // The graph this window runs, chosen as run() chooses it: the zero-doorbell graph only while every expert of the
+    // stage is in VRAM now, else the doorbell graph (a prompt loan, a shrink or a swap in flight).  service() serves the
+    // window by the graph launched here (fl_ar_), not by what refresh_ar() says later.  Before this the pipelined path
+    // always launched the zero-doorbell graph while service() followed ar_on(): with a loan in flight the host waited
+    // for a doorbell that graph never rings ("verify: timed out at layer 0 ... the GPU finished", #267).
+    // (exec_ is the zero-doorbell graph only on a stage that started with every expert in VRAM; elsewhere it is the
+    // doorbell graph and exec_nr_ stays empty, so the choice follows ar_off_ as in run() and prelaunch().)
+    refresh_ar();
+    const bool ar = ar_on();
+    cudaGraphExec_t exec_w = ar_off_ ? exec_nr_[sl][T] : exec_[sl][T];
+    if (exec_w == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -7682,7 +7710,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
+    strata::dispatch::Stats::get().graph_launch(T, ar ? 0 : 1);
     if (peer_autonomous_ && fl_ple_) {
         if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7695,7 +7723,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
-    const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
+    fl_ar_ = ar;
+    const cudaError_t le = cudaGraphLaunch(exec_w, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
@@ -7719,7 +7748,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             const double now = now_ms();
             if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
         }
-    } else if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
+    } else if (!fl_ar_ && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
         if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
     }
@@ -7737,7 +7766,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         ms_host += ms_since(tp);
         return true;
     };
-    if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
+    if (fl_ar_) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
