@@ -580,7 +580,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;
-  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${ctxfmt(c.ctx)}` : "–";
+  $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${kfmt(c.ctx)}` : "–";
   for (const k of ["cached", "read", "answer", "free"]) {
     $(`ctx-leg-${k}`).textContent = c.ctx || k !== "free" ? kfmt(c[k]) : "–";
     $(`ctx-row-${k}`).classList.toggle("is-now", c.now === k);
