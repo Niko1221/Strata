@@ -4801,6 +4801,7 @@ class Service:
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
+        self.qwen4_strict_thinking = False               # #9245: Qwen4 - a stop token sampled inside the thinking no longer ends the turn
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
@@ -4868,6 +4869,13 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+            if getattr(self, "qwen4_strict_thinking", False):
+                # #9245: 248044 is a separator long thinking samples as "document done"; it must not end a turn.
+                # Batch slots stop only on <|im_end|> (the engine's eos).  The single-stream turn drops a stop token
+                # sampled mid-thinking in the stop check, so 248044 stays in stop_ids (it still ends a turn outside it).
+                engine = getattr(self, "engine", None)
+                if isinstance(engine, StrataEngine):
+                    engine._model_eos_ids = set(self.stop_ids) - {248044}
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6878,6 +6886,8 @@ class Service:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
+                                    if getattr(self, "qwen4_strict_thinking", False) and parser.state in ("reasoning", "rcall"):
+                                        continue    # #9245: a stop token sampled mid-thinking no longer ends the turn
                                     finish = "stop"
                                     raw_ids.append(t)
                                     break
@@ -10449,6 +10459,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.offline = a.offline
     svc.max_queue = max_queue
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+    if cfg.get("qwen4_strict_thinking") is not None:     # #9245: a stop token sampled inside the thinking must not end the turn
+        if not isinstance(cfg["qwen4_strict_thinking"], bool):
+            raise SystemExit(f"[strata] config \"qwen4_strict_thinking\" must be true or false, not {cfg['qwen4_strict_thinking']!r}")
+        svc.qwen4_strict_thinking = cfg["qwen4_strict_thinking"]
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash"
