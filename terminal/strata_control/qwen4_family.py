@@ -1084,10 +1084,22 @@ GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-
 HALO_GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "auto", "--vram-reserve-mib", "512"]
 
 
+#: NVIDIA on Linux: a bare `--prefill auto` lets the engine apply its own NVIDIA chunk rule (nv_chunk.hpp: chunks up to 32768 on cards of
+#: compute capability 8.0+ with more than 16.5 GiB, with the fit scan and the RAM guard stepping 32768 -> 16384 -> 8192).  A fixed 4096
+#: bypassed that rule: each chunk lends cache slots to the prompt path and re-reads their experts, 16 times for a 64K prompt.
+#: RTX 4090 24 GB, UD-IQ4_XS, 128K context, fp16 KV, 2026-12-10: prompt tok/s 4096 -> auto at 16K +12%, 32K +15%, 64K +17%
+#: (9.3 -> 7.9 s to the first token), 124K +21% (18.4 -> 15.2 s); with the MTP drafter the same (+17% / +21%); decode unchanged
+#: (226 / 322 tok/s); a five-needle retrieval test at 16K / 64K / 124K: 45 of 45 with either chunk.
+NV_LINUX_GGUF_RUN_ARGS = ["--expert-cache", "auto", "--prefill", "auto", "--vram-reserve-mib", "512"]
+
+
 def gguf_run_args(backend=None, *, env: dict | None = None, archs=None) -> list[str]:
-    """The GGUF build's run flags: `GGUF_RUN_ARGS` everywhere; under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), `--prefill auto` replaces `--prefill 4096`."""
+    """The GGUF build's run flags: `GGUF_RUN_ARGS` by default; `--prefill auto` in place of `--prefill 4096` under `STRATA_HALO_Q4=1` on
+    HIP Strix Halo (`gfx1151`) and on NVIDIA under Linux (NV_LINUX_GGUF_RUN_ARGS)."""
     if halo_q4_active(backend or "cuda", env=env, archs=archs):
         return list(HALO_GGUF_RUN_ARGS)
+    if (backend or "cuda") == "cuda" and sys.platform.startswith("linux"):
+        return list(NV_LINUX_GGUF_RUN_ARGS)
     return list(GGUF_RUN_ARGS)
 GGUF_PLAIN_SPEC = ["--spec", "2"]
 GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)

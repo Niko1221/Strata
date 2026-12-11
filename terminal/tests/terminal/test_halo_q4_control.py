@@ -94,8 +94,10 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
             self.assertIn("--ple-io", F.STRATA_SERVE_IGNORED)
 
             gguf_args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/p", profile="/m/prof.bin", ctx=32768, backend=backend)
-            self.assertEqual(gguf_args[gguf_args.index("--prefill") + 1], "4096")
-            self.assertEqual(F.gguf_run_args(backend), F.GGUF_RUN_ARGS)
+            # base: NVIDIA under Linux reads its prompt with the engine's own chunk rule (--prefill auto), everything else in 4096-token chunks
+            nv_linux = (backend or "cuda") == "cuda" and sys.platform.startswith("linux")
+            self.assertEqual(gguf_args[gguf_args.index("--prefill") + 1], "auto" if nv_linux else "4096")
+            self.assertEqual(F.gguf_run_args(backend), F.NV_LINUX_GGUF_RUN_ARGS if nv_linux else F.GGUF_RUN_ARGS)
 
             with tempfile.TemporaryDirectory() as td:
                 p = Path(td) / F.GGUF_PROFILE_FILE
@@ -250,6 +252,17 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
         out_auto = K.strata_engine_args(cfg_auto, announce=False)
         self.assertTrue("--parallel" not in out_auto or out_auto[out_auto.index("--parallel") + 1] == "1")
 
+    def test_gguf_run_args_uses_prefill_auto_on_nvidia_linux(self):
+        self.assertEqual(F.NV_LINUX_GGUF_RUN_ARGS[F.NV_LINUX_GGUF_RUN_ARGS.index("--prefill") + 1], "auto")
+        # the same flags as the base list apart from the chunk
+        i = F.GGUF_RUN_ARGS.index("--prefill") + 1
+        self.assertEqual(F.NV_LINUX_GGUF_RUN_ARGS, F.GGUF_RUN_ARGS[:i] + ["auto"] + F.GGUF_RUN_ARGS[i + 1:])
+        clean_env = {k: v for k, v in os.environ.items() if k != F.HALO_Q4_ENV}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            for plat, want in (("linux", F.NV_LINUX_GGUF_RUN_ARGS), ("win32", F.GGUF_RUN_ARGS), ("darwin", F.GGUF_RUN_ARGS)):
+                with self.subTest(platform=plat), mock.patch.object(F.sys, "platform", plat):
+                    self.assertEqual(F.gguf_run_args("cuda"), want)
+
     def test_gguf_run_args_uses_prefill_auto_on_hip_strix_halo_only(self):
         self.assertEqual(F.GGUF_RUN_ARGS[F.GGUF_RUN_ARGS.index("--prefill") + 1], "4096")   # constant untouched
         hip_args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/p", profile="/m/prof.bin", ctx=32768, backend="hip")
@@ -257,7 +270,9 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
 
         for other in ("cuda", None, "metal", "sycl"):
             args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/p", profile="/m/prof.bin", ctx=32768, backend=other)
-            self.assertEqual(args[args.index("--prefill") + 1], "4096", other)
+            # NVIDIA under Linux takes the engine's own chunk rule (test_gguf_run_args_uses_prefill_auto_on_nvidia_linux)
+            nv_linux = (other or "cuda") == "cuda" and sys.platform.startswith("linux")
+            self.assertEqual(args[args.index("--prefill") + 1], "auto" if nv_linux else "4096", other)
 
     def test_child_env_passes_halo_env_vars_through(self):
         with mock.patch.dict(os.environ, {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"}):
