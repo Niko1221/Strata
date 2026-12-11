@@ -19,17 +19,33 @@ Measured 2026-12-06 to 2026-12-08 on my own server. These are direct single-requ
   `60;70;75;86`, plus two extra engine builds in the same image: the GGUF engine with `-DSTRATA_GEOMETRY=q4_lite`
   (Qwen4) and `strata-q4-lite`. Engine 0.1.74.2. The build needed `-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
   -DCMAKE_INSTALL_RPATH=$ORIGIN` added (#7894).
-- The Qwen4 runs used the same image with two server-side Python files patched so the picture reader starts on this
-  quant (UD-Q6_K_XL is not in 0.2.27's quant list). Nothing in the engine or the text path changed.
+- The build tree was a clean checkout of the `v0.2.27` tag; the only extra file was the generated Dockerfile with the
+  RPATH flags and the two extra builds. No tracked file was changed.
+- The Swift row ran that image (`local/strata:0.2.27-cuda12-p100-v100-q4`) as built. Every Qwen4 row ran
+  `local/strata:qwen4-vision-1`, which is that image plus one layer: two server-side Python files
+  (`serve/qwen4_kind.py`, `serve/server.py`) patched so the picture reader starts on this quant (UD-Q6_K_XL is not in
+  0.2.27's quant list) and `/health` reports pictures only when the engine was started with `--vision`. Nothing in the
+  engine or the text path changed: both images carry the same engine files.
+
+  | File | sha256 |
+  | --- | --- |
+  | `/opt/strata/q4gguf/strata` (Qwen4 rows) | `79d7af3ddc44a5289037f95f753c320309b0df4a9fbd520805d3d76583c8bced` |
+  | `components/engine/0.1.74.2-linux-x86_64-cuda-cuda12/strata` (Swift row) | `9b1f4eff38a6b6b8d46fd30897019fd2c9f293a5db288ab4509564fd4f0d627a` |
+  | `strata-vision` (picture reader, idle in these runs) | `5c7e271e87cca2f858319719ef904a8cc1b3c5606e194d4b8a14d3ce0a05c8f6` |
 
 ## Models
 
 - Qwen4-35B-A3B, Unsloth `UD-Q6_K_XL` (both shards), prepared as in `docs/QWEN4_35B.md`: the 40-layer trunk view,
   an `iq_pack` pack, the uniform 40 x 256 expert profile, the MTP sidecar through `mtp_qwen4_rt.py`, and the draft head
-  limited to `terminal/data/draft_vocab_en.bin` (40,525 tokens). Every expert fits in VRAM (10,240 of 10,240 pairs).
+  limited to `terminal/data/draft_vocab_en.bin` (40,525 tokens; the file is the repository's own, same sha256). Every
+  expert fits in VRAM (10,240 of 10,240 pairs). No weights or metadata were edited: the trunk view keeps the source's
+  `qwen4exp.context_length` (1,048,576), frequency base and (absent) rope-scaling keys.
+- The Qwen4 pack was made with `iq_pack.py --compat-bf16`, which stores 302 small Q8_0 tensors as BF16 (round to
+  nearest even, so at most 0.39% per value). The 80 router tensors are exact: their F32 values are already BF16's.
 - Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S (two-shard GGUF) with a native-experts pack, the shipped expert profile and
   the Q2_0 MTP drafter with its default draft vocabulary. About 16,800 of 24,576 expert pairs fit in VRAM.
-- I did not record the repository revisions of either download.
+- I did not record the repository revisions of either download. The Swift files were checked only against their own
+  tensor directories, not against the publisher's hashes.
 
 ## Settings
 
