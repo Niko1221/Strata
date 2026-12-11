@@ -370,3 +370,13 @@ The planner receives an `InkModelFile` abstraction (`mf`), while source descript
 ### Evidence boundary
 
 The audited source locations are the current upstream `ink_runner.cuh` planner and load loop (including `safe_host_ram_cap`, `target_tier`, `uh`, `alloc_host_arena`, `dst_off`, `mf.read_expert_body` and the tier-2 host metadata branch), plus `GgufAdapter::LayerExpertMeta` and `read_expert_body()` in `ink_gguf_loader.h`. This is a source-level design audit only. No runtime code, tests, MSI validation or performance result is claimed.
+
+
+
+### Existing model-file API and option propagation
+
+The current abstraction is `InkModelFile` in `engine/src/inkling2/ink_manifest.h`. It owns `std::unique_ptr<GgufAdapter> gguf_adapter` for GGUF input and already dispatches `expert_directory()`, `read_section1()` and `read_expert_body()` by `ModelSourceKind`. The least invasive metadata seam is therefore a GGUF-only descriptor/source accessor forwarded by `InkModelFile`, rather than having `ink_runner.cuh` reach into tensor names or duplicate the loader's layout logic.
+
+The CUDA backend's `init(const InkModelFile& mf, const BackendOpts& opts, ...)` passes `opts.vram_experts_gb`, `opts.ram_experts_gb` and `opts.ssd_experts` unchanged into `InkCudaModel::load_from_model_file(mf, ...)`. The CLI/options plumbing is therefore already present; the missing behavior is in the GGUF residency planner and adapter contract, not in adding a new command-line flag.
+
+Because `InkModelFile` currently owns the adapter through a `unique_ptr`, an asynchronous ColdStore callback must not capture an unowned raw adapter pointer and outlive its owner. Either make the source-reader state independently shared-owned by the ColdStore worker callbacks, or enforce and test that the `InkModelFile` remains alive until the hybrid worker pool and ColdStore scheduler have fully stopped. In either design, model reload/cleanup must drain the asynchronous readers before resetting `gguf_adapter`.
