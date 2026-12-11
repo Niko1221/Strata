@@ -155,3 +155,28 @@ def test_checkpoint_names_a_truncated_shard(tmp_path):
     ck = P.Checkpoint(tmp_path)
     with pytest.raises(EOFError):
         ck.raw("t.c")
+
+
+def test_infer_expert_layout_q4_lite_and_default(tmp_path):
+    # q4_lite: 40 layers (0..39), 256 experts (0..255), N=2048, FF=512
+    tensors = {}
+    for l in (0, 39):
+        for e in (0, 255):
+            b = f"model.layers.{l}.mlp.experts.{e}."
+            tensors[b + "gate_proj.weight"] = ("U8", [512, 1024], b"")
+            tensors[b + "up_proj.weight"] = ("U8", [512, 1024], b"")
+            tensors[b + "down_proj.weight"] = ("U8", [2048, 256], b"")
+    _write_shard(tmp_path / "model.safetensors", tensors)
+    ck = P.Checkpoint(tmp_path)
+    base, nl, ne, geo = P._infer_expert_layout(ck)
+    assert base == "model.layers.%d.mlp.experts.%d.%s_proj."
+    assert nl == 40 and ne == 256
+    assert geo == {"gate": (2048, 512), "up": (2048, 512), "down": (512, 2048)}
+
+    # Empty fallback keeps 48 / 512 / (2560, 640)
+    sub = tmp_path / "empty"
+    sub.mkdir()
+    _write_shard(sub / "model.safetensors", {"other.weight": ("U8", [4], b"\0\0\0\0")})
+    base2, nl2, ne2, geo2 = P._infer_expert_layout(P.Checkpoint(sub))
+    assert nl2 == 48 and ne2 == 512
+    assert geo2 == {"gate": (2560, 640), "up": (2560, 640), "down": (640, 2560)}

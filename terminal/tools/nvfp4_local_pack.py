@@ -427,7 +427,9 @@ def cmd_mtp(a) -> int:
         if ck.dtype(name) != "BF16":
             sys.exit("%s is %s, expected BF16" % (name, ck.dtype(name)))
         put(name, ck.array(name, np.uint16), ck.shape(name))
-    n_exp = 512
+    mtp_exps = {int(k.split("mtp.layers.0.mlp.experts.", 1)[1].split(".", 1)[0])
+                for k in ck.meta if k.startswith("mtp.layers.0.mlp.experts.")}
+    n_exp = (max(mtp_exps) + 1) if mtp_exps else 512
     for fused, parts in (("mtp.layers.0.mlp.experts.gate_up_proj", ("gate_proj", "up_proj")),
                          ("mtp.layers.0.mlp.experts.down_proj", ("down_proj",))):
         rows = [ck.shape("mtp.layers.0.mlp.experts.0.%s.weight" % p)[0] for p in parts]
@@ -518,13 +520,52 @@ class _VGguf:
     data_start = 0
 
 
-def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: int = 512):
+def _infer_expert_layout(ck: Checkpoint, n_layers: int | None = None, n_exp: int | None = None,
+                         geo: dict[str, tuple[int, int]] | None = None):
+    """Infer (base_fmt, n_layers, n_exp, geo) from checkpoint metadata, falling back to (48, 512, 2560/640)."""
+    prefix = "model.language_model.layers."
+    layers: set[int] = set()
+    exps: set[int] = set()
+    sample: tuple[int, int] | None = None
+    for k in ck.meta:
+        if ".mlp.experts." not in k or not k.endswith(".gate_proj.weight") or k.startswith("mtp."):
+            continue
+        head, tail = k.split(".mlp.experts.", 1)
+        if ".layers." not in head:
+            continue
+        p0, l_str = head.rsplit(".layers.", 1)
+        prefix = p0 + ".layers."
+        l_idx = int(l_str)
+        e_idx = int(tail.split(".", 1)[0])
+        layers.add(l_idx)
+        exps.add(e_idx)
+        if sample is None:
+            sample = (l_idx, e_idx)
+    base = prefix + "%d.mlp.experts.%d.%s_proj."
+    if n_layers is None:
+        n_layers = (max(layers) + 1) if layers else 48
+    if n_exp is None:
+        n_exp = (max(exps) + 1) if exps else 512
+    if geo is None:
+        if sample is not None:
+            l0, e0 = sample
+            geo = {}
+            for role in ("gate", "up", "down"):
+                sh = ck.shape(base % (l0, e0, role) + "weight")
+                geo[role] = (int(sh[1]) * 2, int(sh[0]))
+        else:
+            geo = {"gate": (2560, 640), "up": (2560, 640), "down": (640, 2560)}
+    return base, n_layers, n_exp, geo
+
+
+def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int | None = None, n_exp: int | None = None,
+                            geo: dict[str, tuple[int, int]] | None = None):
     """Give an iq_pack.Model of the dense-only GGUF the routed experts of the checkpoint as virtual tensors."""
     from _paths import gguf_lib
     Q = gguf_lib().GGMLQuantizationType
     src = next(iter(model.where.values()))[3]
     cache: dict = {}
-    base = "model.language_model.layers.%d.mlp.experts.%d.%s_proj."
+    base, n_layers, n_exp, geo = _infer_expert_layout(ck, n_layers, n_exp, geo)
 
     def layer_role(l, role):
         key = (l, role)
@@ -538,9 +579,6 @@ def experts_from_checkpoint(model, ck: Checkpoint, n_layers: int = 48, n_exp: in
                 rows.append(nvfp4_blocks(np.asarray(ck.array(b + "weight", np.uint8)), dec).reshape(-1))
             cache[key] = (np.stack(rows),)
         return cache[key]
-
-    # shapes in ggml order (ne0 = K, ne1 = rows, ne2 = experts)
-    geo = {"gate": (2560, 640), "up": (2560, 640), "down": (640, 2560)}
 
     class _Mem(_VGguf):                       # a tiny tensor held in memory: iq_pack reads it like any dense one
         pass
@@ -649,11 +687,16 @@ def cmd_verify(a) -> int:
     T = {t.name: t for t in rd.tensors}
     bad = 0
     rng = np.random.default_rng(1)
-    layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in ck.meta if ".mlp.experts." in k and k.startswith("model.language_model")})
+    base_fmt, _, n_exp, _ = _infer_expert_layout(ck)
+    layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in ck.meta
+                     if ".mlp.experts." in k and not k.startswith("mtp.")})
     for _ in range(a.experts):
-        L = int(rng.choice(layers)); e = int(rng.integers(0, 512))
+        L = int(rng.choice(layers))
+        t_gate = T["blk.%d.ffn_gate_exps.weight" % L]
+        exp_cnt = int(t_gate.shape[2]) if len(t_gate.shape) >= 3 else n_exp
+        e = int(rng.integers(0, exp_cnt))
         for proj, gname in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-            b = "model.language_model.layers.%d.mlp.experts.%d.%s." % (L, e, proj)
+            b = base_fmt % (L, e, proj[:-5])
             w = torch.from_numpy(np.array(ck.array(b + "weight", np.uint8)))
             sc = csf_decode(ck.array(b + "weight_scale" + CSF_FIXED, np.uint8), ck.array(b + "weight_scale" + CSF_EXC, np.uint32))
             s = torch.from_numpy(sc).view(torch.float8_e4m3fn)

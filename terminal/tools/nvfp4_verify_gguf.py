@@ -43,23 +43,37 @@ def tensor_map(reader: GGUFReader) -> dict:
     return {t.name: t for t in reader.tensors}
 
 
-def check_experts(model: pathlib.Path, T: dict, samples: int, rng: random.Random) -> int:
+def check_experts(model: pathlib.Path, T: dict, samples: int, rng: random.Random,
+                  n_layers: int | None = None, n_exp: int | None = None) -> int:
     index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    avail_layers = sorted({int(k.split(".")[1]) for k in T if k.startswith("blk.") and k.endswith(".ffn_gate_exps.weight")})
+    if n_layers is not None:
+        layer_choices = list(range(n_layers))
+    elif avail_layers:
+        layer_choices = avail_layers
+    else:
+        layer_choices = list(range(48))
     bad = 0
     for _ in range(samples):
-        layer, expert, role = rng.randrange(48), rng.randrange(512), rng.choice(list(PROJ))
+        layer, role = rng.choice(layer_choices), rng.choice(list(PROJ))
         g = T["blk.%d.ffn_%s_exps.weight" % (layer, role)]
         s = T["blk.%d.ffn_%s_exps.scale" % (layer, role)]
         if g.tensor_type != Q.NVFP4:
             print("  blk.%d.ffn_%s_exps is %s, not NVFP4" % (layer, role, g.tensor_type.name))
             bad += 1
             continue
-        raw = np.asarray(g.data).reshape(512, -1)[expert]                 # one expert's block_nvfp4 bytes
+        exp_cnt = n_exp if n_exp is not None else (int(g.shape[2]) if len(g.shape) >= 3 else 512)
+        expert = rng.randrange(exp_cnt)
+        raw = np.asarray(g.data).reshape(exp_cnt, -1)[expert]             # one expert's block_nvfp4 bytes
         rows = int(g.shape[1])                                             # ggml shape: [cols, rows, experts]
         cols = int(g.shape[0])
         got = quants.dequantize(np.ascontiguousarray(raw), Q.NVFP4).reshape(rows, cols).astype(np.float32)
         scale_file = float(np.asarray(s.data).reshape(-1)[expert])
         src = "model.language_model.layers.%d.mlp.experts.%d.%s.weight" % (layer, expert, PROJ[role])
+        if src not in index:
+            src_alt = "model.layers.%d.mlp.experts.%d.%s.weight" % (layer, expert, PROJ[role])
+            if src_alt in index:
+                src = src_alt
         with safe_open(model / index[src], framework="pt") as f:
             w = f.get_tensor(src)
             sc = f.get_tensor(src.replace(".weight", ".weight_scale"))
@@ -140,6 +154,10 @@ def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.
         r = rng.randrange(rows)
         shard, off = divmod(r, shard_rows)
         name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d.weight" % shard
+        if name not in index:
+            alt_name = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d.weight" % shard
+            if alt_name in index:
+                name = alt_name
         with safe_open(model / index[name], framework="pt") as f:
             src = f.get_slice(name)[off:off + 1].float().numpy().reshape(-1)
             sname = name.replace(".weight", ".weight_scale")
@@ -161,13 +179,15 @@ def main() -> int:
     ap.add_argument("--ple-gguf")
     ap.add_argument("--reference", help="an rco-allocation.txt listing the reference tensor names")
     ap.add_argument("--samples", type=int, default=12)
+    ap.add_argument("--n-layers", type=int, default=None, help="override expert layer count (default: infer from GGUF)")
+    ap.add_argument("--n-exp", type=int, default=None, help="override expert count (default: infer from GGUF)")
     a = ap.parse_args()
     rng = random.Random(20260929)
     model = pathlib.Path(a.model)
     T = tensor_map(GGUFReader(a.gguf))
     print("GGUF: %d tensors" % len(T))
     print("experts, sampled:")
-    bad = check_experts(model, T, a.samples, rng)
+    bad = check_experts(model, T, a.samples, rng, n_layers=a.n_layers, n_exp=a.n_exp)
     print("dense policy:")
     bad += check_policy(T, pathlib.Path(a.reference) if a.reference else None)
     if a.ple_gguf:

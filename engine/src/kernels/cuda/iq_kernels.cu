@@ -6671,7 +6671,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int HOT_THRESH = 8>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6697,7 +6697,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
-    if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
+    if constexpr (SKIP_HOT) { if (e1 - e0 > HOT_THRESH) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (TD == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
@@ -6966,7 +6966,7 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int HOT_THRESH = 8>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6994,7 +6994,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
-    if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
+    if constexpr (SKIP_HOT) { if (e1 - e0 > HOT_THRESH) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (TG == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
@@ -7643,6 +7643,18 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #include "moe_tc_kq_w64.cuh"
 #endif
 
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+static bool nvfp4_gu_sub16_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
+    return on;
+}
+
+static bool nvfp4_down_sub8_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
+    return on;
+}
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7650,16 +7662,57 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
-    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
-    // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
-    if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
-        nvfp4_decode_sm120_available()) {
-        const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
-        const size_t fa0 = (f0 + 255) & ~(size_t) 255;
-        void* hq_ptr = (uint8_t*) scratch + 3 * fa0;
-        if (nvfp4_decode_sm120_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                       cap_groups, cap_entries, x_q8_1, hq_ptr, out, stream)) {
+    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify/decode:
+    //   - mode 1: INT8 W4A8 m16n8k16 (cap_entries > 10)
+    //   - mode 2: native mxf4nvf4.m16n8k64 W4A4 Hot/Cold (cnt > 4 on mxf4nvf4, cnt <= 4 on cold W4A8; cap_entries > 10)
+    //   - mode 3: native mxf4nvf4.m16n8k64 W4A4 all active groups (all cap_entries)
+#if STRATA_EXP_LAYOUTS
+#if defined(STRATA_HIP_GFX906)
+    const int em0_pre = exp_mode();
+#else
+    const int em0_pre = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+#endif
+#else
+    const int em0_pre = 0;
+#endif
+    if (!g_grouped_v1 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
+        ((cap_entries > 10) || nvfp4_decode_sm120_mode() == 3) && nvfp4_decode_sm120_available()) {
+        const bool allow_hot_cold = (em0_pre == 8 && cap_entries > 10 && L.n_embd <= 4096 && L.n_ff <= 4096 && (L.n_ff % 32) == 0);
+        bool nvfp4_hot_only = false;
+        if (nvfp4_decode_sm120_grouped_tc(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                          cap_groups, cap_entries, x_q8_1, scratch, out, stream,
+                                          allow_hot_cold, &nvfp4_hot_only)) {
+            if (!nvfp4_hot_only) return;
+#if STRATA_EXP_LAYOUTS
+            cudaStream_t s = (cudaStream_t) stream;
+            const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
+            const size_t fa0 = (f0 + 255) & ~(size_t) 255;
+            const auto* X = (const block_q8_1*) x_q8_1;
+            block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa0);
+            const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+            const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            if (nvfp4_gu_sub16_on() && L.n_embd == 2048 && L.n_ff == 512)
+                launch_pdl(native_gu_fused_kernel<40, 256, true, true, false, 4>, gl_gu, dim3(256), sh_gu, s,
+                           grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else
+#endif
+                launch_pdl(native_gu_fused_kernel<40, 256, true, false, false, 4>, gl_gu, dim3(256), sh_gu, s,
+                           grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+            const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            if (nvfp4_down_sub8_on() && L.n_ff == 512)
+                launch_pdl(native_down_lds_kernel<40, 256, true, true, false, 4>, gl_dn, dim3(256), sh_dn, s,
+                           grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else
+#endif
+                launch_pdl(native_down_lds_kernel<40, 256, true, false, false, 4>, gl_dn, dim3(256), sh_dn, s,
+                           grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            check("native_expert_grouped/nvfp4_cold");
+            strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
             return;
+#endif
         }
     }
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
@@ -7877,8 +7930,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 29: STRATA_GU_FUSED_PDL(29); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-                static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
-                if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
+                if (nvfp4_gu_sub16_on() && L.n_embd == 2048 && L.n_ff == 512)
                     launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                 else
 #endif
@@ -8074,8 +8126,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-                static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
-                if (sub8 && L.n_ff == 512)
+                if (nvfp4_down_sub8_on() && L.n_ff == 512)
                     launch_pdl(native_down_lds_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else
 #endif
