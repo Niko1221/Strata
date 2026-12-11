@@ -62,6 +62,7 @@ public:
     /// `cls` 0 = the prompt path (a scratch pair shared by its streams, ordered by events: `hc_bf16_release` after the
     /// last GEMM that reads the slot), 1 = the layer / session read (its own pair: it is captured into graphs, where an
     /// event wait on an outside event is illegal). The scratches are allocated by `load`, never on first use.
+    static bool ensure_hc_q8_scratch(uint64_t elems, std::string& err);
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     uint64_t weight_bytes() const { return bytes_; }

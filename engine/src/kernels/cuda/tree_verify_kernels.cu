@@ -151,6 +151,111 @@ __global__ void __launch_bounds__(256) df2_logits_tail_sink_part_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) df2_logits_tail_sink_band_part_kernel(
+    const float* __restrict__ logits_prefix, int n_prefix,
+    const float* __restrict__ logits_tail, int n_tail,
+    float* __restrict__ part_out) {
+    __shared__ float smax_w[8];
+    __shared__ float ssum_w[8];
+    const int part = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total = n_prefix + n_tail;
+    const int chunk = (total + kTailParts - 1) / kTailParts;
+    const int v0 = part * chunk;
+    const int v1 = (v0 + chunk < total) ? (v0 + chunk) : total;
+    const float* lp = logits_prefix + (size_t) row * (size_t) n_prefix;
+    const float* lt = logits_tail + (size_t) row * (size_t) n_tail;
+
+    float lm = -1e30f;
+    for (int i = v0 + tid; i < v1; i += 256) {
+        const float v = (i < n_prefix) ? lp[i] : lt[i - n_prefix];
+        if (v > lm) lm = v;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
+    if (lane == 0) smax_w[warp] = lm;
+    __syncthreads();
+    if (tid == 0) {
+        float m = smax_w[0];
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, smax_w[w]);
+        smax_w[0] = m;
+    }
+    __syncthreads();
+    const float mp = smax_w[0];
+
+    float ls = 0.0f;
+    if (v0 < v1) {
+        for (int i = v0 + tid; i < v1; i += 256) {
+            const float v = (i < n_prefix) ? lp[i] : lt[i - n_prefix];
+            ls += __expf(v - mp);
+        }
+    }
+    ls = warp_sum32(ls);
+    if (lane == 0) ssum_w[warp] = ls;
+    __syncthreads();
+    if (tid == 0) {
+        float sp = 0.0f;
+        for (int w = 0; w < 8; ++w) sp += ssum_w[w];
+        const int off = (row * kTailParts + part) * 2;
+        part_out[off] = mp;
+        part_out[off + 1] = sp;
+    }
+}
+
+__global__ void __launch_bounds__(256) df2_logits_tail_sink_band_kernel(
+    const float* __restrict__ logits_prefix, int n_prefix,
+    const float* __restrict__ logits_tail, int n_tail,
+    const float* __restrict__ topval, float* __restrict__ out_log_z_tail) {
+    __shared__ float smax_w[8];
+    __shared__ float ssum_w[8];
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total = n_prefix + n_tail;
+    const float* lp = logits_prefix + (size_t) row * (size_t) n_prefix;
+    const float* lt = logits_tail + (size_t) row * (size_t) n_tail;
+
+    float lm = -1e30f;
+    for (int i = tid; i < total; i += 256) {
+        const float v = (i < n_prefix) ? lp[i] : lt[i - n_prefix];
+        if (v > lm) lm = v;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
+    if (lane == 0) smax_w[warp] = lm;
+    __syncthreads();
+    if (tid == 0) {
+        float m = smax_w[0];
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, smax_w[w]);
+        smax_w[0] = m;
+    }
+    __syncthreads();
+    const float m = smax_w[0];
+
+    float ls = 0.0f;
+    for (int i = tid; i < total; i += 256) {
+        const float v = (i < n_prefix) ? lp[i] : lt[i - n_prefix];
+        ls += __expf(v - m);
+    }
+    ls = warp_sum32(ls);
+    if (lane == 0) ssum_w[warp] = ls;
+    __syncthreads();
+    if (tid == 0) {
+        float z_all = 0.0f;
+        for (int w = 0; w < 8; ++w) z_all += ssum_w[w];
+        float z_top = 0.0f;
+        const float* tv = topval + (size_t) row * 16;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) z_top += __expf(tv[k] - m);
+        const float z_tail = fmaxf(z_all - z_top, 1e-30f);
+        out_log_z_tail[row] = m + logf(z_tail);
+    }
+}
+
 __global__ void __launch_bounds__(32) df2_logits_tail_sink_fin_kernel(
     const float* __restrict__ part_in, const float* __restrict__ topval,
     float* __restrict__ out_log_z_tail) {
@@ -841,6 +946,23 @@ void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval,
             logits, n_vocab, topval, out_log_z_tail);
     }
     check("df2_logits_tail_sink");
+}
+
+void df2_logits_tail_sink_band(const float* logits_prefix, int n_prefix, const float* logits_tail, int n_tail,
+                               const float* topval, int rows, float* out_log_z_tail, void* stream,
+                               float* part_scratch) {
+    if (rows < 1 || rows >= kTreeMaxT || n_prefix < 1 || n_tail < 1 || (n_prefix + n_tail) < kDf2TopK)
+        throw std::invalid_argument("df2_logits_tail_sink_band: invalid rows or band sizes");
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (part_scratch != nullptr) {
+        df2_logits_tail_sink_band_part_kernel<<<dim3((unsigned) kTailParts, (unsigned) rows), 256, 0, cs>>>(
+            logits_prefix, n_prefix, logits_tail, n_tail, part_scratch);
+        df2_logits_tail_sink_fin_kernel<<<(unsigned) rows, 32, 0, cs>>>(part_scratch, topval, out_log_z_tail);
+    } else {
+        df2_logits_tail_sink_band_kernel<<<(unsigned) rows, 256, 0, cs>>>(
+            logits_prefix, n_prefix, logits_tail, n_tail, topval, out_log_z_tail);
+    }
+    check("df2_logits_tail_sink_band");
 }
 
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,

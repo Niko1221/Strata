@@ -125,6 +125,27 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    add_library(strata_fitq STATIC
+      src/core/fitq_reader.cpp
+      src/kernels/cuda/fitq/fitq_tu_load.cu
+      src/kernels/cuda/fitq/fitq_tu_rot.cu
+      src/kernels/cuda/fitq/fitq_tu_moe.cu
+      src/kernels/cuda/fitq/fitq_tu_dense.cu
+      src/kernels/cuda/fitq_engine.cu)
+    target_include_directories(strata_fitq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/fitq)
+    target_compile_definitions(strata_fitq PUBLIC STRATA_HAVE_FITQ=1)
+    target_link_libraries(strata_fitq PUBLIC strata_core ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+    target_link_libraries(strata_kernels PUBLIC strata_fitq)
+    if(STRATA_BUILD_TESTS)
+      add_executable(fitq_parity_test src/kernels/fitq_parity_test.cpp)
+      target_include_directories(fitq_parity_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(fitq_parity_test PRIVATE strata_fitq strata_core CUDA::cudart)
+      add_test(NAME fitq_parity_test COMMAND fitq_parity_test)
+      set_tests_properties(fitq_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
+  endif()
   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
@@ -338,6 +359,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+    target_sources(strata_engine PRIVATE src/core/fitq_loader.cpp)
+  endif()
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
