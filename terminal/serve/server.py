@@ -1449,7 +1449,7 @@ class StrataEngine:
             yield
             return
         if not ctl.acquire(timeout=self.CONTROL_WAIT_S):
-            raise ValueError("a request is still running; try again when it has finished")
+            raise SlotBusy("a request is still running; try again when it has finished")
         try:
             yield
         finally:
@@ -2390,6 +2390,7 @@ class StrataEngine:
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    self.last_slot = 0                      # (slot files: /slots/auto saves the conversation of the last request)
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -2545,6 +2546,7 @@ class StrataEngine:
                     if started is not None:
                         started()
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    self.last_slot = slot
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
                     adm_from = len(out)                     # (the admission's own token comes after these)
@@ -3164,11 +3166,36 @@ class StrataEngine:
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
 
-    def session_file(self, action: str, path: str) -> dict:
+    def session_file(self, action: str, path: str, slot: int | None = None) -> dict:
         with self._exclusive_control():
-            return self._session_file(action, path)
+            return self._session_file(action, path, slot)
 
-    def _session_file(self, action: str, path: str) -> dict:
+    def slot_files(self) -> bool:
+        """strata-q4-lite with slot files (INFO slot_files=1): SAVE / RESTORE, and BSAVE / BRESTORE <slot> with --parallel."""
+        return getattr(self, "q4s_engine", False) is True and str(self.info.get("slot_files", "")) == "1"
+
+    @staticmethod
+    def slot_file_ids(path: str, most: int) -> list[int] | None:
+        """The token ids a strata-q4-lite slot file holds (its header), or None when it is not one (or holds `most` or more: it
+        does not fit this context)."""
+        try:
+            with open(os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)), "rb") as fh:
+                head = fh.read(16)
+                if len(head) < 16 or head[:8] != b"Q4SLOT01":
+                    return None
+                sig_len = int.from_bytes(head[12:16], "little")
+                fh.seek(16 + sig_len)
+                n = int.from_bytes(fh.read(4), "little", signed=True)
+                if sig_len > 4096 or not 0 < n < most:
+                    return None
+                raw = fh.read(4 * n)
+                if len(raw) != 4 * n:
+                    return None
+                return list(struct.unpack(f"<{n}i", raw))
+        except OSError:
+            return None
+
+    def _session_file(self, action: str, path: str, slot: int | None = None) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
@@ -3183,7 +3210,8 @@ class StrataEngine:
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            verb = "SAVE" if action == "save" else "RESTORE"
+            self.proc.stdin.write(f"{verb} {path}\n" if slot is None else f"B{verb} {int(slot)} {path}\n")
             self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
@@ -4588,6 +4616,10 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+class SlotBusy(ValueError):
+    """The engine, or the slot a save / restore asked for, is in use by a request: 503 there, try again."""
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -4914,12 +4946,24 @@ class Service:
             return error(501, "hy4-flash does not support session files")
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
-        if getattr(self.engine, "batch", 0):
-            # #465 parallel requests do not hold the FIFO and share the engine's control lines: a session file
-            # could interleave with a request being admitted, so the two are not combined (the engine refuses too)
-            return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
-        if slot != "0":
+        nb = int(getattr(self.engine, "batch", 0) or 0)
+        on_slot = None                                      # the batch slot of BSAVE / BRESTORE (None: SAVE / RESTORE)
+        if nb:
+            # #465 parallel requests do not hold the FIFO and share the engine's control lines: only an engine that
+            # takes BSAVE / BRESTORE between two steps (strata-q4-lite, INFO slot_files=1) writes an idle slot out
+            if not (hasattr(self.engine, "slot_files") and self.engine.slot_files()):
+                return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
+            if slot == "auto":
+                on_slot = -1                                # save: the last request's slot; restore: a free slot (pick_slot)
+            elif slot.isdigit() and int(slot) < nb:
+                on_slot = int(slot)
+            else:
+                return error(400, f"this server has slots 0 to {nb - 1} (or auto)")
+        elif slot not in ("0", "auto"):
             return error(400, "this server has one slot: 0")
+        elif self.q4s and self.loaded() and not self.engine.slot_files():
+            # a strata-q4-lite without slot files answers SAVE with a bare ERR, which ends the engine (out of step)
+            return error(501, "this engine does not support session files (strata-q4-lite without slot_files=1)")
         if action not in ("save", "restore"):
             return error(400, "action must be save or restore")
         why = slot_filename_problem(filename)
@@ -4947,7 +4991,9 @@ class Service:
                                        else "restoring a session", started=time.time(), first_token=None,
                                        prompt_tokens=None, generated=None, max_tokens=None)
                 try:
-                    if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
+                    if on_slot is not None:
+                        r, on_slot = self._batch_slot_file(action, path, on_slot)
+                    elif action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
                         from serve.session_save_retry import session_file
                         r = session_file(self, action, path, SessionRefused)
                     else:
@@ -4958,6 +5004,8 @@ class Service:
                     if e.published:
                         body[1]["error"]["published"] = True
                     return body
+                except SlotBusy as e:
+                    return error(503, str(e))
                 except ValueError as e:                     # the request itself (an invalid command)
                     return error(400, str(e))
                 finally:
@@ -4968,11 +5016,52 @@ class Service:
             if waiting:                                     # never reached the FIFO (an exception while waiting)
                 with self.status_lock:
                     self.status["queued"] -= 1
+        sid = on_slot if on_slot is not None else 0
         if action == "save":
-            return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
+            return 200, {"id_slot": sid, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
                          "timings": {"save_ms": r["ms"]}}
-        return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
+        return 200, {"id_slot": sid, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
+
+    def _batch_slot_file(self, action: str, path: str, slot: int) -> tuple[dict, int]:
+        """A slot file on a batch engine: the slot is claimed (no request is admitted into it meanwhile), the control
+        lines are taken (session_file), BSAVE / BRESTORE.  slot -1: save the slot of the last request, restore into
+        slot 0 when it is free (where a lone request runs), else the free slot pick_slot gives the file's conversation.  -> (the answer, the slot)."""
+        eng = self.engine
+        ids = eng.slot_file_ids(path, eng.max_context) if action == "restore" else None
+        if action == "restore" and ids is None:
+            raise ValueError("not a slot file of this engine, or one that does not fit its context")
+        with eng.slot_cv:
+            if slot < 0:
+                if action == "save":
+                    slot = getattr(eng, "last_slot", 0)
+                elif not eng.slot_busy[0]:
+                    slot = 0                                # a lone request runs on slot 0 (the solo path, with the drafter): the conversation waits there
+                else:
+                    slot = eng.pick_slot(ids)
+                if slot is None:
+                    raise SlotBusy("every slot is busy; try again when a request has finished")
+            if eng.slot_busy[slot]:
+                raise SlotBusy(f"slot {slot} is busy; try again when its request has finished")
+            eng.slot_busy[slot] = True
+            eng.slot_claims.add(slot)
+        try:
+            r = eng.session_file(action, path, slot)
+            if action == "restore":
+                eng.slot_held[slot] = list(ids)
+                if hasattr(eng, "slot_prompt"):
+                    eng.slot_prompt[slot] = list(ids)
+            return r, slot
+        except Exception:
+            if action == "restore":
+                eng.slot_held[slot] = []                    # a failed restore leaves the slot empty
+            raise
+        finally:
+            with eng.slot_cv:
+                eng.slot_used[slot] = time.time()
+                eng.slot_busy[slot] = False
+                eng.slot_claims.discard(slot)
+                eng.slot_cv.notify_all()
 
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
@@ -9965,7 +10054,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--before-load", help="a command run before the model is loaded again (e.g. to unload another "
                                           "server's model; also \"before_load\" in the config, a string or a list)")
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
-                    help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
+                    help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API; Qwen4 with --parallel: /slots/N or /slots/auto): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "

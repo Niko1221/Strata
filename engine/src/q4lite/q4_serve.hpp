@@ -66,6 +66,7 @@ struct ServeCfg {
     Q4Vision* vision = nullptr;                       // --vision: the picture reader (header checked, weights on the card at the first picture); null = pictures are off (ERR image)
     int64_t prefill_yield_tokens = 0;                 // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (q4_serve_batch.hpp): 0 = off (every pass reads `chunk` tokens)
     bool prefill_yield_exact = false;                 // STRATA_PREFILL_YIELD_TOKENS_EXACT: whole chunks only (prefill_yield.hpp)
+    std::string slot_sig;                             // slot files (SAVE / RESTORE, BSAVE / BRESTORE): the model's signature; empty = off (INFO slot_files=1 when on)
 };
 
 namespace serve_detail {
@@ -338,6 +339,20 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
     E.set_embd_rows(any ? crow.data() : nullptr);
 }
 
+// slot files: "SAVE <path>" / "RESTORE <path>" (one slot) and "BSAVE <slot> <path>" / "BRESTORE <slot> <path>" (--parallel) -> the path, or false (a malformed line:
+// SERR invalid).  The answers are the server's disk-session lines: SAVED / RESTORED <tokens> <bytes> <ms>, or SERR <invalid|storage|memory|io> 0 <reason>.
+inline bool slot_file_path(const std::string& line, size_t at, std::string& path) {
+    path = at < line.size() ? line.substr(at) : std::string();
+    return !path.empty();
+}
+inline void slot_file_refused(const std::string& kind, std::string why) {
+    for (char& ch : why) if (ch == '\n' || ch == '\r') ch = ' ';
+    proto("SERR %s 0 %s", kind.c_str(), why.empty() ? "slot file failed" : why.c_str());
+}
+inline void slot_file_done(bool save, const Q4Engine::SlotFile& r) {
+    proto("%s %d %llu %.1f", save ? "SAVED" : "RESTORED", r.tokens, static_cast<unsigned long long>(r.bytes), r.ms);
+}
+
 }  // namespace serve_detail
 
 // The serve loop; the engine is initialised (model loaded) and idle.  Returns the process exit code.
@@ -362,11 +377,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run = df2_run_own.get();
         }
     }
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
           df2_dev ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
-          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
+          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str(),
+          !cfg.slot_sig.empty() && cfg.loop_passes < 2 ? " slot_files=1" : "");
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -388,6 +404,42 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {   // slot files: the resident conversation to / from a file, between two requests
+            const bool save = line[0] == 'S';
+            std::string path;
+            Q4Engine::SlotFile r;
+            if (!slot_file_path(line, save ? 5 : 8, path)) { slot_file_refused("invalid", "expected: SAVE <path> / RESTORE <path>"); continue; }
+            if (cfg.slot_sig.empty() || cfg.loop_passes >= 2) { slot_file_refused("invalid", "this engine was started without slot files (or with the Loop)"); continue; }
+            if (save) {
+                if (mm_dirty) { slot_file_refused("invalid", "a conversation with pictures is not written out"); continue; }
+                const std::vector<int> held(tok.begin(), tok.begin() + std::min<size_t>(tok.size(), static_cast<size_t>(std::max(0, fed))));
+                if (held.empty() || E.pos() != fed) { slot_file_refused("invalid", "no conversation is held"); continue; }
+                if (E.slot_save(0, held, cfg.slot_sig, path, r, err)) slot_file_done(true, r);
+                else slot_file_refused(r.kind, err);
+                err.clear();
+                continue;
+            }
+            { bool mf = false; const MmPrompt none; mm_table_for(E, false, none, mm_dirty, err, mf); if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
+            std::vector<int> ids;
+            const bool ok = E.slot_restore(0, cfg.slot_sig, path, ids, r, err);
+            // the drafters held the conversation that was there: they start over (MTP from the resumed position, DFlash2 with its suffix index rebuilt)
+            if (spec) spec->reset();
+            if (df2_dev) df2_dev->reset(E.stream());
+            if (df2_run) df2_run->reset_suffix(E.stream());
+            if (ok) {
+                tok = ids;
+                fed = static_cast<int>(ids.size());
+                res_bypass = false;
+                if (df2_run) df2_run->ingest_suffix_host(tok.data(), fed, E.stream());
+                slot_file_done(false, r);
+            } else {
+                tok.clear();
+                fed = 0;
+                slot_file_refused(r.kind, err);
+            }
+            err.clear();
+            continue;
+        }
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
