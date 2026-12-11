@@ -48,19 +48,20 @@ jobs:
   snapshot:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        # GitHub's Windows runner runs this suite about 5x slower than a desktop PC (many small files and Node starts): since 0.2.14 (51 tests,
-        # about 1,000 simulated launches) it reached test 43-45 of 51 in tools/check's 900 s (runs 43742804362, 43754922177), while the owner PC
-        # runs all 51 in 3m20s and Linux CI in 4m25s.  Twice the step's time there; Linux keeps 900 s.
+        # GitHub's Windows runner runs this suite about 5x slower than a desktop PC (many small files and Node starts).  The suite has grown
+        # since 0.2.14's 51 tests: it now collects 82, and several tests loop over all 48 machine x set cells with a simulated launch each.  On
+        # 2026-12-10/11 windows-2022 timed out at the doubled cap (1800 s) mid `test_drafting_round_trip` — test 52 of 82, both on main
+        # (job 149166993886) and on a branch run — an overrun, not a hang.  Four times the step's time there; Linux keeps 900 s.
         include:
           - os: ubuntu-24.04
             timeout_scale: 1
           - os: windows-2022
-            timeout_scale: 2
+            timeout_scale: 4
     steps:
       - uses: actions/checkout@v4
         with:

@@ -641,6 +641,16 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Page.navigate', { url }, first ? FIRST_NAVIGATE_TIMEOUT_MS : 20_000);
       sess.navigated = true;
     } catch (err) {
+      if (first && /timed out/i.test(String(err?.message))) {
+        try {
+          await sess.cdp.send('Page.navigate', { url }, 20_000);          /* a cold-start stall is a thing (a hosted macOS runner's
+          first navigation sat past 75 s): one second ask before calling it dead */
+          sess.navigated = true;
+          return;
+        } catch (retryErr) {
+          err = retryErr;
+        }
+      }
       const said = String(sess.browserLog || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !/DevTools listening/i.test(x)).slice(-4).join(' | ').slice(-400);
       if (said && /timed out/i.test(String(err?.message))) err.message += ` The browser said: ${said}`;
       throw err;

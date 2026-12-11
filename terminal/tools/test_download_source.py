@@ -177,9 +177,9 @@ class Measure(unittest.TestCase):
 
         fast_start = DS.measure("http://h/x", None, opener_with(0.05), conns=4, per=1_572_864, cap=5.0)
         late_start = DS.measure("http://h/x", None, opener_with(1.5), conns=4, per=1_572_864, cap=5.0)
-        self.assertGreater(fast_start, 15 * MB)                                              # 4 x 6.5 MB/s once going
-        self.assertGreater(late_start, 15 * MB)                                              # the same pace although every answer came 1.5 s late
-        self.assertLess(abs(late_start - fast_start) / fast_start, 0.5)
+        self.assertGreater(fast_start, 2 * MB)                                               # ~4 x 6.5 MB/s once going; a loaded runner oversleeps each 20 ms read, so the floor stays far under the nominal pace (the runner that timed sleeps at ~40 ms still measured 10.5 MB/s)
+        self.assertGreater(late_start, 2 * MB)                                               # the same pace although every answer came 1.5 s late
+        self.assertLess(abs(late_start - fast_start) / fast_start, 0.5)                      # the real check: the wait for the first byte must not be counted as speed, so the two measurements agree
 
     def test_a_dead_server_gives_none_and_the_cap_ends_a_crawl(self):
         import socket

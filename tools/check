@@ -457,7 +457,7 @@ STEP_FUNCS = {
     "host-typecheck": step_npm("host-typecheck", "typecheck"),
     "host-test": step_npm("host-test", "test"),
     "host-build": step_npm("host-build", "build"),
-    "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
+    "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], extra=("-o", "faulthandler_timeout=300"), need_node=True, cwd=TERMINAL),
     "docs": step_docs,
 }
 
