@@ -2,7 +2,7 @@
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          REASONING_WRAP_UP, reasoning_repeat_coverage, focused_recovery_prompt)
 
 
 class Tokenizer(ByteTokenizer):
@@ -169,15 +169,23 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_missing_native_high_hint_skips_recovery(self):
-        engine = RecordingEngine(self.tok, [self.loop])
+    def test_missing_native_high_hint_wraps_up_the_thinking(self):
+        """#8669: no xhigh sentence to swap: the loop is closed the way the thinking budget closes it (wrap-up and
+        </think>, the prompt itself untouched) and the model answers, instead of thinking on in the loop to the cap."""
+        engine = RecordingEngine(self.tok, [self.loop, 'Short answer.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
         events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertEqual(len(engine.calls), 2)
+        second = engine.calls[1][0]
+        self.assertEqual(second[:len(ids)], ids)
+        self.assertTrue(self.tok.decode(second).endswith(REASONING_WRAP_UP))
+        self.assertLess(events[-1][1]['completion_tokens'], 40000)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Short answer.', ''.join(e.text for kind, e in events
+                                               if kind == 'event' and e.kind == 'content'))
 
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
@@ -272,9 +280,11 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertIn('Reasoning effort is set to low.<|im_end|>', self.tok.decode(engine.calls[1][0]))
 
     def test_a_loop_with_nothing_to_lower_is_said_once(self):
+        """#8215 + #9411 merged: a string-form "recover" config with no effort sentence to swap wraps the
+        thinking the way the budget does, and the server says so exactly once."""
         import contextlib
         import io
-        engine = RecordingEngine(self.tok, [self.loop])
+        engine = RecordingEngine(self.tok, [self.loop, 'Short answer.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = "recover"
@@ -282,9 +292,10 @@ class ReasoningLoopRecovery(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
-        self.assertEqual(out.getvalue().count('no effort sentence to lower: going on (reasoning_loop_recovery)'), 1)
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertTrue(self.tok.decode(engine.calls[1][0]).endswith(REASONING_WRAP_UP))
+        self.assertEqual(out.getvalue().count('wrapping up the thinking (reasoning_loop_recovery)'), 1)
 
 
 if __name__ == '__main__':
