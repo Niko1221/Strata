@@ -3918,7 +3918,23 @@ int main(int argc, char** argv) {
     // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
     // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
     // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
+    //
+    // Weight-load wedge (2026-12-10, 4x AMD Instinct MI50, gfx906): the pin-in-place path is also the multi-GPU
+    // weight-load killer. The startup expert-profile fill copies ~1.38 MB experts from the mapped pack - i.e. ONE
+    // GPU userptr registration of the source pages PER COPY, thousands of times per stage, on a host with 15 GiB of
+    // RAM and XNACK on (amdgpu.noretry=0). Every run died with a compute-queue fence timeout ("qcm fence wait loop
+    // timeout expired" -> queue preemption fails -> BACO reset, "GPU reset begin! Source: 4") at a random pair in a
+    // random stage: 8/8 attempts on a 28 h-clean boot, never on the primary device's own fill, never in
+    // pinned-source reproducers, and never in the decode-time refill path. With the threshold raised so the copies
+    // stage instead of pin: 5/5 clean full 4-stage loads, zero resets, and the fill measured FASTER (372 MB/s vs
+    // 60-250 MB/s - staging beats page-locking). Weight loads are the common case this protects; the arena case
+    // above is one instance of it.
+    //
+    // Default on for every AMD/Linux run. STRATA_PIN_XFER=1 restores pin-in-place; an explicit
+    // GPU_PINNED_MIN_XFER_SIZE always wins (setenv overwrite=0).
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER"))
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
+    else if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
