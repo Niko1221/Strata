@@ -37,7 +37,8 @@ int main() {
     // Gyro-M (TQ2_T / TQ2_T) has no gate series: never by default, only with =1
     CHECK(!gyro_m_on(parse_env(nullptr)) && !gyro_m_on(parse_env("")) && !gyro_m_on(parse_env("0")) && gyro_m_on(parse_env("1")));
     // Gyro-L's pair: the same opt-in only
-    CHECK(!gyro_l_on(parse_env(nullptr)) && !gyro_l_on(parse_env("")) && !gyro_l_on(parse_env("0")) && gyro_l_on(parse_env("1")));
+    CHECK(!gyro_l_on(parse_env(nullptr), false) && !gyro_l_on(parse_env(""), false) && !gyro_l_on(parse_env("0"), true) && gyro_l_on(parse_env("1"), true));
+    CHECK(!gyro_l_on(parse_env("1"), false));   // "1" put there by a build without MMQ, not by the user: off
 
     if (failed) {
         std::fprintf(stderr, "fused_tq_default_test: %d failed\n", failed);

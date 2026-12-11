@@ -25,6 +25,7 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/fused_tq_default.hpp"
+#include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
@@ -3403,7 +3404,7 @@ struct DevInfo {
     bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp), or Turing with STRATA_PF_FUSED_SM75=1 STRATA_PF_FUSED_TQ=1 STRATA_PF_FUSED_SM75_TQ=1
     bool t75_tq_w4 = false;   // Turing: all four 64-row (WW 4) trellis instances fit 64 KB and set up too (else t75_ww falls back to WW 2)
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
-    bool tqp = false;   // Gyro-L's pair-trellis kernels (TQP6 gate/up, TQP7 down) are set up: only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on), on sm_80+ or Turing (STRATA_PF_FUSED_SM75_TQ=1)
+    bool tqp = false;   // Gyro-L's pair-trellis kernels (TQP6 gate/up, TQP7 down) are set up: only with STRATA_PF_FUSED_TQ=1 set by the user (fused_tq::gyro_l_on), on sm_80+ or Turing (STRATA_PF_FUSED_SM75_TQ=1)
     bool t75_tqp_w4 = false;   // Turing: their 64-row (WW 4) instances fit 64 KB and set up too
     int occ_tqp_gu = 1, occ_tqp_d = 1;   // their blocks per multiprocessor (their own)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
@@ -3465,6 +3466,12 @@ bool q6k_cuda_requested() {
 // experts_native (set_down_rotation), the gate/up input arrives rotated.
 int tq_env() {
     static const int v = strata::prefill::fused_tq::env_value();
+    return v;
+}
+// Gyro-L's rule (fused_tq::gyro_l_on): whether STRATA_PF_FUSED_TQ=1 is the user's, not the one a build without MMQ sets before main
+bool tq_gyro_l() {
+    static const bool v = strata::prefill::fused_tq::gyro_l_on(
+        tq_env(), strata::prefill::own_only_user_named("STRATA_PF_FUSED_TQ", std::getenv("STRATA_PF_FUSED_TQ")));
     return v;
 }
 // STRATA_PF_FUSED_SM75_TQ on CUDA (opt-in, off by default; NOT in own_only_default_switches): "1" (first character '1') lets a
@@ -3697,7 +3704,7 @@ const DevInfo& dev_info() {
         }
         // Gyro-L's pair (TQP6 gate/up, TQP7 down) on Turing: only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on) beside STRATA_PF_FUSED_SM75_TQ=1; its own
         // instances and occupancy, set up as the pairs above (WW 2 or nothing; WW 4 when it fits too)
-        if (int og = 1 << 20, od = 1 << 20; d.ok && sm75_tq_requested() && strata::prefill::fused_tq::gyro_l_on(tq_env()) &&
+        if (int og = 1 << 20, od = 1 << 20; d.ok && sm75_tq_requested() && tq_gyro_l() &&
             setup_ww<T_TQP6, true, 2>(og) && setup_ww<T_TQP7, false, 2>(od)) {
             int og4 = og, od4 = od;
             if (setup_ww<T_TQP6, true, 4>(og4) && setup_ww<T_TQP7, false, 4>(od4)) {
@@ -3794,7 +3801,7 @@ const DevInfo& dev_info() {
         d.occ_tq_d = od;
     }
     // Gyro-L's pair (TQP6 gate/up, TQP7 down): only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on: no gate series), its own instances and occupancy
-    if (int og = 1 << 20, od = 1 << 20; d.ok && strata::prefill::fused_tq::gyro_l_on(tq_env()) && setup_one<T_TQP6, true>(og) && setup_one<T_TQP7, false>(od)) {
+    if (int og = 1 << 20, od = 1 << 20; d.ok && tq_gyro_l() && setup_one<T_TQP6, true>(og) && setup_one<T_TQP7, false>(od)) {
         d.tqp = true;
         d.occ_tqp_gu = og;
         d.occ_tqp_d = od;

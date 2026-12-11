@@ -485,7 +485,7 @@ Run them with section 3's config and `--pack pack-gyro-m`, `--native` / `--nativ
 | `STRATA_TQ_SUB8_Q4` | on for TQ2_T on sm_75, the one case measured faster; `1` turns it on for TQK6 / TQK7 and on other CUDA cards, `0` off | 8-lane rows for trellis gate/up rows of 128 dot calls (TQ2_T and TQK6 at n_embd 2048) and an 8-lane down kernel for TQ2_T and TQK7 at n_ff 512 (`1` acts only where the existing 8-lane rows can run). Of these files only Gyro-M uses it | yes, bitwise (checked on TQ2_T; no file here has TQK6 / TQK7, untested) |
 | `STRATA_NEON_MMVQ=1` | off | on sm_75 only: interleaved matrix-vector kernels (Q8_0, IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K) at the shapes `mmvq_il_parity --bench` measured faster; `STRATA_NEON_Q8=0` keeps them but turns off the Q8_0 one | yes, bitwise |
 | `STRATA_NEON_GR_Q8=1` | off | one Q8_0 read for the hyper-connection and its inject copy; tuned on sm_75 and only compared there, though not limited to it | bitwise on sm_75 |
-| `STRATA_PF_FUSED_SM75_TQ=1`, with `STRATA_PF_FUSED_SM75=1` and `STRATA_PF_FUSED_TQ=1` | off | on sm_75, the TQ2_T, TQK6 and TQK7 expert pairs read prompts on the fused int8 kernels (Gyro-L's TQP6 / TQP7 are not taken) | no (int8 activations) |
+| `STRATA_PF_FUSED_SM75_TQ=1`, with `STRATA_PF_FUSED_SM75=1` and `STRATA_PF_FUSED_TQ=1` | off | on sm_75, the trellis expert pairs (TQK6 / TQK7, TQ2_T / TQ2_T and Gyro-L's TQP6 / TQP7) read prompts on the fused int8 kernels | no (int8 activations) |
 | `--mtp-q4 head` | off | the drafter's head as Q4_0: 116.8 MiB read per draft step instead of 220.6 | the model still checks every draft |
 | `STRATA_BATCH_DRAFT_OVERLAP=1` | off | with `--batch`, queue every slot's draft before waiting for the first | same drafts |
 
@@ -501,8 +501,8 @@ Qwen3.8-Flash-Next Gyro shapes, so they do nothing for these files.
 | --- | --- | --- | --- | --- | --- | --- |
 | 2080 Ti | Gyro-M | prompt | KLD 0.00415, PPL 2.3126 | identical to main | identical to main | KLD 0.00748, PPL 2.3516 (+1.7%) |
 | 2080 Ti | Gyro-M | decode | KLD 0.00590, PPL 2.0281 | identical | identical | KLD 0.00621, PPL 2.0113 |
-| 2080 Ti | Gyro-L | prompt | KLD 0.00774, PPL 2.2715 | identical | identical | identical |
-| 2080 Ti | Gyro-L | decode | KLD 0.00676, PPL 2.0290 | identical | identical | identical |
+| 2080 Ti | Gyro-L | prompt | KLD 0.00774, PPL 2.2715 | identical | identical | KLD 0.00797, PPL 2.3108 (+1.7%) |
+| 2080 Ti | Gyro-L | decode | KLD 0.00676, PPL 2.0290 | identical | identical | KLD 0.00876, PPL 2.0214 |
 | 4090 | Gyro-M | prompt | KLD 0.01165, top-1 92.51% | KLD 0.01162, 92.51% | KLD 0.01113, 92.51% | (sm_75 only) |
 | 4090 | Gyro-M | decode | KLD 0.01096, top-1 95.62% | KLD 0.01150, 95.21% | KLD 0.01112, 95.62% | (sm_75 only) |
 | 4090 | Gyro-L | prompt | KLD 0.01621, top-1 95.19% | KLD 0.01408, 96.79% | KLD 0.01782, 94.65% | (sm_75 only) |
@@ -510,9 +510,9 @@ Qwen3.8-Flash-Next Gyro shapes, so they do nothing for these files.
 
 "Identical" means the same log-probabilities to the last digit.  The 2080 Ti rows are the exactness check:
 `STRATA_TQ_SUB8_Q4` is on by default there, so that column ran the 8-lane rows and still matched main.  The last column
-sets every sm_75 switch of the table (and `STRATA_NEON_EXPERT=3`, which does nothing here).  Its Gyro-M decode row moves too
-because each text starts with a 1,024-token read, which goes through the fused prompt kernels; Gyro-L's TQP6 / TQP7 experts
-are not on those kernels, so all its columns match.
+sets every sm_75 switch of the table (and `STRATA_NEON_EXPERT=3`, which does nothing here).  Its decode rows move too
+because each text starts with a 1,024-token read, which goes through the fused prompt kernels.  For both models the change is
+about the same size: prompt KLD up by 0.0033 (Gyro-M) and 0.0002 (Gyro-L), perplexity up 1.7% for each.
 
 The 4090 rows cannot show exactness: the 4090 runs do not repeat themselves (not traced; it happens with all of Gyro-M's
 10,240 experts in VRAM, and Gyro-L kept only 7,624).  On Gyro-M, main against a second run of main differs by KLD 0.0002, and
@@ -558,7 +558,26 @@ separate server starts of the same build, in two passes the same night; the same
 | + `STRATA_NEON_MMVQ=1`, `STRATA_NEON_GR_Q8=1` | 114.5 | 97.4 |
 | + `STRATA_PF_FUSED_SM75_TQ=1` and `--mtp-q4 head` | 118.2 | 99.4 |
 
-Gyro-L reads prompts at main's speed in every row (its TQP6 / TQP7 experts are not on the fused kernels).
+These Gyro-L rows were measured before its TQP6 / TQP7 experts joined the fused kernels, so it read prompts at main's speed
+in all of them.  Now `STRATA_PF_FUSED_SM75_TQ=1` puts them on the fused int8 kernels too; a separate run (every switch on, against the same settings on the build before
+Gyro-L's experts joined those kernels, two server starts each, same numbers both times):
+
+| Gyro-L, every switch on | ~150-token prompt | ~520-token prompt | ~1,000-token prompt | ~22k-token prompt | ~61k-token prompt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| experts on the FP16 prompt path | 779, 776 ms | 581, 584 ms | 763, 753 ms | 5,074, 5,103 ms | 16,041, 16,057 ms |
+| experts on the fused int8 kernels | 498, 498 ms | 244, 244 ms | 383, 384 ms | 3,759, 3,757 ms | 12,291, 12,292 ms |
+
+Decode after those prompts did not change (92 to 105 tok/s in both).
+
+On sm_80 and newer cards `STRATA_PF_FUSED_TQ=1` alone puts Gyro-L's experts on those kernels.  It has to be set by the user:
+a build without MMQ (the q4_lite one) sets that switch itself, and for Gyro-L that value is ignored, so it stays an opt-in
+there too.  On the 4090 only part of Gyro-L's experts fit in VRAM, and then only prompt pieces of 4,096 tokens or more take
+the fused kernels, so with `--prefill 2048` the switch changes nothing.  With `--prefill 4096` (6,519 experts resident with
+or without the switch) a ~19k-token prompt took 7.9 s on the FP16 path and 4.6 s with the switch (mean of six reads over
+two server starts each).  KLD against fp16 memory, 512-token steps with `STRATA_PREFILL_STREAM_MIN=512` so that every step
+takes the fused kernels: 0.0147 with the switch, 0.0197 and 0.0143 for two runs without it; the switch's run differs from
+the first run without it by 0.0128, the second run without it by 0.0127, so on the 4090 it stays inside the card's own
+run-to-run spread.
 `--mtp-q4 head` and `STRATA_BATCH_DRAFT_OVERLAP` gave nothing measurable on Gyro-M here (one chat, where the overlap has
 no second slot to wait on).  At four chats on the 4090 the overlap was inside noise, and `--mtp-q4 head` measured +3% in one
 test and the same speed in a second.  The long-prompt answers are no
