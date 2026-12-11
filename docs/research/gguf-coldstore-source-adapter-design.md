@@ -270,3 +270,54 @@ The first implementation should therefore target the single-token decode hybrid 
 - A negative test proving the row-sharded verify planner does not dereference `hm.body == nullptr` for cold experts; cold experts must continue through the demand/wait path or be explicitly unsupported for that mode.
 - A prefill eligibility test that confirms GGUF ColdStore experts are not routed into the existing host-resident ping-pong streamer until a separate implementation exists.
 - End-to-end parity of the complete canonical GGUF body and CPU hybrid output against the existing resident GGUF path, with no change to the native `.strata` path.
+
+
+## 16. Critical loader-wiring audit: generic cold hooks are not GGUF activation
+
+A second pass through the current upstream `engine/src/inkling2/cuda/ink_runner.cuh` establishes an important implementation boundary: the CUDA hybrid layer contains generic `cold_ssd` / `InkColdStore` handling, but the current GGUF expert-loading loop does not wire GGUF descriptors into that path.
+
+### What the current GGUF runner actually does
+
+- It computes `target_tier` (GPU, peer GPU, or host hybrid) and allocates `h_arena_base` for the host-tier body budget.
+- It then calls `mf.read_expert_body(di, ...)` for the expert bodies. This also happens in the parallel repack branch, where raw bodies are read before GGUF-to-SF4 conversion or pass-through.
+- For a host-tier expert, it copies the complete `layer_bodies[r]` into `h_arena_base + dst_off[di]` and fills `hybrid.host_meta[key].body`, `body_bytes`, `dn_off`, `gu_code`, `dn_code`, and `hybrid.orig_host_off[key]`.
+- In this GGUF loading loop, the host metadata is therefore RAM-resident (`body != nullptr`); this loop does not construct GGUF source descriptors, set `cold_ssd`, or attach a GGUF-backed `hybrid.cold_store`.
+
+The `InkHybridEngine` does contain generic consumers for cold metadata: the M=1 doorbell can call `demand_begin()` and evaluate from the returned slot, and the M>1 / SSD-only streaming path can demand-read cold bodies into the ping-pong staging buffers before H2D. Promotion can also demand a cold body and copy it to VRAM. These are reusable execution mechanisms, but their presence alone does not make the current GGUF loader SSD-backed.
+
+### Correct first integration seam
+
+The GGUF branch must be introduced **before** the `mf.read_expert_body()` / `layer_bodies` eager materialization stage, not after `host_meta` has already been populated. The loader must decide per expert whether it is:
+
+- GPU resident (existing path);
+- peer-GPU resident (existing EP2 path, where enabled);
+- host-RAM resident (existing path); or
+- GGUF ColdStore-backed, with no resident body pointer and a validated source descriptor.
+
+For the fourth case, initialization must explicitly:
+
+1. Construct and validate the source descriptor from the GGUF `TensorInfo` and shard table before any mapping is released or metadata context is lost.
+2. Initialize/configure the shared `InkColdStore` source-reader path and keep the `GgufModel` / shard readers alive for the lifetime of every worker and in-flight request.
+3. Set `InkHostExpertMeta.body = nullptr`, `cold_ssd = true`, and the canonical `body_bytes`, `dn_off`, `gu_code`, and `dn_code` that the host evaluator and ping-pong DMA path require.
+4. Define the tier-2 descriptor bookkeeping and `orig_host_off` behavior for promotion/eviction without pretending a resident host-arena offset exists. GPU kernels must continue to skip tier 2.
+5. Ensure the M=1 doorbell, M>1 ping-pong H2D path, promotion, copyback, eviction, and shutdown all pin/unpin and retain the source safely. The M>1 cold path is already present generically; it must be exercised with GGUF sources rather than excluded by assumption.
+6. Reconcile mode gates: `ssd_only` changes dispatch and staging behavior, while `exact_prepare()` explicitly declines when `ssd_only` is true. Exact-lane behavior must be documented and tested rather than assumed to work with a GGUF cold source.
+
+### Loader hazards to address before implementation
+
+- The current `need_sf4_repack` branch reads every raw expert body before conversion. A ColdStore eligibility decision must be made before this read; experts requiring repack must remain on the existing resident path unless a separate streaming conversion design is implemented.
+- The current host arena size and `dst_off` calculation assume host-tier bodies are materialized. Cold-backed entries must not consume this full-body RAM budget, but still need canonical body-size metadata and safe promotion staging.
+- The current tier-2 initialization stores an arena-relative `body_off` in `InkExpertDev` and `orig_host_off`. For a cold-only body this offset is not a valid host body location. Promotion eviction and any descriptor restore must be redesigned around an explicit nonresident representation, not a fabricated offset.
+- `InkHybridEngine::tier_round()` currently promotes only when `im.body` is non-null, whereas the separate periodic `step_promote()` path can demand a cold body. The adaptive tier path therefore needs either a cold-aware extension or an explicit initial exclusion for cold-backed experts.
+- `exact_prepare()` requires the pinned host arena and returns early for `ssd_only`; cold GGUF must not accidentally enter the exact graph path that stages from `h_sec4_pinned`.
+
+### Revised implementation order
+
+1. Keep the existing resident GGUF path unchanged as the control path.
+2. Add descriptor construction and eligibility decisions before eager body reads; initially accept only raw GGUF formats consumed directly by the current host evaluator / CUDA streamer.
+3. Add source-reader initialization, ownership and shutdown ordering to the GGUF loader.
+4. Wire only the static tier-2 cold path first, including M=1 doorbell and M>1 ping-pong staging, while explicitly disabling adaptive tier and exact graph for this first slice if their cold semantics are not implemented.
+5. Add promotion/eviction and copyback only after source-slot pinning and tier-2 restoration are proven.
+6. Keep repack-required formats, Layer-Split peer overflow, and any unsupported GGUF layouts on the resident path.
+
+This finding supersedes any implication in Section 15 that the current GGUF loader already activates the generic CUDA ColdStore path. Section 15 describes the execution mechanisms available in `InkHybridEngine`; this section records the missing loader/source wiring in the current runner. No runtime change or test execution is claimed.
