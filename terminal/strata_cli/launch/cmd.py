@@ -88,6 +88,12 @@ def _positive_float(value: str) -> float:
     return v
 
 
+def _reserve_mib(value: str) -> int:
+    if not value.isdecimal():
+        raise argparse.ArgumentTypeError("Use a non-negative whole number of MiB, for example 8192.")
+    return int(value)
+
+
 def _disk_free(catalog) -> float | None:
     """Free GB on the drive of the data folder (None when it cannot be told)."""
     try:
@@ -212,6 +218,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
+    g.add_argument("--vram-reserve-mib", type=_reserve_mib, metavar="N",
+                   help="target MiB of graphics memory to leave free on engines that support a reserve (same as --set vram-reserve-mib=N)")
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
@@ -443,6 +451,9 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        s.extra.pop("--vram-reserve-mib", None)
+        s.extra["--vram-reserve-mib"] = str(a.vram_reserve_mib)
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):

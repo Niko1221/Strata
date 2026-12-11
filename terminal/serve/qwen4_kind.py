@@ -589,6 +589,16 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
+    alias = "--vram-reserve-mib"
+    if alias in args:
+        # Older standalone releases use --vram-reserve. The final explicit value wins across both spellings.
+        reserve = qwen4_family.VRAM_RESERVE_FLAG
+        spellings = (reserve, alias)
+        groups = user_args.groups(args)
+        selected = next(group for group in reversed(groups) if user_args.flag_of(group) in spellings)
+        if selected[0] == reserve or (len(selected) == 2 and selected[1].isascii() and selected[1].isdecimal()):
+            args = user_args.flat([group for group in groups if user_args.flag_of(group) not in spellings])
+            args += [reserve, *selected[1:]]
     if announce:
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
