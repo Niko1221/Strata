@@ -18,10 +18,13 @@ class ReferenceParser(OutputParser):
                 s = line.lstrip()
                 was_fenced = bool(self.fence)
                 if self.fence:
-                    if len(s) - len(s.lstrip(self.fence[0])) >= len(self.fence):   # #4702: as many fence characters as opened it
-                        self.fence = ""
+                    run = len(s) - len(s.lstrip(self.fence[0]))
+                    if run >= len(self.fence) and not s[run:].strip():              # #4702: as many fence characters as
+                        self.fence, self.fence_inherited = "", False                # opened it, and no info string
+                    elif self.fence_inherited and s[:3] in ("```", "~~~") and s[run:].strip():
+                        self.fence, self.fence_inherited = s[0] * run, False         # the answer's own block replaces it
                 elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
-                    self.fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+                    self.fence, self.fence_inherited = s[0] * (len(s) - len(s.lstrip(s[0]))), False
                 elif not s:
                     self.ticks = 0
                 elif self.ticks % 2:                                               # #4923: a span opened at a line's end goes on until closed
@@ -44,8 +47,10 @@ class ReferenceParser(OutputParser):
 
 class TrackTests(unittest.TestCase):
     def assert_state(self, actual, expected):
-        self.assertEqual((actual.line, actual.fence, actual.ticks, actual._prev_blank, actual._indented),
-                         (expected.line, expected.fence, expected.ticks, expected._prev_blank, expected._indented))
+        self.assertEqual((actual.line, actual.fence, actual.ticks, actual._prev_blank, actual._indented,
+                          actual.fence_inherited),
+                         (expected.line, expected.fence, expected.ticks, expected._prev_blank, expected._indented,
+                          expected.fence_inherited))
         self.assertEqual(actual._opener_ok(), expected._opener_ok())
         self.assertEqual(actual._in_code(), expected._in_code())
 
