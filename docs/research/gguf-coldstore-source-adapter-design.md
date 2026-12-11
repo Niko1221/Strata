@@ -238,3 +238,35 @@ For fused gate/up, the resident loader copies the entire fused per-expert payloa
 The CUDA GGUF header declares the supported type gate through `ink_gguf_has_gpu_kernel(type)`. Use that current consumer capability check (and any path-specific restrictions) as an eligibility filter rather than assuming every valid GGUF quant type is consumable. Keep types requiring conversion/repacking on the resident path. In particular, the resident loader's NVFP4-to-SF4 branch changes both payload representation and header/body layout; it cannot be streamed by copying the original NVFP4 payload bytes into a GGUF_RAW body.
 
 Finally, the body padding and `dn_offset` must reproduce the resident loader's canonical calculations exactly (including 32-byte alignment). A parity test must compare the complete constructed body, including header, payloads, padding and down offset, against the bytes produced by the resident loader for the same layer/expert.
+
+
+## 15. CUDA hybrid execution path and exact integration boundary
+
+The current CUDA hybrid path changes the intended meaning of “GGUF ColdStore integration”: a tier-2 cold expert is **not** read straight from the ColdStore ring by a CUDA kernel on every decode visit.
+
+The current path is:
+
+1. `InkExpertDev` is a 16-byte device-side descriptor. Its documented tier contract is `0 = GPU VRAM`, `1 = pinned host`, and `2 = CPU hybrid (skip on GPU)`.
+2. The CUDA router/tail logic identifies tier-2 experts as cold. CUDA MoE/prefill kernels skip entries with `tier > 1`; the cold-mask path specifically tests `tier == 2`. Preserve both conditions; do not introduce a new tier value or reinterpret tier 1.
+3. For decode, `InkHybridEngine`'s mapped doorbell sends the routed expert IDs and activation to the host worker pool. The master thread calls `InkColdStore::demand_begin()` for entries whose `InkHostExpertMeta` has `cold_ssd == true` and `body == nullptr`.
+4. The worker waits for gate/up readiness, evaluates gate/up on the CPU while the down projection read proceeds, waits for down, then completes the expert result. The host master unpins the cold slot after the worker jobs finish and before acknowledging the doorbell sequence. The CUDA graph consumes the returned activation/result through the existing doorbell protocol.
+5. The dynamic promotion ring is a separate path: it can obtain a cold body with `demand_wait()`, copy it into a VRAM slot, and publish a tier-0 `InkExpertDev`. On eviction it restores a tier-2 descriptor. The promotion code holds cold slots pinned while the H2D copy is in flight and unpins them after the promotion batch.
+
+This makes the narrow first integration point the **host expert source/body lifecycle**, not a new CUDA kernel or a direct SSD-to-GPU DMA path:
+
+- Build GGUF descriptors and source reads into the existing ColdStore slot/body layout.
+- Populate `InkHostExpertMeta` with the exact canonical body byte count, `dn_off`, GGUF raw format codes and `cold_ssd=true`, while leaving `body=nullptr` for SSD-only experts.
+- Preserve the existing `InkHybridEngine` demand/wait/unpin and doorbell acknowledgement ordering. The source/model owner must outlive the worker pool and all pending ColdStore reads.
+- Ensure promotion can request the same canonical body and keep its slot pinned until the asynchronous H2D copy completes. The promotion/eviction metadata must preserve the existing tier-2/tier-0 transitions and original host bookkeeping.
+- Do not claim that a tier-2 expert is evaluated by the GPU directly from the ring. It is CPU-evaluated in the decode hybrid lane unless promoted into VRAM.
+
+The first implementation should therefore target the single-token decode hybrid path and prove exact body parity plus doorbell/pinning lifetime. Do not silently include the multi-token prefill streamer: its separate ping-pong DMA path is designed for host-resident experts and CUDA kernels, and needs its own source-read, staging and parity design before GGUF ColdStore can participate. Likewise, do not assume the optional row-sharded verify path applies: its planner explicitly requires resident `hm.body` pointers and rejects cold-slot experts.
+
+### Required integration tests from this execution path
+
+- A tier-contract test that verifies cold GGUF experts remain tier 2 and are skipped by the GPU expert kernels, while promoted experts become tier 0 and are dispatched normally.
+- A doorbell test that proves the source slot remains pinned from `demand_begin()` through gate/up evaluation, down completion, and worker completion, and is unpinned before the doorbell acknowledgement.
+- A promotion test that holds the cold slot through H2D completion, then verifies tier-0 publication; eviction must restore tier 2 without stale source pointers.
+- A negative test proving the row-sharded verify planner does not dereference `hm.body == nullptr` for cold experts; cold experts must continue through the demand/wait path or be explicitly unsupported for that mode.
+- A prefill eligibility test that confirms GGUF ColdStore experts are not routed into the existing host-resident ping-pong streamer until a separate implementation exists.
+- End-to-end parity of the complete canonical GGUF body and CPU hybrid output against the existing resident GGUF path, with no change to the native `.strata` path.
