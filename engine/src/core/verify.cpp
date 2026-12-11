@@ -4248,7 +4248,8 @@ std::string Verifier::profile_by_t_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "router+plan", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up",
+                                          "(gap)", "head", "layer entry to hc0 down", "hc0 down", "hc0 up",
+                                          "hc1 read to down", "hc1 down", "hc1 up",
                                           "router"};
     std::string out;
     char b[96];
@@ -4309,7 +4310,8 @@ std::string Verifier::profile_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "plan+bell", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  hc1 norm", "  hc1 down", "  hc1 up",
+                                          "(gap)", "head", "  layer entry to hc0 down", "  hc0 down", "  hc0 up",
+                                          "  hc1 read to down", "  hc1 down", "  hc1 up",
                                           "router (proj+topk)"};
     std::string out;
     char b[80];
@@ -4816,7 +4818,7 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
             prof_sum_[kind][i] += (double) (x - prev);
             prev = x;
         }
-        {   // the FFN-side read split like hc-read0: norm 30, down 31, up 32; what is left of 17 is the router, plan, doorbell
+        {   // the FFN-side read split: 30 and 31 mark the starts of down and up, 32 ends the read
             const double n1 = gap(at(l, 30), at(l, 16)), d1 = gap(at(l, 31), at(l, 30)), u1 = gap(at(l, 32), at(l, 31));
             if (n1 > 0 && d1 > 0 && u1 > 0) {
                 prof_sum_[kind][30] += n1;
@@ -4830,7 +4832,7 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
         if (l + 1 < le_) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
         const double dn = gap(at(l, 27), at(l, 0)), dd = gap(at(l, 28), at(l, 27)), du = gap(at(l, 1), at(l, 28));
         if (dn > 0 && dd > 0 && du > 0) {   // the split exists: show it split, not twice
-            prof_sum_[kind][27] += dn;      // hc-read0: norm
+            prof_sum_[kind][27] += dn;      // hc-read0: layer entry to down (includes any PLE work)
             prof_sum_[kind][28] += dd;      //           down
             prof_sum_[kind][29] += du;      //           up (through both halves, as before)
             prof_sum_[kind][1] -= gap(at(l, 1), at(l, 0));   // (hc-read0 shown split)
