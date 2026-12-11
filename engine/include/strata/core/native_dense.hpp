@@ -65,14 +65,18 @@ public:
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     uint64_t weight_bytes() const { return bytes_; }
-    /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
+    /// What the device lost to `load`: physical VRAM backing bytes (single contiguous arena by default,
+    /// or per-matrix 2 MiB granule sum when STRATA_NATIVE_DENSE_NO_ARENA=1).
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    size_t tensor_count() const { return tensor_count_; }
 
 private:
-    std::vector<void*> weights_;
+    void* arena_ = nullptr;                  // contiguous 256B-aligned device arena (default)
+    uint64_t arena_bytes_ = 0;
+    std::vector<void*> weights_;             // fallback per-matrix allocations (STRATA_NATIVE_DENSE_NO_ARENA=1)
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     void* scratch_ = nullptr;
+    size_t tensor_count_ = 0;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer

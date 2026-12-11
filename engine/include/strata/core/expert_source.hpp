@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/page_cache_drop.hpp"
 #include "strata/core/pinned.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
@@ -962,6 +963,18 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Releases OS page-cache copies of VRAM-resident experts after profile pre-fill (Linux).
+    /// Coalesces strictly adjacent resident-only spans per shard (never bridging any non-resident/spilled expert),
+    /// inward-aligns to OS page boundaries with overflow-safe uint64_t arithmetic, and runs madvise(MADV_DONTNEED)
+    /// BEFORE posix_fadvise(POSIX_FADV_DONTNEED) on read-only file-backed mappings.
+    page_cache_drop::MappedDropStats drop_resident_expert_pages(
+        const std::function<bool(int64_t, int64_t)>& is_resident,
+        uint64_t* out_experts_matched = nullptr);
+    /// Releases OS page-cache copies for an explicit batch of already-copied `(layer, expert)` pairs
+    /// (used for incremental mid-fill flushing during single-threaded mapped profile pre-fill).
+    /// Shares the exact inward page alignment and madvise-before-fadvise path as `drop_resident_expert_pages`.
+    page_cache_drop::MappedDropStats drop_expert_pairs(
+        const std::pair<int32_t, int32_t>* pairs, size_t n);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the
@@ -1288,6 +1301,7 @@ private:
     void io_enqueue(int64_t layer, int64_t expert, bool ahead = false);   ///< ahead: a prediction (warm), not a layer's demand
     static constexpr int32_t kIoAhead = 1 << 30;      ///< io_q_: the expert field's flag for a prediction
     void io_stop();
+    void append_expert_spans(int64_t l, int64_t e, std::vector<page_cache_drop::MappedFileSpan>& spans) const;
     const uint8_t* io_blob(int64_t layer, int64_t expert);
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;

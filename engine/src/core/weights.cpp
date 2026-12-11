@@ -1,5 +1,7 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
+#include "strata/core/mapped_pages.hpp"
+#include "strata/core/page_cache_drop.hpp"
 #include <vector>
 #include <cmath>
 
@@ -18,6 +20,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -556,6 +559,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     return false;
                 }
                 upload_ms += now_ms() - u0;
+#if defined(__linux__)
+                if (!strata::core::keep_mapped_pages() && strata::core::page_cache_drop::should_drop_cache()) {
+                    // Release already-uploaded dense pack chunks directly via posix_fadvise so they do not
+                    // compete with --mmap-experts (without mutating iGPU page_cache_drop::advised_bytes()).
+                    const int fd = ::fileno(cur);
+                    if (fd >= 0 && n > 0)
+                        (void) ::posix_fadvise(fd, static_cast<off_t>(r.src_off + s.src_off + done),
+                                               static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+                }
+#endif
                 done += n;
             }
         }

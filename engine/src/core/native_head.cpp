@@ -190,6 +190,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                             ScopedDev on1(peer_device);
                             ok1 = cudaMemcpy(peer_weights_, raw + bytes0, bytes1, cudaMemcpyHostToDevice) == cudaSuccess;
                         }
+                        gguf.drop_tensor_cache(*tensor, bytes);
                     }
                     if (ok0 && ok1) {
                         split_rows0_ = rows0;
@@ -228,6 +229,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             void* dp = nullptr;
             if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
                 std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+                gguf.drop_tensor_cache(*tensor, bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
@@ -241,8 +243,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
-        if (status == cudaSuccess && host == nullptr)
+        if (status == cudaSuccess && host == nullptr) {
             status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            gguf.drop_tensor_cache(*tensor, bytes);
+        }
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -552,6 +556,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             if (have_free && (uint64_t) free_b > bytes_ + ((uint64_t) 512 << 20) &&
                 cudaMalloc(&d, bytes_) == cudaSuccess) {
                 if (cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    gguf.drop_tensor_cache(*t, bytes_);
                     std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1: %llu MiB placed in VRAM "
                                          "(%llu MiB were free)\n",
                                  (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20));
@@ -584,11 +589,13 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                       cudaGetErrorString(host_err) + ", nor place it in VRAM";
                 return false;
             }
+            gguf.drop_tensor_cache(*t, bytes_);
             std::fprintf(stderr, "strata: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            gguf.drop_tensor_cache(*t, bytes_);
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
