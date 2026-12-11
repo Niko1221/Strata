@@ -22,15 +22,13 @@ def function_source(text: str, name: str) -> str:
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class ContextParts(unittest.TestCase):
-    def run_js(self, body: str, *, formatters: bool = False):
+    def run_js(self, body: str):
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        if formatters:
-            prelude = app[app.index("const fmt = "):app.index("const gb = ")]
-        else:
-            prelude = "const kfmt = (n) => String(n); const ctxfmt = (n) => String(n);\n"
+        # The page's own fmt/kfmt/ctxfmt. A String(n) stand-in would still accept the old
+        # "520k / 512K" line, because both stand-ins print the raw count.
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, textContent: '', hidden: false, dataset: {}, style: {}, attrs: {},\n"
                   "  setAttribute(k, v) { this.attrs[k] = v; }, classList: {set: new Set(), toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); }}});\n"
-                  + prelude
+                  + app[app.index("const fmt = "):app.index("const gb = ")]
                   + function_source(app, "contextParts") + function_source(app, "renderContext") + body)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "context_parts.js"
@@ -82,19 +80,21 @@ class ContextParts(unittest.TestCase):
         got = self.run_js("""renderContext({state: "generating", prompt_tokens: 600, reused: 200, generated: 200}, {max_context: 1000}, null, "generating");
 const seg = (k) => [Number(els['ctx-seg-' + k].attrs['stroke-dasharray'].split(' ')[0]), Number(els['ctx-seg-' + k].attrs['stroke-dashoffset'])];
 process.stdout.write(JSON.stringify({cached: seg('cached'), read: seg('read'), answer: seg('answer'), pct: els['ctx-pct'].textContent,
-  sub: els['ctx-sub'].textContent, now: ['cached', 'read', 'answer', 'free'].filter(k => els['ctx-row-' + k].classList.set.has('is-now')),
+  sub: els['ctx-sub'].textContent, same: kfmt(800) + " / " + kfmt(1000),
+  now: ['cached', 'read', 'answer', 'free'].filter(k => els['ctx-row-' + k].classList.set.has('is-now')),
   legend: ['cached', 'read', 'answer', 'free'].map(k => els['ctx-leg-' + k].textContent), note: els['ctx-note'].hidden}));""")
         self.assertEqual(got["cached"], [47.1, -0.0])
         self.assertEqual(got["read"], [94.2, -47.1])
         self.assertEqual(got["answer"], [47.1, -141.4])
-        self.assertEqual((got["pct"], got["sub"], got["now"], got["legend"], got["note"]), ("80%", "800 / 1000", ["answer"], ["200", "400", "200", "200"], True))
+        self.assertEqual(got["sub"], got["same"])
+        self.assertEqual((got["pct"], got["now"], got["legend"], got["note"]), ("80%", ["answer"], ["200", "400", "200", "200"], True))
 
     def test_the_fraction_uses_one_thousand_on_both_sides(self):
         # 524288 is 512 x 1024. A decimal "520k" next to that binary "512K" reads as past the window.
         got = self.run_js("""renderContext({state: "idle"}, {max_context: 524288, gen: 1},
 {prompt_tokens: 520138, output_tokens: 29, gen: 1}, "idle");
 process.stdout.write(JSON.stringify({sub: els['ctx-sub'].textContent, pct: els['ctx-pct'].textContent,
-  tone: els['ctx-pct'].dataset.tone}));""", formatters=True)
+  tone: els['ctx-pct'].dataset.tone}));""")
         self.assertEqual(got["sub"], "520k / 524k")
         self.assertEqual((got["pct"], got["tone"]), ("99%", "warn"))
 
