@@ -514,20 +514,6 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
         cfg.pop("gpu_none", None)
         if isinstance(cfg.get("gpu"), list) and len(final) > 1:
             cfg["gpu_order"] = "as_given"
-    if a.replicas is not None and a.replicas >= 2:      # data-parallel replicas (serve/replicas.py), opt-in
-        cards = multi if multi else []
-        if not cards or len(cards) % a.replicas:
-            warn(f"--replicas {a.replicas}: needs the chosen GPUs ({cards or 'one'}) to divide into {a.replicas} equal "
-                 "groups; not set (choose the cards with --gpu 0,1,2,3, or write the groups into the config: "
-                 '"replicas": [{"gpus": [0, 1]}, {"gpus": [2, 3]}])')
-        else:
-            cfg["replicas"] = a.replicas
-            per = len(cards) // a.replicas
-            ok(f"{a.replicas} replicas of {per} GPU(s) each: {' | '.join(','.join(map(str, cards[i * per:(i + 1) * per])) for i in range(a.replicas))}")
-            if per > 1 and a.layer_split not in (None, "auto"):
-                warn("--layer-split is one engine's value; with replicas every group would get it: leave it at auto")
-            if (os.cpu_count() or 0) < 8 * a.replicas:
-                warn("each replica loads its own copy of the model into RAM and runs its own host threads: check the RAM")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

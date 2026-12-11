@@ -1,9 +1,7 @@
 """Data-parallel replicas: N independent engines, each on its own group of cards, behind one server.
 
-A model that fits two cards (IQ3_S on two R9700s) runs better as two 2-card engines than as one 4-card layer split:
-the split runs one pipeline whose stages wait on each other, two replicas run two pipelines.  The server keeps its one
-HTTP front, its one Service and its one set of endpoints; `ReplicaEngine` stands in for the engine and spreads the
-requests over the replicas.
+Each replica runs a full copy of the model. One HTTP server and Service share a `ReplicaEngine` router, which
+dispatches requests to the child engines.
 
 Opt-in, in the run config:
 
@@ -11,6 +9,10 @@ Opt-in, in the run config:
     "replicas": [{"gpus": [0, 1]}, {"gpus": [2, 3]}]  the groups named; an entry may add "env" and "args"
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.
+
+Each entry can override "backend" and "exe". Card indices are local to the engine family, so CUDA card 0
+and HIP card 0 identify separate devices. The server resolves all required engines before starting a child.
+See docs/REPLICAS.md for configuration examples and supported names.
 
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
@@ -74,17 +76,94 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
         n = len(cards) // spec
         return [cards[i * n:(i + 1) * n] for i in range(spec)]
     groups = []
+    spaces = []
+    inherited = _family_or_none(cfg.get("backend"))      # an entry with no "backend" numbers as the config's engine does
     for e in spec:
+        backend = None
+        if isinstance(e, dict):
+            if e.get("backend"):
+                backend = _family(e["backend"])          # a name that is not an engine family stops here
+            if "exe" in e and (not isinstance(e["exe"], str) or not e["exe"].strip()):
+                raise ReplicaConfigError('an entry\'s "exe" must be a path or a "component:" reference, not empty')
         g = e.get("gpus") if isinstance(e, dict) else e
         groups.append(_cards(g))
+        spaces.append(backend or inherited)
     if any(not g for g in groups):
         raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
-    flat = [c for g in groups for c in g]
-    if len(set(flat)) != len(flat):
-        raise ReplicaConfigError(f"a card is in two replicas: {groups}")
+    # Card indices are local to a family. Reject duplicates within that family.
+    seen: dict = {}
+    for k, g in enumerate(groups):
+        for c in g:
+            key = (spaces[k], c)
+            if key in seen:
+                raise ReplicaConfigError(f"a card is in two replicas: {groups}")
+            seen[key] = k
     if len(groups) < 2:
         return []
     return groups
+
+
+def _family_or_none(value):
+    """Normalize a backend or make name to its family. Return None for unknown or empty names."""
+    from strata_control.engine_component import split_backend
+    from strata_control.targets import BACKEND_MATRIX
+    name = split_backend(str(value or "").strip())[0]
+    return name if name in BACKEND_MATRIX else None
+
+
+def _family(value) -> str:
+    """Normalize a backend name or raise ReplicaConfigError."""
+    family = _family_or_none(value)
+    if family is None:
+        from strata_control.targets import BACKEND_MATRIX
+        raise ReplicaConfigError(f'"backend" must be an engine family ({", ".join(sorted(BACKEND_MATRIX))}) or a make '
+                                 f'(nvidia, amd, intel), not {value!r}')
+    return family
+
+
+def replica_backends(cfg: dict) -> list:
+    """Return one backend per GPU group, in configuration order.
+
+    None inherits the primary engine. An empty list means replica mode is off."""
+    groups = gpu_groups(cfg)
+    if not groups:
+        return []
+    spec = cfg.get("replicas")
+    if not isinstance(spec, list):
+        return [None] * len(groups)
+    out = []
+    for e in spec:
+        b = e.get("backend") if isinstance(e, dict) else None
+        out.append(_family(b) if b else None)
+    return out
+
+
+def check_backends(backends: list, *, makes=None, platform: str | None = None, say=print) -> None:
+    """Check platform support and detected hardware for each named family.
+
+    If hardware detection returns no cards, warn and let engine startup check the package."""
+    from strata_control import engine_component as ec
+    from strata_control import targets
+    platform = platform or targets.host_platform()
+    first: dict[str, int] = {}
+    for k, family in enumerate(backends):
+        if family and family not in first:
+            first[family] = k
+    if not first:
+        return
+    here = ec.gpu_makes_present() if makes is None else makes
+    for family, k in first.items():
+        ok, why = targets.backend_supported(family, platform)
+        if not ok:
+            raise ReplicaConfigError(f"replica {k}: {why}")
+        if family in ec.MAKE_NAMES:
+            if here and family not in here:
+                raise ReplicaConfigError(f"replica {k} asks for the {family} engine, but this PC has no "
+                                         f"{ec.MAKE_NAMES[family]} card (Strata has engines for "
+                                         f"{', '.join(ec.MAKE_NAMES[f] for f in ec.MAKE_NAMES if f in here) or 'no make it can read'})")
+            elif not here:
+                say(f"[strata] replicas: this PC's graphics cards cannot be read; the {family} replica starts if its "
+                    "engine package fits")
 
 
 def _cards(g) -> list[int]:
@@ -95,6 +174,57 @@ def _cards(g) -> list[int]:
         return [int(str(x).strip()) for x in items if str(x).strip() != ""]
     except ValueError:
         raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+
+
+def parse_replicas_spec(value) -> int | list:
+    """Parse a replica count or two or more groups separated by a pipe.
+
+    A group contains an optional family prefix and comma-separated card indices,
+    for example "cuda:0,1|hip:0"."""
+    v = str(value).strip()
+    if v.isdigit():
+        return int(v)
+    entries = []
+    for part in v.split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, cards = part.partition(":")
+        if sep:
+            gpus = _cards(cards)
+            if not gpus:
+                raise ReplicaConfigError(f'--replicas: every replica needs its cards: "{part}"')
+            entries.append({"gpus": gpus, "backend": _family(name)})
+        else:
+            entries.append({"gpus": _cards(part)})
+    if len(entries) < 2:
+        raise ReplicaConfigError('--replicas needs two or more replicas: a number, or "cuda:0|hip:0" (docs/REPLICAS.md)')
+    return entries
+
+
+def first_replica_engine(cfg: dict) -> dict:
+    """Use the first explicit group to set the primary family and cards in place.
+
+    Drop the single-engine card settings and return the same run config."""
+    spec = cfg.get("replicas")
+    entry = spec[0] if isinstance(spec, list) and spec and isinstance(spec[0], dict) else {}
+    if not entry:
+        return cfg
+    if entry.get("backend"):
+        cfg["backend"] = _family(entry["backend"])
+    elif not cfg.get("backend") and any(isinstance(e, dict) and e.get("backend") for e in spec):
+        from strata_control import engine_component as ec
+        if ec.is_reference(cfg.get("exe")):
+            try:
+                cfg["backend"] = ec.detect_backend()[0] or "cpu"
+            except ec.ComponentProblem as e:
+                raise ReplicaConfigError(f"cannot determine the first replica's engine: {e}") from e
+    cards = _cards(entry.get("gpus"))
+    if cards:
+        cfg["gpu"] = cards[0] if len(cards) == 1 else cards
+    for k in ("gpu_roles", "gpu_cards", "gpu_none", "gpu_order"):
+        cfg.pop(k, None)
+    return cfg
 
 
 ARENA_PREFIX = "strata-replicas-"
@@ -162,11 +292,15 @@ def _mem_available() -> int:
 
 
 def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", platform: str | None = None,
-                      environ=None, free_bytes=None, use_memfd: bool | None = None) -> tuple[str | None, str]:
+                      environ=None, free_bytes=None, use_memfd: bool | None = None,
+                      engine_versions=None, strata_build: bool = False) -> tuple[str | None, str]:
     """(the file for --shared-expert-arena or None, a line for the log).  Opt-in: "replica_shared_arena": true (or
     STRATA_REPLICA_SHARED_ARENA=1).  Only on Linux (the engine's MAP_SHARED backing), for Qwen's arena (not
     the mapped or budgeted RAM modes, which have no arena), and with room in /dev/shm.  The engine checks the real
-    size and reserves it before it loads (a tmpfs that is too small is an error at start, not a bus error later)."""
+    size and reserves it before it loads (a tmpfs that is too small is an error at start, not a bus error later).
+    `engine_versions`: the replicas' resolved engine versions (a None entry is unknown); different known versions
+    get no arena - the header hashes the model pack, not the engine, and versions may format it differently.
+    `strata_build`: the build runs on strata-q4-lite, whose engine does not take --shared-expert-arena at all."""
     environ = os.environ if environ is None else environ
     platform = sys.platform if platform is None else platform
     want = cfg.get("replica_shared_arena")
@@ -176,6 +310,21 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
         return None, ""
     if cfg.get("arch") == "hy4-flash":
         return None, "hy4-flash replicas use their own expert placement"
+    if strata_build:
+        return None, ("shared expert arena: the .strata build runs on strata-q4-lite, whose engine does not take "
+                      "--shared-expert-arena; each replica keeps its own copy of the experts in RAM")
+    versions = sorted({str(v) for v in (engine_versions or []) if v})
+    if len(versions) > 1:
+        return None, ("shared expert arena: the replicas' engines are different versions (" + ", ".join(versions) +
+                      "); the arena's experts are read by one engine and mapped by the others, which versions may "
+                      "format differently, so each replica keeps its own copy of the experts in RAM")
+    args = [str(a) for a in cfg.get("args") or []]
+    if isinstance(cfg.get("replicas"), list):
+        for e in cfg["replicas"]:
+            if isinstance(e, dict):
+                args += [str(a) for a in e.get("args") or []]
+    if any(a in args for a in ARENA_INCOMPATIBLE):      # before the Windows section: the engine refuses the start with these
+        return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if platform.startswith("win"):
         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
         name = f"Local{chr(92)}strata-replicas-{os.getpid()}"
@@ -183,13 +332,6 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
                                "the experts are in RAM once")
     if not platform.startswith("linux"):
         return None, "shared expert arena: Linux and Windows only; each replica keeps its own copy of the experts in RAM"
-    args = [str(a) for a in cfg.get("args") or []]
-    if isinstance(cfg.get("replicas"), list):
-        for e in cfg["replicas"]:
-            if isinstance(e, dict):
-                args += [str(a) for a in e.get("args") or []]
-    if any(a in args for a in ARENA_INCOMPATIBLE):
-        return None, "shared expert arena: this model/config has no private expert arena to share; each replica as before"
     if use_memfd is None:
         use_memfd = hasattr(os, "memfd_create") and str(cfg.get("replica_shared_arena")).lower() != "devshm"
     if use_memfd:
@@ -255,13 +397,18 @@ def _suffixed(path, i: int):
 
 
 def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
-    """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
+    """The config of replica i: its own cards, log and learned-profile file; the entry's "backend" (its engine family,
+    normalized), "exe" (its own engine), "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
     c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
+    if entry.get("backend"):
+        c["backend"] = _family(entry["backend"])
+    if entry.get("exe"):
+        c["exe"] = str(entry["exe"])
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)
@@ -340,7 +487,8 @@ class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    PROPAGATE = {"silence_s", "gpu_busy"}
+    # Service.start_telemetry installs a separate gpu_busy callback for each child's cards.
+    PROPAGATE = {"silence_s"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
         if len(engines) < 2:
@@ -490,9 +638,53 @@ class ReplicaEngine:
         return out
 
     def replica_view(self) -> list[dict]:
-        """For /metrics: each replica's state, requests running, and requests routed to it so far."""
-        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
-                 "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
+        """Return each replica's engine details and workload for /metrics and /v1/status."""
+        backs = self.__dict__.get("backends") or [None] * len(self.engines)
+        out = []
+        for k, e in enumerate(self.engines):
+            info = getattr(e, "info", None) or {}
+            out.append({"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
+                        "batch": int(getattr(e, "batch", 0) or 0), "backend": backs[k],
+                        "version": info.get("version"), "vram": info.get("vram")})
+        return out
+
+    def replica_logs(self) -> list[tuple]:
+        """Return each replica's log path and starting offset in replica order."""
+        return [(getattr(e, "log_path", None), getattr(e, "log_start", None)) for e in self.engines]
+
+    def dead_diagnostics(self) -> list[dict]:
+        """Return the error, log and process details for each dead replica."""
+        out = []
+        for k, e in enumerate(self.engines):
+            if e.alive():
+                continue
+            tail = ""
+            try:
+                tail = str(e._crash_tail() or "").strip() if hasattr(e, "_crash_tail") else ""
+            except Exception:                           # noqa: BLE001 - a message about a crash never fails on reading a log
+                tail = ""
+            out.append({"replica": k,
+                        "last_err": str(getattr(e, "last_err", None) or "").strip(),
+                        "crash_tail": tail,
+                        "pid": getattr(getattr(e, "proc", None), "pid", None),
+                        "log_path": getattr(e, "log_path", None),
+                        "exit_code": e.exit_code() if hasattr(e, "exit_code") else None})
+        return out
+
+    def arena_mibs(self) -> list[int]:
+        """The expert arena each replica's engine reports (INFO arena_mib), in replica order; 0 where it reports none."""
+        out = []
+        for e in self.engines:
+            try:
+                out.append(int((getattr(e, "info", None) or {}).get("arena_mib") or 0))
+            except (TypeError, ValueError):
+                out.append(0)
+        return out
+
+    def reads_images(self) -> bool:
+        """Any replica's engine reads pictures (they all serve the same model, so one flag; the check looks at every
+        replica, so one that has not reported cannot hide the others')."""
+        return any((getattr(e, "info", None) or {}).get("images") == 1 for e in self.engines)
 
     # ---- life cycle
     def restart(self, tries: int = 3):

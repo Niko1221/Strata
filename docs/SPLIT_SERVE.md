@@ -178,7 +178,8 @@ That is the point of the two roles: the prefill engine can spend its VRAM on pro
 
 This version runs on any two cards of one make that each hold the model (the engine drives one make of card, and a session file is
 bound to its backend). It was tested on NVIDIA only. What the cases beyond it need, from reading the code and from #4000, none of it
-built or measured here:
+built or measured here. For independent copies of the same model on an NVIDIA and an AMD card, use
+[data-parallel replicas](REPLICAS.md).
 
 **NVIDIA with AMD on one PC** (the setup in #4000):
 

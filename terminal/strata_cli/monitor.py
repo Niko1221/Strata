@@ -527,7 +527,15 @@ class MonitorApp(App):
         key = "index" if kind == "device" else "slot" if kind == "slot" else "id"
         value = row.get(key)
         if kind in ("device", "slot"):
-            return (kind, str(value)) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+            if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+                return None
+            if kind == "slot":
+                return ("slot", str(value))
+            # Include the family when present so mixed-card selections survive a refresh.
+            backend = row.get("backend")
+            if isinstance(backend, str) and backend:
+                return ("device", f"{backend}:{value}")
+            return ("device", str(value))
         return (kind, value) if isinstance(value, str) and value else None
 
     def _remember_selection(self) -> None:

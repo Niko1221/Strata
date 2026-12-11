@@ -269,10 +269,10 @@ async def soak(seconds: float, interval: float, *, exercise_ui: bool = False) ->
                                 (sizes_seen == set(resize_size_cycle) and resize_count >= 4
                                  and max_device_histories <= 4 and max_device_samples <= app.history.limit
                                  and sensor_gap_observed
-                                 and set(app.history.device_util) == {0, 1, 2, 3}
+                                 and set(app.history.device_util) == {(None, 0), (None, 1), (None, 2), (None, 3)}
                                  and max_vram_histories <= 4 and max_vram_samples <= app.history.limit
                                  and vram_sensor_gap_observed
-                                 and set(app.history.device_vram) == {0, 1, 2, 3})))}
+                                 and set(app.history.device_vram) == {(None, 0), (None, 1), (None, 2), (None, 3)})))}
     finally:
         server.shutdown()
         server.server_close()

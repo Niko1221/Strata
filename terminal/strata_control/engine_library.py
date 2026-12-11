@@ -232,6 +232,29 @@ def use_engine(ctx: "updater.Context", family: str, folder: str, root: str | Non
 def _use_shape(ctx: "updater.Context", shape: str, folder: str) -> dict:
     """The switch for a model shape's engine: the same pin as the Qwen engine's (``.updates/state.json`` engine.pinned), in the shape's own folder, which
     engine_component.resolve reads at every start of a model of that shape. The newest package is selected without a pin, so it follows updates again."""
+    base, cid = shape_engine.root(shape, ctx.components), shape_engine.component_id(shape)
+    found, _ = ec.scan(base, cid)
+    target = next((item for item in found if item.root.name == folder), None)
+    if target is None:
+        raise updater.UpdateError("that engine is not installed (it may have been deleted already)", 2)
+    wanted = ctx.hardware.get("backend")
+    if wanted and target.backend != wanted and target.backend in (ctx.hardware.get("makes") or []):
+        # An engine for this PC's other card (an AMD card beside an NVIDIA one): choosing it is choosing that card, the same choice
+        # `strata launch --backend amd` keeps ("now and next time"). Without it a start would go on picking the engine of the first make.
+        before = ec.saved_backend()
+        ec.save_backend(target.backend)
+        ctx.hardware = {**updater.detect_hardware(), "backend_source": "saved choice"}
+        try:
+            out = _use_shape_unlocked(ctx, shape, folder)
+        except BaseException:
+            ec.save_backend(before)                     # nothing was switched: the make chosen before stays
+            raise
+        return {**out, "backend_saved": target.backend}
+    return _use_shape_unlocked(ctx, shape, folder)
+
+
+def _use_shape_unlocked(ctx: "updater.Context", shape: str, folder: str) -> dict:
+    """The shape switch itself, for a caller that may have just saved another engine family (the same split as the Qwen engine's)."""
     base, cid, family = shape_engine.root(shape, ctx.components), shape_engine.component_id(shape), SHAPE_PREFIX + shape
     found, _ = ec.scan(base, cid)
     target = next((item for item in found if item.root.name == folder), None)

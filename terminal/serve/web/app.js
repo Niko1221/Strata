@@ -457,9 +457,9 @@ function renderTotals(t) {
    gen is the generation the link can reach (NVML reports a lower one while a card is idle), cur the one it runs at now. */
 function pcieLink(hw) {
   const b = hw && hw.gpu_pcie_bottleneck;
-  if (b && (b.gen || b.gen_max) && b.width) return { gen: b.gen_max || b.gen, cur: b.gen || null, width: b.width, card: b.card };
-  if (!hw) return { gen: null, cur: null, width: null, card: null };
-  return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null };
+  if (b && (b.gen || b.gen_max) && b.width) return { gen: b.gen_max || b.gen, cur: b.gen || null, width: b.width, card: b.card, backend: b.backend || null };
+  if (!hw) return { gen: null, cur: null, width: null, card: null, backend: null };
+  return { gen: hw.gpu_pcie_gen_max || hw.gpu_pcie_gen || null, cur: hw.gpu_pcie_gen || null, width: hw.gpu_pcie_width || null, card: null, backend: null };
 }
 
 // The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT requests, the same
@@ -518,7 +518,9 @@ function hwAverages(samples) {
 function hwSample(win, last, now, hw, working) {
   const w = last == null ? 1 : Math.min(Math.max(now - last, 0), HW_GAP_S);
   if (!working || !w) return win;
-  const g = [...(hw.gpus || [])].sort((a, b) => (a.index || 0) - (b.index || 0));
+  // Keep chart columns in family and index order across samples.
+  const g = [...(hw.gpus || [])].sort((a, b) => (a.backend || "").localeCompare(b.backend || "") ||
+                                            (a.index || 0) - (b.index || 0));
   if (!g.length && hw.gpu_power == null) return win;
   win.push({w, t: g.map((x) => x.temp), p: hw.gpu_power, names: g.map((x) => x.name)});
   return win.length > 21600 ? win.slice(-18000) : win;
@@ -660,7 +662,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   speedWin = keepNewest(speedWin, SPEED_KEPT);
   fillSpeedRange();
   // a model split across several cards (issue #112): the cards show their total / mean / hottest, and each card's own
-  const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index} ${f(g)}`).join(" · ");
+  const mixedCards = new Set((hw.gpus || []).map((g) => g.backend || "")).size > 1;
+  const per = (f) => (hw.gpus || []).map((g) => `GPU ${g.index}${mixedCards && g.backend ? " " + String(g.backend).toUpperCase() : ""} ${f(g)}`).join(" · ");
   const multi = (hw.gpus || []).length > 1;
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));

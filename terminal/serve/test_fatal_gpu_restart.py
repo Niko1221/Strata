@@ -23,6 +23,7 @@ class FatalGpuRestart(unittest.TestCase):
         svc = stand_in(pid, err)
         svc.FATAL_GPU_MAX = S.Service.FATAL_GPU_MAX
         svc.FATAL_GPU_WINDOW_S = S.Service.FATAL_GPU_WINDOW_S
+        svc._death_subjects = S.Service._death_subjects.__get__(svc)   # the crash diagnostics' list of what died
         return svc
 
     def test_one_fatal_death_is_restarted_with_one_plain_line(self):

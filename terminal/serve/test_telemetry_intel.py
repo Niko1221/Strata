@@ -334,7 +334,7 @@ class IntegratedIntelGpu(unittest.TestCase):
         return telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=zes)
 
     def free(self, reader):
-        with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: reader):
+        with mock.patch.object(telemetry, "gpu_reader", lambda index=0, family=None: reader):
             return telemetry.free_vram_mib(0)
 
     def test_the_size_is_the_ram_and_the_use_the_clients_gtt_and_system_memory(self):
@@ -398,12 +398,12 @@ class IntegratedIntelGpu(unittest.TestCase):
             meminfo(root, 62, 20, reclaim_gib=8)
             fdinfo(root, 111, 5, IGPU_CLIENT)
             igpu = self.reader(root, IgpuZes())
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: igpu):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, family=None: igpu):
                 self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (28 << 10, 28 << 10), "MemAvailable + GPUReclaim")
             root = Path(d) / "card"
             b70_tree(root)
             card = self.reader(root, FakeZes())
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: card):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, family=None: card):
                 self.assertEqual((svc.free_vram_mib(), card_free_mib(0)), (30 << 10, 30 << 10), "a card: the size less the use, as before")
 
 
@@ -419,7 +419,7 @@ class GpuReaderFallback(unittest.TestCase):
             self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)
             intel.assert_not_called()
         with mock.patch.object(telemetry, "_Intel") as intel:
-            self.assertIsInstance(telemetry.gpu_reader(0, amd=True), telemetry._Amd)
+            self.assertIsInstance(telemetry.gpu_reader(0, family="hip"), telemetry._Amd)
             intel.assert_not_called()
 
     def test_no_nvml_and_no_arc_keeps_the_not_ok_nvml_reader(self):

@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from strata_cli import nav
-from strata_cli.client import complete_slots
+from strata_cli.client import card_suffix, cards_mixed, complete_slots
 from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, display_width,
                                field, group_occupancy, number, safe)
 
@@ -57,8 +57,8 @@ class MonitorHistory:
     def __init__(self, limit: int = 32):
         self.limit = limit
         self.instance: tuple[str, str] | None = None
-        self.device_util: dict[int, deque[float | None]] = {}
-        self.device_vram: dict[int, deque[float | None]] = {}
+        self.device_util: dict[tuple, deque[float | None]] = {}
+        self.device_vram: dict[tuple, deque[float | None]] = {}
         self.output_rate: deque[float | None] = deque(maxlen=limit)
         self.prefill_rate: deque[float | None] = deque(maxlen=limit)
         self.answer_rate: deque[float | None] = deque(maxlen=limit)
@@ -124,8 +124,8 @@ class MonitorHistory:
         for replica, series in self.replica_batch_rows.items():
             row = reported.get(replica, {}) if replica not in ambiguous else {}
             series.append(self._sample(_current_batch_value(row, "effective_rows_window")))
-        reported: dict[int, dict] = {}
-        ambiguous: set[int] = set()
+        reported: dict[tuple, dict] = {}
+        ambiguous: set[tuple] = set()
         devices = snapshot.get("devices")
         for row in (devices if isinstance(devices, list) else [])[:16]:
             if not isinstance(row, dict):
@@ -133,26 +133,36 @@ class MonitorHistory:
             index = row.get("index")
             if type(index) is not int or not 0 <= index <= 65535:
                 continue
-            if index in reported:
-                ambiguous.add(index)
-            reported[index] = row
+            # Match family-less rows with a None family key.
+            backend = row.get("backend")
+            key = (backend if isinstance(backend, str) else None, index)
+            if key in reported:
+                ambiguous.add(key)
+            reported[key] = row
         topology = snapshot.get("topology") or {}
         selected = topology.get("selected_devices")
         selected = selected if isinstance(selected, list) else []
-        indices = list(dict.fromkeys(index for index in selected[:16]
-                                     if type(index) is int and 0 <= index <= 65535))
+        selected_keys: list[tuple] = []
+        for entry in selected[:16]:
+            if isinstance(entry, dict):
+                index, backend = entry.get("index"), entry.get("backend")
+                if type(index) is int and 0 <= index <= 65535:
+                    selected_keys.append((backend if isinstance(backend, str) else None, index))
+            elif type(entry) is int and 0 <= entry <= 65535:
+                selected_keys.append((None, entry))
+        indices = list(dict.fromkeys(selected_keys))
         if not indices:
             indices = list(reported)
-        self.device_util = {index: self.device_util.get(index, deque(maxlen=self.limit))
-                            for index in indices}
-        self.device_vram = {index: self.device_vram.get(index, deque(maxlen=self.limit))
-                            for index in indices}
-        for index in indices:
-            row = reported.get(index) if index not in ambiguous else None
+        self.device_util = {key: self.device_util.get(key, deque(maxlen=self.limit))
+                            for key in indices}
+        self.device_vram = {key: self.device_vram.get(key, deque(maxlen=self.limit))
+                            for key in indices}
+        for key in indices:
+            row = reported.get(key) if key not in ambiguous else None
             value = row.get("util") if row else None
             if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
                 value = None
-            self.device_util[index].append(value)
+            self.device_util[key].append(value)
             used, total = (row.get("mem_used"), row.get("mem_total")) if row else (None, None)
             if (not all(isinstance(item, (int, float)) and not isinstance(item, bool) and
                         math.isfinite(item) for item in (used, total)) or
@@ -160,7 +170,7 @@ class MonitorHistory:
                 vram = None
             else:
                 vram = 100.0 * (used / total)
-            self.device_vram[index].append(vram)
+            self.device_vram[key].append(vram)
 
 
 def _spark(values: Any, glyphs: str, width: int = 8) -> str:
@@ -347,8 +357,15 @@ def _slot_phases(work: dict, compact: bool) -> str | None:
 def _hardware(snapshot: dict, history: MonitorHistory, glyphs: str, compact: bool) -> list[str]:
     devices = snapshot.get("devices") or []
     topology = snapshot.get("topology") or {}
-    selected = [index for index in topology.get("selected_devices") or []
-                if type(index) is int and index >= 0]
+    mixed = cards_mixed(devices)
+    selected: list[tuple] = []
+    for entry in topology.get("selected_devices") or []:
+        if isinstance(entry, dict):
+            index, backend = entry.get("index"), entry.get("backend")
+            if type(index) is int and index >= 0:
+                selected.append((backend if isinstance(backend, str) else None, index))
+        elif type(entry) is int and entry >= 0:
+            selected.append((None, entry))
     selected = list(dict.fromkeys(selected))
     if selected:
         reported = {}
@@ -357,40 +374,49 @@ def _hardware(snapshot: dict, history: MonitorHistory, glyphs: str, compact: boo
             index = row.get("index")
             if type(index) is not int or index < 0:
                 continue
-            if index in reported:
-                ambiguous.add(index)
-            reported[index] = row
-        rows = [(reported[index], True) if index in reported and index not in ambiguous
-                else ({"index": index}, False) for index in selected]
+            backend = row.get("backend")
+            key = (backend if isinstance(backend, str) else None, index)
+            if key in reported:
+                ambiguous.add(key)
+            reported[key] = row
+        rows = [(reported[key], True) if key in reported and key not in ambiguous
+                else ({**{"index": key[1]}, "backend": key[0]} if key[0] else {"index": key[1]}, False)
+                for key in selected]
     else:
         rows = [(row, True) for row in devices]
     if not rows:
         return ["Per-device readings unavailable"]
     stages = (topology.get("stages") or []) if topology.get("resolved") is True else []
     mapped = {row.get("device_index"): row.get("stage") for row in stages}
-    replica_map = {device: row.get("replica") for row in topology.get("replica_devices") or []
+    replica_map = {(row.get("backend") if isinstance(row.get("backend"), str) else None, device): row.get("replica")
+                   for row in topology.get("replica_devices") or []
                    for device in row.get("devices") or []}
-    replica_stages: dict[int, list[tuple[int, int]]] = {}
+    replica_family = {row.get("replica"): (row.get("backend") if isinstance(row.get("backend"), str) else None)
+                      for row in topology.get("replica_devices") or []}
+    replica_stages: dict[tuple, list[tuple[int, int]]] = {}
     for entry in topology.get("replica_stages") or []:
         replica = entry.get("replica")
+        family = replica_family.get(replica)
         for stage in entry.get("stages") or []:
             device = stage.get("device_index")
             stage_id = stage.get("stage")
             if (type(device) is int and type(replica) is int and type(stage_id) is int and
-                    0 <= replica < 16 and 0 <= stage_id < 16 and replica_map.get(device) == replica):
-                replica_stages.setdefault(device, []).append((replica, stage_id))
+                    0 <= replica < 16 and 0 <= stage_id < 16 and replica_map.get((family, device)) == replica):
+                replica_stages.setdefault((family, device), []).append((replica, stage_id))
     lines = []
     for row, sensor_present in rows[:4]:
         index = row.get("index")
-        label = f"GPU {number(index)}"
-        local_stages = replica_stages.get(index) or []
+        backend = row.get("backend") if isinstance(row.get("backend"), str) else None
+        key = (backend, index)
+        label = f"GPU {number(index)}{card_suffix(row, mixed)}"
+        local_stages = replica_stages.get(key) or []
         stage = (f"R{local_stages[0][0]}/S{local_stages[0][1]}" if len(local_stages) == 1 else
-                 f"R{number(replica_map[index])}" if index in replica_map else
+                 f"R{number(replica_map[key])}" if key in replica_map else
                  f"S{number(mapped[index])}" if index in mapped else "S--")
         memory = field(f"{_gib(row.get('mem_used'))}/{_gib(row.get('mem_total'))}G", 13)
-        graph = (_spark(history.device_util.get(index), glyphs, 6 if compact else 8)
+        graph = (_spark(history.device_util.get(key), glyphs, 6 if compact else 8)
                  if sensor_present else "--")
-        vram_graph = (_spark(history.device_vram.get(index), glyphs, 6)
+        vram_graph = (_spark(history.device_vram.get(key), glyphs, 6)
                       if sensor_present else "--")
         if compact:
             lines.append(f"{label:<5} {stage:<5} {memory:<11} {number(row.get('util'), '%'):>4} {graph}")
@@ -557,32 +583,42 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
         hero.append(Text(""))
 
     devices = snapshot.get("devices") or []
-    selected = [index for index in topology.get("selected_devices") or [] if type(index) is int and index >= 0]
-    selected = list(dict.fromkeys(selected))
-    reported: dict[int, dict] = {}
-    ambiguous: set[int] = set()
+    mixed = cards_mixed(devices)
+    selected_keys: list[tuple] = []
+    for entry in topology.get("selected_devices") or []:
+        if isinstance(entry, dict):
+            index, backend = entry.get("index"), entry.get("backend")
+            if type(index) is int and index >= 0:
+                selected_keys.append((backend if isinstance(backend, str) else None, index))
+        elif type(entry) is int and entry >= 0:
+            selected_keys.append((None, entry))
+    selected_keys = list(dict.fromkeys(selected_keys))
+    reported: dict[tuple, dict] = {}
+    ambiguous: set[tuple] = set()
     for row in devices:
         index = row.get("index")
         if type(index) is int and index >= 0:
-            if index in reported:
-                ambiguous.add(index)
-            reported[index] = row
-    indices = selected or list(reported)
+            backend = row.get("backend")
+            key = (backend if isinstance(backend, str) else None, index)
+            if key in reported:
+                ambiguous.add(key)
+            reported[key] = row
+    indices = selected_keys or list(reported)
     gpu_lines: list[Text] = []
-    for index in indices[:4]:
-        row = reported.get(index, {}) if index not in ambiguous else {}
-        stage = _device_role(index, topology)
+    for key in indices[:4]:
+        row = reported.get(key, {}) if key not in ambiguous else {}
+        stage = _device_role(key, topology)
         util = row.get("util") if live else None
         used = row.get("mem_used") if live else None
         total = row.get("mem_total") if live else None
-        gpu_lines.append(Text(f"GPU {index} {stage:<5} {field(row.get('name'), 19)} "
+        gpu_lines.append(Text(f"GPU {key[1]}{card_suffix(row, mixed)} {stage:<5} {field(row.get('name'), 19)} "
                               f"load {number(util, '%'):>4}  "
                               f"{number(row.get('power') if live else None, 'W'):>5}  "
                               f"{number(row.get('temp') if live else None, 'C'):>4}", no_wrap=True))
         gpu_lines.append(Text(f"   {_meter(util, 100, 16, glyphs)}  "
                               f"VRAM {_meter(used, total, 12, glyphs)} "
                               f"{_gib(used)}/{_gib(total)}G  "
-                              f"{_spark(history.device_util.get(index) if live else (), glyphs, 6)}",
+                              f"{_spark(history.device_util.get(key) if live else (), glyphs, 6)}",
                               style=green if color else "", no_wrap=True))
     if not gpu_lines:
         gpu_lines.append(Text("Per-device sensors unavailable", style=dim))
@@ -708,7 +744,7 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
 
     top = _visual_pair(_visual_panel(hero, "THROUGHPUT", cyan, color),
                        _visual_panel(gpu_lines, f"GPUS · {len(indices)} "
-                                     f"{'selected' if selected else 'reported'}", green, color))
+                                     f"{'selected' if selected_keys else 'reported'}", green, color))
     middle = _visual_panel(context_lines, "CONTEXT / BATCHING", violet, color)
     lower_height = max(lower_rows + 2, height - 23)
     lower = _visual_pair(_visual_panel(slot_lines, "PARALLEL SLOTS", amber, color,
@@ -729,9 +765,13 @@ def _rate_spark(values: Any, glyphs: str) -> str:
     return _spark(scaled, glyphs, 8)
 
 
-def _device_role(index: int, topology: dict) -> str:
+def _device_role(key: tuple, topology: dict) -> str:
+    """Return the topology label for a (family, index) pair."""
+    backend, index = key
     for replica in topology.get("replica_devices") or []:
-        if index in replica.get("devices", []):
+        row_backend = replica.get("backend")
+        if ((row_backend if isinstance(row_backend, str) else None) == backend and
+                index in replica.get("devices", [])):
             return f"R{number(replica.get('replica'))}"
     if topology.get("resolved"):
         for stage in topology.get("stages") or []:

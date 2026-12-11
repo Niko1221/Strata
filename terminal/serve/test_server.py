@@ -4541,6 +4541,28 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.free_vram_mib = lambda: 9000
         self.assertEqual(self.chat()[0], 200)
 
+    def test_the_free_vram_gate_reads_every_replicas_card_and_refuses_only_when_all_are_short(self):
+        # cuda:0 and hip:0 are two cards (docs/REPLICAS.md): one card with room is enough to load, the refusal
+        # comes only when every readable card is short, and it names each card with its family
+        self.svc.min_free_vram_mib = 8000
+        self.svc.vram_free_wait_s = 0.2
+        self.svc.unload()
+        self.svc.replica_gpu_groups = [[0], [0]]
+        self.svc.replica_backends = ["cuda", "hip"]
+        frees = {("cuda", 0): 2000, ("hip", 0): 20000}
+        with mock.patch("serve.telemetry.free_vram_mib",
+                        lambda index=0, family=None: frees.get((family, index))):
+            self.assertEqual(self.chat()[0], 200)              # the cuda card is full, the hip card is not
+            self.svc.unload()
+            frees[("hip", 0)] = 3000                           # now both cards are short
+            s, b = self.chat()
+        self.assertEqual(s, 503)
+        message = b["error"]["message"]
+        self.assertIn("the GPUs are in use by another program", message)
+        self.assertIn("2000 MiB on GPU 0 (cuda)", message)
+        self.assertIn("3000 MiB on GPU 0 (hip)", message)
+        self.assertFalse(self.engine.alive())
+
     class _Encoder:
         """A picture encoder that is a process of its own: it outlives the engine, and holds VRAM while it runs."""
         elastic = False
@@ -5929,7 +5951,7 @@ class AmdTelemetry(unittest.TestCase):
                 hops.append(str(h))
             (Path(hops[-1]) / "current_link_speed").write_text("16.0 GT/s PCIe\n")
             (Path(hops[-1]) / "current_link_width").write_text("16\n")
-            a = telemetry.gpu_reader(0, amd=True)
+            a = telemetry.gpu_reader(0, family="hip")
             a.dev = hops[-1]
             with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops):
                 self.assertEqual(a.link(), {"pcie_gen": 3, "pcie_gen_max": 3, "pcie_own_gen": 4, "pcie_width": 8,
@@ -5952,7 +5974,7 @@ class AmdTelemetry(unittest.TestCase):
                 self.assertTrue(telemetry.amd_device_dir(0).endswith(os.path.join("renderD129", "device")))
                 self.assertTrue(telemetry.amd_device_dir(1).endswith(os.path.join("renderD128", "device")))
                 self.assertIsNone(telemetry.amd_device_dir(2))
-                g = telemetry.gpu_reader(0, amd=True)
+                g = telemetry.gpu_reader(0, family="hip")
                 self.assertTrue(g.ok())
                 self.assertEqual(g.name(), "AMD Radeon AI PRO R9700")
                 self.assertEqual(g.read(), {"util": 37, "mem_used": 2 << 30, "mem_total": 32 << 30, "temp": 51.0,
@@ -5960,19 +5982,19 @@ class AmdTelemetry(unittest.TestCase):
                                             "pcie_gen_max": None, "pcie_own_gen": None, "pcie_width": None,
                                             "pcie_width_max": None,
                                             "pcie_path": "0/0"})    # #1733: no PCIe files in this fake tree
-                r = telemetry.gpu_reader(1, amd=True).read()
+                r = telemetry.gpu_reader(1, family="hip").read()
                 self.assertEqual((r["util"], r["temp"], r["power"]), (99, 64.0, 120.0))     # power1_input
-                self.assertEqual(telemetry.free_vram_mib(0, amd=True), 30 << 10)
-                self.assertIsNone(telemetry.free_vram_mib(5, amd=True))
-                t = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True)
+                self.assertEqual(telemetry.free_vram_mib(0, family="hip"), 30 << 10)
+                self.assertIsNone(telemetry.free_vram_mib(5, family="hip"))
+                t = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)])
                 s = t.sample()
                 self.assertEqual(t.static["gpu_name"], "AMD Radeon AI PRO R9700 + AMD Radeon AI PRO R9700")
                 self.assertEqual((s["gpu_mem_used"], s["gpu_util"], s["gpu_temp"], s["gpu_power"]),
                                  (8 << 30, 68.0, 64.0, 205.0))
         with tempfile.TemporaryDirectory() as d:                    # no amdgpu: nothing, and nothing breaks
             with mock.patch.object(telemetry, "SYSFS", d):
-                self.assertFalse(telemetry.gpu_reader(0, amd=True).ok())
-                self.assertIsNone(telemetry.free_vram_mib(0, amd=True))
+                self.assertFalse(telemetry.gpu_reader(0, family="hip").ok())
+                self.assertIsNone(telemetry.free_vram_mib(0, family="hip"))
 
     def test_two_cards_keep_their_own_pcie_links(self):
         """Two cards trained to different widths: each row carries its own link, the top-level fields stay card 0's (additive
@@ -5985,10 +6007,10 @@ class AmdTelemetry(unittest.TestCase):
                 (dev / "current_link_speed").write_text("16.0 GT/s PCIe\n")      # both cards at Gen4
                 (dev / "current_link_width").write_text(width + "\n")
             with mock.patch.object(telemetry, "SYSFS", d):
-                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+                s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_gen"], c["pcie_width"]) for c in s["gpus"]], [(4, 8), (4, 4)])
                 self.assertEqual((s["gpu_pcie_gen"], s["gpu_pcie_width"]), (4, 8))   # card 0's, as before
-                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "gen": 4, "gen_max": 4, "width": 4, "width_max": None})
+                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "backend": "hip", "gen": 4, "gen_max": 4, "width": 4, "width_max": None})
 
     def test_the_bottleneck_is_one_real_card_never_a_mix(self):
         """Gen3 x16 beside Gen5 x4: separate minima would make up "Gen3 x4", a link neither card has.  The bottleneck is the card
@@ -6001,16 +6023,26 @@ class AmdTelemetry(unittest.TestCase):
                 (dev / "current_link_speed").write_text(speed + "\n")
                 (dev / "current_link_width").write_text(width + "\n")
             with mock.patch.object(telemetry, "SYSFS", d):
-                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+                s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_gen"], c["pcie_width"]) for c in s["gpus"]], [(3, 16), (5, 4)])
                 b = s["gpu_pcie_bottleneck"]
                 self.assertEqual((b["card"], b["gen"], b["width"]), (1, 5, 4))
 
     def test_one_card_its_bottleneck_is_that_card_and_none_without_a_reading(self):
         from serve import telemetry
-        self.assertEqual(telemetry.pcie_bottleneck([(0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16})]),
-                         {"card": 0, "gen": 4, "gen_max": 4, "width": 16, "width_max": 16})
-        self.assertIsNone(telemetry.pcie_bottleneck([(0, {"pcie_gen": None, "pcie_width": 16}), (1, {"pcie_gen": 4, "pcie_width": None})]))
+        self.assertEqual(telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16})]),
+                         {"card": 0, "backend": "cuda", "gen": 4, "gen_max": 4, "width": 16, "width_max": 16})
+        self.assertIsNone(telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": None, "pcie_width": 16}), ("cuda", 1, {"pcie_gen": 4, "pcie_width": None})]))
+
+    def test_the_bottleneck_names_the_family_when_two_cards_share_a_number(self):
+        """cuda:0 and hip:0 are two cards that share the number 0 (docs/REPLICAS.md): the slower link is named with the
+        family it belongs to, so the note never points at an index two cards share."""
+        from serve import telemetry
+        b = telemetry.pcie_bottleneck([("cuda", 0, {"pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16}),
+                                       ("hip", 0, {"pcie_gen": 3, "pcie_gen_max": 3, "pcie_width": 8, "pcie_width_max": 16})])
+        self.assertEqual(b["card"], 0)
+        self.assertEqual(b["backend"], "hip")                       # the Gen3 x8 card is the HIP one, and both cards are card 0
+        self.assertEqual((b["gen"], b["width"]), (3, 8))
 
     def test_a_card_with_no_link_reading_stays_missing(self):
         """A card whose sysfs hides its link (the fake tree has no PCIe files) reports nothing: no 0, no invented
@@ -6022,10 +6054,10 @@ class AmdTelemetry(unittest.TestCase):
             (dev / "current_link_speed").write_text("8.0 GT/s PCIe\n")
             (dev / "current_link_width").write_text("16\n")
             with mock.patch.object(telemetry, "SYSFS", d):
-                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+                s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_gen"], c["pcie_width"]) for c in s["gpus"]], [(None, None), (3, 16)])
                 self.assertEqual((s["gpu_pcie_gen"], s["gpu_pcie_width"]), (None, None))
-                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "gen": 3, "gen_max": 3, "width": 16, "width_max": None})
+                self.assertEqual(s["gpu_pcie_bottleneck"], {"card": 1, "backend": "hip", "gen": 3, "gen_max": 3, "width": 16, "width_max": None})
 
     def test_a_card_narrower_than_it_could_be_shows_the_gap(self):
         """A card the board trained down to x4 in a slot the card could do x16, beside a card that is x8 by nature:
@@ -6041,7 +6073,7 @@ class AmdTelemetry(unittest.TestCase):
                 (dev / "current_link_width").write_text(cur + "\n")
                 (dev / "max_link_width").write_text(cap + "\n")
             with mock.patch.object(telemetry, "SYSFS", d):
-                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+                s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
                 self.assertEqual([(c["pcie_width"], c["pcie_width_max"]) for c in s["gpus"]], [(8, 8), (4, 16)])
                 self.assertEqual((s["gpu_pcie_width"], s["gpu_pcie_width_max"]), (8, 8))      # card 0's, as before
                 self.assertEqual((s["gpu_pcie_bottleneck"]["card"], s["gpu_pcie_bottleneck"]["width"],
@@ -6061,7 +6093,7 @@ class AmdTelemetry(unittest.TestCase):
                 (dev / "current_link_speed").write_text(speed + "\n")
                 (dev / "current_link_width").write_text(width + "\n")
             with mock.patch.object(telemetry, "SYSFS", d):
-                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+                s = telemetry.Telemetry(gpu_cards=[("hip", 0), ("hip", 1)]).sample()
             self.assertEqual([(g["index"], g["pcie_gen"], g["pcie_gen_max"], g["pcie_width"]) for g in s["gpus"]],
                              [(0, 4, 4, 16), (1, 3, 3, 8)])
             self.assertEqual((s["gpu_pcie_gen"], s["gpu_pcie_gen_max"], s["gpu_pcie_width"]), (4, 4, 16))   # card 0's
@@ -6139,7 +6171,7 @@ class MacTelemetry(unittest.TestCase):
         from serve import telemetry
         t = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
         try:
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: self._reader()):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, family=None: self._reader()):
                 t2 = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
                 try:
                     self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")
@@ -6180,6 +6212,57 @@ class TelemetryNoDisks(unittest.TestCase):
                 self.assertIsNone(t.sample()["disk_write_mb"])
             finally:
                 t.close()
+
+
+class ReplicaBusySignal(unittest.TestCase):
+    """Each replica's frozen-check busy signal reads its OWN card (docs/REPLICAS.md): a card's number is its family's
+    own, so cuda:0 and hip:0 are two cards, and a replica mid-prompt on its card is not frozen because another
+    replica's card idles."""
+
+    def test_each_replica_watches_its_own_family_numbered_card(self):
+        from serve.server import Service
+
+        snaps = []
+
+        class FakeTelemetry:
+            def __init__(self):
+                self.util = {("cuda", 0): 90, ("hip", 0): 0}
+
+            def snapshot(self):
+                snaps.append(time.monotonic())
+                return {"now": {}}
+
+            def card_util(self, family, index):
+                return self.util.get((family, index))
+
+        class Child:
+            gpu_busy = None
+
+        class Front:
+            gpu_busy = None
+
+            def __init__(self):
+                self.engines = [Child(), Child()]
+
+            def replica_view(self):
+                return [{"replica": 0}, {"replica": 1}]
+
+        fake = FakeTelemetry()
+        svc = Service.__new__(Service)              # only the wiring start_telemetry reads, no __init__
+        svc.engine = Front()
+        svc.replica_gpu_groups = [[0], [0]]
+        svc.replica_backends = ["cuda", "hip"]
+        svc.backend = "cuda"
+        with mock.patch("serve.telemetry.Telemetry", lambda **kw: fake):
+            svc.start_telemetry()                   # the fake stands in for the real sampler
+        busy0, busy1 = svc.engine.engines
+        self.assertTrue(busy0.gpu_busy())           # cuda:0 is at work
+        self.assertFalse(busy1.gpu_busy())         # hip:0 idles - the same number is a different card
+        self.assertEqual(len(snaps), 2)             # each closure still wakes the sampler
+        svc.telemetry.util[("hip", 0)] = 55
+        self.assertTrue(busy1.gpu_busy())
+        svc.telemetry.util[("cuda", 0)] = 0
+        self.assertFalse(busy0.gpu_busy())
 
 
 class SilentEngine(unittest.TestCase):

@@ -193,6 +193,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
+    g.add_argument("--replicas", metavar="N|SPEC", help="data-parallel replicas (opt-in): N cuts the chosen cards into N equal groups, each running the whole model; "
+                   "a SPEC names each replica's cards and engine family, e.g. cuda:0|hip:0 - an NVIDIA card and an AMD card on one PC, each with its own engine. "
+                   "Entries are separated by |, the family is optional (0|1) and one entry's cards are comma-separated (cuda:0,1). "
+                   "Use off to clear the replica choice. See docs/REPLICAS.md for engine packages.")
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
     g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
     g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)               # DeepSeek (no longer run): accepted, answered in plain words
@@ -413,6 +417,25 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         except ValueError as e:
             raise ValueError(f"--gpu-roles: {e}") from None
         s.gpus = None
+    if getattr(a, "replicas", None):
+        from serve import replicas as rp
+        word = str(a.replicas).strip().lower()
+        if word in ("off", "none"):
+            s.replicas = "off"
+        else:
+            try:
+                parsed = rp.parse_replicas_spec(a.replicas)
+            except rp.ReplicaConfigError as e:
+                raise ValueError(f"--replicas: {e}") from None
+            if isinstance(parsed, list) and (getattr(a, "gpu", None) or getattr(a, "gpu_roles", None)):
+                raise ValueError("Use --replicas (each replica's cards and engine family) instead of --gpu or --gpu-roles, not with them.")
+            s.replicas = str(a.replicas).strip()
+            if isinstance(parsed, list) and (s.gpus or s.gpu_roles):
+                notices.append(S.Notice("warn", "A saved card choice is ignored: --replicas names each replica's cards.", ""))
+                s.gpus = s.gpu_roles = None
+            if isinstance(parsed, list) and catalog is not None:
+                # the plan's fit and vendor tables follow the family the first replica names, not the PC's first make (NVIDIA first)
+                catalog.replica_family = next((e.get("backend") for e in parsed if isinstance(e, dict) and e.get("backend")), None)
     if a.tune:
         s.tune = a.tune
     if a.tune_allow_small:
@@ -885,7 +908,8 @@ def _tui(run, *args, **kw) -> int:
 
 
 def running_launches() -> list[dict]:
-    """Launch profiles whose server is up now: [{name, profile, url, state}]."""
+    """Launch profiles whose server is up now: [{name, profile, url, state}], plus the run config's engine ("backend") and replica
+    groups ("replicas") when the config can be read."""
     from strata_cli.launch import access
     from strata_control import profiles, runtime
     out = []
@@ -909,9 +933,32 @@ def running_launches() -> list[dict]:
         except Exception:                                      # noqa: BLE001
             prof, ov = {}, {}
         port = ov.get("port", S.DEFAULT_PORT)
-        out.append({"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
-                    "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")})
+        row = {"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
+               "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")}
+        cfg = {}
+        try:
+            cfg = json.loads(Path(row["config"]).read_text(encoding="utf-8-sig")) if row["config"] else {}
+        except (OSError, ValueError, TypeError):               # noqa: BLE001 - a run config that cannot be read leaves the row as it was
+            cfg = {}
+        if isinstance(cfg, dict):
+            if cfg.get("replicas"):
+                row["replicas"] = cfg["replicas"]
+            if cfg.get("backend"):
+                row["backend"] = cfg["backend"]
+        out.append(row)
     return out
+
+
+def engine_words(row: dict) -> str:
+    """The engine and replica groups a running launch uses, in words for `--status` ("" when the config says nothing)."""
+    from strata_control import engine_component as ec
+    if row.get("replicas"):
+        return ", replicas " + S.replica_words(row["replicas"])
+    backend = str(row.get("backend") or "")
+    if backend:
+        made = ec.MAKE_NAMES.get(backend, backend)
+        return f", the {made} engine"
+    return ""
 
 
 def _cfg_context(cfg: dict) -> int | None:
@@ -1022,7 +1069,7 @@ def run_launch(a: argparse.Namespace) -> int:
             elif not rows:
                 _say("Nothing from `strata launch` is running.")
             for r in rows:
-                _say(f"{r['name']}: {r['state']} at {r['url']}")
+                _say(f"{r['name']}: {r['state']} at {r['url']}{engine_words(r)}")
             return 0
         if a.show_key:
             info = launch_info(a.preset)
@@ -1043,6 +1090,18 @@ def run_launch(a: argparse.Namespace) -> int:
                     return fail(f"No model set up by setup.py matches '{a.model}' and has an API key, and no launch is running.", 5)
             return fail("There is no API key for that launch." + ("" if a.preset else " Name a preset with --preset NAME, or a model set up by setup.py with --model NAME."), 5)
 
+        if getattr(a, "backend", None) and getattr(a, "replicas", None):
+            # --replicas with families names each replica's engine itself; --backend names one engine for the whole run: the two contradict,
+            # and --replicas would silently win (the replicas align the config's engine to their first entry). Refuse before --backend is saved.
+            try:
+                from serve import replicas as rp
+                word = str(a.replicas).strip().lower()
+                parsed = None if word in ("off", "none") else rp.parse_replicas_spec(a.replicas)
+            except rp.ReplicaConfigError:
+                parsed = None                                   # settings_from_args says the parse error in its own words
+            if isinstance(parsed, list) and any(isinstance(e, dict) and e.get("backend") for e in parsed):
+                return fail("--backend and --replicas with engine families cannot be used together: --replicas names each replica's own engine "
+                            "(\"cuda:0|hip:0\", docs/REPLICAS.md). Drop --backend, or name no family in --replicas.", 2)
         backend_note = None
         if getattr(a, "backend", None):
             from strata_control import engine_component as _ec
