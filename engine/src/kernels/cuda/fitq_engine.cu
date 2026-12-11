@@ -921,7 +921,7 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
 
         static const int env_u1f_max_t = []() -> int {
             const char* e = std::getenv("STRATA_FITQ_U1F");
-            if (!e || !e[0]) return 8;  // default ON for T=2..8 verify windows
+            if (!e || !e[0]) return 2;  // default T=2 on sm_86 (T=8 grouped planrot+pre4_t16 reuses expert weights and is +5.0% faster on RTX 3090; set =8 or =16 to opt in)
             const int v = std::atoi(e);
             if (v <= 0) return 0;
             if (v == 1) return 8;
