@@ -34,6 +34,7 @@
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #endif
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -6249,6 +6250,44 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+#if defined(__linux__)
+    {
+        // Configure unified page-cache drop policy (STRATA_CACHE_DROP=auto|on|off) once before any
+        // weight loader reads model files, deduplicating file identity across shard lists via (st_dev, st_ino).
+        std::vector<std::pair<dev_t, ino_t>> seen_files;
+        uint64_t model_files_bytes = 0;
+        auto add_file_size = [&](const std::string& p) {
+            if (p.empty()) return;
+            struct stat st {};
+            if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return;
+            const std::pair<dev_t, ino_t> id{st.st_dev, st.st_ino};
+            if (std::find(seen_files.begin(), seen_files.end(), id) != seen_files.end()) return;
+            seen_files.push_back(id);
+            const uint64_t sz = static_cast<uint64_t>(st.st_size);
+            if (model_files_bytes <= std::numeric_limits<uint64_t>::max() - sz) model_files_bytes += sz;
+            else model_files_bytes = std::numeric_limits<uint64_t>::max();
+        };
+        if (!o.pack.empty()) {
+            add_file_size(o.pack + "/dense.bin");
+            add_file_size(o.pack + "/embd.bin");
+            add_file_size(o.pack + "/experts.bin");
+        }
+        for (const std::string& p : o.native_shards) add_file_size(p);
+        for (const std::string& p : o.native_dense_gguf) add_file_size(p);
+        for (const std::string& p : o.native_head_shards) add_file_size(p);
+        add_file_size(o.embd_gguf);
+        add_file_size(o.ple_gguf);
+        add_file_size(o.draft_model);
+        if (!o.mtp.empty()) {
+            add_file_size(o.mtp + "/dense.bin");
+            add_file_size(o.mtp + "/experts.bin");
+        }
+        const uint64_t exp_floor = strata::kernels::cpu::expert_layout().total;
+        if (exp_floor > model_files_bytes) model_files_bytes = exp_floor;
+        const auto cdp = strata::core::page_cache_drop::configure_policy(model_files_bytes);
+        std::fprintf(stderr, "strata generate: %s\n", strata::core::page_cache_drop::policy_log_line(cdp).c_str());
+    }
+#endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -9146,7 +9185,8 @@ int main(int argc, char** argv) {
     };
     auto df2_head_bytes = [&]() -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
-        if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
+        if (strata::core::Dflash2Drafter::head_native() && (!native_head.loaded() || (!native_head.is_split() && !native_head.on_host())))
+            return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
         int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
@@ -9628,7 +9668,7 @@ int main(int argc, char** argv) {
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
+                        if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? ((int64_t) 2048 * (int64_t) std::max(df2.n_taps(), 1) * g.n_embd * (int64_t) sizeof(float) + (12 << 20)) : 0);   // DFlash2's own draft head and logits (serve: and the geometry-exact prompt staging)
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -10023,7 +10063,7 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? ((int64_t) 2048 * (int64_t) std::max(df2.n_taps(), 1) * g.n_embd * (int64_t) sizeof(float) + (12 << 20)) : 0);   // DFlash2's own draft head and logits (serve: and the geometry-exact prompt staging), bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -10647,6 +10687,9 @@ int main(int argc, char** argv) {
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
     int64_t prefilled = 0;
+#if defined(__linux__)
+    uint64_t fill_drop_flushes = 0;
+#endif
     // STRATA_EXPERT_NIBBLE: each cache's converted slots (RECHECK reads them per request)
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
@@ -10701,6 +10744,35 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+#if defined(__linux__)
+        // Incremental mid-fill cache drop: when reading mapped experts sequentially on a single thread
+        // (!src.unbuffered(), !nib_x.active()), flush already-copied resident pairs every ~512 MiB so peak page-cache
+        // usage does not balloon to ~9.5 GiB and trigger transient swap-out mid-fill on 16 GB hosts.  Strictly race-free:
+        // ahead async threads only exist for unbuffered() reads, admitted pairs are disjoint from upcoming STRATA_FILL_AHEAD
+        // pairs, inward page alignment preserves boundary folios, and profile[0] stays warm for verify_slot().  The final
+        // full coalesced pass after all GPU fills sweeps remaining boundary folios down to ~1 MiB.
+        bool inc_fill_drop = false;
+        if (srcp == &src && !src.unbuffered() && !nib_x.active() &&
+            !strata::core::keep_mapped_pages() && strata::core::page_cache_drop::should_drop_cache()) {
+            bool defer_integ = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (o.serve && !multi_gpu && stages.empty() && xcache.slots() >= g.n_layers * g.n_expert) {
+                int dev = 0, integ = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess && integ != 0) {
+                    defer_integ = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
+            inc_fill_drop = !defer_integ;
+        }
+        constexpr uint64_t kFillDropFlushBytes = 512ull << 20;
+        std::vector<std::pair<int32_t, int32_t>> fill_drop_batch;
+        uint64_t fill_drop_pending_bytes = 0;
+        if (inc_fill_drop) fill_drop_batch.reserve(640);
+#endif
         for (int64_t i = 0; i < want; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
@@ -10742,6 +10814,20 @@ int main(int argc, char** argv) {
             }
             fill_bytes += (uint64_t) eb;
             ++prefilled;
+#if defined(__linux__)
+            // Gate mid-fill drop on !fill_used_queued so madvise(MADV_DONTNEED) never races an
+            // in-flight async fill_slot_queued_parts DMA before xcache.sync_queued(err) below.
+            if (inc_fill_drop && !fill_used_queued && i > 0) {
+                fill_drop_batch.push_back(profile[(size_t) i]);
+                fill_drop_pending_bytes += (uint64_t) eb;
+                if (fill_drop_pending_bytes >= kFillDropFlushBytes) {
+                    (void) src.drop_expert_pairs(fill_drop_batch.data(), fill_drop_batch.size());
+                    fill_drop_batch.clear();
+                    fill_drop_pending_bytes = 0;
+                    ++fill_drop_flushes;
+                }
+            }
+#endif
         }
         if (fill_used_queued && !xcache.sync_queued(err)) {
             std::fprintf(stderr, "strata generate: the profile fill sync failed: %s\n", err.c_str());
@@ -10749,15 +10835,27 @@ int main(int argc, char** argv) {
 #else
             const uint8_t* b = srcp->blob_stable(profile[(size_t) i].first, profile[(size_t) i].second);
             const bool nib_pair = nib_x.active() && nib::layer(profile[(size_t) i].first).on;   // STRATA_EXPERT_NIBBLE
+            const uint64_t eb = strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
             if (b == nullptr || !(nib_pair ? nib_x.add(profile[(size_t) i].first, profile[(size_t) i].second, slot, b, err)
-                                           : xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first)))) {
+                                           : xcache.fill_slot_blocking(slot, b, err, (int64_t) eb))) {
                 std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += eb;
             ++prefilled;
+#if defined(__linux__)
+            if (inc_fill_drop && i > 0) {
+                fill_drop_batch.push_back(profile[(size_t) i]);
+                fill_drop_pending_bytes += eb;
+                if (fill_drop_pending_bytes >= kFillDropFlushBytes) {
+                    (void) src.drop_expert_pairs(fill_drop_batch.data(), fill_drop_batch.size());
+                    fill_drop_batch.clear();
+                    fill_drop_pending_bytes = 0;
+                    ++fill_drop_flushes;
+                }
+            }
+#endif
 #endif
         }
         if (nib_x.active() && !nib_x.finish(err)) {
@@ -11231,6 +11329,64 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
     }
+
+#if defined(__linux__)
+    // Profile pre-fill just read up to ~9-10 GiB of VRAM-resident experts through buffered I/O / mmap.
+    // Release their OS page-cache copies right here (quiescent: all GPU pre-fills done, zero pool/verify/io workers
+    // active) so dead resident-expert cache does not saturate host RAM or evict spilled --mmap-experts pages.
+    // Strictly inward-aligned per coalesced resident-only span (madvise MADV_DONTNEED before posix_fadvise DONTNEED).
+    // On an integrated CUDA GPU in --serve holding 100% of experts in xcache (e.g. DGX Spark GB10), defer to the
+    // dedicated post-loan integrated drop later in --serve so borrowed tail slots and STRATA_UMA_DROP_PAGES=0/2 stay intact.
+    if (srcp == &src && !src.unbuffered() &&
+        !strata::core::keep_mapped_pages() && strata::core::page_cache_drop::should_drop_cache()) {
+        bool defer_to_integrated_serve_drop = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (o.serve && !multi_gpu && stages.empty() && xcache.slots() >= g.n_layers * g.n_expert) {
+            int dev = 0, integ = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess && integ != 0) {
+                int64_t held_xc = 0;
+                const int64_t live = xcache.slots();
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const int32_t sl = xcache.slot_of(l, e);
+                        held_xc += (sl != strata::core::kNotResident && sl < live);
+                    }
+                defer_to_integrated_serve_drop = (held_xc == g.n_layers * g.n_expert);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
+        if (!defer_to_integrated_serve_drop) {
+            const auto is_vram_res = [&](int64_t l, int64_t e) -> bool {
+                const int32_t sl0 = xcache.slot_of(l, e);
+                if (sl0 != strata::core::kNotResident && sl0 < xcache.slots()) return true;
+                for (const auto& stp : stages) {
+                    const int32_t sls = stp->cache.slot_of(l, e);
+                    if (sls != strata::core::kNotResident && sls < stp->cache.slots()) return true;
+                }
+                for (int r = 0; r < 3; ++r)
+                    if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].holds(l, (int32_t) e)) return true;
+                if (peer.valid() && peer.has(l, e)) return true;
+                return false;
+            };
+            uint64_t n_vram_res = 0;
+            const auto td0 = Clock::now();
+            const auto drop_st = src.drop_resident_expert_pages(is_vram_res, &n_vram_res);
+            if (drop_st.dropped_bytes > 0) {
+                std::fprintf(stderr,
+                             "strata generate: dropped %.1f MiB of OS page cache across %llu VRAM-resident experts "
+                             "(%llu coalesced spans, %.1f ms; %llu mid-fill flushes; STRATA_CACHE_DROP=off disables)\n",
+                             (double) drop_st.dropped_bytes / 1048576.0,
+                             (unsigned long long) n_vram_res,
+                             (unsigned long long) drop_st.coalesced_spans,
+                             std::chrono::duration<double, std::milli>(Clock::now() - td0).count(),
+                             (unsigned long long) fill_drop_flushes);
+            }
+        }
+    }
+#endif
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;

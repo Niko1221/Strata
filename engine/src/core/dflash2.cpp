@@ -5,6 +5,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/vram_arena.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
@@ -39,6 +40,14 @@ bool mapped(size_t bytes, void** h, void** d) {
 
 constexpr int GGML_Q8_0 = 8;
 
+bool df2_no_arena() {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_DF2_NO_ARENA");
+        return v != nullptr && v[0] == '1';
+    }();
+    return off;
+}
+
 }  // namespace
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -56,10 +65,16 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
-    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
-    for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
-    fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
-    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    if (dpend_) cudaFreeHost(dpend_);
+    if (buf_arena_) {
+        fr(buf_arena_);
+    } else {
+        fr(landing_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+        for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
+        fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
+        fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    }
+    fr(logits_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
@@ -387,31 +402,143 @@ bool Dflash2Drafter::make_streams(std::string& err) {
 }
 
 bool Dflash2Drafter::alloc(std::string& err) {
-    auto dev = [&](auto** p, size_t n) {
-        using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
-        vram_ += n * sizeof(T);
-        return true;
-    };
     const size_t B = kRows;
     const size_t context_width = taps_.size() * N_;
     const size_t block_width = std::max({N_, NH_ * HD_, I_});
-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
-              dev(&xqp_, B * block_width + 4096) && dev(&xdp_, B * block_width / 32 + 64) &&
-              dev(&xqc_, B * context_width + 4096) && dev(&xdc_, B * context_width / 32 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
-              dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
-              dev(&xc_, B * N_) && dev(&dyn_, B * conv_stride()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
-              dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2MaxChunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
-              dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     ring_bf16_ = kernels::df2_bf16_ring_supported();
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
-    for (int l = 0; ok && l < L_; ++l) {
-        ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
-        if (ok) vram_ += 2 * (uint64_t) ring_bytes;
+    const size_t landing_elems = (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_;
+
+    if (!df2_no_arena()) {
+        // Pack all fixed device working buffers, tag_, and 2*L_ KV rings into ONE contiguous 256B-aligned arena
+        // so >=1 MiB KV rings (1.008 MiB BF16 -> 2 MiB granule; 2.016 MiB FP32 -> 4 MiB granule) and part_
+        // do not lose 10-20 MiB per drafter / batch slot to CUDA 2 MiB granule rounding.
+        ArenaPlanner planner;
+        uint64_t legacy_gran = 0;
+        int n_bufs = 0;
+        auto plan_bytes = [&](size_t bytes) -> uint64_t {
+            legacy_gran += cuda_granule_bytes((uint64_t) bytes);
+            ++n_bufs;
+            return planner.reserve((uint64_t) bytes);
+        };
+        const uint64_t off_d_meta     = plan_bytes(32 * sizeof(int32_t));
+        const uint64_t off_xq         = plan_bytes((kernels::native_q8_1_bytes(N_, kRows) + 4096) * sizeof(uint8_t));
+        const uint64_t off_xil        = plan_bytes((kernels::native_q8_1_il_bytes(N_, kRows) + 4096) * sizeof(uint8_t));
+        const uint64_t off_xqp        = plan_bytes((B * block_width + 4096) * sizeof(uint8_t));
+        const uint64_t off_xdp        = plan_bytes((B * block_width / 32 + 64) * sizeof(float));
+        const uint64_t off_xqc        = plan_bytes((B * context_width + 4096) * sizeof(uint8_t));
+        const uint64_t off_xdc        = plan_bytes((B * context_width / 32 + 64) * sizeof(float));
+        const uint64_t off_rt_ctx     = plan_bytes(2 * B * 128 * sizeof(float));
+        const uint64_t off_rope_inv   = plan_bytes(64 * sizeof(double));
+        const uint64_t off_fcy        = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_hctx       = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_kc         = plan_bytes(B * NKV_ * HD_ * sizeof(float));
+        const uint64_t off_vc         = plan_bytes(B * NKV_ * HD_ * sizeof(float));
+        const uint64_t off_h          = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_xn         = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_xc         = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_dyn        = plan_bytes(B * conv_stride() * sizeof(float));
+        const uint64_t off_q          = plan_bytes(B * NH_ * HD_ * sizeof(float));
+        const uint64_t off_qn         = plan_bytes(B * NH_ * HD_ * sizeof(float));
+        const uint64_t off_k          = plan_bytes(B * NKV_ * HD_ * sizeof(float));
+        const uint64_t off_v          = plan_bytes(B * NKV_ * HD_ * sizeof(float));
+        const uint64_t off_kblk       = plan_bytes(B * NKV_ * HD_ * sizeof(float));
+        const uint64_t off_ao         = plan_bytes(B * NH_ * HD_ * sizeof(float));
+        const uint64_t off_o          = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_gate       = plan_bytes(B * I_ * sizeof(float));
+        const uint64_t off_up         = plan_bytes(B * I_ * sizeof(float));
+        const uint64_t off_mlp        = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_part       = plan_bytes((size_t) kernels::kDf2MaxChunks * (NH_ / 4) * 32 * 130 * sizeof(float));
+        const uint64_t off_fn         = plan_bytes(B * N_ * sizeof(float));
+        const uint64_t off_topval     = plan_bytes(kDrafts * 16 * sizeof(float));
+        const uint64_t off_toptok     = plan_bytes(kDrafts * 16 * sizeof(int32_t));
+        const uint64_t off_hsel       = plan_bytes(kDrafts * rank_ * sizeof(float));
+        const uint64_t off_topscratch = plan_bytes((size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2 * sizeof(uint32_t));
+        const uint64_t off_landing    = plan_bytes(landing_elems * sizeof(float));
+        const uint64_t off_tag        = plan_bytes((size_t) kRing * 8);
+        uint64_t off_kring[kMaxLayers] = {}, off_vring[kMaxLayers] = {};
+        for (int l = 0; l < L_; ++l) {
+            off_kring[l] = plan_bytes(ring_bytes);
+            off_vring[l] = plan_bytes(ring_bytes);
+        }
+        if (cudaMalloc((void**) &buf_arena_, planner.total_bytes()) != cudaSuccess) {
+            err = "dflash2: the drafter's buffers do not fit in VRAM";
+            return false;
+        }
+        vram_ += planner.total_bytes();
+        d_meta_     = ArenaPlanner::ptr_at<int32_t>(buf_arena_, off_d_meta);
+        xq_         = ArenaPlanner::ptr_at<uint8_t>(buf_arena_, off_xq);
+        xil_        = ArenaPlanner::ptr_at<uint8_t>(buf_arena_, off_xil);
+        xqp_        = ArenaPlanner::ptr_at<uint8_t>(buf_arena_, off_xqp);
+        xdp_        = ArenaPlanner::ptr_at<float>(buf_arena_, off_xdp);
+        xqc_        = ArenaPlanner::ptr_at<uint8_t>(buf_arena_, off_xqc);
+        xdc_        = ArenaPlanner::ptr_at<float>(buf_arena_, off_xdc);
+        rt_ctx_     = ArenaPlanner::ptr_at<float>(buf_arena_, off_rt_ctx);
+        rope_inv_   = ArenaPlanner::ptr_at<double>(buf_arena_, off_rope_inv);
+        fcy_        = ArenaPlanner::ptr_at<float>(buf_arena_, off_fcy);
+        hctx_       = ArenaPlanner::ptr_at<float>(buf_arena_, off_hctx);
+        kc_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_kc);
+        vc_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_vc);
+        h_          = ArenaPlanner::ptr_at<float>(buf_arena_, off_h);
+        xn_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_xn);
+        xc_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_xc);
+        dyn_        = ArenaPlanner::ptr_at<float>(buf_arena_, off_dyn);
+        q_          = ArenaPlanner::ptr_at<float>(buf_arena_, off_q);
+        qn_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_qn);
+        k_          = ArenaPlanner::ptr_at<float>(buf_arena_, off_k);
+        v_          = ArenaPlanner::ptr_at<float>(buf_arena_, off_v);
+        kblk_       = ArenaPlanner::ptr_at<float>(buf_arena_, off_kblk);
+        ao_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_ao);
+        o_          = ArenaPlanner::ptr_at<float>(buf_arena_, off_o);
+        gate_       = ArenaPlanner::ptr_at<float>(buf_arena_, off_gate);
+        up_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_up);
+        mlp_        = ArenaPlanner::ptr_at<float>(buf_arena_, off_mlp);
+        part_       = ArenaPlanner::ptr_at<float>(buf_arena_, off_part);
+        fn_         = ArenaPlanner::ptr_at<float>(buf_arena_, off_fn);
+        topval_     = ArenaPlanner::ptr_at<float>(buf_arena_, off_topval);
+        toptok_     = ArenaPlanner::ptr_at<int32_t>(buf_arena_, off_toptok);
+        hsel_       = ArenaPlanner::ptr_at<float>(buf_arena_, off_hsel);
+        topscratch_ = ArenaPlanner::ptr_at<uint32_t>(buf_arena_, off_topscratch);
+        landing_    = ArenaPlanner::ptr_at<float>(buf_arena_, off_landing);
+        tag_        = ArenaPlanner::ptr_at<int64_t>(buf_arena_, off_tag);
+        for (int l = 0; l < L_; ++l) {
+            kring_[l] = ArenaPlanner::ptr_at<void>(buf_arena_, off_kring[l]);
+            vring_[l] = ArenaPlanner::ptr_at<void>(buf_arena_, off_vring[l]);
+        }
+        const uint64_t phys = planner.physical_bytes();
+        if (!blob_shared_ && legacy_gran > phys) {
+            std::fprintf(stderr,
+                         "strata dflash2: contiguous buffer arena %.1f MiB (saved %.1f MiB of 2 MiB granule waste "
+                         "across %d buffers, %s KV rings; STRATA_DF2_NO_ARENA=1 disables)\n",
+                         (double) phys / 1048576.0, (double) (legacy_gran - phys) / 1048576.0,
+                         n_bufs, ring_bf16_ ? "BF16" : "FP32");
+        }
+    } else {
+        auto dev = [&](auto** p, size_t n) {
+            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+            if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
+            vram_ += n * sizeof(T);
+            return true;
+        };
+        bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xil_, kernels::native_q8_1_il_bytes(N_, kRows) + 4096) &&
+                  dev(&xqp_, B * block_width + 4096) && dev(&xdp_, B * block_width / 32 + 64) &&
+                  dev(&xqc_, B * context_width + 4096) && dev(&xdc_, B * context_width / 32 + 64) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
+                  dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+                  dev(&xc_, B * N_) && dev(&dyn_, B * conv_stride()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
+                  dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
+                  dev(&part_, (size_t) kernels::kDf2MaxChunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+                  dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
+        ok = ok && dev(&landing_, landing_elems);
+        for (int l = 0; ok && l < L_; ++l) {
+            ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
+            if (ok) vram_ += 2 * (uint64_t) ring_bytes;
+        }
+        if (ok) {
+            ok = cudaMalloc((void**) &tag_, (size_t) kRing * 8) == cudaSuccess;
+            if (ok) vram_ += (uint64_t) kRing * 8;
+        }
+        if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     }
-    if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
@@ -424,8 +551,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
-    vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
     init_ring_log();
@@ -478,9 +603,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
     };
     std::vector<int32_t> vocab;
-    // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
-    // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
-    const bool head_native = Dflash2Drafter::head_native() && (head_device < 0 || head_device == device_);
+    // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no ~206-213 MiB pruned copy, no vocabulary file read).
+    // Guarded against cross-card heads, P2P-split heads (weights() holds only the first half), and host-pinned heads (PCIe stall).
+    const bool want_native = Dflash2Drafter::head_native();
+    const bool can_native = (head_device < 0 || head_device == device_) && !head->is_split() && !head->on_host();
+    const bool head_native = want_native && can_native;
     if (!vocab_file.empty() && !head_native) {
         if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
             std::fseek(vf, 0, SEEK_END);
@@ -492,6 +619,12 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
             std::fclose(vf);
         }
+    }
+    if (vocab.empty() && !can_native) {
+        err = want_native
+                  ? "dflash2: STRATA_DF2_HEAD=native cannot alias a split, host-pinned, or cross-device output head without a valid draft vocabulary file"
+                  : "dflash2: cannot bind directly to a split, host-pinned, or cross-device output head without a valid draft vocabulary file";
+        return false;
     }
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
@@ -569,8 +702,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    const char* head_note = dhead_shared_ ? ", the MTP drafter's copy, no second one"
+                                          : (dhead_ == nullptr && vocab.empty()) ? ", aliased to main output.weight (0 MiB duplicate)"
+                                                                                 : "";
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                 (double) (n_dvocab_ * row_bytes) / 1048576.0, head_note, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");

@@ -222,6 +222,7 @@ private:
     bool bound_ = false;
 
     // device buffers
+    uint8_t* buf_arena_ = nullptr;  ///< single 256B-aligned contiguous device arena for alloc() buffers & KV rings
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
