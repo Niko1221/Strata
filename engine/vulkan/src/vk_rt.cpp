@@ -2014,6 +2014,8 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     Impl& i = *impl_;
     shaderc::Compiler cc;
     shaderc::CompileOptions opts;
+    opts.SetTargetEnvironment(shaderc_target_env_vulkan,
+                              shaderc_env_version_vulkan_1_2);
     opts.SetTargetSpirv(shaderc_spirv_version_1_3);
     opts.SetOptimizationLevel(fast_math ? shaderc_optimization_level_performance
                                         : shaderc_optimization_level_zero);
@@ -2083,6 +2085,8 @@ int Context::compile_cat(const std::vector<std::string>& files, const std::strin
     Impl& i = *impl_;
     shaderc::Compiler cc;
     shaderc::CompileOptions opts;
+    opts.SetTargetEnvironment(shaderc_target_env_vulkan,
+                              shaderc_env_version_vulkan_1_2);
     opts.SetTargetSpirv(shaderc_spirv_version_1_3);
     opts.SetOptimizationLevel(fast_math ? shaderc_optimization_level_performance
                                         : shaderc_optimization_level_zero);

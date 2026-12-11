@@ -18,10 +18,28 @@ layout(set=0, binding=8) buffer B8 { float h_act[]; };
 layout(set=0, binding=2) readonly buffer B2v { vec4 x4[]; };
 layout(set=0, binding=8) readonly buffer B8v { vec4 h4[]; };
 
+// Aliased u32 view of the sec4 chunk buffers (same binding 0, arrayed like Sec4B):
+// byte-granular loads stall NVIDIA; every codec accessor below goes through
+// word-granular s4_* loads with shift-extract. Bit-exact vs byte reads.
+layout(set=0, binding=0) readonly buffer Sec4W { uint w[]; } sec4_32[64];
+#define S4W(c) sec4_32[nonuniformEXT(c)].w
+uint s4_u8(int c, uint a)  { return (S4W(c)[a >> 2] >> ((a & 3u) << 3)) & 255u; }
+uint s4_u16(int c, uint a) {
+    const uint q = a >> 2, s = (a & 3u) << 3;
+    const uint lo = S4W(c)[q];
+    return ((s <= 16u) ? (lo >> s) : ((lo >> s) | (S4W(c)[q + 1u] << (32u - s)))) & 0xffffu;
+}
+uint s4_u32(int c, uint a) {
+    const uint q = a >> 2, s = (a & 3u) << 3;
+    const uint lo = S4W(c)[q];
+    return s == 0u ? lo : (lo >> s) | (S4W(c)[q + 1u] << (32u - s));
+}
+float s4_hf(int c, uint a) { return unpackHalf2x16(s4_u16(c, a)).x; }
+
 #define LDU32(b, i) (uint(b[i]) | (uint(b[i + 1]) << 8) | (uint(b[i + 2]) << 16) | (uint(b[i + 3]) << 24))
-#define SEC4U32(c, i) LDU32(S4C(c).d, i)
+#define SEC4U32(c, i) s4_u32((c), uint(i))
 #define SEC4F32(c, i) uintBitsToFloat(SEC4U32(c, i))
-#define SEC4HF(c, i) unpackHalf2x16(uint(S4C(c).d[i]) | (uint(S4C(c).d[i + 1]) << 8)).x
+#define SEC4HF(c, i) s4_hf((c), uint(i))
 
 // InkExpertDev fields at byte 16*e of the u8 expert buffer:
 //   body_off u64@0 (lo32 suffices, buffers < 4GB), dn_off u32@8,
@@ -41,7 +59,44 @@ float moe_sum16(float v) {
 }
 
 // ---- codec helpers: (c = chunk index, base = absolute byte offset in chunk) ----
-#define S4B(c, i) S4C(c).d[i]
+#define S4B(c, i) s4_u8((c), uint(i))
+
+// u32-word variant of SK_W8 on the aliased sec4 view. Same decode, wide loads.
+void sk_w8_w32(int c, uint pl, uint j, int F, out vec4 w0, out vec4 w1) {
+    if (F == 2) {
+        const uint p = s4_u16(c, pl + (j >> 2));
+        w0 = kS2Lut(p & 255u); w1 = kS2Lut(p >> 8);
+    } else if (F == 3) {
+        const uint p = s4_u16(c, pl + (j >> 2));
+        const uint h = s4_u8(c, pl + 64u + (j >> 3));
+        w0 = kS2Lut(p & 255u) + kS3Hi(h & 15u);
+        w1 = kS2Lut(p >> 8) + kS3Hi(h >> 4);
+    } else if (F == 4) {
+        const uint p = s4_u32(c, pl + (j >> 1));
+        w0 = vec4(kS4Lut(p & 255u), kS4Lut((p >> 8) & 255u));
+        w1 = vec4(kS4Lut((p >> 16) & 255u), kS4Lut(p >> 24));
+    } else if (F == 5) {
+        const uint p = s4_u32(c, pl + (j >> 1));
+        const uint h = s4_u8(c, pl + 128u + (j >> 3));
+        w0 = vec4(kS4Lut(p & 255u), kS4Lut((p >> 8) & 255u)) + kS5Hi(h & 15u);
+        w1 = vec4(kS4Lut((p >> 16) & 255u), kS4Lut(p >> 24)) + kS5Hi(h >> 4);
+    } else if (F == 6) {
+        const uint p = s4_u32(c, pl + (j >> 1));
+        const uint hp = s4_u16(c, pl + 128u + (j >> 2));
+        w0 = fma(kS2Lut(hp & 255u), vec4(16.0),
+                 vec4(kS4Lut(p & 255u), kS4Lut((p >> 8) & 255u)));
+        w1 = fma(kS2Lut((hp >> 8) & 255u), vec4(16.0),
+                 vec4(kS4Lut((p >> 16) & 255u), kS4Lut(p >> 24)));
+    } else {
+        const uint p0 = s4_u32(c, pl + j);
+        const uint p1 = s4_u32(c, pl + j + 4u);
+        w0 = vec4(float(int8_t(p0 & 255u)), float(int8_t((p0 >> 8) & 255u)),
+                  float(int8_t((p0 >> 16) & 255u)), float(int8_t(p0 >> 24)));
+        w1 = vec4(float(int8_t(p1 & 255u)), float(int8_t((p1 >> 8) & 255u)),
+                  float(int8_t((p1 >> 16) & 255u)), float(int8_t(p1 >> 24)));
+    }
+}
+
 
 // SF4 nibble decode. The kE2M1 table is a dynamically indexed local array: the NVIDIA driver keeps it in
 // per-thread memory (bit arithmetic is 9% faster in both MoE kernels on an RTX 5060 Ti), the M1 Max runs it
@@ -162,8 +217,8 @@ void sk_w13(int c, uint body, int r, int F, uint tk[MOE_TB], int mm, int lane,
         const float effg = SEC4HF(c, bg) * (float(S4B(c, bg + 2 + uint(g))) * (1.0 / 255.0));
         const float effu = SEC4HF(c, bu) * (float(S4B(c, bu + 2 + uint(g))) * (1.0 / 255.0));
         vec4 wg0, wg1, wu0, wu1;
-        SK_W8(S4C(c).d, bg + 6, j, F, wg0, wg1)
-        SK_W8(S4C(c).d, bu + 6, j, F, wu0, wu1)
+        sk_w8_w32(c, bg + 6, j, F, wg0, wg1);
+        sk_w8_w32(c, bu + 6, j, F, wu0, wu1);
         const uint col = uint(sbi) * 256 + j;
         for (int i = 0; i < MOE_TB; ++i) {
             if (i >= mm) break;
@@ -177,6 +232,7 @@ void sk_w13(int c, uint body, int r, int F, uint tk[MOE_TB], int mm, int lane,
         }
     }
 }
+
 
 // ---- down-projection helpers (h_act is a float SSBO, separate global) ----
 
@@ -260,7 +316,7 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int m
         const uint blk = pr + uint(sbi) * SB;
         const float eff = SEC4HF(c, blk) * (float(S4B(c, blk + 2 + uint(g))) * (1.0 / 255.0));
         vec4 w0, w1;
-        SK_W8(S4C(c).d, blk + 6, j, F, w0, w1)
+        sk_w8_w32(c, blk + 6, j, F, w0, w1);
         const bool is_r1 = (unit >= 144);
         const uint col = uint(is_r1 ? (unit - 144) : unit) << 3;
         for (int i = 0; i < MOE_TB; ++i) {

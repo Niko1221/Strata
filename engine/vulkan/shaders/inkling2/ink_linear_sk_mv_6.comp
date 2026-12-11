@@ -4,17 +4,33 @@
 #endif
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer WB { uint8_t w[]; };
+layout(set=0, binding=0) readonly buffer WB32 { uint w32[]; };
 layout(set=0, binding=1) readonly buffer XB { float x[]; };
 layout(set=0, binding=2) writeonly buffer YB { float y[]; };
 layout(push_constant) uniform PC { int N; int K; int M; } pc;
 
 #define SK_SB sk_sb_bytes(SK_F)
 
+// Word-granular loads on the aliased u32 view of w[] (byte S_K data).
+uint ldb_u8(uint a) { return (w32[a >> 2] >> ((a & 3u) << 3)) & 255u; }
+uint ldw_u16(uint a) { return (w32[a >> 2] >> ((a & 3u) << 3)) & 0xffffu; }
+uint ldw_u32(uint a) {
+    const uint q = a >> 2, s = (a & 3u) << 3;
+    const uint lo = w32[q];
+    return s == 0u ? lo : (lo >> s) | (w32[q + 1u] << (32u - s));
+}
+
 float blk_eff(uint blk, uint g) {
-    return LD_HF(w, blk) * (float(w[blk + 2 + g]) * (1.0 / 255.0));
+    return unpackHalf2x16(ldw_u16(blk)).x * (float(ldb_u8(blk + 2u + g)) * (1.0 / 255.0));
 }
 void sk_dec(uint blk6, uint j, out vec4 w0, out vec4 w1) {
-    SK_W8(w, blk6, int(j), SK_F, w0, w1)
+    // F == 6 only: low nibbles at j>>1 (4 bytes), hi pairs at 128+(j>>2) (2 bytes)
+    const uint lo = ldw_u32(blk6 + (j >> 1));
+    const uint hi = ldw_u16(blk6 + 128u + (j >> 2));
+    w0 = fma(kS2Lut(hi & 255u), vec4(16.0),
+             vec4(kS4Lut(lo & 255u), kS4Lut((lo >> 8) & 255u)));
+    w1 = fma(kS2Lut((hi >> 8) & 255u), vec4(16.0),
+             vec4(kS4Lut((lo >> 16) & 255u), kS4Lut(lo >> 24)));
 }
 
 void main() {
