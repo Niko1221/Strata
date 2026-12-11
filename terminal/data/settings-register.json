@@ -2708,6 +2708,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_DF2_SHARED_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 1473,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core/dflash2",
+   "note": "--batch with DFlash2 drafters: read the drafter head once for all slots (dflash2.cpp); off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_DRAFT_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 19061,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:490",
+    "docs/QWEN4_35B.md:552",
+    "docs/QWEN4_35B.md:562"
+   ],
+   "status": "opt-in",
+   "owner": "core/mtp",
+   "note": "--batch drafting: queue every slot drafter, then wait once, instead of waiting per slot (mtp.cpp). 1 = on; measured inside noise on an RTX 4090 and two RTX 2080 Ti, so off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_FIXED_GRAPH",
    "backends": [
     "cuda-hip"
@@ -47691,6 +47751,151 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEON_EXPERT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 4808,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:494",
+    "docs/QWEN4_35B.md:513"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "sm_75: LSU-lean decode kernels for the Gyro trellis experts (iq_kernels.cu): 2 = Gyro-S (TQK6 gate/up, TQK7 down), 3 = also Gyro-M (TQ2_T); unset, 0 or any other value = the default kernels",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEON_GR_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5213,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:487",
+    "docs/QWEN4_35B.md:549",
+    "docs/QWEN4_35B.md:558"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "1: other kernels for the hyper-connection read with Q8_0 weights (fused_gr.cu launch_q8_t); otherwise, and when the weights are not 4-byte aligned, the default path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEON_MMVQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 2509,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:486",
+    "docs/QWEN4_35B.md:549",
+    "docs/QWEN4_35B.md:558"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "sm_75: multi-row mmvq kernels (several rows a warp, weight loads issued together) for Q4_K / Q5_K / Q6_K / IQ4_XS and others at 1-8 columns; unset = the default kernels",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEON_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4407,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:486"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "with STRATA_NEON_MMVQ=1: its Q8_0 path (on unless 0); 0 turns that path off alone and keeps the interleaved kernel",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
@@ -52673,6 +52878,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_SM75_TQ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3442,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:488",
+    "docs/QWEN4_35B.md:492",
+    "docs/QWEN4_35B.md:526",
+    "docs/QWEN4_35B.md:532",
+    "docs/QWEN4_35B.md:550",
+    "docs/QWEN4_35B.md:559"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Turing: the Gyro trellis experts (TQK6 / TQK7, TQ2_T / TQ2_T, TQP6 / TQP7) on the fused int8 prompt kernels, beside STRATA_PF_FUSED_SM75=1 and STRATA_PF_FUSED_TQ=1; not bit-exact against the FP16 path; off by default",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_SM86",
    "backends": [
     "cuda-hip"
@@ -52778,7 +53023,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "prefill",
-   "note": "[DRAFT] CUDA and HIP gfx12 (phase 4): the Gyro trellis experts (TQK6 / TQK7, TQ2_T / TQ2_T), Hadamard-folded layers included, on the fused native kernels instead of MMQ. CUDA, unset: Gyro-S (TQK6 / TQK7) on compute capability 8.0, 8.6 and 8.9 cards with 80+ SMs (RTX A6000 class, gated on the 8.6 A6000 only; 8.0 and 8.9 by the same code since 11-12, no card of those two run; include/strata/prefill/fused_tq_default.hpp, tests/prefill/fused_tq_default_test.cpp), a diagnostic switch for bug reports, not a user setting; =1: Gyro-S and Gyro-M (TQ2_T / TQ2_T, no gate series) on any sm_80+ card and, on HIP, on gfx1200 / gfx1201 (HIP: opt-in, default off in a build with MMQ); =0: MMQ again. STRATA_PF_FUSED_SM86=0 turns the sm_86 default off too. In a build without llama.cpp's MMQ it is on by default on CUDA (sm_80+) and on HIP gfx1200 / gfx1201 (a value you set is kept). Goes with MMQ in release C.",
+   "note": "[DRAFT] CUDA and HIP gfx12 (phase 4): the Gyro trellis experts (TQK6 / TQK7, TQ2_T / TQ2_T), Hadamard-folded layers included, on the fused native kernels instead of MMQ. CUDA, unset: Gyro-S (TQK6 / TQK7) on compute capability 8.0, 8.6 and 8.9 cards with 80+ SMs (RTX A6000 class, gated on the 8.6 A6000 only; 8.0 and 8.9 by the same code since 11-12, no card of those two run; include/strata/prefill/fused_tq_default.hpp, tests/prefill/fused_tq_default_test.cpp), a diagnostic switch for bug reports, not a user setting; =1: Gyro-S, Gyro-M (TQ2_T / TQ2_T, no gate series) and, on CUDA only, Gyro-L (TQP6 / TQP7; only when the user sets it, not the default of a build without MMQ) on any sm_80+ card and, on HIP, on gfx1200 / gfx1201 (HIP: opt-in, default off in a build with MMQ); =0: MMQ again. STRATA_PF_FUSED_SM86=0 turns the sm_86 default off too. In a build without llama.cpp's MMQ it is on by default on CUDA (sm_80+) and on HIP gfx1200 / gfx1201 (a value you set is kept). Goes with MMQ in release C.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79202,6 +79447,41 @@
    "status": "unsure",
    "owner": "kernels/cuda",
    "note": "[reviewed] Gated by tq_sub8_on(); no result verdict in evidence. [notes-022-pascaltq.md:65]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TQ_SUB8_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 4080,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:485",
+    "docs/QWEN4_35B.md:500",
+    "docs/QWEN4_35B.md:512",
+    "docs/QWEN4_35B.md:521",
+    "docs/QWEN4_35B.md:548",
+    "docs/QWEN4_35B.md:568"
+   ],
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "8-lane trellis rows at the Qwen4-35B-A3B expert widths (gate/up at n_embd 2048, down at n_ff 512; iq_kernels.cu); bitwise equal to the old rows. Default on only for TQ2_T (type 144, Gyro-M) on sm_75; 1 = on for TQK6 / TQK7 and other cards, 0 = the old rows.",
    "retire_after": "",
    "retired_in": ""
   },

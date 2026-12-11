@@ -144,6 +144,18 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    /// STRATA_BATCH_DF2_SHARED_HEAD=1: the slot drafters' head rows go through one read of the head (Dflash2SharedHead).  share_head_buffers points this
+    /// drafter's head activations and logits at its slice of the shared buffers (after clone_bind, before prepare); draft_launch_front queues the round up to
+    /// the head's input and records front_event(); draft_launch_tail waits for `head_done` and queues the top-k and the selector; draft_finish reads the picks.
+    bool share_head_buffers(uint8_t* xq, float* logits, std::string& err);
+    bool draft_launch_front(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
+    bool draft_launch_tail(cudaEvent_t head_done, std::string& err);
+    cudaEvent_t front_event() const { return ev_front_; }
+    bool split_ready() const { return shared_bufs_ && prof_ == nullptr; }
+    const void* head_weights() const { return head_w_; }
+    int head_type() const { return head_type_; }
+    static bool shared_head_env();
+
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
@@ -181,8 +193,9 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int part = 0);   ///< part 0 whole round, 1 up to the head's input, 2 after the head
+    bool capture(int n, const float* taps, std::string& err, int part = 0);
+    bool draft_launch_impl(const float* taps, int n_new, int64_t pos0, int32_t anchor, bool front, std::string& err);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -249,6 +262,10 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_a_[kRows + 1] = {};   ///< shared head: the front graphs (by n_new, as exec_)
+    cudaGraphExec_t exec_b_[2] = {};           ///< shared head: the tail graph (linear, tree)
+    cudaEvent_t ev_front_ = nullptr;
+    bool shared_bufs_ = false;                 ///< xq_ / logits_ are slices of a Dflash2SharedHead's buffers, not freed here
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
@@ -300,6 +317,33 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+};
+
+/// STRATA_BATCH_DF2_SHARED_HEAD=1: the batch slots' drafters read the draft head once per window for all their rows (kDrafts rows a slot) instead of once each.
+class Dflash2SharedHead {
+public:
+    Dflash2SharedHead() = default;
+    Dflash2SharedHead(const Dflash2SharedHead&) = delete;
+    Dflash2SharedHead& operator=(const Dflash2SharedHead&) = delete;
+    ~Dflash2SharedHead();
+    /// after the slots' clone_bind, before their prepare; false (nothing shared) when the slots are on different cards or do not share one head
+    bool init(const std::vector<Dflash2Drafter*>& slots, std::string& err);
+    bool active() const { return xq_ != nullptr; }
+    /// the slots `launched` (indices into init's list) ran draft_launch_front: one head pass for their rows, then each one's draft_launch_tail
+    bool run(const std::vector<int>& launched, std::string& err);
+
+private:
+    std::vector<Dflash2Drafter*> slots_;
+    int device_ = -1;
+    const void* head_w_ = nullptr;
+    int head_type_ = -1;
+    int n_embd_ = 0;
+    int64_t n_dvocab_ = 0;
+    size_t xq_slot_ = 0;
+    uint8_t* xq_ = nullptr;
+    float* logits_ = nullptr;
+    cudaStream_t hs_ = nullptr;
+    cudaEvent_t ev_ = nullptr;
 };
 
 }  // namespace strata::core

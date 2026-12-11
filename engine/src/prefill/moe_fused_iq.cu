@@ -25,6 +25,7 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/fused_tq_default.hpp"
+#include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
@@ -166,6 +167,8 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
               // CUDA opt-in (STRATA_PF_FUSED_TQ=1): the Gyro trellis types (agentionai's ids, cmake/strata_ggml_tq_overlay.cmake; the pinned
               // ggml.h has no enumerators for them): 128 weights a block, {fp16 d; qs}; Gyro-M TQ2_T, Gyro-S TQK6 gate/up + TQK7 down
               T_TQ2_T = 144, T_TQK6 = 145, T_TQK7 = 146,
+              // Gyro-L's pair trellis (CUDA, STRATA_PF_FUSED_TQ=1 only): TQP6 gate/up + TQP7 down, {fp16 d; qs[8 K]}, 64 steps of two weights a block
+              T_TQP6 = 148, T_TQP7 = 149,
               // NVFP4 (ModelOpt's packs): 64-value blocks {4 UE4M3 scales, 32 bytes of E2M1 codes}, one block a stage.  Its int8 weights are the E2M1 values
               // doubled (kvalues_fp4: 0, 1, 2, 3, 4, 6, 8, 12 with signs), one scale d_ue4m3 / 2 per 16 values (the per-16 path); the per-expert weight_scale_2
               // values (s_gate, s_up, s_down: the blob's 16-byte tail) go on the FP32 products in the epilogues
@@ -184,9 +187,10 @@ __host__ __device__ constexpr int t75_slot(int t) {
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
                                  t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
-// the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
-__host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
-__host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
+// the trellis types: 128-value blocks (32 steps of 4 weights; the pair trellis 64 steps of 2), two 32-value sub-blocks a 64-value stage
+__host__ __device__ constexpr bool is_tqp(int t) { return t == T_TQP6 || t == T_TQP7; }
+__host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7 || is_tqp(t); }
+__host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 || t == T_TQP6 ? 6 : t == T_TQK7 || t == T_TQP7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
               sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
@@ -198,7 +202,7 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
-         : t == T_Q6_K ? 210 : t == T_NVFP4 ? 36 : t == T_TQ2_T ? 34 : t == T_TQK6 ? 26 : t == T_TQK7 ? 30 : 18;
+         : t == T_Q6_K ? 210 : t == T_NVFP4 ? 36 : t == T_TQ2_T ? 34 : t == T_TQK6 ? 26 : t == T_TQK7 ? 30 : t == T_TQP6 ? 50 : t == T_TQP7 ? 58 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
@@ -615,6 +619,17 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         w[0] = h[0] | (h[1] << 16); w[1] = h[2] | (h[3] << 16); w[2] = h[4] | (h[5] << 16);
         w[3] = ld16(bp);
         w[4] = (uint32_t) (s0 & 15);
+    } else if constexpr (is_tqp(T)) {
+        // (STRATA_PF_FUSED_TQ=1) Gyro-L: {fp16 d; qs[8 K]}, qs a circular stream of 64 K bits (4 K u16 words, LSB first); step t's state is the 16
+        // bits from stream bit (63 - t) K (iq_kernels.cu tqp_states8).  Sub-block ib = steps 16 ib .. 16 ib + 15 (two weights a step): the 15 K + 16
+        // bits from bit (48 - 16 ib) K, a whole u16 word, so the NU words from word (3 - ib) K, wrapped modulo 4 K, into w[0..3]; w[4] = d
+        constexpr int K = tq_k(T), NWD = 4 * K, NU = (15 * K + 31) / 16;   // (7 words for K = 6, 8 for K = 7)
+        const int wb = (3 - ib) * K;
+        uint32_t h[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) h[k] = k < NU ? ld16(bp + 2 + 2 * (wb + k < NWD ? wb + k : wb + k - NWD)) : 0u;   // (wb + k < 2 NWD)
+        w[0] = h[0] | (h[1] << 16); w[1] = h[2] | (h[3] << 16); w[2] = h[4] | (h[5] << 16); w[3] = h[6] | (h[7] << 16);
+        w[4] = ld16(bp);
     } else {   // Q2_0
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     }
@@ -736,6 +751,22 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         const float d = half_at(w[16]);
         s0 = d * (float) (int8_t) (w[16] >> 16);
         s1 = d * (float) (int8_t) (w[16] >> 24);
+    } else if constexpr (is_tqp(T)) {
+        // (STRATA_PF_FUSED_TQ=1) Gyro-L: the 16 steps' 15-bit states, each x = s * 0x9e3779b1 -> codebook point x >> 21, the first pair of the
+        // TQ2_T entry (two int8 of tq_lut_i8): two weights a step, two steps an int, in weight order as iq_kernels.cu tq_load_tqp packs them; one
+        // scale d * TQ_LUT_I8_SCALE for the block
+        const uint16_t* lut = (const uint16_t*) grid;
+        constexpr int K = tq_k(T);
+        // step 16 ib + j's state: bits rel .. rel + 15 of w[0..3], rel = (15 - j) K <= 15 K (so rel + 15 < 128), from word rel / 32 and the next one
+        // (constant shifts: j is unrolled); each int's two steps at once
+        auto point = [&](int j) {
+            const int rel = (15 - j) * K, i = rel >> 5, sh = rel & 31;
+            const uint32_t st = (w[i] >> sh) | (sh > 16 ? w[i + 1] << (32 - sh) : 0u);   // (sh <= 16: the 16 bits are inside w[i])
+            return ((st & 0x7FFFu) * 0x9e3779b1u) >> 21;
+        };
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q[j] = (uint32_t) lut[point(2 * j)] | ((uint32_t) lut[point(2 * j + 1)] << 16);
+        s0 = s1 = half_at(w[4]) * TQ_LUT_I8_SCALE;
     } else if constexpr (is_tq(T)) {
         // (STRATA_PF_FUSED_TQ=1) the 8 steps' 15-bit states, each x = s * 0x9e3779b1 -> codebook points x >> 21 and (x >> 10) & 2047, two
         // int8 each (tq_lut_i8 in shared memory): 4 weights a step, in weight order, as tq.cuh's tq_lane_to_q8 packs them for MMQ; one scale
@@ -3370,8 +3401,12 @@ struct DevInfo {
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
     bool q6k = false;   // sm_80+ with STRATA_PF_FUSED_Q6K=1: the Q6_K gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q6k = 1;    // the Q6_K gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
-    bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp)
+    bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp), or Turing with STRATA_PF_FUSED_SM75=1 STRATA_PF_FUSED_TQ=1 STRATA_PF_FUSED_SM75_TQ=1
+    bool t75_tq_w4 = false;   // Turing: all four 64-row (WW 4) trellis instances fit 64 KB and set up too (else t75_ww falls back to WW 2)
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
+    bool tqp = false;   // Gyro-L's pair-trellis kernels (TQP6 gate/up, TQP7 down) are set up: only with STRATA_PF_FUSED_TQ=1 set by the user (fused_tq::gyro_l_on), on sm_80+ or Turing (STRATA_PF_FUSED_SM75_TQ=1)
+    bool t75_tqp_w4 = false;   // Turing: their 64-row (WW 4) instances fit 64 KB and set up too
+    int occ_tqp_gu = 1, occ_tqp_d = 1;   // their blocks per multiprocessor (their own)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
 #endif
@@ -3432,6 +3467,20 @@ bool q6k_cuda_requested() {
 int tq_env() {
     static const int v = strata::prefill::fused_tq::env_value();
     return v;
+}
+// Gyro-L's rule (fused_tq::gyro_l_on): whether STRATA_PF_FUSED_TQ=1 is the user's, not the one a build without MMQ sets before main
+bool tq_gyro_l() {
+    static const bool v = strata::prefill::fused_tq::gyro_l_on(
+        tq_env(), strata::prefill::own_only_user_named("STRATA_PF_FUSED_TQ", std::getenv("STRATA_PF_FUSED_TQ")));
+    return v;
+}
+// STRATA_PF_FUSED_SM75_TQ on CUDA (opt-in, off by default; NOT in own_only_default_switches): "1" (first character '1') lets a
+// Turing (sm_75) card with STRATA_PF_FUSED_SM75=1 and STRATA_PF_FUSED_TQ=1 set up and take Gyro-S's TQK6 / TQK7 and Gyro-M's
+// TQ2_T / TQ2_T layers (and, with STRATA_PF_FUSED_TQ=1, Gyro-L's TQP6 / TQP7) on native_kernel (m8n8k16 int8 MMAs, ASTAGES_DEV 2: WW 2 uses 49,664 B and WW 4 uses 63,744 B, both within
+// Turing's 64 KB).  Anything else (unset, "0"): byte-for-byte today's path on every card.
+bool sm75_tq_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_TQ"); return v != nullptr && v[0] == '1'; }();
+    return on;
 }
 [[maybe_unused]] bool kq_on();   // STRATA_PF_FUSED_KQ (below): the HIP builds' reading of the switch (the CUDA builds decide in dev_info with fused_tile::kq_takes)
 template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
@@ -3636,6 +3685,37 @@ const DevInfo& dev_info() {
                 d.occ_kq8 = o10;
             }
         }
+        // Gyro trellis pairs on Turing (opt-in STRATA_PF_FUSED_SM75_TQ=1 beside STRATA_PF_FUSED_SM75=1 and STRATA_PF_FUSED_TQ=1):
+        // WW 2 (128x128, 49,664 B) must set up for all four instances; WW 4 (256x64, 63,744 B) is set up when it also fits 64 KB
+        // (else d.t75_tq_w4 stays false and t75_ww falls back to WW 2).  A failed WW 2 setup leaves d.tq false and layers on today's path.
+        if (int og = 1 << 20, od = 1 << 20; d.ok && sm75_tq_requested() && strata::prefill::fused_tq::on(tq_env(), d.s86, d.sms) &&
+            setup_ww<T_TQK6, true, 2>(og) && setup_ww<T_TQ2_T, true, 2>(og) &&
+            setup_ww<T_TQK7, false, 2>(od) && setup_ww<T_TQ2_T, false, 2>(od)) {
+            int og4 = og, od4 = od;
+            if (setup_ww<T_TQK6, true, 4>(og4) && setup_ww<T_TQ2_T, true, 4>(og4) &&
+                setup_ww<T_TQK7, false, 4>(od4) && setup_ww<T_TQ2_T, false, 4>(od4)) {
+                d.t75_tq_w4 = true;
+                og = og4;
+                od = od4;
+            }
+            d.tq = true;
+            d.occ_tq_gu = og;
+            d.occ_tq_d = od;
+        }
+        // Gyro-L's pair (TQP6 gate/up, TQP7 down) on Turing: only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on) beside STRATA_PF_FUSED_SM75_TQ=1; its own
+        // instances and occupancy, set up as the pairs above (WW 2 or nothing; WW 4 when it fits too)
+        if (int og = 1 << 20, od = 1 << 20; d.ok && sm75_tq_requested() && tq_gyro_l() &&
+            setup_ww<T_TQP6, true, 2>(og) && setup_ww<T_TQP7, false, 2>(od)) {
+            int og4 = og, od4 = od;
+            if (setup_ww<T_TQP6, true, 4>(og4) && setup_ww<T_TQP7, false, 4>(od4)) {
+                d.t75_tqp_w4 = true;
+                og = og4;
+                od = od4;
+            }
+            d.tqp = true;
+            d.occ_tqp_gu = og;
+            d.occ_tqp_d = od;
+        }
         d.occ = d.ok ? occ : 1;
         cudaGetLastError();
         return d;
@@ -3719,6 +3799,12 @@ const DevInfo& dev_info() {
         d.tq = true;
         d.occ_tq_gu = og;
         d.occ_tq_d = od;
+    }
+    // Gyro-L's pair (TQP6 gate/up, TQP7 down): only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on: no gate series), its own instances and occupancy
+    if (int og = 1 << 20, od = 1 << 20; d.ok && tq_gyro_l() && setup_one<T_TQP6, true>(og) && setup_one<T_TQP7, false>(od)) {
+        d.tqp = true;
+        d.occ_tqp_gu = og;
+        d.occ_tqp_d = od;
     }
     // NVFP4 (ModelOpt packs: gate/up and down both NVFP4): 64-value blocks, a scale per 16 values on the per-16 path, the per-expert scales on the FP32 products.  Set up on every
     // sm_80+ card; native_supported decides which layers take it (STRATA_PF_FUSED=1 as given or as a build without MMQ sets it, STRATA_PREFILL_NVFP4 unset or w4a8).
@@ -3808,6 +3894,7 @@ bool gu_covered(int t) {
            || (t == T_Q8_0 && dev_info().q8gu)                      // STRATA_PF_FUSED_Q8GU=1 and its kernels set up
            || (t == T_Q6_K && dev_info().q6k)                       // STRATA_PF_FUSED_Q6K=1 and its kernels set up
            || ((t == T_TQK6 || t == T_TQ2_T) && dev_info().tq)      // the trellis kernels set up (default on sm_86 with 80+ SMs, or STRATA_PF_FUSED_TQ=1)
+           || (t == T_TQP6 && dev_info().tqp)                       // Gyro-L's pair-trellis kernels set up (STRATA_PF_FUSED_TQ=1)
            || (t == T_NVFP4 && dev_info().nvfp4)                    // the NVFP4 kernels set up (native_supported: the NVFP4 / NVFP4 pair, its switches)
 #endif
 #if defined(__HIPCC__)
@@ -3963,6 +4050,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_IQ4_XS) return d.iq4xs_d;
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
+    if (t == T_TQP7) return d.tqp;                  // (Gyro-L: behind a TQP6 gate/up only)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
     if (t == T_Q8_0) return d.kq8 || d.q8d || d.q8gu || d.q6k;   // STRATA_PF_FUSED_KQ=1, A2 (behind a K-quant gate/up), STRATA_PF_FUSED_Q8D=1 (behind an i-quant one), _Q8GU=1 (behind a Q8_0 one) or _Q6K=1 (behind a Q6_K one): native_supported
 #endif
@@ -3973,17 +4061,23 @@ bool d_covered_on(int t, const DevInfo& d) {
 #if !defined(__HIPCC__)
 // Turing: whether the pair has set-up kernels here - the canonical Q2_0 pair, or an i-quant gate/up of kT75Formats (t75_set) with an IQ4_NL (t75_set) or Q2_0 down
 // (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0)
+// (and the Gyro trellis pairs: TQK6 / TQK7 and TQ2_T / TQ2_T on d.tq, Gyro-L's TQP6 / TQP7 on d.tqp)
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
     if (gu_type == T_Q2_0) return d_type == T_Q2_0;
     if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
     if (gu_type == T_Q6_K) return d.q6k && d_type == T_Q8_0;
     if (gu_type == T_Q8_0) return d.q8gu && d_type == T_Q8_0;
+    if (is_tqp(gu_type) || is_tqp(d_type)) return d.tqp && gu_type == T_TQP6 && d_type == T_TQP7;   // Gyro-L (STRATA_PF_FUSED_TQ=1: fused_tq::gyro_l_on)
+    if (is_tq(gu_type) || is_tq(d_type))
+        return d.tq && ((gu_type == T_TQK6 && d_type == T_TQK7) || (gu_type == T_TQ2_T && d_type == T_TQ2_T && strata::prefill::fused_tq::gyro_m_on(tq_env())));
     if (t75_bit(gu_type, true) == 0 || (d.t75_set & t75_bit(gu_type, true)) == 0) return false;
     return d_type == T_Q2_0 || (d_type == T_Q8_0 && d.q8d) || (t75_bit(d_type, false) != 0 && (d.t75_set & t75_bit(d_type, false)) != 0);
 }
 // Turing: the instances a launch can run.  The 64-row (WW 4) instance of a format that did not fit 64 KB does not exist, so such a launch takes the 128-row one
 int t75_ww(const DevInfo& d, const NativeGeom& g, int ww) {
     if (ww != 4) return ww;
+    if (is_tqp(g.gu_type) || is_tqp(g.d_type)) return d.t75_tqp_w4 ? 4 : 2;
+    if (is_tq(g.gu_type) || is_tq(g.d_type)) return d.t75_tq_w4 ? 4 : 2;
     const bool gu4 = g.gu_type == T_Q2_0 || (d.t75_w4 & t75_bit(g.gu_type, true)) != 0;
     const bool d4 = g.d_type == T_Q2_0 || (d.t75_w4 & t75_bit(g.d_type, false)) != 0;
     return gu4 && d4 ? 4 : 2;
@@ -4214,7 +4308,7 @@ bool native_supported(int gu_type, int d_type) {
         // (kKqDownGeo: UD-Q6_K_XL / UD-Q6_K, a Q6_K gate/up with a Q6_K down, on the Q6_K down instance of the K-quant set (d.kqd); no minimum, so no code sums are read)
         return (d_type == T_Q8_0 || (kKqDownGeo && d_type == T_Q6_K && d.kqd)) && d.ok && d.q6k && d.occ_nt <= 0 && !d.ws;
     }
-    // The trellis pairs (phase 4; default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ card; d.tq): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T only, same conditions.  (A trellis
+    // The trellis pairs (phase 4; default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ card, or Turing with STRATA_PF_FUSED_SM75=1 STRATA_PF_FUSED_TQ=1 STRATA_PF_FUSED_SM75_TQ=1; d.tq): Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T only, same conditions; Gyro-L's TQP6 / TQP7 with STRATA_PF_FUSED_TQ=1 only (d.tqp).  (A trellis
     // down behind any other gate/up, or the reverse: MMQ.)
     if (is_tq(gu_type) || is_tq(d_type)) {
         // the compiled geometry must suit the trellis path: whole 128-value blocks along both K, and (a folded down) the FP32 H of a row,
@@ -4224,7 +4318,9 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         // Gyro-S's pair follows the default rule (d.tq); Gyro-M's TQ2_T / TQ2_T has no gate series yet: only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_m_on)
         const bool pair = (gu_type == T_TQK6 && d_type == T_TQK7) || (gu_type == T_TQ2_T && d_type == T_TQ2_T && strata::prefill::fused_tq::gyro_m_on(tq_env()));
-        return geo_ok && pair && d.ok && d.tq && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        // Gyro-L's TQP6 / TQP7: its own kernels (d.tqp), set up only with STRATA_PF_FUSED_TQ=1 (fused_tq::gyro_l_on)
+        const bool gyro_l = gu_type == T_TQP6 && d_type == T_TQP7 && d.tqp;
+        return geo_ok && ((pair && d.tq) || gyro_l) && d.ok && d.occ_nt <= 0 && !d.ws;
     }
     // NVFP4 (ModelOpt packs), the NVFP4 / NVFP4 pair only (a mixed pair keeps MMQ or the FP16 path): taken when STRATA_PF_FUSED is 1 AS SET (by the user, or by a build without MMQ, whose
     // start-up sets it) - so a build with MMQ keeps its MMQ w4a8 default unless the switch is given - and STRATA_PREFILL_NVFP4 is unset or w4a8 (fp16 asks for the exact reference
@@ -4785,6 +4881,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             launch<T_TQ2_T, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_tq_gu), b, g, tb,
                                   xa, src, ha, g_rot_on ? dm : nullptr, s);
             break;
+        case T_TQP6:   // (Gyro-L, STRATA_PF_FUSED_TQ=1: gu_covered checked d.tqp above; native_supported pairs it with a TQP7 down)
+            launch<T_TQP6, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_tqp_gu), b, g, tb,
+                                 xa, src, ha, g_rot_on ? dm : nullptr, s);
+            break;
 #endif
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
@@ -4818,13 +4918,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (kKqDownGeo && g.d_type == T_Q6_K) {   // a Q6_K gate/up (UD-Q6_K_XL) with a Q6_K down (kqd_pair checked d.kqd above): the K-quant set's Q6_K down instance and occupancy
         const unsigned g6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd6);
         launch<T_Q6_K, false>(ww, g6, b, g, tb, ha, src, nullptr, dm, s);
-    } else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // STRATA_PF_FUSED_TQ=1 (d_covered_on checked d.tq above); their own occupancy
+    } else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T || g.d_type == T_TQP7) {   // STRATA_PF_FUSED_TQ=1 (d_covered_on checked d.tq / d.tqp above); their own occupancy
         if (g_rot_on) {   // a folded down (set_down_rotation): the FP32 H rows of this call's experts (in dm), rotated and quantized into ha
             const int64_t nw = n * (D_ROWS_K / 128);
             rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha);
         }
-        const unsigned gt = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_tq_d);
+        const unsigned gt = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_TQP7 ? d.occ_tqp_d : d.occ_tq_d));
         if (g.d_type == T_TQK7) launch<T_TQK7, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s);
+        else if (g.d_type == T_TQP7) launch<T_TQP7, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s);
         else launch<T_TQ2_T, false>(ww, gt, b, g, tb, ha, src, nullptr, dm, s);
     } else if constexpr (D_ROWS_K % 256 == 0) {
         if (g.d_type == T_IQ4_XS) {
