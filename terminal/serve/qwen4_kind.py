@@ -331,12 +331,20 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
+            min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
-                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv)
+                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
+                                                 min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None)
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            if "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all") and "--mtp-draft-vocab" not in args:
+                from strata_control import drafting                                 # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                vocab = drafting.vocab_path(args)
+                if vocab is not None:
+                    args += ["--mtp-draft-vocab", str(vocab)]
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
