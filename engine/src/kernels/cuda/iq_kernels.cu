@@ -4074,7 +4074,7 @@ bool tq_sub8_on() {
     return on && g_stage_grid && !g_no_sub16_gu && !tq_stage_on();
 #endif
 }
-// STRATA_TQ_SUB8_Q4: the 8-lane trellis rows at Qwen4-35B-A3B's expert widths too (gate/up rows of 128 packed blocks, as
+// STRATA_TQ_SUB8_Q4: the 8-lane trellis rows at Qwen4-35B-A3B's expert widths too (gate/up rows of 128 dot calls, as
 // TQ2_T / TQK6 at n_embd 2048; down at n_ff 512 for TQ2_T and TQK7), where tq_sub8_on() holds; bitwise the full-warp rows'
 // sums.  Default on only for TQ2_T (type 144) on sm_75, the case measured faster (Gyro-M, RTX 2080 Ti); 1 turns it on for
 // TQK6 / TQK7 and on any other card (measured +4% at one chat on an RTX 4090), 0 off.

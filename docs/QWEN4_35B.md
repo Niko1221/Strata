@@ -482,7 +482,7 @@ Run them with section 3's config and `--pack pack-gyro-m`, `--native` / `--nativ
 
 | Switch | Default | What it does | Exact? |
 | --- | --- | --- | --- |
-| `STRATA_TQ_SUB8_Q4` | on for TQ2_T on sm_75, the one case measured faster; `1` turns it on for TQK6 / TQK7 and on other CUDA cards, `0` off | 8-lane rows for trellis gate/up rows of 128 dot calls (TQ2_T and TQK6 at n_embd 2048) and an 8-lane down kernel for TQ2_T and TQK7 at n_ff 512. Of these files only Gyro-M uses it | yes, bitwise |
+| `STRATA_TQ_SUB8_Q4` | on for TQ2_T on sm_75, the one case measured faster; `1` turns it on for TQK6 / TQK7 and on other CUDA cards, `0` off | 8-lane rows for trellis gate/up rows of 128 dot calls (TQ2_T and TQK6 at n_embd 2048) and an 8-lane down kernel for TQ2_T and TQK7 at n_ff 512 (`1` acts only where the existing 8-lane rows can run). Of these files only Gyro-M uses it | yes, bitwise (checked on TQ2_T; no file here has TQK6 / TQK7, untested) |
 | `STRATA_NEON_MMVQ=1` | off | on sm_75 only: interleaved matrix-vector kernels (Q8_0, IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K) at the shapes `mmvq_il_parity --bench` measured faster; `STRATA_NEON_Q8=0` keeps them but turns off the Q8_0 one | yes, bitwise |
 | `STRATA_NEON_GR_Q8=1` | off | one Q8_0 read for the hyper-connection and its inject copy; tuned on sm_75 and only compared there, though not limited to it | bitwise on sm_75 |
 | `STRATA_PF_FUSED_SM75_TQ=1`, with `STRATA_PF_FUSED_SM75=1` and `STRATA_PF_FUSED_TQ=1` | off | on sm_75, the TQ2_T, TQK6 and TQK7 expert pairs read prompts on the fused int8 kernels (Gyro-L's TQP6 / TQP7 are not taken) | no (int8 activations) |
@@ -531,8 +531,8 @@ instead of 146 of 150, long context 20 of 20 for both.  That cost is why it stay
 run config for every row, each row adding one change to the row above.  One chat = median tok/s of 16 agentic tasks;
 "after long prompts" = mean decode tok/s of the 128 tokens written after each of three prompts (20.6k, 23.0k and 65.9k
 tokens); then the mean time to read a prompt of each size (first pass).  Where a cell has more numbers, they are
-separate server starts of the same build, in two passes the same night; the same row moved by up to 5.5% between passes
-(PR defaults: 140.6 and 148.4), so smaller differences are noise.
+separate server starts of the same build, in two passes the same night; the same row moved by up to about 5.5% between passes
+(PR defaults: 140.6 and 148.4; Gyro-L main 106.2 to 112.2), so smaller differences are noise.
 
 | Gyro-M | one chat | after long prompts | ~150-token prompt | ~1,000-token prompt | ~22k-token prompt | ~61k-token prompt |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -553,7 +553,8 @@ separate server starts of the same build, in two passes the same night; the same
 
 Gyro-L reads prompts at main's speed in every row (its TQP6 / TQP7 experts are not on the fused kernels).
 `--mtp-q4 head` and `STRATA_BATCH_DRAFT_OVERLAP` gave nothing measurable on Gyro-M here (one chat, where the overlap has
-no second slot to wait on) or at four chats on the 4090.  The long-prompt answers are no
+no second slot to wait on).  At four chats on the 4090 the overlap was inside noise, and `--mtp-q4 head` measured +3% in one
+test and the same speed in a second.  The long-prompt answers are no
 exactness check: they change between server starts of the same build, main included (main on 1 of its 8 starts,
 the PR's exact rows on 3 of 11; too few to tell apart).  Exactness rests on the KLD and capability rows above.
 
