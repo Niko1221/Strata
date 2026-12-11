@@ -162,3 +162,50 @@ Keep the public native `open(strata_path, ...)` behavior as-is. Internally, let 
 The cache descriptor/request path must also become span-aware. A callback alone is insufficient because current `demand_begin()` and `prefetch_hint()` derive one aligned contiguous file range from `file_off/body_bytes/dn_off`. GGUF requests must instead enqueue the validated gate/up/down spans through `make_three_proj()`, preserving each source ID, source offset and destination offset. Native requests should continue using the existing contiguous split path.
 
 This keeps one implementation of slot ownership and scheduler policy, but it does require a carefully isolated second request-construction path. Do not force GGUF mappings through native sector alignment or padded reads. The first implementation should keep prefetch disabled for GGUF until its split-span cancellation and accounting behavior has dedicated tests.
+
+
+## 12. Concrete descriptor contract derived from the current GGUF reader
+
+The current reader exposes enough information to build stable descriptors without retaining tensor pointers as the descriptor itself:
+
+- `GgufModel::find(name, &shard_index)` returns both the tensor metadata and the owning shard index.
+- `TensorInfo` contains `shape`, `type` and a shard-relative `offset`.
+- `GgufFile` exposes `data_start()`, `file_size()` and `tensor_data()`.
+- `GgufModel::in_bounds(tensor, shard_index)` checks the computed payload size against the shard's data region.
+- The absolute byte offset for the source reader is therefore `shard.data_start() + tensor.offset`; it is not the virtual pointer value and not an offset into a hypothetical native Section 4.
+
+A descriptor should contain a fixed three-entry projection array. Each entry should carry at least:
+
+- source ID (an index into an immutable per-model shard/source table);
+- absolute source byte offset;
+- byte length;
+- destination byte offset in the canonical expert body;
+- quantization type and validated tensor geometry (or a stable reference to immutable validated metadata).
+
+The enclosing expert descriptor should carry the expert key/layer/expert index, total canonical body bytes, canonical down offset, format/representation flags, and a descriptor-generation or model identity to prevent reuse across a reloaded model. Do not store raw mapped pointers in the descriptor. The source table owns the `GgufModel` and its shard mappings.
+
+### Descriptor construction rules
+
+For each projection tensor, construction must:
+
+1. Resolve the tensor name through `find(name, &shard_index)` and reject missing tensors or an invalid shard index.
+2. Require `in_bounds(tensor, shard_index)` and a nonzero `tensor_payload_bytes(tensor)`.
+3. Validate the expected rank, dimensions, expert count and exact quantization type against the active Inkling model configuration; do not infer geometry from the pointer or stride alone.
+4. Require the total payload to divide exactly by the physical expert count. Compute per-expert stride only after this check.
+5. Compute `tensor.offset + expert_index * per_expert_stride` with checked multiplication/addition, then add `data_start()` with checked addition. Verify the resulting span remains inside that shard's file size.
+6. Validate destination ranges with checked arithmetic: every non-empty destination span must lie within `body_bytes`, and the three destination ranges must not overlap unless a format explicitly defines an alias (the initial implementation should reject aliases).
+7. Verify per-expert byte sizes are compatible with the quantization block geometry and exactly match the canonical body layout expected by the consumer. No padding, conversion or repacking is implicit in this reader.
+
+### Fused gate/up and readiness semantics
+
+The current loader has both separate gate/up tensors and a fused `ffn_gate_up_exps.weight` form. For separate tensors, spans 0 and 1 map to gate and up respectively, and span 2 maps to down. For a validated fused tensor, span 0 carries the complete fused gate+up payload, span 1 is an empty span, and span 2 carries down. This matches the scheduler's current three-slot readiness model: an empty span is completed successfully, so `wait_gate_up()` still waits for both readiness flags. The fused tensor's geometry and byte layout must be checked against the exact consumer expectation; do not split its bytes into two invented offsets.
+
+The canonical destination offsets must match the current loader's 32-byte expert header and its computed `dn_offset`: gate starts after the header, separate up follows gate, and down starts at `dn_offset`. These offsets must be derived from the validated canonical body layout, not guessed from tensor ordering.
+
+### Initial eligibility gate
+
+The initial streaming path should accept only raw expert payloads whose quantization type and layout are already consumed directly by the current CUDA expert path, with exact byte parity to the resident loader. Keep NVFP4-to-SF4 conversion, any scale-dependent repacking, unsupported fused layouts, and any tensor needing transformation on the existing resident path. In particular, the loader's current `is_nvfp4_to_sf4` branch is a conversion path, not evidence that the source NVFP4 bytes can be streamed directly as SF4.
+
+### Source-table and lifetime invariant
+
+Assign source IDs by immutable shard-table position for the lifetime of one loaded model. The reader must reject negative/out-of-range IDs and check `offset <= file_size` and `bytes <= file_size - offset` before touching the mapping. A model reload creates a new source-table identity; requests/descriptors from the previous generation must be rejected or drained before the old model is destroyed. The reader's shared owner must outlive all scheduler callbacks, and shutdown order remains: stop new submissions, stop/join scheduler workers, then release the source table and mappings.
