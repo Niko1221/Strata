@@ -131,11 +131,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/fitq/fitq_tu_load.cu
       src/kernels/cuda/fitq/fitq_tu_rot.cu
       src/kernels/cuda/fitq/fitq_tu_moe.cu
+      src/kernels/cuda/fitq/fitq_tu_dense.cu
       src/kernels/cuda/fitq_engine.cu)
     target_include_directories(strata_fitq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/fitq)
     target_compile_definitions(strata_fitq PUBLIC STRATA_HAVE_FITQ=1)
-    target_link_libraries(strata_fitq PUBLIC strata_core ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_fitq PUBLIC strata_core ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
     target_link_libraries(strata_kernels PUBLIC strata_fitq)
     if(STRATA_BUILD_TESTS)
       add_executable(fitq_parity_test src/kernels/fitq_parity_test.cpp)

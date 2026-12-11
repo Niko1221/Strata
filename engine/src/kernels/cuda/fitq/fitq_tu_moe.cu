@@ -52,4 +52,39 @@ void launch_moe_pre4_t16_out(int grid_ctas, const tf_fitq::Seg* segs, const uint
         segs, codes, live, per_u, y_f32, ldy, members, hdn_base);
 }
 
+
+void launch_moe_selfplan_seg_fast(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                                  ::MoeMix mx_gu, ::MoeMix mx_dn,
+                                  int single_gu, int single_dn,
+                                  uint8_t* codes_gu, uint8_t* codes_dn, int* live_out,
+                                  int seg_tok, cudaStream_t s) {
+    tf_fitq_moe_selfplan_seg_fast<<<1, 256, 0, s>>>(
+        p, gu, dn, mx_gu, mx_dn, single_gu, single_dn, codes_gu, codes_dn, live_out, seg_tok);
+}
+
+void launch_moe_pre4_t64_rf(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                            const int* live, int per_u, cudaStream_t s) {
+    tf_fitq_moe_pre4_mix_t6_o4_rf<<<grid_ctas, 128, tf_fitq::Pre4W3::SMEM_T6, s>>>(segs, codes, live, per_u);
+}
+
+void launch_moe_pre4_t64_out(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                             const int* live, int per_u, float* y_f32, int ldy,
+                             const int* members, const uint16_t* hdn_base, cudaStream_t s) {
+    tf_fitq_moe_pre4_mix_t6_o4_out<<<grid_ctas, 128, tf_fitq::Pre4W3::SMEM_T6, s>>>(
+        segs, codes, live, per_u, y_f32, ldy, members, hdn_base);
+}
+
+void launch_moe_pre8_t128_rf(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                             const int* live, int per_u, cudaStream_t s) {
+    tf_fitq_moe_pre8_mix_t6_rf<<<grid_ctas, 256, tf_fitq::Pre8W3::SMEM_T6, s>>>(segs, codes, live, per_u);
+}
+
+void launch_moe_pre8_t128_out(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                              const int* live, int per_u, float* y_f32, int ldy,
+                              const int* members, const uint16_t* hdn_base, cudaStream_t s) {
+    tf_fitq_moe_pre8_mix_t6_out<<<grid_ctas, 256, tf_fitq::Pre8W3::SMEM_T6, s>>>(
+        segs, codes, live, per_u, y_f32, ldy, members, hdn_base);
+}
+
 }  // namespace strata::kernels::fitq_detail
+

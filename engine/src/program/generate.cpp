@@ -40,6 +40,9 @@
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_dense.hpp"
+#endif
 #include "strata/core/watchdog_limits.hpp"
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
@@ -4761,6 +4764,40 @@ int main(int argc, char** argv) {
                 strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
 #endif
                 strata::core::apply_spec_adapt_default(m0, n0);
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (m0 == 8 && n0 == 6) {
+                    const char* sp = std::getenv("STRATA_SM86_PERF");
+                    if (!(sp && sp[0] == '0')) {
+                        auto set_def = [](const char* k, const char* v) {
+                            if (std::getenv(k) == nullptr) {
+#ifdef _WIN32
+                                _putenv_s(k, v);
+#else
+                                setenv(k, v, 0);
+#endif
+                            }
+                        };
+                        // Universal sm_86 INT8/fusion defaults (win on both stock and gpu-unlock cards, better KL than Q8_0!)
+                        set_def("STRATA_FITQ_NATIVE_DENSE", "1");
+                        set_def("STRATA_QSA_I8_V4", "1");
+                        set_def("STRATA_PF_HC_REGION", "1");
+                        set_def("STRATA_CVEC_FUSE", "1");
+                        set_def("STRATA_TOPK_WIDE_V2", "1");
+                        const char* up = std::getenv("STRATA_SM86_UNLOCK_PROBE");
+                        if (!(up && up[0] == '0')) {
+                            const double tflops = strata::kernels::fitq_probe_sm86_bf16_tflops();
+                            if (tflops >= 65.0) {
+                                set_def("STRATA_GDN_TC", "1");
+                                set_def("STRATA_SELECT_F16", "3");
+                                std::fprintf(stderr, "strata: sm_86 BF16-FP32acc probe: %.1f TFLOPS (gpu-unlock detected) -> GDN_TC=1 SELECT_F16=3\n", tflops);
+                            } else if (tflops > 0.0) {
+                                set_def("STRATA_SELECT_TC_V2", "1");
+                                std::fprintf(stderr, "strata: sm_86 BF16-FP32acc probe: %.1f TFLOPS (stock sm_86) -> SELECT_TC_V2=1\n", tflops);
+                            }
+                        }
+                    }
+                }
+#endif
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
                 // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user

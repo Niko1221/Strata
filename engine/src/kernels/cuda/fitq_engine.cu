@@ -750,8 +750,13 @@ bool FitqMoeStore::load(const strata::core::FitqFile& file,
     cudaStreamDestroy(cs);
     cudaFree(d_stage);
 
-    // Allocate shared CUDA-graph-safe Work scratch (sized for max_chunk_ = 320 tokens)
-    max_chunk_ = 320;
+    // Allocate shared CUDA-graph-safe Work scratch (default 4096 when native dense frees 489 MiB VRAM, else 2048)
+    const char* nd_env = std::getenv("STRATA_FITQ_NATIVE_DENSE");
+    max_chunk_ = (nd_env != nullptr && nd_env[0] != '\0' && nd_env[0] != '0') ? 4096 : 2048;
+    if (const char* ev = std::getenv("STRATA_FITQ_MOE_CHUNK"); ev != nullptr && ev[0] != '\0') {
+        const int v = std::atoi(ev);
+        if (v >= 64 && v <= 4096) max_chunk_ = v;
+    }
     const size_t pairs = static_cast<size_t>(max_chunk_) * static_cast<size_t>(topk_);
     max_nseg_ = static_cast<int>(std::min<size_t>(pairs, static_cast<size_t>(n_experts_ + 1)) + pairs / 16u);
     constexpr size_t kKsSlots = 1024;
@@ -879,7 +884,24 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
         float* y_ptr = parts_out + static_cast<size_t>(t0) * static_cast<size_t>(topk_) * static_cast<size_t>(dims_);
 
         const int npairs = m * topk_;
-        const int nseg = std::min(npairs, n_experts_ + 1) + npairs / 16;
+        // Select MoE prefill segment size: TOK=16 (decode/small verify), TOK=64 (Pre4W3), TOK=128 (Pre8W3)
+        static const int env_seg = []() -> int {
+            const char* e = std::getenv("STRATA_FITQ_MOE_SEG");
+            if (!e || !e[0]) return 0; // auto
+            const int v = std::atoi(e);
+            return (v == 16 || v == 64 || v == 128) ? v : 0;
+        }();
+        bool has_plain8 = false;
+        for (int i = 0; i < ld.ngu; ++i) if (ld.gu_codes[i] > 6) has_plain8 = true;
+        for (int i = 0; i < ld.ndn; ++i) if (ld.dn_codes[i] > 6) has_plain8 = true;
+        int seg_tok = 16;
+        if (!has_plain8 && m >= 64) {
+            if (env_seg == 16) seg_tok = 16;
+            else if (env_seg == 64) seg_tok = 64;
+            else if (env_seg == 128) seg_tok = 128;
+            else seg_tok = 64;
+        }
+        const int nseg = std::min(npairs, n_experts_ + 1) + npairs / seg_tok;
 
         tf_fitq::MoePlan p{};
         p.items = nullptr;
@@ -900,9 +922,15 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
                 reinterpret_cast<const uint32_t*>(ld.dn_signs), ld.dn_sstride,
                 topk_, ld.single_gu, ld.single_dn, ld.dn_rot_in, cs);
         } else {
-            fitq_detail::launch_moe_selfplan_t16_fast(
-                p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
-                d_codes_gu_, d_codes_dn_, d_live_, cs);
+            if (seg_tok == 16) {
+                fitq_detail::launch_moe_selfplan_t16_fast(
+                    p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
+                    d_codes_gu_, d_codes_dn_, d_live_, cs);
+            } else {
+                fitq_detail::launch_moe_selfplan_seg_fast(
+                    p, gu, dn, mx_gu, mx_dn, ld.single_gu, ld.single_dn,
+                    d_codes_gu_, d_codes_dn_, d_live_, seg_tok, cs);
+            }
 
             fitq_detail::launch_rot_2048_16(
                 m, x_ptr, dims_, dims_,
@@ -910,9 +938,19 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
                 d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
 
             const int gu_per_u = gu_n128 / 128;
-            fitq_detail::launch_moe_pre4_t16_rf(
-                nseg * gu_per_u, static_cast<const tf_fitq::Seg*>(d_segs_gu_),
-                d_codes_gu_, d_live_, gu_per_u, cs);
+            if (seg_tok == 128) {
+                fitq_detail::launch_moe_pre8_t128_rf(
+                    nseg * gu_per_u, static_cast<const tf_fitq::Seg*>(d_segs_gu_),
+                    d_codes_gu_, d_live_, gu_per_u, cs);
+            } else if (seg_tok == 64) {
+                fitq_detail::launch_moe_pre4_t64_rf(
+                    nseg * gu_per_u, static_cast<const tf_fitq::Seg*>(d_segs_gu_),
+                    d_codes_gu_, d_live_, gu_per_u, cs);
+            } else {
+                fitq_detail::launch_moe_pre4_t16_rf(
+                    nseg * gu_per_u, static_cast<const tf_fitq::Seg*>(d_segs_gu_),
+                    d_codes_gu_, d_live_, gu_per_u, cs);
+            }
 
             if (ld.dn_rot_in == 512) {
                 fitq_detail::launch_moe_act_r512_fast(
@@ -927,9 +965,19 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
             }
 
             const int dn_per_u = dn_n128 / 128;
-            fitq_detail::launch_moe_pre4_t16_out(
-                nseg * dn_per_u, static_cast<const tf_fitq::Seg*>(d_segs_dn_),
-                d_codes_dn_, d_live_, dn_per_u, y_ptr, dims_, d_members_, d_hdn_base_, cs);
+            if (seg_tok == 128) {
+                fitq_detail::launch_moe_pre8_t128_out(
+                    nseg * dn_per_u, static_cast<const tf_fitq::Seg*>(d_segs_dn_),
+                    d_codes_dn_, d_live_, dn_per_u, y_ptr, dims_, d_members_, d_hdn_base_, cs);
+            } else if (seg_tok == 64) {
+                fitq_detail::launch_moe_pre4_t64_out(
+                    nseg * dn_per_u, static_cast<const tf_fitq::Seg*>(d_segs_dn_),
+                    d_codes_dn_, d_live_, dn_per_u, y_ptr, dims_, d_members_, d_hdn_base_, cs);
+            } else {
+                fitq_detail::launch_moe_pre4_t16_out(
+                    nseg * dn_per_u, static_cast<const tf_fitq::Seg*>(d_segs_dn_),
+                    d_codes_dn_, d_live_, dn_per_u, y_ptr, dims_, d_members_, d_hdn_base_, cs);
+            }
         }
     }
 }

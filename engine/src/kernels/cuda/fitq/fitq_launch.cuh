@@ -49,4 +49,26 @@ void launch_moe_pre4_t16_out(int grid_ctas, const tf_fitq::Seg* segs, const uint
                              const int* live, int per_u, float* y_f32, int ldy,
                              const int* members, const uint16_t* hdn_base, cudaStream_t s);
 
+
+void launch_moe_selfplan_seg_fast(tf_fitq::MoePlan p, tf_fitq::MoeSide gu, tf_fitq::MoeSide dn,
+                                  ::MoeMix mx_gu, ::MoeMix mx_dn,
+                                  int single_gu, int single_dn,
+                                  uint8_t* codes_gu, uint8_t* codes_dn, int* live_out,
+                                  int seg_tok, cudaStream_t s);
+
+void launch_moe_pre4_t64_rf(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                            const int* live, int per_u, cudaStream_t s);
+
+void launch_moe_pre4_t64_out(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                             const int* live, int per_u, float* y_f32, int ldy,
+                             const int* members, const uint16_t* hdn_base, cudaStream_t s);
+
+void launch_moe_pre8_t128_rf(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                             const int* live, int per_u, cudaStream_t s);
+
+void launch_moe_pre8_t128_out(int grid_ctas, const tf_fitq::Seg* segs, const uint8_t* codes,
+                              const int* live, int per_u, float* y_f32, int ldy,
+                              const int* members, const uint16_t* hdn_base, cudaStream_t s);
+
 }  // namespace strata::kernels::fitq_detail
+

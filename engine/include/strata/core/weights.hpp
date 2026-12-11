@@ -31,7 +31,11 @@
 #include <map>
 #include <set>
 #include <string>
+#include <deque>
 #include <vector>
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_dense.hpp"
+#endif
 
 namespace strata::core {
 class FitqFile;
@@ -107,6 +111,8 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// Native FITQ dense descriptor (FitqDenseTensor*, owned by WeightTable).
+    const void* fitq_dense = nullptr;
 };
 
 struct LoadReport {
@@ -166,6 +172,9 @@ public:
 private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
+#ifdef STRATA_HAVE_FITQ
+    std::deque<strata::kernels::FitqDenseTensor> fitq_dense_descs_;
+#endif
     LoadReport report_;
     std::string pack_dir_;
 };

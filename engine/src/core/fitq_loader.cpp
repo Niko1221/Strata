@@ -6,6 +6,7 @@
 
 #ifdef STRATA_HAVE_FITQ
 #include "strata/kernels/fitq_engine.hpp"
+#include "strata/kernels/fitq_dense.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 
@@ -86,6 +87,42 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
 inline uint64_t q8_0_bytes(int64_t n_rows, int64_t n_cols) {
     return static_cast<uint64_t>((n_rows * n_cols) / 32) * 34ull;
 }
+
+bool fitq_native_dense_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_FITQ_NATIVE_DENSE");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    return on;
+}
+
+bool fitq_tensor_supports_native_dense(const FitqTensor* t, int64_t ne0, int64_t ne1) {
+    static const std::string nd_skip = [] {
+        const char* e = std::getenv("STRATA_FITQ_NATIVE_DENSE_SKIP");
+        return e ? std::string(e) : std::string();
+    }();
+    if (t && !nd_skip.empty() && t->name.find(nd_skip) != std::string::npos) return false;
+    if (!t || !fitq_native_dense_enabled()) return false;
+    if (t->rot_out != 128) return false;
+    if (t->rot_in != static_cast<uint32_t>(ne0) || (ne0 != 2048 && ne0 != 4096)) return false;
+    if ((ne1 % 128) != 0) return false;
+    if (t->kind == FitqKind::Packed && (t->code == FitqCode::T4 || t->code == FitqCode::T5 || t->code == FitqCode::T6) && t->streams.present() && t->s_row.present()) return true;
+    if (t->kind == FitqKind::Plain8 && t->u8.present() && t->s_row.present()) return true;
+    return false;
+}
+
+uint64_t fitq_native_dense_bytes(const FitqFile& file, const std::string& name, int64_t ne0, int64_t ne1) {
+    const FitqTensor* t = file.find(name);
+    if (!fitq_tensor_supports_native_dense(t, ne0, ne1)) return q8_0_bytes(ne1, ne0);
+    const int code = (t->kind == FitqKind::Plain8) ? 7 : static_cast<int>(t->code);
+    uint64_t sz = align_up(strata::kernels::fitq_dense_tile_bytes(static_cast<int>(ne1), static_cast<int>(ne0), code));
+    sz += align_up(static_cast<uint64_t>(ne1) * 2ull);  // s_row fp16
+    sz += align_up(static_cast<uint64_t>(ne0 / 8));     // isign bits (upper bound)
+    if (t->out_signs.present()) sz += align_up(static_cast<uint64_t>(ne1 / 8)); // osign bits
+    return sz;
+}
+
+
 
 bool read_exact_f32(const FitqFile& file, const std::string& name, int64_t expected_elems,
                     std::vector<float>& out, std::string& err) {
@@ -183,9 +220,10 @@ bool WeightTable::fitq_pool_bytes(const FitqFile& file, int n_layers, uint64_t& 
             add(8192ull * 4ull * 4ull);   // ssm_conv1d (F32)
             add(32ull * 2048ull * 2ull);  // ssm_alpha (BF16)
             add(32ull * 2048ull * 2ull);  // ssm_beta (BF16)
-            add(q8_0_bytes(8192, 2048));  // attn_qkv (Q8_0)
-            add(q8_0_bytes(4096, 2048));  // attn_gate (Q8_0)
-            add(q8_0_bytes(2048, 4096));  // ssm_out (Q8_0)
+            const std::string fp_p = "model.language_model.layers." + std::to_string(L) + ".";
+            add(fitq_native_dense_bytes(file, fp_p + "linear_attn.in_proj_qkv.weight", 2048, 8192));
+            add(fitq_native_dense_bytes(file, fp_p + "linear_attn.in_proj_z.weight", 2048, 4096));
+            add(fitq_native_dense_bytes(file, fp_p + "linear_attn.out_proj.weight", 4096, 2048));
         } else {
             // QSA layer
             add(256ull * 4ull);           // attn_q_norm (F32)
@@ -196,8 +234,9 @@ bool WeightTable::fitq_pool_bytes(const FitqFile& file, int n_layers, uint64_t& 
             add(q8_0_bytes(512, 2048));   // attn_v (Q8_0)
             add(512ull * 2048ull * 2ull); // indexer.q_proj (BF16)
             add(128ull * 2048ull * 2ull); // indexer.k_proj (BF16)
-            add(q8_0_bytes(8192, 2048));  // attn_q (Q8_0)
-            add(q8_0_bytes(2048, 4096));  // attn_output (Q8_0)
+            const std::string fp_p = "model.language_model.layers." + std::to_string(L) + ".";
+            add(fitq_native_dense_bytes(file, fp_p + "self_attn.q_proj.weight", 2048, 8192));
+            add(fitq_native_dense_bytes(file, fp_p + "self_attn.o_proj.weight", 4096, 2048));
         }
     }
 
@@ -347,6 +386,94 @@ bool WeightTable::load_fitq(const FitqFile& file, void* arena_base, uint64_t are
         return true;
     };
 
+    fitq_dense_descs_.clear();
+    std::map<std::string, const uint32_t*> sign_cache;
+    uint64_t native_dense_bytes_tot = 0, native_dense_q8_equiv = 0;
+    int native_dense_count = 0;
+
+    auto load_native_or_q8 = [&](const std::string& fitq_name, const std::string& gname,
+                                 int64_t ne0, int64_t ne1, strata::kernels::FitqGdnPerm perm,
+                                 auto&& fallback_q8) -> bool {
+        const FitqTensor* t = file.find(fitq_name);
+        if (!fitq_tensor_supports_native_dense(t, ne0, ne1)) {
+            return fallback_q8(fitq_name, gname, ne0, ne1, perm);
+        }
+        const int N = static_cast<int>(ne1);
+        const int K = static_cast<int>(ne0);
+        const int code = (t->kind == FitqKind::Plain8) ? 7 : static_cast<int>(t->code);
+        const size_t tile_bytes = strata::kernels::fitq_dense_tile_bytes(N, K, code);
+        void* d_tiles = alloc(tile_bytes);
+        uint16_t* d_srow = static_cast<uint16_t*>(alloc(static_cast<uint64_t>(N) * 2ull));
+
+        // Upload & deduplicate sign_in inside arena so attn_qkv & attn_gate share identical pointer!
+        const uint32_t* d_isign = nullptr;
+        if (!t->sign_in.empty()) {
+            auto it = sign_cache.find(t->sign_in);
+            if (it != sign_cache.end()) {
+                d_isign = it->second;
+            } else {
+                const FitqTensor* st = file.find(t->sign_in);
+                if (!st || !st->bits.present()) { err = "FITQ dense: missing sign_in " + t->sign_in; return false; }
+                const uint8_t* hs = file.part_ptr(st->bits, err);
+                if (!hs) return false;
+                void* ds = alloc(st->bits.size);
+                if (!ck(cudaMemcpyAsync(ds, hs, static_cast<size_t>(st->bits.size), cudaMemcpyHostToDevice, cs), "sign_in", err)) return false;
+                d_isign = static_cast<const uint32_t*>(ds);
+                sign_cache[t->sign_in] = d_isign;
+            }
+        }
+
+        // Upload s_row & pack tiles via fitq_dense_upload_tensor (uses d_f32_tmp as staging!)
+        const uint8_t* h_sr = file.part_ptr(t->s_row, err);
+        const uint8_t* h_raw = (code == 7) ? file.part_ptr(t->u8, err) : file.part_ptr(t->streams, err);
+        const uint8_t* h_os = t->out_signs.present() ? file.part_ptr(t->out_signs, err) : nullptr;
+        const size_t raw_bytes = static_cast<size_t>((code == 7) ? t->u8.size : t->streams.size);
+        if (!h_sr || !h_raw || (t->out_signs.present() && !h_os)) return false;
+        uint32_t* d_osign = h_os ? static_cast<uint32_t*>(alloc(static_cast<uint64_t>(N / 8))) : nullptr;
+        const int out_perm = (perm == strata::kernels::FitqGdnPerm::QkvVRows) ? 1 :
+                             (perm == strata::kernels::FitqGdnPerm::GateRows) ? 2 : 0;
+        if (!strata::kernels::fitq_dense_upload_and_pack(
+                h_raw, raw_bytes, h_sr, h_os, N, K, code, out_perm,
+                d_tiles, d_srow, d_osign, d_f32_tmp, 64ull * 1024ull * 1024ull, cs, err)) {
+            return false;
+        }
+
+        strata::kernels::FitqDenseTensor desc{};
+        desc.w = d_tiles;
+        desc.srow = d_srow;
+        desc.isign = d_isign;
+        desc.osign = d_osign;
+        desc.N = N;
+        desc.K = K;
+        desc.code = code;
+        desc.rot_in = static_cast<int>(t->rot_in);
+        desc.rot_out = static_cast<int>(t->rot_out);
+        desc.perm_in = (perm == strata::kernels::FitqGdnPerm::OutCols) ? 3 : 0;
+        desc.g = static_cast<float>(t->unit / (127.0 * std::sqrt(static_cast<double>(t->rot_in)) * std::sqrt(static_cast<double>(t->rot_out))));
+        desc.c = (code == 7) ? 128.0f : fitq_code_centre(t->code);
+        fitq_dense_descs_.push_back(desc);
+
+        WeightRef r{};
+        r.data = nullptr;
+        r.bytes = 0;
+        r.ne0 = ne0;
+        r.ne1 = ne1;
+        r.elements = ne0 * ne1;
+        r.kind = WeightKind::Verbatim;
+        r.code_bits = (code == 7) ? 8 : (code == 6 ? 6 : (code == 5 ? 5 : 4));
+        r.native_data = nullptr;
+        r.native_type = 99;
+        r.native_bytes = tile_bytes;
+        r.fitq_dense = &fitq_dense_descs_.back();
+        r.resident = false;
+        table_[gname] = r;
+
+        native_dense_bytes_tot += tile_bytes + static_cast<uint64_t>(N) * 2ull;
+        native_dense_q8_equiv += q8_0_bytes(ne1, ne0);
+        ++native_dense_count;
+        return true;
+    };
+
     auto load_decoded_q8 = [&](const std::string& fitq_name, const std::string& gname,
                                int64_t ne0, int64_t ne1, strata::kernels::FitqGdnPerm perm) -> bool {
         const FitqTensor* t = file.find(fitq_name);
@@ -383,6 +510,12 @@ bool WeightTable::load_fitq(const FitqFile& file, void* arena_base, uint64_t are
     };
 
     const bool hc_q8 = fitq_hc_q8_enabled();
+    if (native_dense_count > 0) {
+        std::fprintf(stderr, "strata: FITQ native dense enabled (%d tensors, %.1f MiB vs %.1f MiB Q8_0, saved %.1f MiB; STRATA_FITQ_NATIVE_DENSE=0 disables)\n",
+                     native_dense_count, static_cast<double>(native_dense_bytes_tot) / 1048576.0,
+                     static_cast<double>(native_dense_q8_equiv) / 1048576.0,
+                     static_cast<double>(native_dense_q8_equiv - native_dense_bytes_tot) / 1048576.0);
+    }
     if (hc_q8) {
         if (!NativeDense::ensure_hc_q8_scratch(8192ull * 256ull, err)) {
             cleanup();
@@ -501,9 +634,9 @@ bool WeightTable::load_fitq(const FitqFile& file, void* arena_base, uint64_t are
                 !put_f32(gp + "ssm_conv1d.weight", 4, 8192, conv_p) ||
                 !put_bf16_host(gp + "ssm_alpha.weight", 2048, 32, a_p) ||
                 !put_bf16_host(gp + "ssm_beta.weight", 2048, 32, b_p) ||
-                !load_decoded_q8(fp + "linear_attn.in_proj_qkv.weight", gp + "attn_qkv.weight", 2048, 8192, strata::kernels::FitqGdnPerm::QkvVRows) ||
-                !load_decoded_q8(fp + "linear_attn.in_proj_z.weight", gp + "attn_gate.weight", 2048, 4096, strata::kernels::FitqGdnPerm::GateRows) ||
-                !load_decoded_q8(fp + "linear_attn.out_proj.weight", gp + "ssm_out.weight", 4096, 2048, strata::kernels::FitqGdnPerm::OutCols)) {
+                !load_native_or_q8(fp + "linear_attn.in_proj_qkv.weight", gp + "attn_qkv.weight", 2048, 8192, strata::kernels::FitqGdnPerm::QkvVRows, load_decoded_q8) ||
+                !load_native_or_q8(fp + "linear_attn.in_proj_z.weight", gp + "attn_gate.weight", 2048, 4096, strata::kernels::FitqGdnPerm::GateRows, load_decoded_q8) ||
+                !load_native_or_q8(fp + "linear_attn.out_proj.weight", gp + "ssm_out.weight", 4096, 2048, strata::kernels::FitqGdnPerm::OutCols, load_decoded_q8)) {
                 cleanup(); return false;
             }
         } else {
@@ -523,8 +656,8 @@ bool WeightTable::load_fitq(const FitqFile& file, void* arena_base, uint64_t are
                 !load_decoded_q8(fp + "self_attn.v_proj.weight", gp + "attn_v.weight", 2048, 512, strata::kernels::FitqGdnPerm::None) ||
                 !put_bf16_host(gp + "indexer.q_proj.weight", 2048, 512, idx_q) ||
                 !put_bf16_host(gp + "indexer.k_proj.weight", 2048, 128, idx_k) ||
-                !load_decoded_q8(fp + "self_attn.q_proj.weight", gp + "attn_q.weight", 2048, 8192, strata::kernels::FitqGdnPerm::None) ||
-                !load_decoded_q8(fp + "self_attn.o_proj.weight", gp + "attn_output.weight", 4096, 2048, strata::kernels::FitqGdnPerm::None)) {
+                !load_native_or_q8(fp + "self_attn.q_proj.weight", gp + "attn_q.weight", 2048, 8192, strata::kernels::FitqGdnPerm::None, load_decoded_q8) ||
+                !load_native_or_q8(fp + "self_attn.o_proj.weight", gp + "attn_output.weight", 4096, 2048, strata::kernels::FitqGdnPerm::None, load_decoded_q8)) {
                 cleanup(); return false;
             }
         }

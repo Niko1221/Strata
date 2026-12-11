@@ -1314,6 +1314,77 @@ extern "C" __global__ void __launch_bounds__(64, 8) tf_fitq_moe_act_r512_fast(
 }
 
 // High-occupancy (128 regs -> occ=4 sm_80 / occ=3 sm_86, 0 spills) mixed-code t2..t6 TOK=64 prefill MoE kernels.
+
+// Fast O(P + E) 1-CTA self-plan + generalized seg_tok (16/64/128) segs/codes builder for experts <= 256.
+extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_seg_fast(
+    MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
+    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out, int seg_tok) {
+    using namespace tf_fitq;
+    __shared__ int s_cnt[256];
+    __shared__ int s_run[256];
+    __shared__ int s_wsum[8];
+    const int tid = int(threadIdx.x);
+    const int E = p.experts;
+    const int P = p.npairs;
+    s_cnt[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < P; i += 256) {
+        const int e = p.picks[i];
+        if (e >= 0 && e < E) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    const int c = (tid < E) ? s_cnt[tid] : 0;
+    const int nch = (c > 0) ? ((c + seg_tok - 1) / seg_tok) : 0;
+    int first = 0, seg0 = 0, tot_seg = 0;
+    if (P < 65536) {
+        int tot_pk = 0;
+        const int pk_excl = w6_scan256_excl((nch << 16) | c, s_wsum, &tot_pk);
+        first = pk_excl & 0xFFFF;
+        seg0 = pk_excl >> 16;
+        tot_seg = tot_pk >> 16;
+    } else {
+        int tot_p = 0;
+        first = w6_scan256_excl(c, s_wsum, &tot_p);
+        __syncthreads();
+        seg0 = w6_scan256_excl(nch, s_wsum, &tot_seg);
+    }
+    s_run[tid] = first;
+    __syncthreads();
+    const int slots = p.slots;
+    const bool p2 = (slots > 0) && ((slots & (slots - 1)) == 0);
+    const int sh = p2 ? (__ffs(slots) - 1) : 0;
+    for (int i = tid; i < P; i += 256) {
+        const int e = p.picks[i];
+        if (e >= 0 && e < E) {
+            const int pos = atomicAdd(&s_run[e], 1);
+            const_cast<int*>(p.members)[pos] = i;
+            p.tok[pos] = p2 ? (i >> sh) : (i / slots);
+            p.sidx[pos] = e;
+        }
+    }
+    if (c > 0) {
+        const int per_gu = gu.n128 >> 7, per_dn = dn.n128 >> 7;
+        const uint8_t cd_gu = single_gu >= 0 ? uint8_t(single_gu) : mx_gu.code[mx_gu.of[tid]];
+        const uint8_t cd_dn = single_dn >= 0 ? uint8_t(single_dn) : mx_dn.code[mx_dn.of[tid]];
+        for (int ch = 0; ch < nch; ++ch) {
+            const int si = seg0 + ch;
+            if (si < p.nitems) {
+                const int cf = first + seg_tok * ch;
+                const int cc = min(seg_tok, c - seg_tok * ch);
+                moe_seg(gu.segs[si], gu, gu.w + tid, cc, p.tok + cf, 0, cf, si * per_gu);
+                moe_seg(dn.segs[si], dn, dn.w + tid, cc, nullptr, cf, cf, si * per_dn);
+                codes_gu[si] = cd_gu;
+                codes_dn[si] = cd_dn;
+            }
+        }
+    }
+    if (tid == 0) {
+        const int live = min(tot_seg, p.nitems);
+        live_out[0] = live;
+        live_out[1] = live;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_rf(
     const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) {
     const int nseg = *live, si = int(blockIdx.x) / per_u;
@@ -1347,6 +1418,50 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_moe_pre4_mix_t6_o4_
         case 4: tf_fitq::gpre4_w3_seg<tf_fitq::Fq10T4, true>(segs, per_u, nth, y_f32, ldy, members, hdn_base); break;
         case 5: tf_fitq::gpre4_w3_seg<tf_fitq::Fq10T5, true>(segs, per_u, nth, y_f32, ldy, members, hdn_base); break;
         case 6: tf_fitq::gpre4_w3_seg<tf_fitq::Fq10T6, true>(segs, per_u, nth, y_f32, ldy, members, hdn_base); break;
+        default: break;
+    }
+}
+
+// 8-warp 4x2 balanced TOK=128 direct-from-sW mixed-code t2..t6 prefill MoE kernels (44544 B SMEM, occ=2 sm_86, 0 spills).
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_moe_pre8_mix_t6_rf(
+    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u) {
+    if (per_u <= 0) return;
+    const int nseg = *live, si = int(blockIdx.x) / per_u;
+    if (si >= nseg) return;
+    const tf_fitq::Seg* sp = segs + si;
+    const int blk = int(blockIdx.x) - si * per_u;
+    const int nth = min(tf_fitq::Pre8W3::TOK, sp->ntok);
+    if (nth <= 0) return;
+    switch (codes[si]) {
+        case 0: tf_fitq::gpre8_w3_seg<tf_fitq::SyAv4f4, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 1: tf_fitq::gpre8_w3_seg<tf_fitq::SyAvT2p5, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 2: tf_fitq::gpre8_w3_seg<tf_fitq::SyAvT3, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 3: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T3p5, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 4: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T4, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 5: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T5, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        case 6: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T6, false>(sp, blk, nth, nullptr, 0, nullptr, nullptr); break;
+        default: break;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_fitq_moe_pre8_mix_t6_out(
+    const tf_fitq::Seg* segs, const uint8_t* codes, const int* live, int per_u,
+    float* y_f32, int ldy, const int* members, const uint16_t* hdn_base) {
+    if (per_u <= 0) return;
+    const int nseg = *live, si = int(blockIdx.x) / per_u;
+    if (si >= nseg) return;
+    const tf_fitq::Seg* sp = segs + si;
+    const int blk = int(blockIdx.x) - si * per_u;
+    const int nth = min(tf_fitq::Pre8W3::TOK, sp->ntok);
+    if (nth <= 0) return;
+    switch (codes[si]) {
+        case 0: tf_fitq::gpre8_w3_seg<tf_fitq::SyAv4f4, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 1: tf_fitq::gpre8_w3_seg<tf_fitq::SyAvT2p5, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 2: tf_fitq::gpre8_w3_seg<tf_fitq::SyAvT3, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 3: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T3p5, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 4: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T4, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 5: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T5, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
+        case 6: tf_fitq::gpre8_w3_seg<tf_fitq::Fq10T6, true>(sp, blk, nth, y_f32, ldy, members, hdn_base); break;
         default: break;
     }
 }
