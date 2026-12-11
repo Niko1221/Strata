@@ -2212,6 +2212,16 @@ __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
                        d * (float) (int8_t) ((q >> 16) & 255u), d * (float) (int8_t) (q >> 24));
 }
 
+// Locked FP32 sum-of-squares contraction order matching gr_down_q8_fast_kernel's reference NVVM order:
+// prevents CUDA 13.x / cross-toolkit FMA re-association drift (1-2 ULP) in RMS norm rs[c].
+__device__ __forceinline__ float gr_ssp4_locked(float4 r) {
+#if defined(__HIPCC__)
+    return fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.x, r.x, r.y * r.y)));
+#else
+    return fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.x, r.x, __fmul_rn(r.y, r.y))));
+#endif
+}
+
 template <int T>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     __shared__ __align__(16) float xs[T][Q8_KC];
@@ -4144,7 +4154,7 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                     }
-                    if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // exact gr_down_q8_fast_kernel order (0-ULP)
+                    if (rg == 0) ssp[k] = gr_ssp4_locked(r);   // locked FMA order matching reference RMS (0-ULP)
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
                 }
             }
@@ -5093,7 +5103,7 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                     }
-                    if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                    if (rg == 0) ssp[k] = gr_ssp4_locked(r);   // locked FMA order (prevents CUDA 13.x contraction drift)
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                 }
             }
@@ -7405,6 +7415,11 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
         (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
+#if defined(STRATA_Q4_OPT)
+    // Wide AoS kernels (n_tok > 8, e.g. W64 / B >= 9) expect AoS Q8_0 weights; reject SoA128-repacked pointers
+    // so fused_gr_read_multi cleanly slices through the 8-token SoA128 path instead of reading SoA bytes as FP16 scales.
+    if (hc_soa128_lookup(a[0].q8_down) != 0 || hc_soa128_lookup(a[0].q8_up) != 0) return false;
+#endif
     const bool apply = a[0].apply;
     const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
     const bool want_q8 = a[0].q8_mixed != nullptr;
@@ -7584,7 +7599,8 @@ bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     const char* v = std::getenv("STRATA_HC_SOA128");
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
-    return hc_soa128_device_ok();
+    // Require tc_mode == 1 so STRATA_HC_Q8_TC=0|2 never repacks in-place and then falls through to AoS kernels.
+    return hc_q8_tc_mode() == 1 && hc_soa128_device_ok();
 #else
     return false;
 #endif
