@@ -30,6 +30,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -106,6 +107,16 @@ namespace strata::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
+
+// --lora on output.weight: the draft logits get the head's adapter too (the subset's rows, LoraTarget::kDraftHead,
+// when the draft head is a token subset), so the drafts follow the adapted head.  No-op without one.
+void lora_draft_head(bool sub, const float* mixed, float* logits, int T, int64_t nv, void* cs) {
+    using strata::kernels::LoraTarget;
+    const strata::kernels::Lora& lr = strata::kernels::lora();
+    const int64_t slot = lr.slot(sub ? LoraTarget::kDraftHead : LoraTarget::kHead);
+    if (!lr.covers(slot) || lr.n_out[(size_t) slot] != nv) return;
+    strata::kernels::lora_apply(slot, mixed, 0, T, logits, 0, cs);
+}
 
 // #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
@@ -1268,6 +1279,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                          (double) (n_dvocab_ * row_bytes) / 1048576.0);
             dhead_type_ = head->type();
             dhead_plain_ = !q4_head_;
+            // --lora on output.weight: the subset's rows of the adapter too, so the drafts see the adapted head
+            if (!strata::kernels::lora_add_rows(strata::kernels::LoraTarget::kDraftHead, strata::kernels::LoraTarget::kHead,
+                                                dvocab_host_, err))
+                return false;
             if (q4_head_ && !make_q4_head(err)) return false;
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
@@ -1836,6 +1851,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
+        lora_draft_head(sub, sample_, head_logits_, T, (int64_t) nv, cs);   // --lora on output.weight (no-op without one)
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -3023,6 +3039,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
+        lora_draft_head(sub, sample_, head_logits_, T, (int64_t) nv, cs);   // --lora on output.weight (no-op without one)
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
         } else {

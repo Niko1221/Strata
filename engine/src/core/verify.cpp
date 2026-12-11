@@ -83,6 +83,7 @@ bool nv8211_batch_wide() {
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -2369,7 +2370,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    wout->native_type == 8 && !strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);   // the fused kernel has no LoRA add
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -2643,6 +2644,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
+                strata::kernels::lora_apply(l, y_ + (size_t) tb * ZV, ZV, n, bo_ + tb * N, N, cs);   // --lora
                 }
             } else {
                 // ======================= QSA =======================
@@ -2702,10 +2704,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
+                // --lora on attn_q / attn_k / attn_v: the adds follow the projections below (the branch's q has none)
+                const int64_t lq = strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnQ, l),
+                              lk = strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnK, l),
+                              lv = strata::kernels::lora().slot(strata::kernels::LoraTarget::kAttnV, l);
+                const bool qkv_lora = strata::kernels::lora().covers(lq);
 #ifdef STRATA_WITH_LOOP
-                const bool qbr = br && qb && !has_qsa_l;
+                const bool qbr = br && qb && !has_qsa_l && !qkv_lora;
 #else
-                const bool qbr = br && qb;
+                const bool qbr = br && qb && !qkv_lora;
 #endif
                 if (qbr) {
                     fork(0);
@@ -2981,6 +2988,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                       LoopTarget::kQsaQ, n, ns);
 #endif
+                    strata::kernels::lora_apply(lq, xm, N, n, qfull_ + tb * NH * 2 * HD, NH * 2 * HD, ns);   // --lora
                     if (qb) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -3040,6 +3048,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   LoopTarget::kQsaV, n, cs);
                 }
 #endif
+                strata::kernels::lora_apply(lk, xm, N, n, kcur_ + tb * NKV * HD, NKV * HD, cs);   // --lora
+                strata::kernels::lora_apply(lv, xm, N, n, vcur_ + tb * NKV * HD, NKV * HD, cs);   // --lora
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -3365,6 +3375,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
 #endif
+                strata::kernels::lora_apply(l, attn32_ + tb * NH * HD, NH * HD, n, bo_ + tb * N, N, cs);   // --lora
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -4098,12 +4109,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+        // --lora on output.weight: the logits get s B (A mixed) added before the pick, so the heads that pick inside
+        // their own kernel (bit-plane, the peer split; both exact argmax shortcuts of the same logits) step aside.
+        // The single-pass wide head does NOT step aside: it writes the logits for all T rows in one read, so the
+        // adapter's delta is added once, after that read (see below), instead of per chunk.
+        const int64_t head_slot = strata::kernels::lora().slot(strata::kernels::LoraTarget::kHead);
+        const bool head_lora = strata::kernels::lora().covers(head_slot);
+        if (head_lora && strata::kernels::lora().n_out[(size_t) head_slot] != n_vocab_) {
+            err = "verify: the LoRA head adapter has " + std::to_string((long long) strata::kernels::lora().n_out[(size_t) head_slot]) +
+                  " rows, the head " + std::to_string((long long) n_vocab_);
+            return false;
+        }
+        const bool use_bitplane = !head_lora && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        const bool split_head = !head_lora && head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t();
         const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
       for (int h0 = 0; h0 < T; h0 += h_step) {
         const int HT = std::min(T - h0, h_step);   // this chunk's columns: h0 .. h0 + HT
@@ -4187,7 +4210,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
-                    if (head_->is_split() && T <= head_->max_split_t()) {
+                    if (split_head) {
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -4206,6 +4229,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
+        if (head_lora && !single_pass_head)   // --lora: this chunk's logits += s B (A mixed); the single read adds once
+            strata::kernels::lora_apply(head_slot, head_mixed_ + (size_t) h0 * N, N, HT,
+                                        head_logits_ + (size_t) h0 * (size_t) n_vocab_, n_vocab_, cs);
       }   // the head's column chunks
         if (single_pass_head) {
             try {
@@ -4220,11 +4246,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = std::string("verify head: ") + e.what();
                 return false;
             }
+            // The single read has written every row's logits (head_mixed_ holds all T of them by now), so the
+            // adapter's delta goes in one call over T rows.  T <= kVerifyMaxT <= 64 = kLoraCaptureTokens, so this
+            // stays capturable, and row by row it is the same sum that lora_head_parity checks on the kernel.
+            if (head_lora)
+                strata::kernels::lora_apply(head_slot, head_mixed_, N, T, head_logits_, n_vocab_, cs);
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!head_bitplane_used_ && !split_head) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -7543,7 +7574,9 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
-    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
+    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t() ||
+        strata::kernels::lora().covers(strata::kernels::LoraTarget::kHead))   // --lora on the head: the split head did not run
+        return;
     const OnDevice on_device(device_);
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
