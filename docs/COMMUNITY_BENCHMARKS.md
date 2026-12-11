@@ -67,6 +67,7 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-04: same card, Qwen3.8-Flash-Next IQ3_XXS as the baseline](bench-results/2026-12-04-community-radeon-vii-flash-next/README.md):
   engine 0.1.62 (Strata 0.2.16), 8,192-token context; decode 24.7 tok/s and first token 1.61 s, 162.5 tok/s at a 4K prompt;
   16K and 32K skipped at that context.
+- [2026-11-22: MSI laptop, NVIDIA CUDA, Inkling-2-Mini SQ-10](bench-results/2026-11-22-community-msi-inkling2-sq10/README.md): Strata terminal / `strata-inkling` 0.1.65, 8K context, one 26-token prompt; 15.8 tok/s prompt and 8.3 tok/s decode. Model loaded and API generation ran, but the 96-token cap produced only `La GPU`; a bring-up observation, not a quality or DSpark performance benchmark.
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](bench-results/2026-09-30-community-rtx-5090/README.md):
   Strata 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.
