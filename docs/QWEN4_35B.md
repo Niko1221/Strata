@@ -525,7 +525,9 @@ the fp16 reference, although both run the same kernels for Gyro-L (`STRATA_TQ_SU
 thinking off; on a second run main repeated all 562 answers and the PR with every switch 561).  With every switch of the table on except
 `STRATA_PF_FUSED_SM75_TQ`, all 562 answers matched main.  With `STRATA_PF_FUSED_SM75_TQ` on as well, 487 were right instead of
 495: code 140 of 164 instead of 146 (6 lost, none won, McNemar p 0.03), knowledge 179 instead of 183 of 228, math 148
-instead of 146 of 150, long context 20 of 20 for both.  That cost is why it stays opt-in.
+instead of 146 of 150, long context 20 of 20 for both.  That cost is why it stays opt-in.  On tau2-bench (airline and
+retail, 164 agent tasks, thinking on, one trial each, the customer simulated by Gyro-M on a 4090) every switch on passed 142
+against main's 136, 8 tasks lost and 14 won, so the cost did not show there.
 
 **Measured: speed** on 2x RTX 2080 Ti 22 GB (layer split, all experts in VRAM, `--kv int8`, `--spec 3`, `--batch 16`), the same
 run config for every row, each row adding one change to the row above.  One chat = median tok/s of 16 agentic tasks;

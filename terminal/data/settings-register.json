@@ -2758,8 +2758,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:490",
-    "docs/QWEN4_35B.md:545",
-    "docs/QWEN4_35B.md:555"
+    "docs/QWEN4_35B.md:547",
+    "docs/QWEN4_35B.md:557"
    ],
    "status": "opt-in",
    "owner": "core/mtp",
@@ -47809,8 +47809,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:487",
-    "docs/QWEN4_35B.md:542",
-    "docs/QWEN4_35B.md:551"
+    "docs/QWEN4_35B.md:544",
+    "docs/QWEN4_35B.md:553"
    ],
    "first_commit": null,
    "first_date": null,
@@ -47846,8 +47846,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_35B.md:486",
-    "docs/QWEN4_35B.md:542",
-    "docs/QWEN4_35B.md:551"
+    "docs/QWEN4_35B.md:544",
+    "docs/QWEN4_35B.md:553"
    ],
    "first_commit": null,
    "first_date": null,
@@ -52902,8 +52902,8 @@
     "docs/QWEN4_35B.md:488",
     "docs/QWEN4_35B.md:492",
     "docs/QWEN4_35B.md:526",
-    "docs/QWEN4_35B.md:543",
-    "docs/QWEN4_35B.md:552"
+    "docs/QWEN4_35B.md:545",
+    "docs/QWEN4_35B.md:554"
    ],
    "first_commit": null,
    "first_date": null,
@@ -79475,8 +79475,8 @@
     "docs/QWEN4_35B.md:500",
     "docs/QWEN4_35B.md:512",
     "docs/QWEN4_35B.md:521",
-    "docs/QWEN4_35B.md:541",
-    "docs/QWEN4_35B.md:561"
+    "docs/QWEN4_35B.md:543",
+    "docs/QWEN4_35B.md:563"
    ],
    "status": "default",
    "owner": "kernels/cuda",
