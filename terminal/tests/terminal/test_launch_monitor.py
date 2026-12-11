@@ -31,6 +31,22 @@ class Connect(unittest.TestCase):
                 return await coro(app, pilot)
         return asyncio.run(go())
 
+    def test_opencode_uses_only_the_current_models_vision_sample(self):
+        app = LaunchMonitor(Source(metrics("idle")), None, info={**INFO, "model": ""})
+
+        def modalities(model):
+            config = json.loads(app._rendered()["files"][0]["text"])
+            return config["providers"]["strata"]["models"][model]["capabilities"]["input"]
+
+        self.assertEqual(modalities("strata"), ["text"])
+        app.latest = {"model": {"id": "vision-model", "vision": True}}
+        self.assertEqual(modalities("vision-model"), ["text", "image"])
+        app.latest = {"model": {"id": "new-model"}}
+        self.assertEqual(modalities("new-model"), ["text"])
+        app.info["model"] = "selected-model"
+        app.latest = {"model": {"id": "different-model", "vision": True}}
+        self.assertEqual(modalities("selected-model"), ["text"])
+
     def test_overview_first_and_connect_on_7(self):
         async def case(app, pilot):
             t = text_of(app)

@@ -1332,6 +1332,27 @@ class ConnectCommand(unittest.TestCase):
         code, out, _ = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--show-key"])
         self.assertIn("sk-strata-abcdefghij1234", out)
 
+    def test_opencode_uses_health_to_advertise_image_input(self):
+        from strata_cli.client import Endpoint
+
+        health = {"service": "strata", "model": "m1", "images": True}
+        for reply, expected in (
+            (health, ["text", "image"]),
+            ({**health, "images": False}, ["text"]),
+            ({**health, "model": "other"}, ["text"]),
+            ({**health, "service": "other"}, ["text"]),
+        ):
+            with self.subTest(reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply) as get:
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--model", "m1",
+                                              "--url", "http://127.0.0.1:8123/v1", "--key", "sk-local"])
+                self.assertEqual(code, 0, err)
+                endpoint, path = get.call_args.args
+                self.assertEqual((endpoint.base_url, path), ("http://127.0.0.1:8123", "/health"))
+                self.assertIsNone(endpoint.credential)
+                model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+                self.assertEqual(model["capabilities"]["input"], expected)
+
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])
         self.assertIn("ANTHROPIC_BASE_URL", out)

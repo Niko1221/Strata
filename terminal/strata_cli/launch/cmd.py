@@ -1282,6 +1282,17 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
+def _connect_vision(url: str, model: str) -> bool:
+    from strata_cli.client import ClientError, Endpoint
+    from strata_cli.launch.harness import server_root
+
+    try:
+        health = Endpoint(server_root(url), timeout=1.0).get("/health")
+    except (ClientError, ValueError):
+        return False
+    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+
+
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
     machine = a.output == "json"
@@ -1309,7 +1320,7 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context)
+    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:
