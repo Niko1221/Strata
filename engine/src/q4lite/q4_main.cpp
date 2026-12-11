@@ -119,6 +119,11 @@ struct Opts {
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
+    // E4a expert helper card (the tier's fourth home): overflow hot experts get staged copies in another card's VRAM.  Off by default:
+    // single-device behavior byte-identical.  The runtime homes do not move (no cross-device peer access, ever); the staged copies and their
+    // helper-card slab table are the reserve side of the split until the expert dispatch on the helper card is wired.
+    int expert_helper_device = -1;      // --expert-helper-device N: the helper card's ordinal (-1: off)
+    long long expert_helper_budget_mib = 0;   // --expert-helper-budget-mib N: cap of the staging in the helper card (0: auto-size from the helper card's free VRAM)
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -183,6 +188,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--usage-profile") o.usage_profile = next();
         else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
+        else if (a == "--expert-helper-device") o.expert_helper_device = std::atoi(next());
+        else if (a == "--expert-helper-budget-mib") o.expert_helper_budget_mib = std::atoll(next());
         else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
         else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
@@ -428,6 +435,35 @@ int main(int argc, char** argv) {
     }
     for (const std::string& w : o.ignored)
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
+    // ---- E4a expert helper card (the tier's fourth home; off by default — this whole block is then inert and --version / --features stay GPU-free).
+    // Flag validation and the budget sizing from the helper card's own free VRAM (the same q4_free_device_bytes / cudaMemGetInfo read the card-size
+    // defaults use) happen before the model opens: a misconfigured helper card exits 2 without loading anything.  The device switch is scoped and
+    // restores the primary card's context right after: the primary card's reserve / floor / room arithmetic never sees the helper card, and nothing
+    // is allocated on the primary card differently from the flag-off run.  Auto budget: the helper card's free minus a 256 MiB floor (its own LOW
+    // line); --expert-helper-budget-mib caps below that.  Staging itself happens in the tier (q4_tier.cu / q4_elastic.cu), fail-soft.
+    int helper_dev = -1;
+    uint64_t helper_budget = 0;
+    if (o.expert_helper_device >= 0) {
+        if (o.expert_helper_device == o.device) {
+            std::fprintf(stderr, "strata-q4-lite: --expert-helper-device %d must differ from the primary card (--device / --gpu %d)\n", o.expert_helper_device, o.device);
+            return 2;
+        }
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || o.expert_helper_device >= ndev) {
+            std::fprintf(stderr, "strata-q4-lite: --expert-helper-device %d: only %d GPU(s) visible\n", o.expert_helper_device, ndev);
+            return 2;
+        }
+        const uint64_t hfree = q4_free_device_bytes(o.expert_helper_device);   // switches the context to the helper card
+        if (cudaSetDevice(o.device) != cudaSuccess) {                          // restore the primary card's context
+            std::fprintf(stderr, "strata-q4-lite: expert helper: the primary card %d cannot be set back as current\n", o.device);
+            return 2;
+        }
+        helper_dev = o.expert_helper_device;
+        helper_budget = hfree > (256ull << 20) ? hfree - (256ull << 20) : 0;
+        if (o.expert_helper_budget_mib > 0) helper_budget = std::min<uint64_t>(helper_budget, static_cast<uint64_t>(o.expert_helper_budget_mib) << 20);
+        std::printf("expert helper: card %d enabled (free %.2f GiB): overflow experts stage on it up to %.2f GiB\n",
+                    helper_dev, static_cast<double>(hfree) / 1073741824.0, static_cast<double>(helper_budget) / 1073741824.0);
+    }
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
@@ -646,6 +682,7 @@ int main(int argc, char** argv) {
             eopt.usage_path = o.usage_profile;
         }
         eopt.ring_slots = o.ring_slots;
+        if (helper_dev >= 0) { eopt.helper_device = helper_dev; eopt.helper_budget_bytes = helper_budget; }   // off: the new fields keep their defaults (flag-off: no new statement runs)
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
@@ -672,6 +709,7 @@ int main(int argc, char** argv) {
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         plan.vram_frac = o.expert_frac;
+        if (helper_dev >= 0) { plan.helper_device = helper_dev; plan.helper_budget_bytes = helper_budget; }   // off: the new fields keep their defaults
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }

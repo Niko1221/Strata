@@ -402,11 +402,24 @@ void GpuModel::release() {
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
     if (h_sec4_) cudaFreeHost(h_sec4_);
     h_sec4_ = nullptr;
+    // E4a helper card allocations live in the helper card's context: free them there, then restore the primary card's context.
+    if (helper_sec4_ || helper_slab_tab_) {
+        if (helper_device >= 0) cudaSetDevice(helper_device);
+        if (helper_sec4_) cudaFree(helper_sec4_);
+        if (helper_slab_tab_) cudaFree(const_cast<uint8_t**>(helper_slab_tab_));
+        if (helper_device >= 0) cudaSetDevice(device_);
+    }
+    helper_sec4_ = nullptr;
+    helper_slab_tab_ = nullptr;
     expert_vram_bytes = expert_host_bytes = 0;
     experts_vram = experts_host = 0;
     expert_in_vram.clear();
     rdna23_host_slabs.clear();
     rdna23_vram_slabs.clear();
+    expert_helper_home.clear();
+    expert_helper_bytes = 0;
+    experts_helper = 0;
+    helper_device = -1;
     arena_ = sec4_ = nullptr;
     d_experts = nullptr;
     slab_tab_ = nullptr;
@@ -416,6 +429,7 @@ void GpuModel::release() {
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
     d_vram_slab_ptrs = nullptr;
+    d_helper_slab_ptrs = nullptr;
     layers.clear();
     experts.clear();
 }

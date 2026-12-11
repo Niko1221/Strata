@@ -137,6 +137,20 @@ struct ElasticExperts::Impl {
     uint64_t kv_reserve = 0;
     std::string usage_path;
     bool track_on = false;
+    // ---- E4a expert helper card (the tier's fourth home; off by default — every member below is then inert).  Fixed key map:
+    // helper_off[z] = offset of key z's staged copy inside the helper card's block (kNotStaged when not staged).  Expert bytes are immutable,
+    // so the map never changes after staging: a tick() swap moves an expert's runtime HOME between the card prefix and the pinned arena, and a
+    // staged copy is never a swap candidate (candidates are picked from off / end / arena_hi — a helper allocation is neither the card range
+    // nor the arena).  publish() writes the helper card's table from this map alongside the runtime table; the runtime table (h_tab / d_tab)
+    // gets byte-identical values to the flag-off run, and no helper-card address ever enters h_tab, d_tab or the rdna23 tables.
+    static constexpr uint64_t kNotStaged = ~0ull;
+    int helper_dev = -1;                       // the helper card ordinal (ElasticOptions::helper_device), -1: off
+    uint8_t* helper_pool = nullptr;            // the helper card's VRAM block (allocated while the helper card is current)
+    uint8_t** h_helper_tab = nullptr;          // pinned host mirror of the helper card's table
+    const uint8_t** d_helper_tab = nullptr;    // the helper card's device table [n]: helper-side address of the staged slab, or nullptr
+    std::vector<uint64_t> helper_off;          // per key: offset inside helper_pool, kNotStaged when not staged
+    uint64_t helper_bytes = 0;
+    int helper_n = 0;
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
@@ -169,6 +183,39 @@ struct ElasticExperts::Impl {
         m->expert_vram_bytes = bv;
         m->expert_host_bytes = total - bv;
         if (!m->sync_rdna23_slab_split(err)) return false;
+        // E4a dual published tables: when helper-card staging is on, its table is published from the fixed staged map right here (the mechanism a
+        // later re-home of the staged set builds on).  Off (default): this block never runs and publish() is the flag-off function.  The upload
+        // runs while the helper card is current and restores the previous context; a failed upload ends staging fail-soft — the runtime tables
+        // published above are already the normal ones, so the run keeps its today's homes.
+        if (helper_dev >= 0 && d_helper_tab) {
+            for (int64_t k = 0; k < n_exp_total; ++k)
+                h_helper_tab[static_cast<size_t>(k)] =
+                    helper_off[static_cast<size_t>(k)] != kNotStaged ? helper_pool + helper_off[static_cast<size_t>(k)] : nullptr;
+            int prev = 0;
+            cudaGetDevice(&prev);
+            cudaSetDevice(helper_dev);
+            cudaError_t he = cudaMemcpy(d_helper_tab, h_helper_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
+            if (he != cudaSuccess) {
+                std::fprintf(stderr, "q4lite tier: helper card %d: slab table upload failed (%s): the staged copies are dropped, every expert keeps its home\n",
+                             helper_dev, cudaGetErrorString(he));
+                (void) cudaGetLastError();
+                cudaFree(const_cast<uint8_t**>(d_helper_tab));
+                cudaFreeHost(h_helper_tab);
+                cudaFree(helper_pool);
+                d_helper_tab = nullptr; h_helper_tab = nullptr; helper_pool = nullptr;
+                helper_off.assign(static_cast<size_t>(n_exp_total), kNotStaged);
+                helper_n = 0; helper_bytes = 0;
+                helper_dev = -1;
+                cudaSetDevice(prev);
+                m->d_helper_slab_ptrs = nullptr;
+                m->helper_device = -1;
+                m->experts_helper = 0;
+                m->expert_helper_bytes = 0;
+                m->expert_helper_home.clear();
+            } else {
+                cudaSetDevice(prev);
+            }
+        }
         return true;
     }
     int64_t resident_count(uint64_t prefix) const {
@@ -205,6 +252,23 @@ void ElasticExperts::release() {
     if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
+    // E4a helper card allocations live in the helper card's context: free them while that card is current (guarded — off: nothing exists).
+    if (p_->helper_pool || p_->d_helper_tab) {
+        int prev = 0;
+        cudaGetDevice(&prev);
+        if (p_->helper_dev >= 0) cudaSetDevice(p_->helper_dev);
+        if (p_->d_helper_tab) cudaFree(const_cast<uint8_t**>(p_->d_helper_tab));
+        if (p_->helper_pool) cudaFree(p_->helper_pool);
+        cudaSetDevice(prev);
+        p_->d_helper_tab = nullptr;
+        p_->helper_pool = nullptr;
+        p_->helper_off.clear();
+        p_->helper_n = 0;
+        p_->helper_bytes = 0;
+        p_->helper_dev = -1;
+        if (p_->m) { p_->m->d_helper_slab_ptrs = nullptr; p_->m->helper_device = -1; p_->m->experts_helper = 0; p_->m->expert_helper_bytes = 0; p_->m->expert_helper_home.clear(); }
+    }
+    if (p_->h_helper_tab) { cudaFreeHost(p_->h_helper_tab); p_->h_helper_tab = nullptr; }
     if (p_->m) { p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
     mapped_ = total_chunks_ = 0;
 }
@@ -488,9 +552,83 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         }
     }
     cudaFreeHost(stage);
+    // ---- E4a expert helper card (off by default): stage the overflow experts of the RAM tier as ADDITIONAL copies on the helper card, hottest
+    // first (the pool is hot-ordered, so the RAM tier region [P, arena_hi) walked by pool offset is already hot-first), whole slabs, capped by
+    // the budget.  Nothing about the primary tier moves: P, the arena, the ring and the runtime tables are the ones the flag-off run got.  The
+    // block allocates on the helper card only, is fail-soft (any failure leaves staging off and the run at today's homes), and restores the
+    // previous device context before it returns — the primary card's arithmetic is untouched.
+    if (opt.helper_device >= 0 && opt.helper_budget_bytes > 0) {
+        I.helper_dev = opt.helper_device;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        size_t hfr0 = 0, htot = 0;
+        if (cudaSetDevice(I.helper_dev) == cudaSuccess && cudaMemGetInfo(&hfr0, &htot) == cudaSuccess) {
+            std::vector<uint32_t> by_pool(n);
+            std::iota(by_pool.begin(), by_pool.end(), 0u);
+            std::sort(by_pool.begin(), by_pool.end(), [&](uint32_t a, uint32_t b) { return I.off[a] < I.off[b]; });
+            I.helper_off.assign(n, Impl::kNotStaged);
+            uint64_t acc = 0;
+            int cnt = 0;
+            for (uint32_t z : by_pool) {
+                if (I.off[z] < P || I.off[z] >= I.arena_hi) continue;   // on the card, or on the drive: not a RAM-tier expert
+                const uint64_t b = static_cast<uint64_t>(model.experts[z].body_bytes);
+                if (acc + b > opt.helper_budget_bytes) break;
+                I.helper_off[z] = acc;
+                acc += b;
+                ++cnt;
+            }
+            cudaError_t he = cudaSuccess;
+            if (cnt == 0) {
+                std::fprintf(stderr, "strata-q4-lite: expert helper card %d: nothing to stage (RAM tier %lld MiB, budget %llu MiB)\n",
+                             I.helper_dev, static_cast<long long>((I.arena_hi > P ? I.arena_hi - P : 0) >> 20),
+                             static_cast<unsigned long long>(opt.helper_budget_bytes >> 20));
+            } else {
+                he = cudaMalloc(reinterpret_cast<void**>(&I.helper_pool), static_cast<size_t>(acc));
+                for (uint32_t z : by_pool) {
+                    if (he != cudaSuccess || I.helper_off[z] == Impl::kNotStaged) continue;
+                    he = cudaMemcpy(I.helper_pool + I.helper_off[z], I.ap(I.off[z]), static_cast<size_t>(model.experts[z].body_bytes), cudaMemcpyHostToDevice);
+                }
+                if (he == cudaSuccess) he = cudaMallocHost(reinterpret_cast<void**>(&I.h_helper_tab), n * sizeof(void*));
+                if (he == cudaSuccess) he = cudaMalloc(reinterpret_cast<void**>(&I.d_helper_tab), n * sizeof(void*));
+                if (he != cudaSuccess) {   // fail-soft: staging ends, every expert keeps its home
+                    std::fprintf(stderr, "strata-q4-lite: expert helper card %d: staging %llu MiB failed (%s): the overflow experts keep their homes\n",
+                                 I.helper_dev, static_cast<unsigned long long>(acc >> 20), cudaGetErrorString(he));
+                    (void) cudaGetLastError();
+                    if (I.d_helper_tab) cudaFree(const_cast<uint8_t**>(I.d_helper_tab));
+                    if (I.h_helper_tab) cudaFreeHost(I.h_helper_tab);
+                    if (I.helper_pool) cudaFree(I.helper_pool);
+                    I.d_helper_tab = nullptr; I.h_helper_tab = nullptr; I.helper_pool = nullptr;
+                    I.helper_off.assign(n, Impl::kNotStaged);
+                    I.helper_n = 0; I.helper_bytes = 0;
+                    I.helper_dev = -1;
+                } else {
+                    I.helper_n = cnt;
+                    I.helper_bytes = acc;
+                    model.helper_device = I.helper_dev;
+                    model.experts_helper = cnt;
+                    model.expert_helper_bytes = acc;
+                    model.expert_helper_home.assign(n, 0);
+                    for (size_t z = 0; z < n; ++z) if (I.helper_off[z] != Impl::kNotStaged) model.expert_helper_home[z] = 1;
+                    size_t hfr1 = 0;
+                    cudaMemGetInfo(&hfr1, &htot);
+                    std::printf("expert helper: %d overflow experts (%.2f GiB) staged on card %d (budget %.2f GiB); card %d free %.2f GiB -> %.2f GiB\n",
+                                cnt, static_cast<double>(acc) / 1073741824.0, I.helper_dev,
+                                static_cast<double>(opt.helper_budget_bytes) / 1073741824.0,
+                                I.helper_dev, static_cast<double>(hfr0) / 1073741824.0, static_cast<double>(hfr1) / 1073741824.0);
+                }
+            }
+            cudaSetDevice(prev);
+        } else {
+            std::fprintf(stderr, "strata-q4-lite: expert helper card %d: cudaSetDevice / cudaMemGetInfo failed: the overflow experts keep their homes\n", I.helper_dev);
+            (void) cudaGetLastError();
+            I.helper_dev = -1;
+            cudaSetDevice(prev);
+        }
+    }
     if (!I.publish(P, err)) return false;
     model.d_slab_ptrs = I.d_tab;
     model.d_sec4 = I.range.base();
+    if (I.d_helper_tab) model.d_helper_slab_ptrs = I.d_helper_tab;   // E4a: only when staging is on (off: the member stays the default nullptr)
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opt.quiet && I.n_ssd)
         std::printf("q4lite tier: %d experts (%.1f %%) stay in the model file (RAM budget %llu MiB): read through a pinned ring of %d slots when a layer selects them\n", I.n_ssd, 100.0 * I.n_ssd / static_cast<double>(n), static_cast<unsigned long long>(opt.ram_budget_bytes >> 20), I.slots);

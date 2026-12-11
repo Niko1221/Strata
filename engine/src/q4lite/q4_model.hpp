@@ -110,6 +110,12 @@ struct ExpertPlan {
     uint64_t vram_budget = ~0ull;      // bytes of the VRAM pool for expert slabs (all of them when it is large enough)
     double vram_frac = -1.0;           // >= 0: instead, this fraction of the expert BYTES goes to VRAM (measurements)
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
+    // E4a expert helper card (the tier's fourth home, --expert-helper-device): when helper_device >= 0 the overflow experts (the ones the pinned host
+    // block holds) get an ADDITIONAL staged copy in the helper card's VRAM, hottest first, capped by helper_budget_bytes.  The runtime homes do not
+    // move: expert_in_vram and the slab_ptrs table keep today's values, and no helper-card address is ever written into a table a primary-card kernel
+    // reads (there is no cross-device peer access in this engine, ever).  The helper table is dereferenced only by kernels launched on the helper card.
+    int helper_device = -1;            // -1: off (default: single-device behavior byte-identical)
+    uint64_t helper_budget_bytes = 0;  // staging cap in the helper card's VRAM (0 with helper_device >= 0: nothing is staged)
 };
 
 // An expert tier that has experts which are in neither the card nor pinned RAM (the SSD tier): before the routed experts of layer il run, the engine calls stage() with the
@@ -173,6 +179,16 @@ public:
     std::vector<const uint8_t*> rdna23_host_slabs;
     std::vector<const uint8_t*> rdna23_vram_slabs;
     const uint8_t* const* d_vram_slab_ptrs = nullptr;
+    // E4a expert helper card (the tier's fourth home; --expert-helper-device, default off).  When helper_device >= 0 the overflow hot experts are
+    // STAGED as additional copies in the helper card's VRAM and their addresses live in d_helper_slab_ptrs, a device table allocated ON THE HELPER
+    // CARD: only kernels launched on the helper card dereference it (the expert dispatch there is wired separately).  The runtime tables
+    // (d_slab_ptrs / rdna23_host_slabs / rdna23_vram_slabs) never hold a helper-card address, so every current forward-pass path reads exactly
+    // today's homes.  expert_helper_home[k] = 1 when key k is staged; accounting: experts_helper / expert_helper_bytes.
+    std::vector<uint8_t> expert_helper_home;          // [il * n_exp + eid]
+    const uint8_t* const* d_helper_slab_ptrs = nullptr;
+    int helper_device = -1;
+    uint64_t expert_helper_bytes = 0;
+    int experts_helper = 0;
     bool sync_rdna23_slab_split(std::string& err);
     int min_code = 8;                // smallest code among the experts
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
@@ -187,6 +203,8 @@ private:
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)
+    uint8_t* helper_sec4_ = nullptr;   // E4a: staged copies of the overflow experts in the helper card's VRAM (nullptr when off)
+    const uint8_t** helper_slab_tab_ = nullptr;   // E4a: the helper card's slab table (allocated on the helper card)
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     int device_ = 0;
     std::vector<void*> packed_bufs_;
