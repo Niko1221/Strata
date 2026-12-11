@@ -335,7 +335,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                 saved = prepared / qwen4_family.gguf_trunk_view(model)
                 first = folder / qwen4_family.gguf_files(model)["shard1"][0]
                 if prepared_files.source_state(saved, first, qwen4_family.gguf_split_args(model)) != "same":
-                    return None, ["The prepared trunk needs setup for these source files."]
+                    return None, [f"{saved.name} needs setup for these source files."]
         trunk = prepared / qwen4_family.gguf_trunk_view(model)
         shard2 = qwen4_family.runtime_ple(prepared, model, source)
         tag = (pack_name or (qwen4_family.TAG + model)).lower()

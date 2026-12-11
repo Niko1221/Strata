@@ -521,6 +521,13 @@ class Quants(unittest.TestCase):
                 folder.mkdir(parents=True)
                 for name in (F.gguf_trunk_view(b), F.gguf_files(b)["shard2"][0], F.GGUF_FILES["mmproj"][0]):
                     (folder / name).write_bytes(b"x")
+                source = folder / F.gguf_files(b)["shard2"][0]
+                runtime = F.runtime_ple(folder, b, source)
+                if runtime != source:
+                    from strata_control import prepared_files
+                    self.enterContext(mock.patch.dict(F.GGUF_QUANTS[b], ple_q5_1_bytes=4))
+                    runtime.write_bytes(b"view")
+                    prepared_files.stamp(runtime, "qwen4_ple_q4_1", version=1, source=prepared_files.source_identity(source))
                 (folder / F.GGUF_MTP_RT).mkdir()
                 tag = F.model_key(b)
                 tok = td / "packs" / tag / "tokenizer"
@@ -530,7 +537,7 @@ class Quants(unittest.TestCase):
                                            pack_name=tag)
                 self.assertEqual(problems, [], b)
                 self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
-                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.gguf_files(b)["shard2"][0]))
+                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(runtime))
                 self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
                 self.assertEqual(cfg["model_name"], tag)
                 self.assertEqual(cfg["exe"], "component:strata-q4-lite")
