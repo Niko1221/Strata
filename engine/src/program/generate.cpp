@@ -24811,10 +24811,13 @@ int main(int argc, char** argv) {
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
+                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (pruned to active DFlash2 window)
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                    strata::spec::WindowRuleIn wr_pf;
+                    wr_pf.use_mtp = use_mtp; wr_pf.draft_on = draft_on; wr_pf.df2_active = true;
+                    wr_pf.cap = cap; wr_pf.start = cap; wr_pf.spec_min_p = req_spec_min_p;
+                    wr_pf.draft_conf = o.draft_conf; wr_pf.dprob = dprob.data();
+                    const int n_pf = std::max(0, strata::spec::choose_window(wr_pf) - 1);
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     auto pf = [&](int32_t tok) {
                         uint32_t rows16[strata::kernels::PLE_N_HEADS];
