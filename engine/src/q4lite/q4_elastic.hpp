@@ -49,6 +49,14 @@ struct ElasticOptions {
     uint64_t test_pin_limit_bytes = 0;        // test hook (--test-pin-limit-mib): a pinned request above this size fails as if the driver could not pin it (0 = off)
     std::string usage_path;
     bool quiet = false;
+    // E4a expert helper card (the tier's fourth home, --expert-helper-device): when helper_device >= 0 the overflow experts of the RAM tier
+    // (the hot-order pool region [prefix, arena_hi), hottest first) get ADDITIONAL staged copies in the helper card's own VRAM, capped by
+    // helper_budget_bytes, published through a second device table (GpuModel::d_helper_slab_ptrs) allocated ON the helper card.  The runtime
+    // homes do not move: h_tab / d_tab keep pointing at today's homes (card prefix / pinned arena / ring), and no helper-card address is ever
+    // written into a table a primary-card kernel reads (no cross-device peer access, ever).  Only kernels launched on the helper card
+    // dereference the helper table; the dispatch there is wired separately.
+    int helper_device = -1;                   // -1: off (default: single-device behavior byte-identical)
+    uint64_t helper_budget_bytes = 0;         // staging cap in the helper card (0 with helper_device >= 0: nothing is staged)
 };
 
 // counts the routed experts of one MoE layer: one atomic add per (token, pick) into cnt[il * n_exp + expert]

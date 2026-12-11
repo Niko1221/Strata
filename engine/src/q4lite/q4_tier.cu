@@ -221,6 +221,71 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
     experts_host = static_cast<int>(n) - experts_vram;
+
+    // ---- E4a expert helper card (the tier's fourth home; off by default).  The overflow experts (the ones the pinned host block holds) get an
+    // ADDITIONAL staged copy in the helper card's VRAM: hottest first (the hot order), whole slabs, capped by the budget.  Nothing else moves:
+    // expert_in_vram, the pinned block, the pool and the slab_ptrs table keep today's values, and the staged addresses go ONLY into a table
+    // allocated on the helper card (d_helper_slab_ptrs) that no primary-card kernel ever reads — there is no cross-device peer access in this
+    // engine, ever.  Staging is fail-soft: any failure on the helper card leaves the run exactly at today's homes.
+    if (plan.helper_device >= 0 && plan.helper_budget_bytes > 0 && host_bytes) {
+        const int hd = plan.helper_device;
+        if (cudaSetDevice(hd) == cudaSuccess) {
+            size_t hfr0 = 0, htot = 0;
+            cudaMemGetInfo(&hfr0, &htot);
+            std::vector<uint8_t> staged(n, 0);
+            std::vector<uint64_t> hpos(n, 0);
+            uint64_t hb = 0;
+            int nh = 0;
+            for (uint32_t k : order) {
+                if (expert_in_vram[k]) continue;   // the overflow experts only, hottest first
+                const uint64_t b = static_cast<uint64_t>(experts[k].body_bytes);
+                if (hb + b > plan.helper_budget_bytes) break;
+                staged[k] = 1;
+                hpos[k] = hb;
+                hb += b;
+                ++nh;
+            }
+            if (nh == 0) {
+                std::fprintf(stderr, "strata-q4-lite: expert helper card %d: nothing to stage (overflow %llu MiB, budget %llu MiB)\n",
+                             hd, static_cast<unsigned long long>(host_bytes >> 20), static_cast<unsigned long long>(plan.helper_budget_bytes >> 20));
+            } else {
+                e = cudaMalloc(reinterpret_cast<void**>(&helper_sec4_), static_cast<size_t>(hb));
+                for (size_t k = 0; e == cudaSuccess && k < n; ++k)
+                    if (staged[k])
+                        e = cudaMemcpy(helper_sec4_ + hpos[k], h_sec4_ + pos[k], static_cast<size_t>(experts[k].body_bytes), cudaMemcpyHostToDevice);
+                if (e == cudaSuccess) {
+                    std::vector<const uint8_t*> htab(n, nullptr);
+                    for (size_t k = 0; k < n; ++k) if (staged[k]) htab[k] = helper_sec4_ + hpos[k];
+                    e = cudaMalloc(reinterpret_cast<void**>(&helper_slab_tab_), n * sizeof(void*));
+                    if (e == cudaSuccess) e = cudaMemcpy(helper_slab_tab_, htab.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
+                }
+                if (e != cudaSuccess) {   // fail-soft: the experts stay in pinned host memory exactly as without the flag
+                    std::fprintf(stderr, "strata-q4-lite: expert helper card %d: staging %llu MiB failed (%s): the overflow experts stay in pinned host memory\n",
+                                 hd, static_cast<unsigned long long>(hb >> 20), cudaGetErrorString(e));
+                    (void) cudaGetLastError();
+                    if (helper_sec4_) cudaFree(helper_sec4_);
+                    helper_sec4_ = nullptr;
+                    helper_slab_tab_ = nullptr;
+                } else {
+                    helper_device = hd;
+                    d_helper_slab_ptrs = helper_slab_tab_;
+                    expert_helper_bytes = hb;
+                    experts_helper = nh;
+                    expert_helper_home = std::move(staged);
+                    size_t hfr1 = 0;
+                    cudaMemGetInfo(&hfr1, &htot);
+                    std::printf("expert helper: %d overflow experts (%.2f GiB) staged on card %d (budget %.2f GiB); card %d free %.2f GiB -> %.2f GiB\n",
+                                nh, static_cast<double>(hb) / 1073741824.0, hd, static_cast<double>(plan.helper_budget_bytes) / 1073741824.0,
+                                hd, static_cast<double>(hfr0) / 1073741824.0, static_cast<double>(hfr1) / 1073741824.0);
+                }
+            }
+            cudaSetDevice(device_);   // the primary card's context, as before this block, for everything below
+        } else {
+            std::fprintf(stderr, "strata-q4-lite: expert helper card %d: cudaSetDevice failed: the overflow experts stay in pinned host memory\n", hd);
+            (void) cudaGetLastError();
+            cudaSetDevice(device_);
+        }
+    }
     if (!sync_rdna23_slab_split(err)) return false;
     cudaDeviceSynchronize();
     load_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
