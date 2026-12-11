@@ -87,6 +87,19 @@ cudaError_t kvarn_dispatch_bits(uint32_t bits, Launch launch) {
         default: return cudaErrorInvalidValue;
     }
 }
+
+template<class Launch>
+cudaError_t kvarn_dispatch_pair(KvExtFormat format, Launch launch) {
+    const auto id = static_cast<uint32_t>(format);
+    const uint32_t k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
+    return kvarn_dispatch_bits(k_bits, [&](auto k) {
+        return kvarn_dispatch_bits(v_bits, [&](auto v) {
+            if constexpr (kv_ext_kvarn_pair_compiled(k.value, v.value))
+                return launch(k, v);
+            return cudaErrorInvalidValue;
+        });
+    });
+}
 #endif
 
 }  // namespace strata::kernels

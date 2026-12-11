@@ -51,11 +51,11 @@ __device__ __forceinline__ void ext_dot(const float (&sq)[Heads][HD], float (&sp
     }
 }
 
-template<int Mode>
+template<int Mode, int VMode>
 __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size,
     int first, size_t stride, float* scratch) {
-    constexpr int VTile = 16, Bits = Mode > 0 ? Mode : 4;
+    constexpr int VTile = 16, KBits = Mode > 0 ? Mode : 4, VBits = VMode > 0 ? VMode : 4;
     __shared__ union {
         __align__(16) float sq[Heads][HD];
         __align__(16) float values[VTile][HD];
@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     const auto& desc = *src->desc;
     if (t == 0) {
         if (qi == 0 && kvh == 0 && chunk == 0) atomicAdd(&ext_simt_launches, 1ull);
-        readable = query_ok<Mode>(*src, pos);
+        readable = query_ok<Mode, VMode>(*src, pos);
     }
     __syncthreads();
 
@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
             continue;
         }
         if (Mode >= 0 && cell.kind == Kind::Sealed) {
-            const auto& r = record<Bits>(desc, false, cell.row, kvh, kd / kKvExtKvarnWidth);
+            const auto& r = record<KBits>(desc, false, cell.row, kvh, kd / kKvExtKvarnWidth);
             if (last_group != cell.row) {
                 const auto sc = __ldg(reinterpret_cast<const uint4*>(r.scale) + f / 8);
                 const auto zp = __ldg(reinterpret_cast<const uint4*>(r.zp) + f / 8);
@@ -124,12 +124,12 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
                 }
                 last_group = cell.row;
             }
-            const uint2 packed = v_codes8<Bits>(r.codes, cell.token, f);
+            const uint2 packed = v_codes8<KBits>(r.codes, cell.token, f);
             const float other = half_float(__ldg(&r.other[cell.token]));
             float k[1][8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                k[0][j] = unpack(v_code<Bits>(packed, j), ks[j], kz[j], other);
+                k[0][j] = unpack(v_code<KBits>(packed, j), ks[j], kz[j], other);
             }
             ext_dot(sq, sp, k, lane, c);
         } else {
@@ -175,8 +175,8 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; ++j) v[j] = 0.f;
             } else if (Mode >= 0 && cell.kind == Kind::Sealed) {
-                const auto& r = record<Bits>(desc, true, cell.row, kvh, kd / kKvExtKvarnWidth);
-                const uint2 packed = v_codes8<Bits>(r.codes, cell.token, f);
+                const auto& r = record<VBits>(desc, true, cell.row, kvh, kd / kKvExtKvarnWidth);
+                const uint2 packed = v_codes8<VBits>(r.codes, cell.token, f);
                 const float vs = half_float(__ldg(&r.scale[cell.token])), vz = half_float(__ldg(&r.zp[cell.token]));
                 if (last_group != cell.row) {
                     other = __ldg(reinterpret_cast<const uint4*>(r.other) + f / 8);
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
                 const auto* factors = reinterpret_cast<const uint16_t*>(&other);
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    v[j] = unpack(v_code<Bits>(packed, j), vs, vz, half_float(factors[j]));
+                    v[j] = unpack(v_code<VBits>(packed, j), vs, vz, half_float(factors[j]));
             } else if (Mode <= 0 && cell.kind == Kind::Body) {
                 body_values8<Mode, true>(desc, cell.row, kd, v);
             } else {
@@ -300,10 +300,10 @@ void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* src, const int32_
     const auto st = static_cast<cudaStream_t>(stream);
     const int chunks = static_cast<int>((cap + CHUNK - 1) / CHUNK);
     const size_t stride = qsa_ext_decode_attn_scratch_floats(static_cast<int>(cap), static_cast<int>(s.n_head));
-    ext_cuda_check(dispatch(format, [&](auto mode) {
+    ext_cuda_check(dispatch(format, [&](auto mode, auto v_mode) {
         for (int64_t first = 0; first < n_q; first += 65535) {
             const auto count = static_cast<unsigned>(n_q - first > 65535 ? 65535 : n_q - first);
-            attn_ext_chunk_kernel<mode.value><<<dim3(chunks, KvHeads, count), THREADS, 0, st>>>(
+            attn_ext_chunk_kernel<mode.value, v_mode.value><<<dim3(chunks, KvHeads, count), THREADS, 0, st>>>(
                 q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first), stride, scratch);
         }
         return cudaGetLastError();

@@ -1,5 +1,8 @@
 include_guard(GLOBAL)
 
+option(STRATA_KVARN_K_GE_V "Compile every KVarN pair with K width at least V width" OFF)
+option(STRATA_KVARN_ALL_PAIRS "Compile all ordered KVarN pairs" OFF)
+
 function(strata_kv_ext_enabled result)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     set(${result} TRUE PARENT_SCOPE)
@@ -21,6 +24,11 @@ function(strata_add_kv_ext_sources target)
   set_source_files_properties(${_precise} PROPERTIES
     COMPILE_OPTIONS "--fmad=false;$<$<NOT:$<BOOL:${MSVC}>>:-Xcompiler=-ffp-contract=off>")
   target_compile_definitions(${target} PUBLIC STRATA_HAS_KV_EXT=1)
+  if(STRATA_KVARN_ALL_PAIRS)
+    target_compile_definitions(${target} PUBLIC STRATA_KVARN_ALL_PAIRS=1)
+  elseif(STRATA_KVARN_K_GE_V)
+    target_compile_definitions(${target} PUBLIC STRATA_KVARN_K_GE_V=1)
+  endif()
 endfunction()
 
 function(strata_add_kv_ext_tests kernels runtime includes)

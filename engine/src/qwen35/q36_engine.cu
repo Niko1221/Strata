@@ -5402,6 +5402,10 @@ int strata::qwen35::run(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--k" || a == "--v") {
+            std::fprintf(stderr, "strata-q36: %s is unavailable for this model. Use --kv to set the cache type\n", a.c_str());
+            return 2;
+        }
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal

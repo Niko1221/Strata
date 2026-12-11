@@ -414,7 +414,7 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
     }
 }
 
-template<int Bits>
+template<int KBits, int VBits>
 __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
                                         KvExtCurrent current, uint32_t heads, uint32_t dim) {
     auto& state = *desc->state;
@@ -438,7 +438,9 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
         if (threadIdx.x == 0) atomicCAS(&state.status, 0u, static_cast<uint32_t>(KvExtStatus::MissingExact));
         return;
     }
-    if (desc->abi_version != kv_ext_abi_version || kv_ext_kvarn_bits(desc->format) != Bits || desc->record_bytes != sizeof(KvarnRecord<Bits>) ||
+    constexpr auto format = static_cast<uint32_t>(kv_ext_kvarn_format_for_pair(KBits, VBits));
+    if (desc->abi_version != kv_ext_abi_version || desc->format != format ||
+        desc->record_bytes != sizeof(KvarnRecord<KBits>) ||
         !desc->k_records || !desc->v_records ||
         (start < append.pos0 && (!desc->k_ring || !desc->v_ring))) {
         if (threadIdx.x == 0) atomicCAS(&state.status, 0u, static_cast<uint32_t>(KvExtStatus::InvalidAppend));
@@ -448,7 +450,6 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     const uint64_t head_slice = tile % plane_tiles;
     const uint64_t channel = head_slice * width;
     const uint64_t record_index = (start / width) * plane_tiles + head_slice;
-    auto* records = static_cast<KvarnRecord<Bits>*>(key ? desc->k_records : desc->v_records);
     __shared__ SealScratch scratch;
     if (load_tile(scratch, key ? desc->k_ring : desc->v_ring, key ? current.k : current.v,
                   static_cast<uint32_t>(start), append.pos0, desc->ring_mask, uint64_t{heads} * dim, channel, key)) {
@@ -474,7 +475,14 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
         scan_columns(scratch);
         select_best(scratch, best);
     }
-    pack_tile(scratch, records[record_index], state, key);
+    if constexpr (KBits == VBits) {
+        auto* records = static_cast<KvarnRecord<KBits>*>(key ? desc->k_records : desc->v_records);
+        pack_tile(scratch, records[record_index], state, key);
+    } else if (key) {
+        pack_tile(scratch, static_cast<KvarnRecord<KBits>*>(desc->k_records)[record_index], state, true);
+    } else {
+        pack_tile(scratch, static_cast<KvarnRecord<VBits>*>(desc->v_records)[record_index], state, false);
+    }
 }
 
 template<int Bits>
@@ -493,15 +501,20 @@ __global__ void unpack_records(const KvarnRecord<Bits>* records, float* tiles, b
 }
 
 cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
-                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream, uint32_t bits) {
-    if (!desc || !heads || !dim || dim % width || bits < 2 || bits > 8) return cudaErrorInvalidValue;
+                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream,
+                        KvExtFormat format) {
+    const auto id = static_cast<uint32_t>(format);
+    const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
+    if (!desc || !heads || !dim || dim % width || !kv_ext_kvarn_pair_compiled(k_bits, v_bits))
+        return cudaErrorInvalidValue;
     if (!groups) return cudaSuccess;
     const uint64_t per_group = 2 * uint64_t{heads} * (dim / width);
     uint64_t grid;
     if (!current.k || !current.v || !kv_ext_multiply(per_group, groups, grid) || grid > INT32_MAX ||
-        per_group > SIZE_MAX / (kvarn_record_layout(width, width, bits).bytes * uint64_t{INT32_MAX / width})) return cudaErrorInvalidValue;
-    return kvarn_dispatch_bits(bits, [&](auto bit) {
-        kvarn_seal_group_kernel<bit.value><<<static_cast<unsigned>(grid), threads, 0, stream>>>(
+        per_group > SIZE_MAX / (kv_ext_kvarn_record_bytes(kv_ext_max(k_bits, v_bits)) * uint64_t{INT32_MAX / width}))
+        return cudaErrorInvalidValue;
+    return kvarn_dispatch_pair(format, [&](auto k, auto v) {
+        kvarn_seal_group_kernel<k.value, v.value><<<static_cast<unsigned>(grid), threads, 0, stream>>>(
             desc, host, device, current, heads, dim);
         return cudaGetLastError();
     });
@@ -571,7 +584,7 @@ cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, 
     const uint32_t begin = kv_ext_sealed_until(append.pos0, tail, kKvExtGroupTokens);
     const uint32_t end = kv_ext_sealed_until(append.end, tail, kKvExtGroupTokens);
     return launch_seal(desc, append, nullptr, current, heads, head_dim, (end - begin) / width, stream,
-                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)));
+                       format);
 }
 
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
@@ -579,14 +592,15 @@ cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* ap
     if (!append) return cudaErrorInvalidValue;
     const auto groups = static_cast<uint32_t>((uint64_t{max_rows} + width - 1) / width);
     return launch_seal(desc, {}, append, current, heads, head_dim, groups, stream,
-                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)));
+                       format);
 }
 
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,
                                      cudaStream_t stream, KvExtFormat format, bool key) {
     if (!count) return cudaSuccess;
     if (!records || !tiles || count > INT32_MAX) return cudaErrorInvalidValue;
-    return kvarn_dispatch_bits(kv_ext_kvarn_bits(static_cast<uint32_t>(format)), [&](auto bit) {
+    const auto id = static_cast<uint32_t>(format);
+    return kvarn_dispatch_bits(key ? kv_ext_kvarn_k_bits(id) : kv_ext_kvarn_v_bits(id), [&](auto bit) {
         unpack_records<bit.value><<<count, 256, 0, stream>>>(
             static_cast<const KvarnRecord<bit.value>*>(records), tiles, key);
         return cudaGetLastError();
@@ -595,7 +609,7 @@ cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float
 
 cudaError_t kvarn_seal_attributes(cudaFuncAttributes* attributes, uint32_t bits) {
     return kvarn_dispatch_bits(bits, [&](auto bit) {
-        return cudaFuncGetAttributes(attributes, kvarn_seal_group_kernel<bit.value>);
+        return cudaFuncGetAttributes(attributes, kvarn_seal_group_kernel<bit.value, bit.value>);
     });
 }
 

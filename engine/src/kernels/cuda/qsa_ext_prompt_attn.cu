@@ -264,7 +264,7 @@ __device__ __forceinline__ void ext_write_query(const ExtPromptQuery& sm, const 
 }
 #endif
 
-template<int Mode>
+template<int Mode, int VMode>
 __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
     const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size, float* out) {
 #if STRATA_QSA_EXT_SM80
@@ -280,7 +280,7 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
     const int pos = step[kStepPos];
     if (t == 0) {
         if (qi == 0 && head == 0) atomicAdd(&ext_tc_launches, 1ull);
-        sm.query.readable = query_ok<Mode>(*src, pos);
+        sm.query.readable = query_ok<Mode, VMode>(*src, pos);
     }
     __syncthreads();
     const int width = sm.query.readable ? min(cap, max(0, step[kStepWidth])) : 0;
@@ -305,14 +305,14 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
         ext_score_tile(tile, sm.query, down, t);
         __syncthreads();
 
-        if constexpr (Mode == 8) {
+        if constexpr (VMode == 8) {
             ext_issue_value(tile, desc, head);
             ext_softmax_tile(sm.query, t);
             cp_async_wait0_v3();
             __syncwarp();
-            ext_gather<Mode, true>(tile, *src, head);
+            ext_gather<VMode, true>(tile, *src, head);
         } else {
-            ext_gather<Mode, true>(tile, *src, head);
+            ext_gather<VMode, true>(tile, *src, head);
             ext_softmax_tile(sm.query, t);
         }
         __syncthreads();
@@ -336,7 +336,7 @@ __global__ void clear_ext_prompt_error(const KvExtQuerySrc* src, float* out, siz
          i < elements; i += static_cast<size_t>(gridDim.x) * blockDim.x) out[i] = 0.0f;
 }
 
-template<int Mode>
+template<int Mode, int VMode>
 size_t ext_prompt_smem() {
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
@@ -347,12 +347,12 @@ size_t ext_prompt_smem() {
     cudaFuncAttributes attributes{};
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 8 ||
         cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode>) != cudaSuccess ||
+        cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode, VMode>) != cudaSuccess ||
         attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return 0;
     constexpr size_t need = sizeof(ExtPromptSmem);
     if (need + attributes.sharedSizeBytes > static_cast<size_t>(limit)) return 0;
     if (need + attributes.sharedSizeBytes > 48 * 1024 &&
-        cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode, VMode>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(need)) != cudaSuccess) return 0;
     bytes = need;
     cached_dev = dev;
@@ -373,10 +373,10 @@ bool qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* src, const int32_
         s.n_head_kv != KvHeads || s.head_dim != HD || s.page_size != kKvExtPageCells ||
         cap <= 0 || cap > INT32_MAX || n_q <= 0 || n_q > INT32_MAX || !q || !src || !ids || !out) return false;
     const auto st = static_cast<cudaStream_t>(stream);
-    const auto status = dispatch(format, [&](auto mode) {
-        const size_t bytes = ext_prompt_smem<mode.value>();
+    const auto status = dispatch(format, [&](auto mode, auto v_mode) {
+        const size_t bytes = ext_prompt_smem<mode.value, v_mode.value>();
         if (!bytes) return cudaErrorNotSupported;
-        prompt_attn_ext_kernel<mode.value><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
+        prompt_attn_ext_kernel<mode.value, v_mode.value><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
             q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), out);
         return cudaGetLastError();
     });

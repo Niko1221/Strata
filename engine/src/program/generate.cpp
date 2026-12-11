@@ -1286,6 +1286,8 @@ void usage() {
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv kvarn2..kvarn8  CUDA Qwen4-35B KVarN records with a 128-token exact tail by default\n"
+                 "  --k TYPE --v TYPE  Set key/value cache types independently, overriding --kv per side\n"
+                 "                     e.g. --k kvarn6 --v kvarn4 or --k int8 --v q4_0 (k8v4)\n"
                  "  --kv-tail N          exact tail, zero or a multiple of 128 (alias --kv-tail-tokens)\n"
                  "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
@@ -4119,6 +4121,10 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
+        else if (a == "--k" || a == "--v") {
+            (a == "--k" ? o.kv_ext.k : o.kv_ext.v) = next(a.c_str());
+            o.kv_given = true;
+        }
         else if (a == "--kv-tail" || a == "--kv-tail-tokens" || a == "--kv-kvarn-iters") {
             if (!o.kv_ext.parse(a, next(a.c_str()))) {
                 std::fprintf(stderr, "strata generate: %s needs a non-negative decimal integer\n", a.c_str());

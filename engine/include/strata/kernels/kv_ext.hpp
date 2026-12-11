@@ -29,6 +29,8 @@ enum class KvExtFormat : uint32_t {
     Kvarn2 = 6, Kvarn3 = 7, Kvarn5 = 8, Kvarn6 = 9, Kvarn7 = 10, Kvarn8 = 11,
     SealKv = 12,
 };
+// Existing symmetric format and wire IDs are kept. Mixed IDs encode ordered widths.
+inline constexpr uint32_t kKvExtMixedBase = 0x100;
 STRATA_KV_HD constexpr uint32_t kv_ext_kvarn_bits(uint32_t fmt) {
     if (fmt == static_cast<uint32_t>(KvExtFormat::Kvarn4)) return 4;
     if (fmt == static_cast<uint32_t>(KvExtFormat::Kvarn2)) return 2;
@@ -38,15 +40,50 @@ STRATA_KV_HD constexpr uint32_t kv_ext_kvarn_bits(uint32_t fmt) {
     return 0;
 }
 
-STRATA_KV_HD constexpr bool kv_ext_is_kvarn(uint32_t fmt) {
-    return kv_ext_kvarn_bits(fmt) != 0;
-}
-
 STRATA_KV_HD constexpr KvExtFormat kv_ext_kvarn_format_for_bits(uint32_t bits) {
     if (bits == 4) return KvExtFormat::Kvarn4;
     if (bits == 2 || bits == 3) return static_cast<KvExtFormat>(bits + 4);
     if (bits >= 5 && bits <= 8) return static_cast<KvExtFormat>(bits + 3);
     return KvExtFormat::Fp16;
+}
+
+STRATA_KV_HD constexpr KvExtFormat kv_ext_kvarn_format_for_pair(uint32_t k_bits, uint32_t v_bits) {
+    if (k_bits < 2 || k_bits > 8 || v_bits < 2 || v_bits > 8) return KvExtFormat::Fp16;
+    if (k_bits == v_bits) return kv_ext_kvarn_format_for_bits(k_bits);
+    return static_cast<KvExtFormat>(kKvExtMixedBase + (k_bits << 4) + v_bits);
+}
+
+STRATA_KV_HD constexpr bool kv_ext_kvarn_mixed(uint32_t fmt) {
+    if (fmt < kKvExtMixedBase || fmt > kKvExtMixedBase + 0x88) return false;
+    const uint32_t pair = fmt - kKvExtMixedBase;
+    const auto decoded = kv_ext_kvarn_format_for_pair(pair >> 4, pair & 15);
+    return static_cast<uint32_t>(decoded) == fmt;
+}
+
+STRATA_KV_HD constexpr uint32_t kv_ext_kvarn_k_bits(uint32_t fmt) {
+    return kv_ext_kvarn_mixed(fmt) ? (fmt - kKvExtMixedBase) >> 4 : kv_ext_kvarn_bits(fmt);
+}
+
+STRATA_KV_HD constexpr uint32_t kv_ext_kvarn_v_bits(uint32_t fmt) {
+    return kv_ext_kvarn_mixed(fmt) ? (fmt - kKvExtMixedBase) & 15 : kv_ext_kvarn_bits(fmt);
+}
+
+STRATA_KV_HD constexpr bool kv_ext_is_kvarn(uint32_t fmt) {
+    return kv_ext_kvarn_k_bits(fmt) != 0;
+}
+
+// This predicate also gates CUDA template instantiation.
+constexpr bool kv_ext_kvarn_pair_compiled(uint32_t k_bits, uint32_t v_bits) {
+    if (kv_ext_kvarn_format_for_pair(k_bits, v_bits) == KvExtFormat::Fp16) return false;
+#if defined(STRATA_KVARN_ALL_PAIRS)
+    return true;
+#elif defined(STRATA_KVARN_K_GE_V)
+    return k_bits >= v_bits;
+#else
+    // Widths 7/8 share a tier, as do widths 5/6. K can be at most one tier above V.
+    const auto tier = [](uint32_t bits) { return bits >= 7 ? 6u : bits >= 5 ? 5u : bits; };
+    return k_bits >= v_bits && tier(k_bits) <= tier(v_bits) + 1;
+#endif
 }
 
 STRATA_KV_HD constexpr uint32_t kv_ext_kvarn_record_bytes(uint32_t bits) {
@@ -71,7 +108,7 @@ struct alignas(16) KvExtDesc {
     const void* legacy_pools;
     uint32_t max_context, ring_mask, tail_tokens;
     uint32_t format, basis_flags, iterations, rewind_horizon;
-    uint32_t abi_version, record_bytes, reserved_zero[3];
+    uint32_t abi_version, record_bytes, reserved_zero[3]; // K stride; V stride follows from format.
 };
 
 struct alignas(16) KvExtQuerySrc {
@@ -136,8 +173,8 @@ STRATA_KV_HD constexpr uint64_t kv_ext_ring_capacity(uint32_t tail, uint32_t rew
 
 struct KvExtLayout {
     uint32_t groups;
-    uint64_t group_plane_bytes, record_plane_bytes;
-    // Exact byte counts include both K and V; record_plane_bytes is per side.
+    uint64_t k_group_bytes, v_group_bytes, k_plane_bytes, v_plane_bytes;
+    // Exact byte counts include both K and V.
     uint64_t exact_row_bytes, ring_bytes, ring_capacity;
 };
 
@@ -149,15 +186,19 @@ STRATA_KV_HD constexpr bool kv_ext_multiply(uint64_t a, uint64_t b, uint64_t& ou
 
 STRATA_KV_HD constexpr bool kv_ext_layout(uint32_t context, uint32_t tail, uint32_t rewind,
                                           uint32_t group, uint32_t heads, uint32_t dim, KvExtLayout& out,
-                                          uint32_t bits = 4) {
+                                          uint32_t k_bits, uint32_t v_bits) {
+    const uint32_t k_stride = kv_ext_kvarn_record_bytes(k_bits), v_stride = kv_ext_kvarn_record_bytes(v_bits);
     if (!context || context > INT32_MAX || !heads || !dim ||
-        (group && (group != kKvExtGroupTokens || dim % kKvExtKvarnWidth || !kv_ext_kvarn_record_bytes(bits)))) return false;
+        (group && (group != kKvExtGroupTokens || dim % kKvExtKvarnWidth || !k_stride || !v_stride))) return false;
     KvExtLayout layout{};
     if (group) {
         layout.groups = kv_ext_sealed_until(context, tail, group) / group;
-        if (!kv_ext_multiply(uint64_t{heads} * (dim / kKvExtKvarnWidth), kv_ext_kvarn_record_bytes(bits),
-                             layout.group_plane_bytes) ||
-            !kv_ext_multiply(layout.groups, layout.group_plane_bytes, layout.record_plane_bytes)) return false;
+        const uint64_t records = uint64_t{heads} * (dim / kKvExtKvarnWidth);
+        if (!kv_ext_multiply(records, k_stride, layout.k_group_bytes) ||
+            !kv_ext_multiply(records, v_stride, layout.v_group_bytes) ||
+            !kv_ext_multiply(layout.groups, layout.k_group_bytes, layout.k_plane_bytes) ||
+            !kv_ext_multiply(layout.groups, layout.v_group_bytes, layout.v_plane_bytes) ||
+            layout.k_plane_bytes > UINT64_MAX - layout.v_plane_bytes) return false;
     }
     layout.ring_capacity = kv_ext_ring_capacity(tail, rewind, group);
     if (layout.ring_capacity > (uint64_t{1} << 32) ||
@@ -165,6 +206,12 @@ STRATA_KV_HD constexpr bool kv_ext_layout(uint32_t context, uint32_t tail, uint3
         !kv_ext_multiply(layout.ring_capacity, layout.exact_row_bytes, layout.ring_bytes)) return false;
     out = layout;
     return true;
+}
+
+STRATA_KV_HD constexpr bool kv_ext_layout(uint32_t context, uint32_t tail, uint32_t rewind,
+                                          uint32_t group, uint32_t heads, uint32_t dim, KvExtLayout& out,
+                                          uint32_t bits = 4) {
+    return kv_ext_layout(context, tail, rewind, group, heads, dim, out, bits, bits);
 }
 
 STRATA_KV_HD constexpr uint32_t kv_ext_group_size(const KvExtDesc& desc) {
@@ -223,7 +270,7 @@ STRATA_KV_HD constexpr KvExtPolicyError kv_ext_validate_policy(KvExtPolicy raw, 
     if (!raw.has_rewind) raw.rewind_horizon = kvarn || raw.tail_tokens ? 128 : 0;
     if (!raw.has_iterations) raw.iterations = kvarn ? 16 : 0;
     if (raw.tail_tokens > raw.max_context || raw.tail_tokens % 128) return KvExtPolicyError::Tail;
-    if (static_cast<uint32_t>(raw.format) > static_cast<uint32_t>(KvExtFormat::SealKv))
+    if (!kvarn && static_cast<uint32_t>(raw.format) > static_cast<uint32_t>(KvExtFormat::SealKv))
         return KvExtPolicyError::Format;
     if (kvarn || raw.tail_tokens) {
         if (raw.format == KvExtFormat::Fp16 || raw.format == KvExtFormat::SealKv) return KvExtPolicyError::Format;

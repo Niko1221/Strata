@@ -23,6 +23,35 @@ using namespace kernels;
 
 namespace {
 KvExtPolicy extended_policy;
+
+#if !defined(STRATA_KV_EXT_HOST_ONLY)
+const KvExtFormatTraits* base_kv_format(std::string_view name) {
+    if (name == "q4") name = "q4_0";
+    for (const auto& traits : kKvExtFormats) if (traits.name == name) return &traits;
+    return nullptr;
+}
+
+const KvExtFormatTraits* side_format(std::string_view name) {
+    const auto* traits = base_kv_format(name);
+    return traits && traits->format != KvExtFormat::K8V4 ? traits : nullptr;
+}
+
+const char* resolve_kv_sides(const KvExtOptions& options, const KvExtFormatTraits*& format) {
+    if (!options.k && !options.v) return nullptr;
+    const auto k8v4 = format->format == KvExtFormat::K8V4;
+    const auto* k = options.k ? side_format(*options.k) : k8v4 ? kv_ext_traits(KvExtFormat::Int8) : format;
+    const auto* v = options.v ? side_format(*options.v) : k8v4 ? kv_ext_traits(KvExtFormat::Q4_0) : format;
+    if (!k) return "invalid --k cache type (use fp16, int8, fp8, q4_0 or kvarn2 through kvarn8)";
+    if (!v) return "invalid --v cache type (use fp16, int8, fp8, q4_0 or kvarn2 through kvarn8)";
+    if (k->format == v->format) format = k;
+    else if (k->format == KvExtFormat::Int8 && v->format == KvExtFormat::Q4_0)
+        format = kv_ext_traits(KvExtFormat::K8V4);
+    else if (k->is_kvarn && v->is_kvarn)
+        format = kv_ext_traits(kv_ext_kvarn_format_for_pair(k->k_bits, v->v_bits));
+    else return "unsupported --k/--v combination (use matching types, int8/q4_0, or two KVarN types)";
+    return nullptr;
+}
+#endif
 }
 
 void qsa_set_kv_extended(const KvExtPolicy& policy) { extended_policy = policy; }
@@ -88,16 +117,27 @@ const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int
     policy = {};
     qsa_set_kv_extended(policy);
     if (name == "q4") name = "q4_0";
-    const auto found = std::find_if(std::begin(kKvExtFormats), std::end(kKvExtFormats),
-                                    [&](const auto& f) { return f.name == name; });
+    const auto* found = base_kv_format(name);
     constexpr auto fp8 = KvExtFormat::Fp8;
 #if defined(STRATA_KV_FP8)
-    if (found == std::end(kKvExtFormats))
-        return "--kv must be fp16, int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8";
+    constexpr const char* invalid_format = "--kv must be fp16, int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8";
+#else
+    constexpr const char* invalid_format = "--kv must be fp16, int8, q4_0, k8v4 or kvarn2 through kvarn8";
+#endif
+    if (!found) return invalid_format;
+    if (const char* why = resolve_kv_sides(options, found)) return why;
+    name = found->name;
+#if defined(STRATA_KV_FP8)
     kv_set_fp8(found->format == fp8);
 #else
-    if (found == std::end(kKvExtFormats) || found->format == fp8)
-        return "--kv must be fp16, int8, q4_0, k8v4 or kvarn2 through kvarn8";
+    if (found->format == fp8)
+        return options.k || options.v ? "fp8 cache requires a build with FP8 KV support" : invalid_format;
+#endif
+#if defined(STRATA_HAS_KV_EXT)
+    if (found->is_kvarn && !kv_ext_kvarn_pair_compiled(found->k_bits, found->v_bits))
+        return found->k_bits < found->v_bits
+            ? "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_ALL_PAIRS=ON)"
+            : "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_K_GE_V=ON or -DSTRATA_KVARN_ALL_PAIRS=ON)";
 #endif
     const auto legacy = found->draft_format;
     qsa_set_kv_int8(legacy == KvExtFormat::Int8 || legacy == fp8);
@@ -203,8 +243,10 @@ void report_kv_ext_allocation(const ModelGeometry& g, std::span<const SessionSta
     }
     const auto& policy = qsa_extended_policy();
     const auto* format = kv_ext_traits(policy.format);
-    std::printf("INFO kv_extended=%s bits=%u T=%u R=%u I=%u ring_cap=%llu kv_mapped_bytes=%llu kv_reserved_bytes=%llu\n",
-                format->name.data(), format->bits, policy.tail_tokens, policy.rewind_horizon, policy.iterations,
+    std::printf("INFO kv_extended=%s bits=%u", format->name.data(), format->k_bits);
+    if (format->k_bits != format->v_bits) std::printf(" v_bits=%u", format->v_bits);
+    std::printf(" T=%u R=%u I=%u ring_cap=%llu kv_mapped_bytes=%llu kv_reserved_bytes=%llu\n",
+                policy.tail_tokens, policy.rewind_horizon, policy.iterations,
                 (unsigned long long) ring, (unsigned long long) mapped, (unsigned long long) reserved);
 #else
     (void) g; (void) owners;

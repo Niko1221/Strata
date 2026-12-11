@@ -2,6 +2,7 @@
 
 #include "strata/kernels/kv_ext.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -26,35 +27,69 @@ struct KvExtFormatTraits {
     kernels::KvExtFormat format;
     uint32_t wire_id;
     bool is_kvarn;
-    uint32_t bits, group_tokens;
+    uint32_t k_bits, v_bits, group_tokens;
     bool rot_k, rot_v, optional_rotation;
     uint32_t k_body_row_bytes, v_body_row_bytes;
     kernels::KvExtFormat draft_format;
 };
 
 inline constexpr KvExtFormatTraits kKvExtFormats[] = {
-    {"fp16",   kernels::KvExtFormat::Fp16,   0, false, 0,   0, false, false, false,   0,   0, kernels::KvExtFormat::Fp16},
-    {"int8",   kernels::KvExtFormat::Int8,   1, false, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Int8},
-    {"fp8",    kernels::KvExtFormat::Fp8,    2, false, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Fp8},
-    {"q4_0",   kernels::KvExtFormat::Q4_0,   3, false, 0,   0, true,  true,  false, 288, 288, kernels::KvExtFormat::Q4_0},
-    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::K8V4},
-    {"kvarn2", kernels::KvExtFormat::Kvarn2, 6, true,  2, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
-    {"kvarn3", kernels::KvExtFormat::Kvarn3, 7, true,  3, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
-    {"kvarn4", kernels::KvExtFormat::Kvarn4, 5, true,  4, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
-    {"kvarn5", kernels::KvExtFormat::Kvarn5, 8, true,  5, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
-    {"kvarn6", kernels::KvExtFormat::Kvarn6, 9, true,  6, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
-    {"kvarn7", kernels::KvExtFormat::Kvarn7, 10,true,  7, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
-    {"kvarn8", kernels::KvExtFormat::Kvarn8, 11,true,  8, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
+    {"fp16",   kernels::KvExtFormat::Fp16,   0, false, 0, 0,   0, false, false, false,   0,   0, kernels::KvExtFormat::Fp16},
+    {"int8",   kernels::KvExtFormat::Int8,   1, false, 0, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Int8},
+    {"fp8",    kernels::KvExtFormat::Fp8,    2, false, 0, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Fp8},
+    {"q4_0",   kernels::KvExtFormat::Q4_0,   3, false, 0, 0,   0, true,  true,  false, 288, 288, kernels::KvExtFormat::Q4_0},
+    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::K8V4},
+    {"kvarn2", kernels::KvExtFormat::Kvarn2, 6, true,  2, 2, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
+    {"kvarn3", kernels::KvExtFormat::Kvarn3, 7, true,  3, 3, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
+    {"kvarn4", kernels::KvExtFormat::Kvarn4, 5, true,  4, 4, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
+    {"kvarn5", kernels::KvExtFormat::Kvarn5, 8, true,  5, 5, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
+    {"kvarn6", kernels::KvExtFormat::Kvarn6, 9, true,  6, 6, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
+    {"kvarn7", kernels::KvExtFormat::Kvarn7, 10,true,  7, 7, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
+    {"kvarn8", kernels::KvExtFormat::Kvarn8, 11,true,  8, 8, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Int8},
 };
+
+// Mixed names are for reporting and snapshots. CLI selection uses the two side flags.
+inline constexpr auto kMixedKvNames = [] {
+    std::array<std::array<char, 14>, 49> names{};
+    for (uint32_t k = 2; k <= 8; ++k) {
+        for (uint32_t v = 2; v <= 8; ++v) {
+            names[(k - 2) * 7 + v - 2] = {'k', 'v', 'a', 'r', 'n', char('0' + k), '/',
+                                         'k', 'v', 'a', 'r', 'n', char('0' + v), '\0'};
+        }
+    }
+    return names;
+}();
+
+inline constexpr auto kMixedKvTraits = [] {
+    using namespace kernels;
+    std::array<KvExtFormatTraits, 49> pairs{};
+    for (uint32_t k = 2; k <= 8; ++k) {
+        for (uint32_t v = 2; v <= 8; ++v) {
+            if (k == v) continue;
+            const size_t idx = (k - 2) * 7 + v - 2;
+            const auto format = kv_ext_kvarn_format_for_pair(k, v);
+            pairs[idx] = {kMixedKvNames[idx].data(), format, static_cast<uint32_t>(format),
+                          true, k, v, kKvExtGroupTokens, true, true, false, 0, 0,
+                          k <= 4 ? KvExtFormat::Q4_0 : KvExtFormat::Int8};
+        }
+    }
+    return pairs;
+}();
+
+inline constexpr const KvExtFormatTraits* kv_ext_mixed_traits(uint32_t id) {
+    if (!kernels::kv_ext_kvarn_mixed(id)) return nullptr;
+    const auto k = kernels::kv_ext_kvarn_k_bits(id), v = kernels::kv_ext_kvarn_v_bits(id);
+    return &kMixedKvTraits[(k - 2) * 7 + v - 2];
+}
 
 inline constexpr const KvExtFormatTraits* kv_ext_traits(kernels::KvExtFormat format) {
     for (const auto& traits : kKvExtFormats) if (traits.format == format) return &traits;
-    return nullptr;
+    return kv_ext_mixed_traits(static_cast<uint32_t>(format));
 }
 
 inline constexpr const KvExtFormatTraits* kv_ext_wire_traits(uint32_t id) {
     for (const auto& traits : kKvExtFormats) if (traits.wire_id == id) return &traits;
-    return nullptr;
+    return kv_ext_mixed_traits(id);
 }
 
 struct KvExtRoutes {
@@ -74,6 +109,7 @@ const kernels::KvExtPolicy& qsa_extended_policy();
 
 struct KvExtOptions {
     std::optional<uint32_t> tail, tail_alias, iterations;
+    std::optional<std::string> k, v;
     bool parse(std::string_view option, std::string_view value);
 };
 

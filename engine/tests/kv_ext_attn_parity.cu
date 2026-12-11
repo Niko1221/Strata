@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <vector>
 
 using namespace strata::kernels;
@@ -33,10 +34,14 @@ constexpr int D = 256, Q = 16 * D, KV = 2 * D, MaxCap = 2051;
 constexpr uint16_t Poison = 0x7e00;
 constexpr int Batch = 16;
 
-const char* format_name(KvExtFormat format) {
+std::string format_name(KvExtFormat format) {
     constexpr const char* widths[] = {"kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"};
-    const auto bits = kv_ext_kvarn_bits(static_cast<uint32_t>(format));
-    if (bits) return widths[bits - 2];
+    const auto id = static_cast<uint32_t>(format);
+    const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
+    if (k_bits) {
+        if (k_bits == v_bits) return widths[k_bits - 2];
+        return std::string(widths[k_bits - 2]) + "/" + widths[v_bits - 2];
+    }
     switch (format) {
         case KvExtFormat::Q4_0: return "q4_0";
         case KvExtFormat::Int8: return "int8";
@@ -113,7 +118,7 @@ struct Fixture {
     const int context, max_q;
     const bool retain_oracle;
     KvExtFormat format{};
-    int bits = 0;
+    int k_bits = 0, v_bits = 0;
     int tail = 0, pos0 = 0, rows = 0, ring_rows = 0, valid_from = 0, sealed = 0;
     Device<KvExtState> status{1};
     Device<KvExtDesc> desc{1};
@@ -156,8 +161,10 @@ struct Fixture {
     void prepare(KvExtFormat fmt, int t, int base, int count, bool tree = false, bool production = false) {
         format = fmt; tail = t; pos0 = base; rows = count;
         CHECK(pos0 + rows <= context && rows <= max_q);
-        bits = kv_ext_kvarn_bits(static_cast<uint32_t>(format));
-        const bool kvarn = bits != 0;
+        const auto id = static_cast<uint32_t>(format);
+        k_bits = kv_ext_kvarn_k_bits(id);
+        v_bits = kv_ext_kvarn_v_bits(id);
+        const bool kvarn = k_bits != 0;
         ring_rows = static_cast<int>(kv_ext_ring_capacity(tail, 128, kvarn ? 128 : 0));
         valid_from = !ring_rows ? base : std::min(base, kvarn ? seal_at(std::max(0, base - 128)) : std::max(0, base - tail - 128));
         sealed = kvarn ? seal_at(base + count) : 0;
@@ -180,6 +187,7 @@ struct Fixture {
                   [&](int pos) { return pos & (ring_rows - 1); });
             exact(p.dc, max_q, base, base + rows, [&](int pos) { return remap[pos - base]; });
             if (kvarn) {
+                const int bits = side ? v_bits : k_bits;
                 const size_t stride = kv_ext_kvarn_record_bytes(bits);
                 const int count = 4 * ((context + 127) / 128);
                 p.records.assign(count * stride, 0);
@@ -231,7 +239,7 @@ struct Fixture {
         d.state = status.ptr; d.legacy_pools = pools.ptr; d.max_context = context;
         d.ring_mask = ring_rows - 1; d.tail_tokens = tail;
         d.format = static_cast<uint32_t>(format); d.abi_version = kv_ext_abi_version;
-        d.record_bytes = kv_ext_kvarn_record_bytes(bits);
+        d.record_bytes = kv_ext_kvarn_record_bytes(k_bits);
         desc.put(d);
         state = {static_cast<uint32_t>(base), static_cast<uint32_t>(kvarn ? seal_at(base) : 0),
                  static_cast<uint32_t>(valid_from), 5, static_cast<uint32_t>(base + count),
@@ -244,6 +252,7 @@ struct Fixture {
 
     float value(int side, int position, int qp, int d) const {
         const Plane& p = side ? v : k;
+        const int bits = side ? v_bits : k_bits;
         if (position >= (bits ? seal_at(qp) : qp + 1 - tail))
             return f32_from_f16(exact_bits(position, d, side));
         if (bits) {
@@ -340,7 +349,7 @@ struct Fixture {
                 const double ref = l ? u[d] / l : 0;
                 if (!std::isfinite(got) || !std::isfinite(ref)) {
                     std::fprintf(stderr, "%s %s T=%d base=%d pos=%d row=%d cap=%d head=%d feature=%d got=%g ref=%g\n",
-                                 format_name(format), tc_round ? "TC" : "SIMT", tail, pos0, qp, row, cap, h, d, got, ref);
+                                 format_name(format).c_str(), tc_round ? "TC" : "SIMT", tail, pos0, qp, row, cap, h, d, got, ref);
                 }
                 stats.check(got, ref, tc_round);
             }
@@ -472,7 +481,7 @@ void production_writer_parity(bool has_tc) {
                     const float actual = f.value(side, pos, base, d), expected = input[side][pos * KV + d];
                     if (!(std::abs(actual - expected) <= tolerance)) {
                         std::fprintf(stderr, "production writer %s side=%d pos=%d feature=%d got=%g input=%g\n",
-                                     format_name(fmt), side, pos, d, actual, expected);
+                                     format_name(fmt).c_str(), side, pos, d, actual, expected);
                         std::exit(1);
                     }
                 }
@@ -482,7 +491,7 @@ void production_writer_parity(bool has_tc) {
         f.compare(rows, cap, has_tc, sm, mma);
         f.compare(rows, cap, has_tc, sm, mma, false, true);
         std::printf("production writer %s explicit + device dispatch SIMT max abs %.12g | TC max abs %.12g\n",
-                    format_name(fmt), sm.abs, mma.abs);
+                    format_name(fmt).c_str(), sm.abs, mma.abs);
     }
     kv_set_fp8(previous_fp8);
 }
@@ -565,10 +574,16 @@ void visibility_and_replay(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
 }
 
 void parity(bool sanitizer, bool has_tc) {
-    const KvExtFormat formats[] = {KvExtFormat::Kvarn4, KvExtFormat::Q4_0, KvExtFormat::Int8,
+    std::vector<KvExtFormat> formats = {KvExtFormat::Kvarn4, KvExtFormat::Q4_0, KvExtFormat::Int8,
         KvExtFormat::Fp8, KvExtFormat::K8V4, kv_ext_kvarn_format_for_bits(2), kv_ext_kvarn_format_for_bits(3),
         kv_ext_kvarn_format_for_bits(5), kv_ext_kvarn_format_for_bits(6), kv_ext_kvarn_format_for_bits(7),
         kv_ext_kvarn_format_for_bits(8)};
+    for (uint32_t k = 2; k <= 8; ++k) {
+        for (uint32_t v = 2; v <= 8; ++v) {
+            if (k != v && kv_ext_kvarn_pair_compiled(k, v))
+                formats.push_back(kv_ext_kvarn_format_for_pair(k, v));
+        }
+    }
     constexpr int pair_rows = 129, pair_cap = 64, wrap_base = 4096 + 137;
     Fixture f(wrap_base + pair_rows, sanitizer ? pair_rows : 2048);
     Stats all_simt, all_mma;
@@ -577,7 +592,7 @@ void parity(bool sanitizer, bool has_tc) {
     for (const auto fmt : formats) {
         const bool kvarn = kv_ext_is_kvarn(static_cast<uint32_t>(fmt));
         const bool original = fmt == KvExtFormat::Kvarn4;
-        const char* name = format_name(fmt);
+        const auto name = format_name(fmt);
         Stats sm, mma;
         for (int t : {0, 128, 512, 2048}) {
             if ((!original || sanitizer) && t != 128 && t != 2048) continue;
@@ -623,7 +638,7 @@ void parity(bool sanitizer, bool has_tc) {
                         }
                     }
                     std::printf("%s T=%d cap=%d selected cells %s=%d Ring=%d Current=%d\n",
-                                name, t, cap, kvarn ? "Sealed" : "LegacyBody", body_cells, ring_cells, current_cells);
+                                name.c_str(), t, cap, kvarn ? "Sealed" : "LegacyBody", body_cells, ring_cells, current_cells);
                     std::fflush(stdout);
                     CHECK(body_cells > 0 && ring_cells > 0 && current_cells > 0);
                 }
@@ -632,7 +647,7 @@ void parity(bool sanitizer, bool has_tc) {
                     Stats mix_sm, mix_mma;
                     f.compare(5, cap, has_tc, mix_sm, mix_mma);
                     std::printf("%s sanitizer mixed SIMT max abs %.12g rel %.12g | TC max abs %.12g rel %.12g\n",
-                                name, mix_sm.abs, mix_sm.rel, mix_mma.abs, mix_mma.rel);
+                                name.c_str(), mix_sm.abs, mix_sm.rel, mix_mma.abs, mix_mma.rel);
                     sm.abs = std::max(sm.abs, mix_sm.abs);
                     sm.rel = std::max(sm.rel, mix_sm.rel);
                     mma.abs = std::max(mma.abs, mix_mma.abs);
@@ -686,7 +701,7 @@ void parity(bool sanitizer, bool has_tc) {
             }
         }
         std::printf("%s SIMT max abs %.12g rel %.12g | TC max abs %.12g rel %.12g\n",
-                    name, sm.abs, sm.rel, mma.abs, mma.rel);
+                    name.c_str(), sm.abs, sm.rel, mma.abs, mma.rel);
         std::fflush(stdout);
         all_simt.abs = std::max(all_simt.abs, sm.abs);
         all_simt.rel = std::max(all_simt.rel, sm.rel);
@@ -780,7 +795,7 @@ void benchmark(const cudaDeviceProp& prop, bool graph) {
                                                f.tc.ptr, N, cudaStreamPerThread));
             });
             CHECK(f.status.get().status == 0);
-            std::printf("%d,%s,%d,prefill,%d,%d,%.9f,\n", depth, format_name(format), tail, N, Cap, prefill);
+            std::printf("%d,%s,%d,prefill,%d,%d,%.9f,\n", depth, format_name(format).c_str(), tail, N, Cap, prefill);
 
             if (extended) f.prepare(format, tail, depth - 12, 12);
             for (int rows : {1, 2, 6, 12}) {
@@ -805,7 +820,7 @@ void benchmark(const cudaDeviceProp& prop, bool graph) {
                 const float captured = time_ms(200, launch, true);
                 CHECK(f.status.get().status == 0);
                 std::printf("%d,%s,%d,decode,%d,%d,%.9f,%.9f\n",
-                            depth, format_name(format), tail, rows, Cap, eager, captured);
+                            depth, format_name(format).c_str(), tail, rows, Cap, eager, captured);
             }
         };
         for (const auto baseline : {KvExtFormat::Q4_0, KvExtFormat::Int8}) {
@@ -816,6 +831,8 @@ void benchmark(const cudaDeviceProp& prop, bool graph) {
             for (int bits = first; bits <= last; ++bits)
                 for (int tail : {128, 2048}) measure(kv_ext_kvarn_format_for_bits(bits), tail, true);
         }
+        measure(kv_ext_kvarn_format_for_pair(6, 4), 128, true);
+        measure(kv_ext_kvarn_format_for_pair(8, 6), 128, true);
         std::fflush(stdout);
     }
 }

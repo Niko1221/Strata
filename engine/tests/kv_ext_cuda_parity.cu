@@ -91,14 +91,15 @@ struct Cache {
 private:
     static KvExtLayout sizing(uint32_t context, uint32_t tail, uint32_t rewind, KvExtFormat format) {
         KvExtLayout layout{};
-        CHECK(kv_ext_layout(context, tail, rewind, kv_ext_is_kvarn(static_cast<uint32_t>(format)) ? 128 : 0,
-                            heads, dim, layout, kv_ext_kvarn_bits(static_cast<uint32_t>(format))));
+        const auto id = static_cast<uint32_t>(format);
+        CHECK(kv_ext_layout(context, tail, rewind, kv_ext_is_kvarn(id) ? 128 : 0,
+                            heads, dim, layout, kv_ext_kvarn_k_bits(id), kv_ext_kvarn_v_bits(id)));
         return layout;
     }
 
     Cache(KvExtLayout layout, uint32_t context, uint32_t tail, uint32_t rewind,
           uint32_t iterations, const Stream& stream, KvExtFormat format)
-        : kr(layout.record_plane_bytes), vr(layout.record_plane_bytes),
+        : kr(layout.k_plane_bytes), vr(layout.v_plane_bytes),
           kt(layout.ring_capacity * stride), vt(layout.ring_capacity * stride),
           ring_rows(static_cast<uint32_t>(layout.ring_capacity)) {
         host.k_records = kr.ptr;
@@ -114,7 +115,7 @@ private:
         host.iterations = iterations;
         host.rewind_horizon = rewind;
         host.abi_version = kv_ext_abi_version;
-        host.record_bytes = kv_ext_kvarn_record_bytes(kv_ext_kvarn_bits(host.format));
+        host.record_bytes = kv_ext_kvarn_record_bytes(kv_ext_kvarn_k_bits(host.format));
         desc.put(&host, 1);
         CUDA(kv_ext_state_init(state.ptr, stream));
     }
@@ -156,13 +157,15 @@ static void assert_records_equal(const uint8_t* a, const uint8_t* b, uint32_t by
 static std::vector<uint8_t> verify_plane(const Buffer<uint8_t>& buffer,
                                          uint32_t first, uint32_t end,
                                          uint32_t iterations, bool key, const Stream& stream,
-                                         uint32_t bits = 4) {
+                                         KvExtFormat format = KvExtFormat::Kvarn4) {
+    const auto id = static_cast<uint32_t>(format);
+    const auto bits = key ? kv_ext_kvarn_k_bits(id) : kv_ext_kvarn_v_bits(id);
     const auto actual = buffer.get();
     const uint32_t count = (end / 128) * records_per_group;
     const uint32_t bytes = kv_ext_kvarn_record_bytes(bits);
     CHECK(actual.size() == size_t{count} * bytes);
     Buffer<float> unpacked(size_t{count} * tile_elements);
-    CUDA(kvarn_unpack_records_cuda(buffer.ptr, count, unpacked.ptr, stream, kv_ext_kvarn_format_for_bits(bits), key));
+    CUDA(kvarn_unpack_records_cuda(buffer.ptr, count, unpacked.ptr, stream, format, key));
     stream.sync();
     const auto reconstructed = unpacked.get();
     std::array<uint16_t, tile_elements> tile;
@@ -394,8 +397,8 @@ static void schedule_parity(const Stream& stream, uint32_t bits) {
     stream.sync();
     verify_exact(batch, k, v, end, 2);
     const uint32_t sealed = kv_ext_sealed_until(end, tail, 128);
-    const auto expected_k = verify_plane(batch.kr, 0, sealed, 16, true, stream, bits);
-    const auto expected_v = verify_plane(batch.vr, 0, sealed, 16, false, stream, bits);
+    const auto expected_k = verify_plane(batch.kr, 0, sealed, 16, true, stream, format);
+    const auto expected_v = verify_plane(batch.vr, 0, sealed, 16, false, stream, format);
 
     for (uint32_t chunk : {1u, 128u, 512u, 173u}) {
         Cache split(end, tail, 128, 16, stream, format);
@@ -546,15 +549,22 @@ static void width_parity(const Stream& stream) {
     Buffer<KvExtAppend> params(1);
     const KvExtAppend append{0, rows, 1};
     params.put(&append, 1);
-    for (uint32_t bits = 2; bits <= 8; ++bits) {
-        const auto format = kv_ext_kvarn_format_for_bits(bits);
+    std::vector<KvExtFormat> formats;
+    for (uint32_t k_bits = 2; k_bits <= 8; ++k_bits) {
+        for (uint32_t v_bits = 2; v_bits <= 8; ++v_bits) {
+            if (kv_ext_kvarn_pair_compiled(k_bits, v_bits))
+                formats.push_back(kv_ext_kvarn_format_for_pair(k_bits, v_bits));
+        }
+    }
+    for (const auto format : formats) {
+        const auto id = static_cast<uint32_t>(format);
         const KvExtCurrent current{kc.ptr, vc.ptr};
         Cache host(rows, 0, 128, 16, stream, format);
         eager_append(host, append, current, stream);
         stream.sync();
         CHECK(host.state.get_one().status == 0);
-        const auto expected_k = verify_plane(host.kr, 0, rows, 16, true, stream, bits);
-        const auto expected_v = verify_plane(host.vr, 0, rows, 16, false, stream, bits);
+        const auto expected_k = verify_plane(host.kr, 0, rows, 16, true, stream, format);
+        const auto expected_v = verify_plane(host.vr, 0, rows, 16, false, stream, format);
 
         Cache device(rows, 0, 128, 16, stream, format);
         CUDA(kv_ext_prepare_dev(device.desc.ptr, params.ptr, rows, stream));
@@ -583,7 +593,8 @@ static void width_parity(const Stream& stream) {
         CUDA(kv_ext_prepare_host(malformed.desc.ptr, append, stream));
         stream.sync();
         CHECK(malformed.state.get_one().status == static_cast<uint32_t>(KvExtStatus::InvalidAppend));
-        std::printf("kvarn%u CPU/CUDA record and reconstruction parity passed, host/device seal and NaN/Inf rejection\n", bits);
+        std::printf("KVarN %u/%u CPU/CUDA record and reconstruction parity passed, host/device seal and NaN/Inf rejection\n",
+                    kv_ext_kvarn_k_bits(id), kv_ext_kvarn_v_bits(id));
     }
 }
 

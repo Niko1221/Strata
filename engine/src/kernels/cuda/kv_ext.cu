@@ -33,7 +33,7 @@ __device__ KvExtStatus exact_range(const KvExtDesc& desc, KvExtAppend append,
         return KvExtStatus::InvalidAppend;
     }
     const uint32_t group = kv_ext_group_size(desc);
-    if (group && desc.record_bytes != kv_ext_kvarn_record_bytes(kv_ext_kvarn_bits(desc.format)))
+    if (group && desc.record_bytes != kv_ext_kvarn_record_bytes(kv_ext_kvarn_k_bits(desc.format)))
         return KvExtStatus::InvalidAppend;
     const uint32_t tail = desc.tail_tokens;
     const uint32_t end = append.end;

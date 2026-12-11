@@ -673,8 +673,9 @@ void extended_kv_zero_qsa_stage() {
 }
 
 void extended_kv_roundtrip(KvExtFormat format) {
-    const uint32_t bits = kv_ext_kvarn_bits((uint32_t) format);
-    const bool records = bits != 0;
+    const auto id = static_cast<uint32_t>(format);
+    const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
+    const bool records = k_bits != 0;
     const uint32_t end = records ? 665 : 2713;
     const uint32_t capacity = end + 512;
     const uint32_t prefix_end = end - 27;
@@ -701,9 +702,11 @@ void extended_kv_roundtrip(KvExtFormat format) {
     const auto& x = *st.extended;
     const auto& d = x.binding;
     const uint32_t group = kv_ext_group_size(d);
-    check(d.format == (uint32_t) policy.format && d.record_bytes == kv_ext_kvarn_record_bytes(bits),
+    check(d.format == (uint32_t) policy.format && d.record_bytes == kv_ext_kvarn_record_bytes(k_bits),
           "descriptor carries the exact width and stride");
-    check(x.layout.group_plane_bytes == 4 * d.record_bytes, "record sizing per group and side");
+    check(x.layout.k_group_bytes == 4 * d.record_bytes &&
+          x.layout.v_group_bytes == 4 * kv_ext_kvarn_record_bytes(v_bits),
+          "record sizing per group and side");
     const uint32_t from = kv_ext_retained_lower_bound(end, d.tail_tokens, d.rewind_horizon, group);
     const uint32_t sealed = kv_ext_sealed_until(end, d.tail_tokens, group);
     const KvExtState state{end, sealed, from, 100, end, sealed, 0, 0};
@@ -714,10 +717,10 @@ void extended_kv_roundtrip(KvExtFormat format) {
     cuda_check(cudaMemset(d.k_ring, 0x14, x.layout.ring_bytes / 2));
     cuda_check(cudaMemset(d.v_ring, 0x15, x.layout.ring_bytes / 2));
     if (records) {
-        cuda_check(cudaMemset(d.k_records, 0x16, x.layout.record_plane_bytes));
-        cuda_check(cudaMemset(d.v_records, 0x17, x.layout.record_plane_bytes));
+        cuda_check(cudaMemset(d.k_records, 0x16, x.layout.k_plane_bytes));
+        cuda_check(cudaMemset(d.v_records, 0x17, x.layout.v_plane_bytes));
         if (st.k_q4 || st.v_q4 || st.k_q || st.v_q || st.k_pool || st.v_pool)
-            std::fprintf(stderr, "KVarN%u has legacy body storage (format=%u, stride=%u)\n", bits, d.format, d.record_bytes);
+            std::fprintf(stderr, "KVarN%u has legacy body storage (format=%u, stride=%u)\n", k_bits, d.format, d.record_bytes);
         check(!st.k_q4 && !st.v_q4 && !st.k_q && !st.v_q && !st.k_pool && !st.v_pool,
               "KVarN state has no legacy body allocation");
     }
@@ -759,8 +762,8 @@ void extended_kv_roundtrip(KvExtFormat format) {
     cuda_check(cudaMemset(d.k_ring, 0, x.layout.ring_bytes / 2));
     cuda_check(cudaMemset(d.v_ring, 0, x.layout.ring_bytes / 2));
     if (records) {
-        cuda_check(cudaMemset(d.k_records, 0, x.layout.record_plane_bytes));
-        cuda_check(cudaMemset(d.v_records, 0, x.layout.record_plane_bytes));
+        cuda_check(cudaMemset(d.k_records, 0, x.layout.k_plane_bytes));
+        cuda_check(cudaMemset(d.v_records, 0, x.layout.v_plane_bytes));
     } else {
         if (st.k_q4) cuda_check(cudaMemset(st.k_q4, 0x3d, uint64_t(st.n_pages) * 4 * 288));
         if (st.v_q4) cuda_check(cudaMemset(st.v_q4, 0x3e, uint64_t(st.n_pages) * 4 * 288));
@@ -865,6 +868,7 @@ int main() {
     extended_kv_capability();
     extended_kv_zero_qsa_stage();
     for (uint32_t bits = 2; bits <= 8; ++bits) extended_kv_roundtrip(kv_ext_kvarn_format_for_bits(bits));
+    extended_kv_roundtrip(kv_ext_kvarn_format_for_pair(6, 4));
     for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})
         extended_kv_roundtrip(format);
 #endif

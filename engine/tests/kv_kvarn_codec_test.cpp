@@ -28,7 +28,7 @@ static void layouts() {
         CHECK(bytes == payload128[i] + 768 && (bytes % 256) == 0);
         KvExtLayout ext{};
         CHECK(kv_ext_layout(1024, 128, 128, 128, 2, 256, ext, bits[i]));
-        CHECK(ext.record_plane_bytes == 7 * 4 * bytes);
+        CHECK(ext.k_plane_bytes == 7 * 4 * bytes && ext.v_plane_bytes == ext.k_plane_bytes);
         KvExtPolicy raw{}, resolved{};
         raw.format = fmt;
         raw.max_context = 1024;
@@ -52,6 +52,44 @@ static void layouts() {
     CHECK(kvarn_record_layout(UINT32_MAX, UINT32_MAX, 8).bytes == 0);
 }
 
+static void compile_matrix() {
+#if !defined(STRATA_KVARN_ALL_PAIRS) && !defined(STRATA_KVARN_K_GE_V)
+    constexpr uint32_t default_mixed[][2] = {
+        {8, 7}, {8, 6}, {8, 5}, {7, 6}, {7, 5}, {6, 5}, {6, 4}, {5, 4}, {4, 3}, {3, 2},
+    };
+#endif
+    int count = 0;
+    for (uint32_t k = 2; k <= 8; ++k) {
+        for (uint32_t v = 2; v <= 8; ++v) {
+#if defined(STRATA_KVARN_ALL_PAIRS)
+            const bool enabled = true;
+#elif defined(STRATA_KVARN_K_GE_V)
+            const bool enabled = k >= v;
+#else
+            bool enabled = k == v;
+            for (const auto& pair : default_mixed) enabled |= k == pair[0] && v == pair[1];
+#endif
+            CHECK(kv_ext_kvarn_pair_compiled(k, v) == enabled);
+            count += enabled;
+            const auto format = static_cast<uint32_t>(kv_ext_kvarn_format_for_pair(k, v));
+            CHECK(kv_ext_kvarn_k_bits(format) == k && kv_ext_kvarn_v_bits(format) == v);
+            CHECK(kv_ext_kvarn_mixed(format) == (k != v));
+            KvExtPolicy raw{}, resolved{};
+            raw.format = static_cast<KvExtFormat>(format);
+            raw.max_context = 1024;
+            raw.cuda_sm = 86;
+            CHECK(kv_ext_validate_policy(raw, resolved) == KvExtPolicyError::None);
+            CHECK(resolved.format == raw.format && resolved.tail_tokens == 128 && resolved.iterations == 16);
+            KvExtLayout layout{};
+            CHECK(kv_ext_layout(1024, 128, 128, 128, 2, 256, layout, k, v));
+            CHECK(layout.k_plane_bytes == 28 * kv_ext_kvarn_record_bytes(k));
+            CHECK(layout.v_plane_bytes == 28 * kv_ext_kvarn_record_bytes(v));
+        }
+    }
+    CHECK(!kv_ext_kvarn_pair_compiled(1, 4) && !kv_ext_kvarn_pair_compiled(8, 9));
+    std::printf("KVarN compile matrix: %d ordered pairs\n", count);
+}
+
 static void schedule() {
     CHECK(kv_ext_sealed_until(255, 0, 128) == 128);
     CHECK(kv_ext_sealed_until(256, 0, 128) == 256);
@@ -67,11 +105,11 @@ static void schedule() {
 
     KvExtLayout layout{};
     CHECK(kv_ext_layout(32768, 128, 128, 128, 2, 256, layout));
-    CHECK(layout.groups == 255 && layout.group_plane_bytes == 35840);
-    CHECK(layout.record_plane_bytes == 9139200);
+    CHECK(layout.groups == 255 && layout.k_group_bytes == 35840 && layout.v_group_bytes == layout.k_group_bytes);
+    CHECK(layout.k_plane_bytes == 9139200);
     CHECK(layout.exact_row_bytes == 2048 && layout.ring_bytes == 1048576);
     CHECK(kv_ext_layout(127, 0, 128, 128, 2, 256, layout));
-    CHECK(layout.groups == 0 && layout.record_plane_bytes == 0);
+    CHECK(layout.groups == 0 && layout.k_plane_bytes == 0);
     CHECK(!kv_ext_layout(INT32_MAX, 128, 128, 128, UINT32_MAX, UINT32_MAX - 127, layout));
 
     KvExtPolicy policy{};
@@ -271,6 +309,7 @@ static void transform() {
 
 int main() {
     layouts();
+    compile_matrix();
     schedule();
     classify();
     codec();

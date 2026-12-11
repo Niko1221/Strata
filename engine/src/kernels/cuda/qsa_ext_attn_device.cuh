@@ -47,18 +47,20 @@ __device__ __forceinline__ void fail(KvExtState* state, KvExtStatus status) {
     atomicCAS(&state->status, 0u, static_cast<uint32_t>(status));
 }
 
-template<int Mode>
+template<int KMode, int VMode>
 __device__ __forceinline__ bool query_ok(const KvExtQuerySrc& src, int pos) {
     const KvExtDesc& d = *src.desc;
     if (!state_ok(d.state)) return false;
-    const uint32_t bits = kv_ext_kvarn_bits(d.format);
+    constexpr auto kvarn4 = static_cast<uint32_t>(KvExtFormat::Kvarn4);
     const bool standard = d.format >= static_cast<uint32_t>(KvExtFormat::Int8) &&
                           d.format <= static_cast<uint32_t>(KvExtFormat::K8V4);
-    const bool format_ok = Mode > 0 ? bits == Mode :
-        (Mode < 0 ? d.format == static_cast<uint32_t>(-Mode) : standard || bits == 4);
+    const bool format_ok = KMode > 0 ? d.format == static_cast<uint32_t>(kv_ext_kvarn_format_for_pair(KMode, VMode)) :
+        (KMode < 0 ? d.format == static_cast<uint32_t>(-KMode) : standard || d.format == kvarn4);
+    const uint32_t stride = KMode > 0 ? kv_ext_kvarn_record_bytes(KMode) :
+        (KMode == 0 && d.format == kvarn4 ? kv_ext_record_bytes : 0);
     if ((src.expected_epoch && src.expected_epoch != d.state->epoch) ||
         d.abi_version != kv_ext_abi_version || !format_ok ||
-        (bits && d.record_bytes != kv_ext_kvarn_record_bytes(bits)) ||
+        (stride && d.record_bytes != stride) ||
         pos < 0 || static_cast<uint32_t>(pos) >= d.max_context) {
         fail(d.state, KvExtStatus::InvalidAppend);
         return false;
@@ -108,14 +110,14 @@ __device__ __forceinline__ Cell classify(const KvExtQuerySrc& src, int p, int po
 // and zero retains device-bound KVarN4 / standard dispatch for existing callers.
 template<class Launch>
 cudaError_t dispatch(KvExtFormat format, Launch launch) {
-    const int mode = static_cast<int>(format);
+    const auto same_mode = [&](auto mode) { return launch(mode, mode); };
     switch (format) {
-        case KvExtFormat::Fp16: return launch(std::integral_constant<int, 0>{});
-        case KvExtFormat::Int8: return launch(std::integral_constant<int, -1>{});
-        case KvExtFormat::Fp8: return launch(std::integral_constant<int, -2>{});
-        case KvExtFormat::Q4_0: return launch(std::integral_constant<int, -3>{});
-        case KvExtFormat::K8V4: return launch(std::integral_constant<int, -4>{});
-        default: return kvarn_dispatch_bits(kv_ext_kvarn_bits(mode), launch);
+        case KvExtFormat::Fp16: return same_mode(std::integral_constant<int, 0>{});
+        case KvExtFormat::Int8: return same_mode(std::integral_constant<int, -1>{});
+        case KvExtFormat::Fp8: return same_mode(std::integral_constant<int, -2>{});
+        case KvExtFormat::Q4_0: return same_mode(std::integral_constant<int, -3>{});
+        case KvExtFormat::K8V4: return same_mode(std::integral_constant<int, -4>{});
+        default: return kvarn_dispatch_pair(format, launch);
     }
 }
 

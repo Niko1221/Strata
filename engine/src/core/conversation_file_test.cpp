@@ -184,9 +184,10 @@ int main() {
     using namespace strata::kernels;
     for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4,
                         KvExtFormat::Kvarn2, KvExtFormat::Kvarn3, KvExtFormat::Kvarn4, KvExtFormat::Kvarn5,
-                        KvExtFormat::Kvarn6, KvExtFormat::Kvarn7, KvExtFormat::Kvarn8}) {
-        const uint32_t bits = kv_ext_kvarn_bits((uint32_t) format);
-        const bool records = bits != 0;
+                        KvExtFormat::Kvarn6, KvExtFormat::Kvarn7, KvExtFormat::Kvarn8,
+                        kv_ext_kvarn_format_for_pair(6, 4), kv_ext_kvarn_format_for_pair(4, 6)}) {
+        const uint32_t k_bits = kv_ext_kvarn_k_bits((uint32_t) format), v_bits = kv_ext_kvarn_v_bits((uint32_t) format);
+        const bool records = k_bits != 0;
         const uint32_t end = records ? 665 : 2713;
         SavedConversation ext;
         ext.live = checkpoint(end, 1);
@@ -204,9 +205,10 @@ int main() {
         m.group = records ? 128 : 0;
         m.end = end; m.sealed = records ? 512 : 0;
         m.valid_from = kv_ext_retained_lower_bound(end, m.tail, m.rewind, m.group);
-        m.k_body = records ? 16 * kv_ext_kvarn_record_bytes(bits) :
+        m.k_body = records ? 16 * kv_ext_kvarn_record_bytes(k_bits) :
             layer.cells * (format == KvExtFormat::Q4_0 ? 288 : 528);
-        m.v_body = format == KvExtFormat::K8V4 ? layer.cells * 288 : m.k_body;
+        m.v_body = records ? 16 * kv_ext_kvarn_record_bytes(v_bits) :
+            format == KvExtFormat::K8V4 ? layer.cells * 288 : m.k_body;
         const std::array<uint64_t, 4> sizes{m.k_body, m.v_body,
                                             (m.end - m.valid_from) * 1024, (m.end - m.valid_from) * 1024};
         ExtendedKvView::allocate(layer, m, sizes, layer.pooled_rows * 128 * sizeof(float));
@@ -220,7 +222,7 @@ int main() {
                 return true;
             });
         }
-        const fs::path v2 = dir / (records ? "kvarn" + std::to_string(bits) + "-v2.bin" : "pt-v2.bin");
+        const fs::path v2 = dir / ("kv-" + std::to_string(m.format) + "-v2.bin");
         size_t size = 0, read = 0;
         check(session_file_write(v2.string(), ext, id, size, error), "write v2");
         const auto raw = slurp(v2);
@@ -256,9 +258,11 @@ int main() {
               error.find("layer allocation cap") != std::string::npos && same(ext, loaded),
               "v2 rejects an allocation exceeding the per-layer extension cap");
         limits.max_kv_extension_bytes = {size};
-        if (records)
-            limits.extended_policy->format = (uint32_t) kv_ext_kvarn_format_for_bits(bits == 8 ? 2 : bits + 1);
-        else
+        if (records) {
+            const auto other = k_bits == v_bits ? kv_ext_kvarn_format_for_bits(k_bits == 8 ? 2 : k_bits + 1)
+                                               : kv_ext_kvarn_format_for_pair(v_bits, k_bits);
+            limits.extended_policy->format = static_cast<uint32_t>(other);
+        } else
             limits.extended_policy->tail = 128;
         check(!session_file_read(v2.string(), id, loaded, read, error, limits) && same(ext, loaded),
               "v2 policy mismatch does not publish a replacement image");
@@ -296,16 +300,19 @@ int main() {
                   "v2 rejects feature-major K records with a valid digest");
         }
         if (records) {
-            for (size_t offset : {0u, 256u, 512u}) {
-                corrupt = raw;
-                const size_t half = extent + sizeof(m) + 2048 * bits + offset;
-                corrupt[half] = 0;
-                corrupt[half + 1] = 0x7c;
-                const uint64_t hash = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
-                std::memcpy(corrupt.data() + corrupt.size() - 16, &hash, sizeof(hash));
-                spit(v2, corrupt);
-                check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
-                      "v2 rejects nonfinite binary16 record metadata");
+            for (bool value : {false, true}) {
+                for (size_t offset : {0u, 256u, 512u}) {
+                    corrupt = raw;
+                    const auto bits = value ? v_bits : k_bits;
+                    const size_t half = extent + sizeof(m) + (value ? m.k_body : 0) + 2048 * bits + offset;
+                    corrupt[half] = 0;
+                    corrupt[half + 1] = 0x7c;
+                    const uint64_t hash = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
+                    std::memcpy(corrupt.data() + corrupt.size() - 16, &hash, sizeof(hash));
+                    spit(v2, corrupt);
+                    check(!session_file_read(v2.string(), id, loaded, read, error) && same(ext, loaded),
+                          "v2 rejects nonfinite binary16 metadata in either record plane");
+                }
             }
         }
     }

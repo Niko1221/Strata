@@ -819,7 +819,7 @@ bool extended_layout(const strata::kernels::QsaShapes& s, int64_t max_cells,
            s.n_head_kv == 2 && s.head_dim == 256 && s.page_size == 4 && s.idx_dim == 128 && s.idx_block == 4 &&
            strata::kernels::kv_ext_layout((uint32_t) max_cells, policy.tail_tokens, policy.rewind_horizon,
                                           format->group_tokens, (uint32_t) s.n_head_kv, (uint32_t) s.head_dim,
-                                          layout, format->bits);
+                                          layout, format->k_bits, format->v_bits);
 }
 
 constexpr int kExtendedWindowRows = std::max(strata::kernels::kWindowMaxT, strata::kernels::kVerifyLongT);
@@ -845,7 +845,7 @@ void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_
     const QsaShapes shape = qsa_shapes(g);
     const uint64_t cells = (uint64_t) st.n_slots * shape.page_size;
     const uint64_t q4 = kv_q4_bytes_per_cell(shape), q8 = kv_q8_bytes_per_cell(shape);
-    const uint64_t body = kv_ext_group_size(st.extended->binding) ? 2 * layout.record_plane_bytes :
+    const uint64_t body = kv_ext_group_size(st.extended->binding) ? (layout.k_plane_bytes + layout.v_plane_bytes) :
         cells * (st.kv_q4 ? q4 : st.kv_hybrid ? (q4 + q8) / 2 : q8);
     mapped += body;
     reserved += body;
@@ -867,7 +867,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole r
         n += layout.ring_bytes + layout.exact_row_bytes * kExtendedWindowRows;
         n += sizeof(KvExtDesc) + sizeof(KvExtQuerySrc) + sizeof(KvExtState) + 32 + align_up16(s.idx_dim * 4);
         if (!records) n += align_up16(sizeof(QsaAttnPools));
-        else if (!g_kv_elastic) n += 2 * layout.record_plane_bytes;
+        else if (!g_kv_elastic) n += (layout.k_plane_bytes + layout.v_plane_bytes);
     }
     if (!records && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
@@ -922,7 +922,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         d.format = (uint32_t) policy.format;
         d.iterations = policy.iterations;
         d.abi_version = kv_ext_abi_version;
-        d.record_bytes = kv_ext_kvarn_record_bytes(format->bits);
+        d.record_bytes = kv_ext_kvarn_record_bytes(format->k_bits);
     }
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
@@ -940,17 +940,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
     if (records && (!g_kv_elastic || st.extended->layout.groups == 0)) {
-        const uint64_t bytes = st.extended->layout.record_plane_bytes;
-        if (bytes) {
-            st.extended->binding.k_records = c.take<uint8_t>(bytes);
-            st.extended->binding.v_records = c.take<uint8_t>(bytes);
+        const auto& layout = st.extended->layout;
+        if (layout.groups) {
+            st.extended->binding.k_records = c.take<uint8_t>(layout.k_plane_bytes);
+            st.extended->binding.v_records = c.take<uint8_t>(layout.v_plane_bytes);
         }
     } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (records) per = {st.extended->layout.group_plane_bytes, st.extended->layout.group_plane_bytes};
+        if (records) per = {st.extended->layout.k_group_bytes, st.extended->layout.v_group_bytes};
         else if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
         else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
         else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};

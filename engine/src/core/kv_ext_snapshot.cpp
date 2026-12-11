@@ -40,8 +40,9 @@ bool session_extended_kv_sizes(const ExtendedKvMetadata& m, uint64_t expected_en
     uint64_t k_body = body_rows * format->k_body_row_bytes;
     uint64_t v_body = body_rows * format->v_body_row_bytes;
     if (records) {
-        k_body = v_body = uint64_t{m.sealed} / format->group_tokens * kKvExtRecordsPerGroup *
-                          kv_ext_kvarn_record_bytes(format->bits);
+        const uint64_t tiles = uint64_t{m.sealed} / format->group_tokens * kKvExtRecordsPerGroup;
+        k_body = tiles * kv_ext_kvarn_record_bytes(format->k_bits);
+        v_body = tiles * kv_ext_kvarn_record_bytes(format->v_bits);
     } else if (!format->k_body_row_bytes || !format->v_body_row_bytes) {
         return false;
     }
@@ -158,8 +159,8 @@ bool read_kv_ext(ConversationKv& k, uint64_t end, uint32_t version, const Sessio
     const auto& format = *kv_ext_wire_traits(meta.format);
     if (format.is_kvarn) {
         // The last 768 bytes of each record contain only binary16 metadata.
-        const size_t record_bytes = strata::kernels::kv_ext_kvarn_record_bytes(format.bits);
-        auto finite_records = [record_bytes](const ConversationBuffer& body) {
+        auto finite_records = [](const ConversationBuffer& body, uint32_t bits) {
+            const size_t record_bytes = kv_ext_kvarn_record_bytes(bits);
             uint16_t fields[384];
             for (size_t offset = record_bytes - sizeof(fields); offset < body.size(); offset += record_bytes) {
                 if (!body.read(fields, offset, sizeof(fields))) return false;
@@ -167,7 +168,8 @@ bool read_kv_ext(ConversationKv& k, uint64_t end, uint32_t version, const Sessio
             }
             return true;
         };
-        if (!finite_records(k.k) || !finite_records(k.v)) return fail("nonfinite KVarN record metadata");
+        if (!finite_records(k.k, format.k_bits) || !finite_records(k.v, format.v_bits))
+            return fail("nonfinite KVarN record metadata");
     }
     return true;
 }
@@ -190,7 +192,7 @@ void add_kv_ext_fingerprint(SessionIdentityBuilder& b, const SessionConfig& c) {
     if (c.extended_kv) {
         const auto& p = *c.extended_kv;
         const auto* format = kv_ext_traits(p.format);
-        const auto bits = format ? format->bits : 0;
+        const auto bits = format ? format->k_bits : 0;
         b.u64("kv.extension", bits ? strata::kernels::kv_ext_kvarn_record_version : 1u);
         b.u64("kv.format", format ? format->wire_id : UINT64_MAX);
         b.u64("kv.basis", c.kv_basis);
@@ -202,6 +204,10 @@ void add_kv_ext_fingerprint(SessionIdentityBuilder& b, const SessionConfig& c) {
         b.u64("kv.iterations", p.iterations);
         b.u64("kv.record_bytes", strata::kernels::kv_ext_kvarn_record_bytes(bits));
         b.u64("kv.rotation_abi", 1);
+        if (format && format->v_bits != bits) {
+            b.u64("kv.v_bits", format->v_bits);
+            b.u64("kv.v_record_bytes", kv_ext_kvarn_record_bytes(format->v_bits));
+        }
     }
 }
 
@@ -250,11 +256,12 @@ ExtendedKvMetadata extended_metadata(const QsaState& st, const Layout& l, uint32
     const auto* format = kv_ext_traits(static_cast<KvExtFormat>(d.format));
     const uint32_t group = kv_ext_group_size(d);
     const uint32_t sealed = group ? kv_ext_sealed_until(end, d.tail_tokens, group) : 0;
-    const uint64_t records = group ? sealed / group * ext.layout.group_plane_bytes : 0;
+    const uint64_t groups = group ? sealed / group : 0;
     return {kExtendedKvMetadataVersion, uint16_t(group ? strata::kernels::kv_ext_kvarn_record_version : 0u),
             format ? format->wire_id : UINT32_MAX, d.basis_flags, d.iterations, d.tail_tokens, d.rewind_horizon, group,
             end, sealed, valid_from,
-            group ? records : l.data + l.scales, group ? records : l.value_data + l.value_scales};
+            group ? groups * ext.layout.k_group_bytes : l.data + l.scales,
+            group ? groups * ext.layout.v_group_bytes : l.value_data + l.value_scales};
 }
 
 bool extended_state(const QsaState& st, KvExtState& state, std::string& error) {
@@ -384,8 +391,10 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
     const auto end = (uint32_t) upto;
     const uint32_t sealed = kv_ext_sealed_until(end, m.tail, m.group);
     if (m.group) {
-        const size_t bytes = sealed / m.group * st.extended->layout.group_plane_bytes;
-        if (!to_device(0, 0, d.k_records, bytes) || !to_device(1, 0, d.v_records, bytes)) return false;
+        const auto& layout = st.extended->layout;
+        const uint64_t groups = sealed / m.group;
+        if (!to_device(0, 0, d.k_records, groups * layout.k_group_bytes) ||
+            !to_device(1, 0, d.v_records, groups * layout.v_group_bytes)) return false;
     } else {
         const auto body = pools(st);
         if (!to_device(0, 0, body[0], l.data) || !to_device(1, 0, body[1], l.value_data) ||
@@ -485,7 +494,7 @@ void kv_ext_snapshot_read_limit(SessionReadLimits& limits, size_t layer, const Q
     const auto& layout = st.extended->layout;
     const auto& body = limits.max_kv_bytes[layer];
     limits.max_kv_extension_bytes[layer] = sizeof(ExtendedKvMetadata) + layout.ring_bytes +
-        (d.record_bytes ? 2 * layout.record_plane_bytes : body[0] + body[1] + body[2] + body[3]);
+        (d.record_bytes ? layout.k_plane_bytes + layout.v_plane_bytes : body[0] + body[1] + body[2] + body[3]);
     ExtendedKvMetadata policy{};
     const auto* format = kv_ext_traits(static_cast<KvExtFormat>(d.format));
     policy.format = format ? format->wire_id : UINT32_MAX;
