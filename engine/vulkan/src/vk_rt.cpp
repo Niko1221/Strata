@@ -18,6 +18,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 // Runtime GLSL->SPIR-V. Preferred: shaderc (libshaderc_combined). Fallback in
 // Phase 1: precompiled .spv next to the .comp (build-time glslang step), which
@@ -65,6 +66,8 @@ struct PipelineImpl {
     VkDescriptorSetLayout dset_layout = VK_NULL_HANDLE;
     // Ascending (binding, descriptor_count) pairs declared by the shader.
     std::vector<std::pair<uint32_t, uint32_t>> bindings;
+    // Bindings the shader may write (block not marked NonWritable).
+    std::unordered_set<uint32_t> writable;
 };
 
 struct LibraryImpl {
@@ -2168,19 +2171,27 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
 // Scan SPIR-V for StorageBuffer OpVariable declarations and return their
 // (binding, array_size) pairs in ascending binding order. Covers
 // non-arrayed buffers (count 1) and arrays of buffer blocks (sec4[4]).
-static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
-    const std::vector<uint32_t>& w) {
+static void reflect_bindings(
+    const std::vector<uint32_t>& w,
+    std::vector<std::pair<uint32_t, uint32_t>>& out,
+    std::unordered_set<uint32_t>& writable) {
     enum { OpTypePointer = 32, OpTypeArray = 28, OpConstant = 43,
-           OpVariable = 59, OpDecorate = 71 };
-    enum { StorageBuffer = 12 };
+           OpVariable = 59, OpDecorate = 71, OpMemberDecorate = 72 };
+    enum { StorageBuffer = 12, NonWritable = 24 };
     std::unordered_map<uint32_t, uint32_t> binding_of, type_ptr_tgt, arr_len_id,
         const_val, var_type;
-    std::vector<std::pair<uint32_t, uint32_t>> out;
+    std::unordered_set<uint32_t> nw_any;  // NonWritable vars or block types
+    out.clear();
     for (size_t i = 5; i < w.size();) {
         const uint32_t op = w[i] & 0xFFFF, n = w[i] >> 16;
         if (n == 0) break;
         if (op == OpDecorate && n >= 4 && w[i + 2] == 33) {  // Binding
             binding_of[w[i + 1]] = w[i + 3];
+        } else if (op == OpDecorate && n >= 4 && w[i + 2] == NonWritable) {
+            nw_any.insert(w[i + 1]);
+        } else if (op == OpMemberDecorate && n >= 5 && w[i + 2] == 0 &&
+                   w[i + 3] == NonWritable) {  // readonly block: member 0
+            nw_any.insert(w[i + 1]);
         } else if (op == OpVariable && n >= 4 && w[i + 3] == StorageBuffer) {
             var_type[w[i + 2]] = w[i + 1];
         } else if (op == OpTypePointer && n >= 4) {
@@ -2196,8 +2207,10 @@ static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
         auto b = binding_of.find(kv.first);
         if (b == binding_of.end()) continue;
         uint32_t count = 1;
+        bool rw = !nw_any.count(kv.first);
         auto pt = type_ptr_tgt.find(kv.second);
         if (pt != type_ptr_tgt.end()) {
+            rw = rw && !nw_any.count(pt->second);
             auto al = arr_len_id.find(pt->second);
             if (al != arr_len_id.end()) {
                 auto cv = const_val.find(al->second);
@@ -2205,6 +2218,7 @@ static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
             }
         }
         out.push_back({b->second, count});
+        if (rw) writable.insert(b->second);
     }
     // Aliased views (same binding, different block type) merge to one entry.
     std::sort(out.begin(), out.end());
@@ -2214,7 +2228,7 @@ static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
             ded.back().second = std::max(ded.back().second, e.second);
         else ded.push_back(e);
     }
-    return ded;
+    out.swap(ded);
 }
 
 
@@ -2236,7 +2250,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
     PipelineImpl* p = new PipelineImpl;  // owned by pipe_cache copy; Phase 1 leaks on uncached reuse
     // Descriptor layout from SPIR-V reflection: exactly the storage-buffer
     // bindings the shader declares, with their array sizes.
-    p->bindings = reflect_bindings(mit->second.spv);
+    reflect_bindings(mit->second.spv, p->bindings, p->writable);
     std::vector<VkDescriptorSetLayoutBinding> lbs;
     for (auto& bc : p->bindings) {
         VkDescriptorSetLayoutBinding lb{};
@@ -2362,6 +2376,15 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     std::vector<size_t> wr_info_base;
     std::vector<char> seen;
     std::string key;
+    // Barrier policy: 0 = none (debug), 1 = only true RAW/WAR/WAW hazards
+    // (tracked by writable-binding reflection), 2 = every flagged dispatch
+    // (original behavior; STRATA_VK_BAR_ALL=1).
+    static const int bar_mode = std::getenv("STRATA_VK_NO_BARRIER") ? 0
+        : (std::getenv("STRATA_VK_BAR_ALL") ? 2 : 1);
+    static const bool bar_stat = std::getenv("STRATA_VK_BAR_STAT") != nullptr;
+    static long bar_kept = 0, bar_skip = 0;
+    // VkBuffers read / written since the last emitted barrier on this tape.
+    std::unordered_set<VkBuffer> pend_r, pend_w, rset, wset;
 
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
@@ -2370,16 +2393,8 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                               (d.p ? d.p->name : std::string("(null)")));
         require_fit(d);
         PipelineImpl* p = (PipelineImpl*)d.p->handle;
-        if (d.barrier && k) {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                               VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-                                 0, 1, &mb, 0, nullptr, 0, nullptr);
-        }
+        rset.clear();
+        wset.clear();
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
 
         // Buffer args (in arg order) fill the shader's declared bindings in
@@ -2432,6 +2447,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
             next_decl = std::max(next_decl, di + 1);  // pinned args consume too
             const uint32_t want = p->bindings[di].second;
             const uint32_t base = (uint32_t)infos.size();
+            const bool bwr = p->writable.count(binding) != 0;
             for (uint32_t e = 0; e < want; ++e) {
                 // BArr callers pass a contiguous Buffer array (extra[] kept for
                 // ABI-shaped callers); element e binds bs[e] so arrays larger
@@ -2441,6 +2457,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                 const BufferImpl* bi;
                 VkDeviceSize local;
                 resolve(src, a.off, bi, local);
+                (bwr ? wset : rset).insert(bi->buf);
                 VkDescriptorBufferInfo dbi{bi->buf, local,
                     (bi->size > local) ? (bi->size - local) : 1};
                 infos.push_back(dbi);
@@ -2501,6 +2518,96 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                     vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
                 }
         }
+        // Emit a barrier only on a true hazard: this dispatch writes a buffer
+        // pending-read or -written (RAW/WAW), or reads one pending-written
+        // (WAR), since the last emitted barrier on this tape. pend_* tracks
+        // every dispatch (flagged or not); d.barrier stays the runner's gate.
+        if (d.indirect)
+            rset.insert(((BufferImpl*)d.indirect->handle)->buf);
+        if (d.barrier && k && bar_mode != 0) {
+            bool hazard = bar_mode == 2 || d.indirect != nullptr;
+            if (!hazard) {
+                for (VkBuffer b : wset)
+                    if (pend_r.count(b) || pend_w.count(b)) { hazard = true; break; }
+                if (!hazard)
+                    for (VkBuffer b : rset)
+                        if (pend_w.count(b)) { hazard = true; break; }
+            }
+            if (hazard) {
+                static const bool buf_bar = !std::getenv("STRATA_VK_NO_BUF_BAR");
+                VkAccessFlags dst_acc = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                VkPipelineStageFlags dst_stg = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                if (d.indirect) {
+                    dst_acc |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                    dst_stg |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                }
+                // Buffers the emitted barrier actually covers. The barrier's
+                // execution dependency orders ALL prior commands (pend_r is
+                // consumed), but visibility extends only to the emitted
+                // scope, so uncovered writes must stay pending.
+                VkBufferMemoryBarrier vbs[32];
+                uint32_t nv = 0;
+                bool emitted_all = false;
+                if (buf_bar && !d.indirect) {
+                    // Per-buffer barriers on exactly the hazardous buffers;
+                    // more than the inline cap -> one global barrier instead.
+                    for (VkBuffer b : wset)
+                        if (pend_r.count(b) || pend_w.count(b)) {
+                            if (nv == 32) { emitted_all = true; break; }
+                            auto& vb = vbs[nv++];
+                            vb = VkBufferMemoryBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                            vb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                            vb.dstAccessMask = dst_acc;
+                            vb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            vb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            vb.buffer = b;
+                            vb.offset = 0;
+                            vb.size = VK_WHOLE_SIZE;
+                        }
+                    if (!emitted_all)
+                        for (VkBuffer b : rset)
+                            if (pend_w.count(b)) {
+                                if (nv == 32) { emitted_all = true; break; }
+                                auto& vb = vbs[nv++];
+                                vb = VkBufferMemoryBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                                vb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                                vb.dstAccessMask = dst_acc;
+                                vb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                vb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                                vb.buffer = b;
+                                vb.offset = 0;
+                                vb.size = VK_WHOLE_SIZE;
+                            }
+                }
+                // Indirect dispatches always take the global barrier: an
+                // earlier scoped emit may have already made the args buffer
+                // visible for shader reads and dropped it from pend_w
+                // (nv==0), which would lose INDIRECT_COMMAND_READ visibility.
+                if (!buf_bar || emitted_all || d.indirect) {
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    mb.dstAccessMask = dst_acc;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         dst_stg, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                    emitted_all = true;
+                } else {
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         dst_stg, 0, 0, nullptr, nv, vbs, 0, nullptr);
+                }
+                ++bar_kept;
+                pend_r.clear();
+                if (emitted_all)
+                    pend_w.clear();
+                else
+                    for (uint32_t j = 0; j < nv; ++j) pend_w.erase(vbs[j].buffer);
+            } else {
+                ++bar_skip;
+            }
+        }
+        if (bar_mode != 0) {
+            pend_r.insert(rset.begin(), rset.end());
+            pend_w.insert(wset.begin(), wset.end());
+        }
         if (time_graph && k == 0)
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
         if (d.indirect)
@@ -2513,6 +2620,10 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         if (time_graph)
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool,
                                 (uint32_t)k + 1);
+    }
+    if (bar_stat) {
+        fprintf(stderr, "[bar] tape: kept=%ld skipped=%ld\n", bar_kept, bar_skip);
+        bar_kept = bar_skip = 0;
     }
     vkEndCommandBuffer(cb);
     rec.cb = cb;
