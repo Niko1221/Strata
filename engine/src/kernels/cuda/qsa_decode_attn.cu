@@ -2066,9 +2066,9 @@ template <int KV_MODE>
 __device__ __forceinline__ float load_v1_shared(const QsaAttnPools& p, long long row, int d) {
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(__ldg(p.v_pool + row * HD + d)));
-    } else if constexpr (KV_MODE == 1) {
+    } else if constexpr (KV_MODE == 1 || KV_MODE == kKvModeFp8) {
         const float sc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP)));
-        return Q8_CODE(p, __ldg(p.v_q + row * HD + d)) * sc;
+        return q8_code<KV_MODE == kKvModeFp8>(__ldg(p.v_q + row * HD + d)) * sc;
     } else {
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -2310,6 +2310,7 @@ bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, co
                                                                      : (!pools.k_pool || !pools.v_pool)))) {
         return false;
     }
+    const int kmode = attn_kernel_mode(pools);   // kKvModeFp8 for fp8 pools: the int8 kernel has no FP8 code (#8089)
     const int64_t cap_shared = cap + 16;
     const int n_chunks = (int) ((cap_shared + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap_shared, s);
@@ -2328,10 +2329,16 @@ bool qsa_decode_attn_verify_shared(const float* q, const QsaAttnPools& pools, co
         launch_pdl(attn_verify_shared_chunk_kernel<2>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
                    steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
                    stride);
-    else if (kv_mode == 1)
+    else if (kmode == 1)
         launch_pdl(attn_verify_shared_chunk_kernel<1>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
                    steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
                    stride);
+#if defined(STRATA_KV_FP8)
+    else if (kmode == kKvModeFp8)
+        launch_pdl(attn_verify_shared_chunk_kernel<kKvModeFp8>, grid, dim3(THREADS), 0, st, q, pools, shared_ids,
+                   d_shared_n, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks,
+                   (int) n_q, stride);
+#endif
     else
         launch_pdl(attn_verify_shared_chunk_kernel<0>, grid, dim3(THREADS), 0, st, q, pools, shared_ids, d_shared_n,
                    steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) n_q,
