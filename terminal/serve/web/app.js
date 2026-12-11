@@ -580,7 +580,6 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-pct").textContent = c.pct == null ? "–" : `${c.pct}%`;
   $("ctx-pct").dataset.tone = c.tone;
-  // Both counts use kfmt (thousands). ctxfmt writes 524288 as "512K", so beside kfmt's "520k" the line reads as past the window.
   $("ctx-sub").textContent = c.ctx ? `${kfmt(c.used)} / ${kfmt(c.ctx)}` : "–";
   for (const k of ["cached", "read", "answer", "free"]) {
     $(`ctx-leg-${k}`).textContent = c.ctx || k !== "free" ? kfmt(c[k]) : "–";
