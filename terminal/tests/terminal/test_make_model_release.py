@@ -28,11 +28,24 @@ PREV = {"strata-engine-0.1.57-linux-x86_64-cuda-cuda13.tar.gz": 720_000_000, "st
         "strata-feed.json": 9000, "strata-feed.json.sig": 200, "SHA256SUMS.txt": 5000, "latest.json": 1500, "install.sh": 9000}
 
 
+def _grow(fh, size: int) -> None:
+    """Make an open file `size` bytes long without writing them: truncate() on Windows writes the zeros (a model-sized file fills the disk), so mark it sparse and write only the last byte."""
+    if sys.platform != "win32":
+        fh.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    ctypes.windll.kernel32.DeviceIoControl(ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno())), 0x000900C4,  # FSCTL_SET_SPARSE
+                                           None, 0, None, 0, ctypes.byref(ctypes.c_ulong(0)), None)
+    fh.seek(size - 1)
+    fh.write(b"\0")
+
+
 def make_prev(d: Path) -> Path:
     d.mkdir()
     for n, size in PREV.items():
         with (d / n).open("wb") as f:
-            f.truncate(size)
+            _grow(f, size)
     return d
 
 
