@@ -84,6 +84,7 @@ struct Opts {
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
     double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
     long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
+    int vision_tower_device = -1;       // --vision-tower-device N: the tower's weights go to card N instead of the model's card (-1: as today, the --device card; the model card keeps the reserve charge)
     bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
 #if defined(STRATA_USE_HIP)
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
@@ -240,6 +241,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--vision-max-pixels") o.vision_max_pixels = std::atoll(next());
         else if (a == "--vision-idle") o.vision_idle = std::atof(next());
         else if (a == "--vision-reserve-mib") o.vision_reserve_mib = std::atoll(next());
+        else if (a == "--vision-tower-device") o.vision_tower_device = std::atoi(next());
         else if (a == "--encode-image") o.encode_image = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
@@ -277,7 +279,7 @@ int encode_image_mode(const Opts& o) {
     VisionOpts vo;
     vo.file = o.vision;
     vo.backend = o.vision_device;
-    vo.device = o.device;
+    vo.device = o.vision_tower_device >= 0 ? o.vision_tower_device : o.device;   // --vision-tower-device N: the reader alone runs its tower on card N (absent: today's o.device)
     vo.max_pixels = o.vision_max_pixels;
     Q4Vision v;
     std::string err;
@@ -511,15 +513,22 @@ int main(int argc, char** argv) {
     if (!o.vision.empty() && !o.info) {
         std::string verr;
         VisionOpts vo;
-        vo.file = o.vision; vo.backend = o.vision_device; vo.idle_s = o.vision_idle; vo.device = o.device; vo.max_pixels = o.vision_max_pixels;
+        // --vision-tower-device N: the tower's card.  Absent (-1) it is o.device, so every line below (the load, the reserve charge, the print) keeps today's shape.
+        const int vision_tower_dev = o.vision_tower_device >= 0 ? o.vision_tower_device : o.device;
+        vo.file = o.vision; vo.backend = o.vision_device; vo.idle_s = o.vision_idle; vo.device = vision_tower_dev; vo.max_pixels = o.vision_max_pixels;
         if (!o.serve) std::fprintf(stderr, "[vision] pictures are served by --serve only; outside it --vision only sets the M-RoPE table (the golden and speed runs use it to show that text does not move)\n");
         if (!vision.init(vo, verr)) std::fprintf(stderr, "[vision] pictures are off: %s\n", verr.c_str());
         else {
             vision_on = true;
             const int toks = o.vision_max_pixels > 0 ? static_cast<int>(std::min<long long>(1024, std::max<long long>(1, o.vision_max_pixels / 1024))) : 1024;
             const long long need_mib = o.vision_device == "cpu" ? 0 : (o.vision_reserve_mib >= 0 ? o.vision_reserve_mib : static_cast<long long>((Q4Vision::device_need_bytes(vision.cfg(), toks) + (1ull << 20) - 1) >> 20));
-            o.vram_reserve_mb += static_cast<uint64_t>(need_mib);
-            std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
+            if (vision_tower_dev == o.device) {
+                o.vram_reserve_mb += static_cast<uint64_t>(need_mib);
+                std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
+            } else {
+                // the tower sits on the helper card: what it needs is charged there (VisionGpu loads lazily on that card at the first picture), and the model card's reserve (the room the experts are planned against) stays what it is without the flag.
+                std::printf("vision: %s (%d blocks, out %d), the tower on device %d: %lld MiB needed there, the model card's reserve unchanged\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, vision_tower_dev, need_mib);
+            }
         }
     }
     if (o.info) {

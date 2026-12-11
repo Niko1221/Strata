@@ -732,15 +732,16 @@ class _HaloIgnoredSet(frozenset):
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
-                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
+                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1, "--vision-tower-device": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
                       **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
-#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
-STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", "--vision-tower-device", *STRATA_DFLASH2_FLAGS)
+#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures);
+#: --vision-tower-device (the tower's card, --vision-tower-device N on card N != the model card) rides the same gate: it means nothing without a picture reader the engine accepts.
+STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels", "--vision-tower-device")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
+STRATA_SERVE_IGNORED = _HaloIgnoredSet({"--vision", "--vision-device", "--vision-max-pixels", "--vision-tower-device", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
                                   "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
