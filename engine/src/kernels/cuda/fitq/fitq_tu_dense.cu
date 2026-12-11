@@ -632,8 +632,8 @@ struct DenseScratch {
     int8_t* dec_x = nullptr;          // 64 * 4096 = 256 KiB
     float* dec_amax = nullptr;        // 64 * 4 B
     int* dec_sum = nullptr;           // 64 * 4 B
-    int* dec_acc = nullptr;           // 16 * 8192 * 4 = 512 KiB
-    unsigned* dec_cnt = nullptr;      // 1024 * 4 B
+    int* dec_acc[2] = {nullptr, nullptr};       // 2 slots x 32 * 8192 * 4 = 2 MiB (concurrent cs + side2_)
+    unsigned* dec_cnt[2] = {nullptr, nullptr};  // 2 slots x 1024 * 4 B
     uint16_t* dec_bf16[2] = {nullptr, nullptr}; // 2 slots x 64 * 8192 * 2 = 2 MiB
 
     bool ensure() {
@@ -643,12 +643,13 @@ struct DenseScratch {
         if (cudaMalloc(&dec_x, 128 * 4096) != cudaSuccess) return false;
         if (cudaMalloc(&dec_amax, 128 * sizeof(float)) != cudaSuccess) return false;
         if (cudaMalloc(&dec_sum,  128 * sizeof(int)) != cudaSuccess) return false;
-        if (cudaMalloc(&dec_acc,  16 * 8192 * sizeof(int)) != cudaSuccess) return false;
-        if (cudaMalloc(&dec_cnt,  1024 * sizeof(unsigned)) != cudaSuccess) return false;
-        if (cudaMalloc(&dec_bf16[0], 64 * 8192 * sizeof(uint16_t)) != cudaSuccess) return false;
-        if (cudaMalloc(&dec_bf16[1], 64 * 8192 * sizeof(uint16_t)) != cudaSuccess) return false;
-        cudaMemset(dec_acc, 0, 16 * 8192 * sizeof(int));
-        cudaMemset(dec_cnt, 0, 1024 * sizeof(unsigned));
+        for (int sl = 0; sl < 2; ++sl) {
+            if (cudaMalloc(&dec_acc[sl], 32 * 8192 * sizeof(int)) != cudaSuccess) return false;
+            if (cudaMalloc(&dec_cnt[sl], 1024 * sizeof(unsigned)) != cudaSuccess) return false;
+            if (cudaMalloc(&dec_bf16[sl], 64 * 8192 * sizeof(uint16_t)) != cudaSuccess) return false;
+            cudaMemset(dec_acc[sl], 0, 32 * 8192 * sizeof(int));
+            cudaMemset(dec_cnt[sl], 0, 1024 * sizeof(unsigned));
+        }
         cudaFuncSetAttribute(k_fqd_t4_4,  cudaFuncAttributeMaxDynamicSharedMemorySize, dec_smem(4, 4));
         cudaFuncSetAttribute(k_fqd_t4_8p, cudaFuncAttributeMaxDynamicSharedMemorySize, d64_smem<Fq10T4>());
         cudaFuncSetAttribute(k_fqd_t5_4,  cudaFuncAttributeMaxDynamicSharedMemorySize, dec_smem(4, 4));
@@ -829,7 +830,7 @@ bool fitq_dense_prefill(const FitqDenseTensor& t,
         sg.N = t.N; sg.n128 = t.N; sg.ntok = 1; sg.tok_in = nullptr;
         sg.xq = d_x_s8 + static_cast<size_t>(src_row) * t.K; sg.ldx = t.K;
         sg.xamax = sc.pf_amax + src_row; sg.xsum = sc.pf_sum + src_row;
-        sg.acc = sc.dec_acc; sg.cnt = sc.dec_cnt;
+        sg.acc = sc.dec_acc[0]; sg.cnt = sc.dec_cnt[0];
         sg.out = dst_bf; sg.ldo = t.N;
         sg.srow = t.srow; sg.osign = t.osign; sg.bo = t.rot_out;
         sg.g = t.g; sg.c = t.c;
@@ -1023,6 +1024,13 @@ bool fitq_dense_prefill(const FitqDenseTensor& t,
     return true;
 }
 
+void fitq_rot_2048_f32(int T, const float* X_f32, const uint32_t* isign,
+                       int8_t* xq, int ldq, float* xamax, int* xsum, void* stream) {
+    if (T <= 0) return;
+    k_rot_2048<true><<<static_cast<unsigned>(T), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        X_f32, 2048, isign, xq, ldq, xamax, xsum);
+}
+
 void fitq_dense_rot_f32(const FitqDenseTensor& t, const float* X_f32, int T, void* stream) {
     if (T <= 0) return;
     auto& sc = scratch_for_cur_dev();
@@ -1068,13 +1076,37 @@ void fitq_dense_decode(const FitqDenseTensor& t, const float* X_f32, float* Y_f3
     uint16_t* bf_out = sc.dec_bf16[slot & 1];
     const int nunits = t.N / 128;
 
-    auto dispatch_rows = [&](int row_off, int rows, uint16_t* out_ptr) {
+    static const int dense_sk_env = []() -> int {
+        const char* e = std::getenv("STRATA_FITQ_DENSE_SK");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 1;
+    }();
+    auto dispatch_rows = [&](int row_off, int rows, uint16_t* out_ptr, int b0_flag) {
+        const int kt = t.K / 64;
+        int nks = 1;
+        if (dense_sk_env > 0 && rows <= 32 && !(t.code == 7 && rows > 16)) {
+            if (dense_sk_env > 1) {
+                nks = dense_sk_env;
+            } else {
+                // Saturate 82-SM sm_86 GPUs: N=2048 (16 units) -> 64..80 CTAs; N=4096 (32) -> 64; N=6144 (48) -> 96
+                if (nunits <= 16)      nks = (kt >= 40) ? 5 : ((kt >= 16) ? 4 : 1);
+                else if (nunits <= 32) nks = (kt >= 16) ? 2 : 1;
+                else if (nunits <= 48) nks = (kt >= 16) ? 2 : 1;
+            }
+            while (nks > 1) {
+                const int kts = (kt + nks - 1) / nks;
+                if (kts >= 4 && (nks - 1) * kts < kt) break;
+                --nks;
+            }
+        }
+        const int kts = (nks > 1) ? ((kt + nks - 1) / nks) : kt;
+        const int grid_u = nunits * nks;
+
         SegTab tab{};
         Seg& sg = tab.s[0];
         sg.w = t.w;
-        sg.kt = t.K / 64;
-        sg.kts = sg.kt;
-        sg.nks = 1;
+        sg.kt = kt;
+        sg.kts = kts;
+        sg.nks = nks;
         sg.N = t.N;
         sg.n128 = t.N;
         sg.ntok = rows;
@@ -1083,8 +1115,8 @@ void fitq_dense_decode(const FitqDenseTensor& t, const float* X_f32, float* Y_f3
         sg.ldx = t.K;
         sg.xamax = sc.dec_amax + row_off;
         sg.xsum = sc.dec_sum + row_off;
-        sg.acc = sc.dec_acc;
-        sg.cnt = sc.dec_cnt;
+        sg.acc = sc.dec_acc[slot & 1];
+        sg.cnt = sc.dec_cnt[slot & 1];
         sg.out = out_ptr;
         sg.ldo = t.N;
         sg.srow = t.srow;
@@ -1093,27 +1125,27 @@ void fitq_dense_decode(const FitqDenseTensor& t, const float* X_f32, float* Y_f3
         sg.g = t.g;
         sg.c = t.c;
         sg.unit0 = 0;
-        sg.units = nunits;
-        sg.b0 = 0;
+        sg.units = grid_u;
+        sg.b0 = b0_flag;
 
         if (t.code == 4) {
-            if (rows <= 8)       k_fqd_t4_1<<<nunits, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 16) k_fqd_t4_2<<<nunits, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 32) k_fqd_t4_4<<<nunits, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
+            if (rows <= 8)       k_fqd_t4_1<<<grid_u, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 16) k_fqd_t4_2<<<grid_u, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 32) k_fqd_t4_4<<<grid_u, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
             else                 k_fqd_t4_8p<<<nunits, 128, size_t(d64_smem<Fq10T4>()), cs>>>(tab, 1, rows);
         } else if (t.code == 5) {
-            if (rows <= 8)       k_fqd_t5_1<<<nunits, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 16) k_fqd_t5_2<<<nunits, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 32) k_fqd_t5_4<<<nunits, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
+            if (rows <= 8)       k_fqd_t5_1<<<grid_u, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 16) k_fqd_t5_2<<<grid_u, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 32) k_fqd_t5_4<<<grid_u, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
             else                 k_fqd_t5_8p<<<nunits, 128, size_t(d64_smem<Fq10T5>()), cs>>>(tab, 1, rows);
         } else if (t.code == 6) {
-            if (rows <= 8)       k_fqd_t6_1<<<nunits, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 16) k_fqd_t6_2<<<nunits, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 32) k_fqd_t6_4<<<nunits, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
+            if (rows <= 8)       k_fqd_t6_1<<<grid_u, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 16) k_fqd_t6_2<<<grid_u, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 32) k_fqd_t6_4<<<grid_u, 128, size_t(dec_smem(4, 4)), cs>>>(tab, 1, rows);
             else                 k_fqd_t6_8p<<<nunits, 128, size_t(d64_smem<Fq10T6>()), cs>>>(tab, 1, rows);
         } else {
-            if (rows <= 8)       k_fqd_p8_1<<<nunits, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
-            else if (rows <= 16) k_fqd_p8_2<<<nunits, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
+            if (rows <= 8)       k_fqd_p8_1<<<grid_u, 128, size_t(dec_smem(1, 4)), cs>>>(tab, 1, rows);
+            else if (rows <= 16) k_fqd_p8_2<<<grid_u, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
             else if (rows <= 32) k_fqd_p8_4c<<<nunits * 2, 128, size_t(dec_smem(2, 4)), cs>>>(tab, 1, rows);
             else                 k_fqd_p8_8p<<<nunits, 128, size_t(d64_smem<T8>()), cs>>>(tab, 1, rows);
         }
@@ -1124,17 +1156,20 @@ void fitq_dense_decode(const FitqDenseTensor& t, const float* X_f32, float* Y_f3
     if (use_hilo) {
         if (2 * T <= 64) {
             // Single weight read for BOTH hi (rows 0..T-1) and lo (rows T..2T-1)!
-            dispatch_rows(0, 2 * T, bf_out);
+            dispatch_rows(0, 2 * T, bf_out, 0);
         } else {
-            dispatch_rows(0, T, bf_out);
-            dispatch_rows(T, T, bf_out + static_cast<size_t>(T) * t.N);
+            dispatch_rows(0, T, bf_out, 0);
+            dispatch_rows(T, T, bf_out + static_cast<size_t>(T) * t.N, 0);
         }
         k_bf16_add_hilo_to_f32_vec4<<<blocks, 256, 0, cs>>>(
             reinterpret_cast<const uint2*>(bf_out),
             reinterpret_cast<const uint2*>(bf_out + static_cast<size_t>(T) * t.N),
             reinterpret_cast<float4*>(Y_f32), n4);
+    } else if (T <= 32) {
+        // Direct FP32 store inside epi_store_sb (eliminates 70+ k_bf16_to_f32_vec4 launches/window + preserves FP32!)
+        dispatch_rows(0, T, reinterpret_cast<uint16_t*>(Y_f32), -1);
     } else {
-        dispatch_rows(0, T, bf_out);
+        dispatch_rows(0, T, bf_out, 0);
         k_bf16_to_f32_vec4<<<blocks, 256, 0, cs>>>(
             reinterpret_cast<const uint2*>(bf_out), reinterpret_cast<float4*>(Y_f32), n4);
     }

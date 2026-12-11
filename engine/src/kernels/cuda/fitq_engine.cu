@@ -2,6 +2,7 @@
 // Underlying FITQ CUDA kernels: Copyright 2026 Morrowmake (Apache-2.0).
 
 #include "strata/kernels/fitq_engine.hpp"
+#include "strata/kernels/fitq_dense.hpp"
 #include "fitq/fitq_launch.cuh"
 
 #include <cuda_bf16.h>
@@ -822,6 +823,8 @@ bool FitqMoeStore::load(const strata::core::FitqFile& file,
     return true;
 }
 
+namespace { thread_local const float* g_moe_x_f32 = nullptr; }
+
 void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int32_t* ids,
                             float* parts_out, void* stream) const {
     if (T <= 0 || !loaded()) return;
@@ -932,10 +935,17 @@ void FitqMoeStore::run_bf16(int layer, int T, const uint16_t* x_bf16, const int3
                     d_codes_gu_, d_codes_dn_, d_live_, seg_tok, cs);
             }
 
-            fitq_detail::launch_rot_2048_16(
-                m, x_ptr, dims_, dims_,
-                reinterpret_cast<const uint32_t*>(ld.gu_signs),
-                d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+            if (g_moe_x_f32 != nullptr && dims_ == 2048) {
+                fitq_rot_2048_f32(
+                    m, g_moe_x_f32 + static_cast<size_t>(t0) * static_cast<size_t>(dims_),
+                    reinterpret_cast<const uint32_t*>(ld.gu_signs),
+                    d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+            } else {
+                fitq_detail::launch_rot_2048_16(
+                    m, x_ptr, dims_, dims_,
+                    reinterpret_cast<const uint32_t*>(ld.gu_signs),
+                    d_xin_, ld_in, d_amax_in_, d_sum_in_, cs);
+            }
 
             const int gu_per_u = gu_n128 / 128;
             if (seg_tok == 128) {
@@ -988,10 +998,17 @@ void FitqMoeStore::run_decode(int layer, int T, const float* x_f32, const int32_
     // Process in chunks <= max_chunk_ so d_x_bf16_ never overflows
     for (int t0 = 0; t0 < T; t0 += max_chunk_) {
         const int m = std::min(max_chunk_, T - t0);
-        fitq_f32_to_bf16(x_f32 + static_cast<size_t>(t0) * dims_, d_x_bf16_,
-                         static_cast<int64_t>(m) * dims_, stream);
-        run_bf16(layer, m, d_x_bf16_, ids + static_cast<size_t>(t0) * topk_,
-                 parts_out + static_cast<size_t>(t0) * topk_ * dims_, stream);
+        if (m >= 2 && dims_ == 2048) {
+            g_moe_x_f32 = x_f32 + static_cast<size_t>(t0) * dims_;
+            run_bf16(layer, m, d_x_bf16_, ids + static_cast<size_t>(t0) * topk_,
+                     parts_out + static_cast<size_t>(t0) * topk_ * dims_, stream);
+            g_moe_x_f32 = nullptr;
+        } else {
+            fitq_f32_to_bf16(x_f32 + static_cast<size_t>(t0) * dims_, d_x_bf16_,
+                             static_cast<int64_t>(m) * dims_, stream);
+            run_bf16(layer, m, d_x_bf16_, ids + static_cast<size_t>(t0) * topk_,
+                     parts_out + static_cast<size_t>(t0) * topk_ * dims_, stream);
+        }
     }
 }
 

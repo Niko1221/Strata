@@ -45,6 +45,11 @@ FQ_DEV void epi_store_sb(const Seg& s, int n, int row0, uint32_t sb, float (&z)[
     if (row0 >= s.N) return;
 #pragma unroll
     for (int q = 0; q < 4; ++q) z[q] = fneg_if(z[q], (sb >> q) & 1u);
+    if (s.b0 == -1) {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(s.out) + size_t(n) * s.ldo + row0) =
+            make_float4(z[0], z[1], z[2], z[3]);
+        return;
+    }
     *reinterpret_cast<uint2*>(s.out + size_t(n) * s.ldo + row0) =
         make_uint2(uint32_t(f2bf_bits(z[0])) | (uint32_t(f2bf_bits(z[1])) << 16), uint32_t(f2bf_bits(z[2])) | (uint32_t(f2bf_bits(z[3])) << 16));
 }

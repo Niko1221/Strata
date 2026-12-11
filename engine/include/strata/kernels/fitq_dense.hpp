@@ -45,6 +45,7 @@ bool fitq_dense_prefill(const FitqDenseTensor& t,
 
 // Decode/Verify (T = 1..64, 100% CUDA-graph safe):
 // Step A (optional explicit pre-rotation for shared sign_in between wqkv and wg):
+void fitq_rot_2048_f32(int T, const float* X_f32, const uint32_t* isign, int8_t* xq, int ldq, float* xamax, int* xsum, void* stream);
 void fitq_dense_rot_f32(const FitqDenseTensor& t, const float* X_f32, int T, void* stream);
 
 // Step B: run native FITQ decode kernel (t6/plain8) -> FP32 output.

@@ -5632,7 +5632,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (judged) ++spec_windows;
-        else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        else if (active_tree_ != nullptr && sampled) {
+            // Exact tree sampling: each node t sits at sequence position pos0 + depth[t],
+            // so sampling with Philox(seed, pos0 + depth[t]) is mathematically bit-identical
+            // to non-speculative target sampling along whichever branch is accepted!
+            for (int t = 0; t < T; ++t) {
+                SamplerParams spt = sp;
+                spt.counter = (uint64_t) (pos0 + active_tree_->depth[t]);
+                sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                              hist_d_, hist_len_, spt, m_out_ + t, cs_);
+            }
+        } else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;

@@ -6958,7 +6958,7 @@ int main(int argc, char** argv) {
     const bool use_ple = !o.ple_gguf.empty() || use_fitq_native_ple;
     strata::kernels::PleIoOptions fitq_ple_pio;
     if (use_ple && use_fitq_native_ple) {
-        fitq_ple_pio.mode = strata::kernels::PleIo::Direct;
+        fitq_ple_pio.mode = (o.ple_io == "mmap") ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         fitq_ple_pio.max_inflight = (uint32_t) o.ple_inflight;
         fitq_ple_pio.cache_rows = (uint64_t) o.ple_row_cache;
         fitq_ple_pio.io_thread = !o.ple_sync_submit;
@@ -15045,6 +15045,30 @@ int main(int argc, char** argv) {
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
+                     ([&]() -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                         int ureq = 0;
+                         if (const char* ue = std::getenv("STRATA_UBTREE"); ue != nullptr && ue[0] != '\0') {
+                             ureq = std::atoi(ue);
+                         } else if (!g_deterministic) {
+                             int dev = 0, maj = 0, min = 0;
+                             if (cudaGetDevice(&dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                 ((strata::sm120_default(maj, min) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ||
+                                  (strata::cc_of(maj, min) == 86 && strata::sm86_series()))) {
+                                 ureq = 1;
+                             }
+                         }
+                         const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
+                         if (ureq > 0 && !multi_gpu && !df2_chain && ple_tree_ok) {
+                             df2.set_tree_mode(true, ureq != 3);
+                             std::fprintf(stderr, "strata serve: STRATA_UBTREE=%d active (zero-retrain T<=8 UBTree + 0-ULP DFS GDN, greedy+exact-sampled, sink=%d)\n",
+                                          ureq, ureq != 3 ? 1 : 0);
+                         }
+#endif
+                         return false;
+                     }()) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -18099,6 +18123,29 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
                 }
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (wok && df2.tree_mode() && !multi_gpu) {
+                    const int t_max_tree = std::min<int>(strata::spec::TreePlan::kMaxT, o.spec);
+                    for (int t = 2; t <= t_max_tree && wok; ++t) {
+                        strata::spec::TreePlan wt{};
+                        wt.T = t;
+                        wt.tok[0] = 1; wt.parent[0] = -1; wt.depth[0] = 0; wt.anc_mask[0] = 0u; wt.reach[0] = 1.0f;
+                        for (int u = 1; u < t; ++u) {
+                            wt.tok[u] = 1; wt.parent[u] = u - 1; wt.depth[u] = u;
+                            wt.anc_mask[u] = (1u << u) - 1u; wt.reach[u] = 1.0f;
+                        }
+                        const Clock::time_point t0 = Clock::now();
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        wok = ver.run_tree(t, wt, 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                        char wb[48];
+                        std::snprintf(wb, sizeof wb, " tree%d:%.0f", t,
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        wlist += wb;
+                    }
+                }
+#endif
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), wok ? "" : "; a window failed: ",
                              wok ? "" : werr.c_str());
@@ -25076,6 +25123,33 @@ int main(int argc, char** argv) {
                 solo_dfr_cnt = 0;
                 return true;
             };
+            strata::spec::TreePlan srv_cur_tree{};
+            bool srv_have_tree = false;
+            const bool srv_ubtree_on = df2.tree_mode() && !multi_gpu;
+            const int64_t srv_ubtree_qsa_cap = g.idx_top_k > 0 ? ((int64_t) g.idx_top_k + (int64_t) g.idx_block - 1) : 0;
+            // Cost model calibrated for RTX 3090 (~9.5 ms base + ~0.24 ms/row) vs RTX 5090 (~4.3 ms base)
+            static const double srv_ub_c0 = [] {
+                const char* e = std::getenv("STRATA_UBTREE_C0");
+                if (e && e[0]) return std::atof(e);
+                int dev = 0, maj = 0, min = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                    strata::cc_of(maj, min) == 86) return 8.5;
+                return 4.28;
+            }();
+            static const double srv_ub_slo = [] {
+                const char* e = std::getenv("STRATA_UBTREE_SLO");
+                return (e && e[0]) ? std::atof(e) : 0.55;
+            }();
+            static const double srv_ub_shi = [] {
+                const char* e = std::getenv("STRATA_UBTREE_SHI");
+                return (e && e[0]) ? std::atof(e) : 0.70;
+            }();
+            double srv_ub_ema_rate = 0.0;
+            int srv_ub_warm_n = 0;
+            double srv_ub_warm_tok = 0.0, srv_ub_warm_ms = 0.0;
+            int64_t srv_ub_rounds = 0, srv_ub_forks = 0, srv_ub_hits = 0;
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 if (!flush_solo_df2(p)) return false;
@@ -25083,21 +25157,44 @@ int main(int argc, char** argv) {
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+#if !defined(STRATA_GPU_METAL)
+                if (srv_ubtree_on) { df2.last_tree(srv_cur_tree); srv_have_tree = true; }
+                else srv_have_tree = false;
+#endif
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    if (srv_ubtree_on && srv_have_tree && srv_cur_tree.T >= 1) {
+                        for (int u = 0; u < srv_cur_tree.T; ++u) {
+                            const int p1 = srv_cur_tree.parent[u];
+                            int32_t prev[2];
+                            if (p1 < 0) {
+                                prev[0] = ss.ple_prev[0];
+                                prev[1] = ss.ple_prev[1];
+                            } else {
+                                const int p2 = srv_cur_tree.parent[p1];
+                                prev[0] = (p2 < 0) ? ss.ple_prev[1] : srv_cur_tree.tok[p2];
+                                prev[1] = srv_cur_tree.tok[p1];
+                            }
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            const int32_t tok = srv_cur_tree.tok[u];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            ss.ple.table->prefetch_rows(rows16);
+                        }
+                    } else {
+                        int n_pf = 0;
+                        const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                        for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                        auto pf = [&](int32_t tok) {
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            prev[0] = prev[1];
+                            prev[1] = tok;
+                            ss.ple.table->prefetch_rows(rows16);
+                        };
+                        pf(outv[(size_t) a_]);
+                        for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    }
                 }
                 return true;
             };
@@ -25259,17 +25356,40 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
+                bool srv_round_tree = false;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (srv_ubtree_on && srv_have_tree && req_df2 && !first_window && !merged && !from_sfx &&
+                    chain_n == 0 && !gated_proposal && !win_forced && hist_n == 0 && fol == nullptr &&
+                    req_logprobs < 0 && srv_cur_tree.tok[0] == x) {
+                    const int room = (int) std::min<int64_t>(S_mtp, o.max_context - p);
+                    const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
+                        p, srv_ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, S_mtp, room}));
+                    const int T_tree = srv_cur_tree.best_prefix_for_cost(
+                        tree_cap, srv_ub_c0, srv_ub_shi, srv_ub_ema_rate, 0.44, srv_ub_slo);
+                    if (T_tree >= 2 && !srv_cur_tree.is_linear_prefix(T_tree)) {
+                        // Only pay tree-DFS graph cost on rounds that actually branch; linear prefixes run on the faster linear graph!
+                        T = T_tree;
+                        srv_round_tree = true;
+                    }
+                }
+#endif
                 int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
-                window[0] = x;
-                for (int i = 1; i < T_mtp; ++i)
-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                         : from_sfx ? sbuf[(size_t) i - 1]
-                                                    : drafts[(size_t) i - 1];
-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                if (srv_round_tree) {
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    for (int i = 0; i < T; ++i) window[(size_t) i] = srv_cur_tree.tok[i];
+#endif
+                } else {
+                    window[0] = x;
+                    for (int i = 1; i < T_mtp; ++i)
+                        window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
+                                             : from_sfx ? sbuf[(size_t) i - 1]
+                                                        : drafts[(size_t) i - 1];
+                    for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -25452,7 +25572,13 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                bool run_ok = srv_round_tree
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    ? ver.run_tree(T, srv_cur_tree, p, decode_pool_fn, win_pool_user, outv.data(), err)
+#else
+                    ? false
+#endif
+                    : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -25516,6 +25642,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
+                int32_t srv_tree_path[strata::spec::TreePlan::kMaxT] = {};
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (srv_round_tree) {
+                    int32_t tree_emitted[strata::spec::TreePlan::kMaxT] = {};
+                    a = strata::spec::walk_tree_greedy(srv_cur_tree, T, outv.data(), srv_tree_path, tree_emitted);
+                    for (int i = 0; i <= a; ++i) {
+                        outv[(size_t) i] = tree_emitted[i];
+                        window[(size_t) i] = srv_cur_tree.tok[srv_tree_path[i]];
+                    }
+                    ++srv_ub_rounds;
+                    if (!srv_cur_tree.is_linear_prefix(T)) ++srv_ub_forks;
+                    if (a > 0 && srv_tree_path[a] != a) ++srv_ub_hits;
+                } else
+#endif
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
@@ -25552,7 +25692,7 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
-                if (!ver.commit(a + 1, err)) {
+                if (!(srv_round_tree ? ver.commit_tree(srv_tree_path, a + 1, err) : ver.commit(a + 1, err))) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
@@ -25700,9 +25840,22 @@ int main(int argc, char** argv) {
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                else if (timed_round && !eos && chain_n == 0) {
+                    const double r_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    policy.observe(from_sfx, T, a, sfx_match, r_ms);
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    if (srv_ubtree_on && !from_sfx && r_ms > 0.5 && r_ms < 25.0) {
+                        if (srv_ub_warm_n < 8) {
+                            srv_ub_warm_tok += (double) (a + 1);
+                            srv_ub_warm_ms += r_ms;
+                            ++srv_ub_warm_n;
+                            srv_ub_ema_rate = std::clamp(srv_ub_warm_tok / srv_ub_warm_ms, 0.20, 1.10);
+                        } else {
+                            srv_ub_ema_rate = 0.85 * srv_ub_ema_rate + 0.15 * ((double) (a + 1) / r_ms);
+                        }
+                    }
+#endif
+                }
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -25856,6 +26009,11 @@ int main(int argc, char** argv) {
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 if (!pl_ran) {
                     const double dt_other = decode_ms - dt_adapt_wait - dt_run - dt_commit - dt_draft - dt_adapt_join;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    if (srv_ub_rounds > 0)
+                        std::fprintf(stderr, "strata serve ubtree: rounds=%lld forks=%lld branch_hits=%lld\n",
+                                     (long long) srv_ub_rounds, (long long) srv_ub_forks, (long long) srv_ub_hits);
+#endif
                     std::fprintf(stderr,
                                  "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                  "adapt wait %.2f + verify %.2f (GPU-reach wait %.2f + per-layer host %.2f "
