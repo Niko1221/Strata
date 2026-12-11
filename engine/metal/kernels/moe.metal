@@ -459,6 +459,8 @@ DN_SET(T_Q2_0R)
 DN_SET(T_IQ4_NL)
 DN_SET(T_NVFP4)
 DN_SET(T_IQ3_XXS)
+// the GSQ-RCO Qwen4 packs' IQ2 down experts (ISTA-DASLab; 6 of 40 layers): the generic Dec / raw-h X like IQ3_XXS's (UNIT 16, QK 256)
+DN_SET(T_IQ2_XXS) DN_SET(T_IQ2_XS) DN_SET(T_IQ2_S)
 // UD files at expert widths divisible by 256: IQ4_XS / IQ3_S downs read raw h like the gate/up's raw-kind formats (the generic
 // X / Dec); the K-quants take moe_down_k (XD above).  Same host names, moe_down_<type>_<L>_<R>_<S>.
 #ifdef STRATA_KQ_DOWN   // the host defines it when a layer's down is one of these types (window.cpp kq_down_prelude): today's sets compile exactly what they did

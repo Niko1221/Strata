@@ -31,6 +31,8 @@ int gu_qk(int t) {
 int d_qk(int t) {
     switch (t) {
         case 23: return 256;
+        case 16: case 17: case 18: case 22: return 256;   // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S down (the GSQ-RCO Qwen4 packs; CUDA's STRATA_D_FMTS has them;
+                                                          // moe.metal DN_SET, moe_mm.metal MM_DN_SET / MMDN2 / MM3_DN / MM6_DN1)
         case 21: case 11: case 12: case 13: case 14: return 256;   // IQ3_S, Q3_K, Q4_K, Q5_K, Q6_K down (UD files at expert widths divisible by 256: Q4-KQ; moe.metal DNK_SET / DN_SET, moe_mm.metal MM3_DN / MM6_DN1 / MM_DN2_KQ)
         case 42: return 64;
         case 144: case 146: case 147: case 148: case 149: return 128;   // TQ2_T / TQK7 / TQP5-7 down

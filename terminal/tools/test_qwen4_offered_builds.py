@@ -91,7 +91,7 @@ class OfferedBuilds(unittest.TestCase):
                 if name == "intel":
                     self.assertEqual(models, list(F.GGUF_BUILDS), "only what runs without a tier-declaring port: the GGUF builds, UD-Q4_K_XL first")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS)]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
+                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS or "metal" in F.GGUF_QUANTS[g]["backends"])]          # (a Mac lists only the GSQ-RCO builds Metal runs: IQ3_XXS)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
