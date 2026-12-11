@@ -1569,11 +1569,11 @@ class _IntelWin:
 
 
 def gpu_reader(index=0, family=None):
-    """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the HIP backend (#301), or IOKit's
-    IOAccelerator registry on macOS (Metal backend).  `family` is the engine family the card runs ("cuda", "hip",
-    "sycl", "metal"; strata_control/targets.py BACKEND_MATRIX) or None for the platform's own choice - no Mac runs
-    the HIP backend, and the tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's
-    sysfs readings (#5353); on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
+    """Select a reader for the requested family and runtime index.
+
+    Use amdgpu sysfs for HIP and IOAccelerator for Metal. The default reader
+    tries NVML, then Intel sysfs on Linux or DXGI on Windows if NVML is unavailable.
+    macOS defaults to Metal."""
     if family == "hip":
         return _Amd(index)
     if family == "metal":
@@ -1593,10 +1593,9 @@ def gpu_reader(index=0, family=None):
 
 
 def monitor_reader(index=0, family=None):
-    """The Monitor's reader (Telemetry): gpu_reader's, except that with the HIP backend on Windows, where the amdgpu sysfs reader
-    has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
-    (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
-    gpu_reader, so their decisions are unchanged."""
+    """Select the telemetry reader, with ADL2 for HIP on Windows.
+
+    Monitor sampling can also opt in to Apple Silicon temperature and power sensors."""
     g = gpu_reader(index, family)
     if sys.platform == "darwin" and family in (None, "metal") and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
@@ -1843,12 +1842,11 @@ PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 
 
 def pcie_bottleneck(reads) -> dict | None:
-    """The card whose PCIe link carries the least: lane rate of its generation x its width, every field from that ONE card (#5801 #5981),
-    never a link put together from two cards.  `reads` is one (family, index, reading) per card: a card's number is its engine family's
-    own, so ("cuda", 0) and ("hip", 0) are two cards, and the card it names carries its family, so the note never points at an index two
-    cards share (docs/REPLICAS.md).  The generation is the one the link can reach (pcie_gen_max; the current one when that is
-    not reported), since NVML reports a lower one while a card is idle; the width is the negotiated one.  A card whose generation or
-    width is unknown never wins.  None when no card reports both.  One card: that card."""
+    """Return the card with the lowest estimated PCIe bandwidth, or None.
+
+    Each reading is a (family, index, reading) tuple. Rank complete readings by
+    negotiated width and maximum reported generation, falling back to current
+    generation when needed. NVML can report a lower generation at idle."""
     best = None
     for fam, index, r in reads:
         gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
@@ -1870,15 +1868,11 @@ class Telemetry:
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
     def __init__(self, extra=None, gpu_cards=None):
-        """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_cards`: the
-        (family, index) pairs of the cards to sample - a card's number is its engine family's own, so ("cuda", 0)
-        and ("hip", 0) are two different cards on a PC that has both (docs/REPLICAS.md); one pair for a run on one
-        card, every card of a layer split (issue #112) or of a replica run.  The gpu_* readings are the cards' total
-        (memory, power, PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay the first
-        card's, gpu_pcie_bottleneck names the slowest-link card by family and index (pcie_bottleneck), and "gpus" has each
-        card's own, its family, its link and its power limit included.  `family` None reads the card as the
-        platform's default does (NVML; Metal on macOS; Intel sysfs on Linux without NVML); "hip" reads the AMD
-        cards' sysfs files (#301)."""
+        """Sample the requested (family, index) pairs and any extra series from extra().
+
+        Per-card readings are in gpus. The aggregate readings sum memory, power and
+        PCIe traffic, average load, and report the highest temperature. Legacy link
+        fields describe the first card. gpu_pcie_bottleneck identifies the slowest link."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
@@ -1934,9 +1928,7 @@ class Telemetry:
         self._thread.start()
 
     def card_util(self, family, index):
-        """One card's load in the latest sample (None when it cannot be read): each engine's frozen-check busy
-        signal reads its own card, not the run's average (#1317 - a replica mid-prompt on its card is not frozen
-        because another card idles)."""
+        """Return the latest utilization for (family, index), or None when unavailable."""
         return self._card_util.get((family, index))
 
     def _disk(self):
@@ -1973,8 +1965,7 @@ class Telemetry:
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
-                # Each row carries its family: a card's number is its family's own, so ("cuda", 0) and ("hip", 0) are
-                # two cards and both rows must survive (docs/REPLICAS.md).
+                # Preserve the family alongside the runtime index.
                 s["gpus"] = [{"index": i, "backend": fam, "name": reader.name(), "util": r.get("util"),
                               "mem_used": r.get("mem_used"), "mem_total": r.get("mem_total"), "temp": r.get("temp"),
                               "power": r.get("power"), "power_limit": r.get("power_limit"),

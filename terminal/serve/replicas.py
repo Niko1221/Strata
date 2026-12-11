@@ -1,9 +1,7 @@
 """Data-parallel replicas: N independent engines, each on its own group of cards, behind one server.
 
-A model that fits two cards (IQ3_S on two R9700s) runs better as two 2-card engines than as one 4-card layer split:
-the split runs one pipeline whose stages wait on each other, two replicas run two pipelines.  The server keeps its one
-HTTP front, its one Service and its one set of endpoints; `ReplicaEngine` stands in for the engine and spreads the
-requests over the replicas.
+Each replica runs a full copy of the model. One HTTP server and Service share a `ReplicaEngine` router, which
+dispatches requests to the child engines.
 
 Opt-in, in the run config:
 
@@ -12,14 +10,9 @@ Opt-in, in the run config:
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.
 
-Different engine families on one PC.  An entry may name its own "backend" - an engine family ("cuda", "hip", "sycl")
-or a make ("nvidia", "amd", "intel") - and that replica then runs that family's engine package beside the others: an
-NVIDIA card and an AMD card on one PC, each with its own engine, answering as two replicas (docs/REPLICAS.md).  The
-cards of an entry are numbered as that family's own runtime numbers them (CUDA: nvidia-smi; HIP: HIP_VISIBLE_DEVICES /
-strata-device; SYCL: Level Zero), so the same number can name a different card in two entries.  An entry may also name
-its own "exe" (a path or a "component:" reference) instead of the config's engine.  Every family's engine package must
-be installed (`strata update --backend amd` adds one beside the first); a missing package is a refusal that names it,
-never a download.  The routing below is unchanged and already prices replicas of different speeds.
+Each entry can override "backend" and "exe". Card indices are local to the engine family, so CUDA card 0
+and HIP card 0 identify separate devices. The server resolves all required engines before starting a child.
+See docs/REPLICAS.md for configuration examples and supported names.
 
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
@@ -97,9 +90,7 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
         spaces.append(backend or inherited)
     if any(not g for g in groups):
         raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
-    # A card in two replicas is a mistake - but the numbers of two engine families are two numberings: card "0" of the
-    # CUDA engine and card "0" of the HIP engine are different cards on a PC that has both (docs/REPLICAS.md).  Within
-    # one numbering a card is still in one replica only.
+    # Card indices are local to a family. Reject duplicates within that family.
     seen: dict = {}
     for k, g in enumerate(groups):
         for c in g:
@@ -113,8 +104,7 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
 
 
 def _family_or_none(value):
-    """The engine family a name says ("amd" -> hip, "nvidia" -> cuda, "hip-rdna2" -> hip), or None when it names none
-    or a name that is not a family."""
+    """Normalize a backend or make name to its family. Return None for unknown or empty names."""
     from strata_control.engine_component import split_backend
     from strata_control.targets import BACKEND_MATRIX
     name = split_backend(str(value or "").strip())[0]
@@ -122,7 +112,7 @@ def _family_or_none(value):
 
 
 def _family(value) -> str:
-    """"_family_or_none", but ReplicaConfigError for a name that is not an engine family."""
+    """Normalize a backend name or raise ReplicaConfigError."""
     family = _family_or_none(value)
     if family is None:
         from strata_control.targets import BACKEND_MATRIX
@@ -132,9 +122,9 @@ def _family(value) -> str:
 
 
 def replica_backends(cfg: dict) -> list:
-    """The engine family of each replica, aligned with gpu_groups: the entry's "backend" (a family or a make's name),
-    else None - that replica runs the engine the config's own choice resolves, as before.  [] when there are no
-    replicas (a number or one group).  Also validates the entries' "backend" names."""
+    """Return one backend per GPU group, in configuration order.
+
+    None inherits the primary engine. An empty list means replica mode is off."""
     groups = gpu_groups(cfg)
     if not groups:
         return []
@@ -149,10 +139,9 @@ def replica_backends(cfg: dict) -> list:
 
 
 def check_backends(backends: list, *, makes=None, platform: str | None = None, say=print) -> None:
-    """Every family the replicas name is committed to on this platform and - when the PC's cards can be read - this PC
-    has a card of that make: ReplicaConfigError naming the first replica that asks for it.  When the cards cannot be
-    read (`makes` empty), one line through `say` and the start goes on: the engine package's own checks are the
-    refusal then.  `makes` and `platform` are test seams."""
+    """Check platform support and detected hardware for each named family.
+
+    If hardware detection returns no cards, warn and let engine startup check the package."""
     from strata_control import engine_component as ec
     from strata_control import targets
     platform = platform or targets.host_platform()
@@ -188,10 +177,10 @@ def _cards(g) -> list[int]:
 
 
 def parse_replicas_spec(value) -> int | list:
-    """The `--replicas` flag's value as the config's "replicas": a number (the "gpu" list cut into equal groups, as
-    before), or a spec of entries "family:cards" separated by "|" - "cuda:0|hip:0" runs one replica on the config's
-    NVIDIA engine and one on its AMD engine.  The family is optional ("0|1": every replica on the config's engine) and
-    the cards of one entry are comma-separated ("cuda:0,1").  Two or more entries; ReplicaConfigError otherwise."""
+    """Parse a replica count or two or more groups separated by a pipe.
+
+    A group contains an optional family prefix and comma-separated card indices,
+    for example "cuda:0,1|hip:0"."""
     v = str(value).strip()
     if v.isdigit():
         return int(v)
@@ -214,11 +203,9 @@ def parse_replicas_spec(value) -> int | list:
 
 
 def first_replica_engine(cfg: dict) -> dict:
-    """Align the config's own engine to the first replica, in place: "backend" becomes the family the first entry names
-    (when it names one), "gpu" becomes the first replica's cards (a scalar when it has one), and the role keys are
-    dropped (a role belongs to a layer split; each family numbers its own cards).  The caller validates the spec first
-    (`gpu_groups` / `replica_backends`); launch and setup use this so the server's own engine resolution sees the same
-    config the person meant."""
+    """Use the first explicit group to set the primary family and cards in place.
+
+    Drop the single-engine card settings and return the same run config."""
     spec = cfg.get("replicas")
     entry = spec[0] if isinstance(spec, list) and spec and isinstance(spec[0], dict) else {}
     if not entry:
@@ -500,8 +487,7 @@ class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
-    # gpu_busy is NOT propagated: each engine's frozen-check busy signal reads its OWN card (the server sets one per
-    # engine in Service.start_telemetry) - a replica mid-prompt on its card is not frozen because another card idles.
+    # Service.start_telemetry installs a separate gpu_busy callback for each child's cards.
     PROPAGATE = {"silence_s"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
@@ -652,9 +638,7 @@ class ReplicaEngine:
         return out
 
     def replica_view(self) -> list[dict]:
-        """For /metrics and /v1/status: each replica's state, requests running, requests routed to it so far, and what
-        it is - its engine family, its engine's version and its VRAM.  The server's top-level fields stay replica 0's
-        (the established contract); the other replicas' are only here."""
+        """Return each replica's engine details and workload for /metrics and /v1/status."""
         backs = self.__dict__.get("backends") or [None] * len(self.engines)
         out = []
         for k, e in enumerate(self.engines):
@@ -665,13 +649,11 @@ class ReplicaEngine:
         return out
 
     def replica_logs(self) -> list[tuple]:
-        """(log path, log start) of every replica's own log: the conversation-cache counters and the crash diagnostics
-        read each replica's log, not only replica 0's."""
+        """Return each replica's log path and starting offset in replica order."""
         return [(getattr(e, "log_path", None), getattr(e, "log_start", None)) for e in self.engines]
 
     def dead_diagnostics(self) -> list[dict]:
-        """The dead replicas' own words: each one's last error, crash tail, process id, log and exit code.  Crash
-        diagnostics name the replica that died, not replica 0's."""
+        """Return the error, log and process details for each dead replica."""
         out = []
         for k, e in enumerate(self.engines):
             if e.alive():

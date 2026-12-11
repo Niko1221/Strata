@@ -133,8 +133,7 @@ class MonitorHistory:
             index = row.get("index")
             if type(index) is not int or not 0 <= index <= 65535:
                 continue
-            # keyed by (family, index): a card's number is its family's own, so cuda:0 and hip:0 are two
-            # cards (docs/REPLICAS.md); a row with no family (an old server, a non-replica run) is the None space
+            # Match family-less rows with a None family key.
             backend = row.get("backend")
             key = (backend if isinstance(backend, str) else None, index)
             if key in reported:
@@ -359,8 +358,6 @@ def _hardware(snapshot: dict, history: MonitorHistory, glyphs: str, compact: boo
     devices = snapshot.get("devices") or []
     topology = snapshot.get("topology") or {}
     mixed = cards_mixed(devices)
-    # a selected card is a (family, index) pair on a replica run, a bare index on a non-replica one
-    # (docs/REPLICAS.md): a card's number is its family's own, so cuda:0 and hip:0 are two cards
     selected: list[tuple] = []
     for entry in topology.get("selected_devices") or []:
         if isinstance(entry, dict):
@@ -587,8 +584,6 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
 
     devices = snapshot.get("devices") or []
     mixed = cards_mixed(devices)
-    # a selected card is a (family, index) pair on a replica run, a bare index on a non-replica one
-    # (docs/REPLICAS.md): a card's number is its family's own, so cuda:0 and hip:0 are two cards
     selected_keys: list[tuple] = []
     for entry in topology.get("selected_devices") or []:
         if isinstance(entry, dict):
@@ -771,8 +766,7 @@ def _rate_spark(values: Any, glyphs: str) -> str:
 
 
 def _device_role(key: tuple, topology: dict) -> str:
-    """key is (family, index): a replica run's cards are numbered per family, so cuda:0 and hip:0 are two
-    cards (docs/REPLICAS.md) and a role belongs to the pair, not to the number alone."""
+    """Return the topology label for a (family, index) pair."""
     backend, index = key
     for replica in topology.get("replica_devices") or []:
         row_backend = replica.get("backend")

@@ -218,16 +218,12 @@ def card_link(row: Any, gap: bool = True, show_gen: bool = True) -> str:
 
 
 def cards_mixed(devices: Any) -> bool:
-    """True when the run's cards span more than one engine family.  A card's number is its family's own, so
-    cuda:0 and hip:0 are two cards (docs/REPLICAS.md) and a bare "GPU 0" would name both; one family (or no
-    family at all, an old server) needs no suffix."""
+    """Return whether card labels need family suffixes."""
     return len({row.get("backend") for row in devices if isinstance(row, dict)}) > 1
 
 
 def device_key(row: Any) -> tuple:
-    """The (family, index) pair that identifies a card: a card's number is its engine family's own, so cuda:0
-    and hip:0 are two cards (docs/REPLICAS.md).  A row with no family (an old server, a non-replica run) sits
-    in the None space.  History and per-card matching use the pair, never the number alone."""
+    """Return (family, index) for matching or tracking a device."""
     if not isinstance(row, dict):
         return (None, None)
     backend = row.get("backend")
@@ -235,9 +231,7 @@ def device_key(row: Any) -> tuple:
 
 
 def card_suffix(row: Any, mixed: bool) -> str:
-    """The family tag a card's label carries when the run's cards span more than one engine family: " HIP",
-    so "GPU 0 HIP" tells the two cards that share a number apart (docs/REPLICAS.md).  "" for a card alone
-    in its family space, or when the server names no family (an old server)."""
+    """Return the family suffix for a card label in a mixed run."""
     if not mixed or not isinstance(row, dict):
         return ""
     backend = row.get("backend")
@@ -245,9 +239,9 @@ def card_suffix(row: Any, mixed: bool) -> str:
 
 
 def _selected_devices(value: Any) -> list:
-    """Preserve the declared serving order without accepting ambiguous indices.  A replica run's cards carry
-    their family with the index ({"backend": "cuda", "index": 0}): a card's number is its engine family's own,
-    so cuda:0 and hip:0 are two cards (docs/REPLICAS.md).  A non-replica run's plain indices stay plain."""
+    """Preserve serving order and accept each (family, index) pair at most once.
+
+    Ordinary runs can supply bare indices."""
     if not isinstance(value, list):
         return []
     selected: list = []
@@ -271,9 +265,9 @@ def _selected_devices(value: Any) -> list:
 
 
 def _replica_devices(value: Any) -> list[dict]:
-    """Accept only a bounded, unambiguous configured card assignment.  Card uniqueness is judged within a
-    family space, not globally: cuda:0 and hip:0 are two different cards (docs/REPLICAS.md), so two replicas
-    may each claim index 0 when their families differ.  A row without a family shares the None space."""
+    """Accept bounded, unambiguous assignments keyed by (family, index).
+
+    Rows without a family share the None key space."""
     if not isinstance(value, list):
         return []
     rows, seen_replicas, seen = [], set(), {}
@@ -558,8 +552,7 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
                                                        "prompt_tokens", "prompt_read", "generated", "elapsed_s", "tok_s")})
     effective_slots = _number(concurrency.get("serving"))
     reported_slots = complete_slots({"slots": safe_slots, "slots_effective": effective_slots})
-    # A replica run's cards carry their family with the index (cuda:0 and hip:0 are two cards,
-    # docs/REPLICAS.md); a non-replica run's wire stays exactly the shape it has always had.
+    # Preserve the legacy device row shape for ordinary runs.
     replica_mode = bool(live.get("replicas"))
     safe_devices = []
     for row in devices[:16]:

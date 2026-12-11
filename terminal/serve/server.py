@@ -5260,10 +5260,7 @@ class Service:
         threading.Thread(target=loop, daemon=True).start()
 
     def _vram_cards(self) -> list[tuple]:
-        """The (family, index) of every card the run's engines use.  A replica run's cards, each with its own family
-        (replicas.replica_backends aligns with gpu_groups; an entry with no family runs the config's engine) - a
-        card's number is its family's own, so ("cuda", 0) and ("hip", 0) are two cards (docs/REPLICAS.md).  A
-        non-replica run: the engine's one card on the config's family."""
+        """Return the (family, index) pairs used by the free-VRAM check."""
         groups = list(getattr(self, "replica_gpu_groups", None) or [])
         backend = getattr(self, "backend", None)
         if groups:
@@ -5297,9 +5294,7 @@ class Service:
     FATAL_GPU_WINDOW_S = 600.0
 
     def _death_subjects(self) -> list[dict]:
-        """What the crash diagnostics speak about: the engine itself (one entry, as before), or - with replicas - every
-        replica that has died, each with its own last error, crash tail, process id, log and exit code.  A dead
-        replica's message must name its own log and pid, not replica 0's."""
+        """Return crash diagnostics for the standalone engine or for each dead replica."""
         dead = getattr(self.engine, "dead_diagnostics", None)
         if callable(dead):
             return dead()
@@ -5461,9 +5456,7 @@ class Service:
                 else:
                     print(f"[strata] the before_load command failed ({why}); checking the free VRAM", flush=True)
         if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
-            # A replica run's cards are numbered per family (cuda:0 and hip:0 are two cards, docs/REPLICAS.md):
-            # free_vram_mib() is the card with the most free of the run's cards, each read with its own family, so
-            # the load is refused only when every card that can be read is short - one card with room is enough.
+            # One readable card that meets the free-VRAM threshold permits loading.
             free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib and self._release_orphan_encoder():
                 free = self.free_vram_mib()                  # the encoder's share is back: the cards are judged without our own process (#4352)
@@ -5475,7 +5468,6 @@ class Service:
 
             def _figure():
                 if many:
-                    # every card named with its family: a card's number is its family's own (docs/REPLICAS.md)
                     return ", ".join(f"{f} MiB on GPU {i} ({fam})" if f is not None
                                      else f"GPU {i} ({fam}): no reading"
                                      for fam, i, f in self._card_frees())
@@ -5751,17 +5743,13 @@ class Service:
             if engine is not None and hasattr(engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host
-                # sleeps).  Each engine watches its OWN cards: a replica mid-prompt on its card is not frozen because
-                # another replica's card idles - a card's number is its family's own, so cuda:0 and hip:0 are two
-                # cards (docs/REPLICAS.md).
+                # sleeps). Watch each child's cards to detect progress during that child's request.
                 children = list(getattr(engine, "engines", None) or [engine])
                 for child, pairs in zip(children, self._busy_cards(engine, children)):
                     child.gpu_busy = self._gpu_busy_of(pairs)
 
     def _telemetry_cards(self) -> list[tuple]:
-        """The (family, index) pairs the sampler reads: a replica run's cards, each with its own family (replicas.
-        replica_backends aligns with gpu_groups; an entry with no family runs the config's engine); a non-replica
-        run's cards, all on the config's family."""
+        """Return the (family, index) pairs sampled by telemetry."""
         groups = list(getattr(self, "replica_gpu_groups", None) or [])
         backend = getattr(self, "backend", None)
         if groups:
@@ -5777,8 +5765,7 @@ class Service:
         return [(backend, int(getattr(self, "gpu_index", 0) or 0))]
 
     def _busy_cards(self, engine, children) -> list[list[tuple]]:
-        """Each engine's own cards as (family, index) pairs, aligned with `children`: a replica's group with the
-        replica's family; a plain engine, every card of the run."""
+        """Return the (family, index) pairs each child uses for its stall detector."""
         if not hasattr(engine, "replica_view"):
             return [self._telemetry_cards()]
         backend = getattr(self, "backend", None)
@@ -5794,8 +5781,9 @@ class Service:
         return out
 
     def _gpu_busy_of(self, pairs):
-        """One engine's frozen-check busy signal: True while any of its own cards is at work (#1317 / #6473).
-        A card whose own reading is missing falls back to the run's overall gpu_util, as before the per-card split."""
+        """Build a stall-detector callback for one engine (#1317, #6473).
+
+        Use overall GPU load if any of the engine's per-card readings are missing."""
         def busy():
             snap = self.telemetry.snapshot()        # keeps the sampler awake while the engine is quiet (as before)
             utils = [self.telemetry.card_util(family, index) for family, index in pairs]
@@ -8348,9 +8336,7 @@ def make_handler(svc: Service):
                                visibility[stage["engine_ordinal"]]
                                if stage["engine_ordinal"] < len(visibility) else None}
                               for stage in reported]
-                    # A card's number is its engine family's own: cuda:0 and hip:0 are two cards (docs/REPLICAS.md),
-                    # so a replica run's wire carries each card's family with its index.  A non-replica run keeps
-                    # the plain list it has always sent.
+                    # Replica selections carry family and index. Ordinary runs send bare indices.
                     families = list(getattr(svc, "replica_backends", None) or [])
                     backend = getattr(svc, "backend", None)
                     groups = list(getattr(svc, "replica_gpu_groups", None) or []) if replica_engines else []
@@ -8372,8 +8358,7 @@ def make_handler(svc: Service):
                                           if child.alive() else [])
                         spawn = getattr(child, "spawn", None)
                         child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        # the child's OWN family: a HIP child's environment has no CUDA_DEVICE_ORDER, so resolving
-                        # its stages with the server's backend left every one of its stages without a card
+                        # Interpret stage ordinals using the child's backend and visibility environment.
                         child_family = (families[replica] if replica < len(families) else None) or backend
                         child_visibility = visible_device_order(child_env, child_family)
                         configured_cards = (set(groups[replica]) if replica < len(groups) else set())
@@ -9730,11 +9715,10 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
 
 
 def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_base: list):
-    """The engine program of replica i, and its config with that program's library path.  The entry's own "exe" (a path
-    or a "component:" reference) wins; then a replica that names a "backend" resolves the config's engine reference for
-    that family - the CUDA and the HIP package of one PC side by side - and takes that package's library path and its
-    hipBLASLt table; a replica with neither keeps `exe`, the engine the server resolved for the config (byte-identical
-    to before).  EngineMissing (the family's package is not installed) is a refusal that names the fix, never a fetch."""
+    """Resolve a replica's executable and package library paths.
+
+    An explicit exe takes precedence. A different family resolves the primary component
+    reference for that family. HIP packages supply their own hipBLASLt tuning."""
     spec = cfg.get("replicas")
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     own = entry.get("exe")
@@ -9750,8 +9734,7 @@ def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_bas
         return exe, rc
     if engine_component.is_reference(ref):
         rc = {**rc, "exe": ref}
-        # every file's hash; the replica's "backend" picks the package.  expand, not _component_exe: a missing package of
-        # one family must reach the start's refusal, which names the replica, instead of _component_exe's bare exit 5.
+        # Let start_replicas attach the replica number to any component resolution error.
         exe_i = engine_component.expand(ref, rc)
     else:
         exe_i = ref if os.path.isabs(ref) else os.path.abspath(os.path.join(rc.get("cwd") or ".", ref))
@@ -9763,11 +9746,9 @@ def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_bas
 
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, offline: bool = False,
                    exe_ref=None, lib_dirs_base: list | None = None, tok=None):
-    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log,
-    engine package and CPU cores, started together; the ReplicaEngine in front spreads the requests.  An entry may name
-    its own "backend" (a different engine family: an NVIDIA and an AMD card on one PC, each with its own engine) or its
-    own "exe".  Every engine is resolved before any starts: a replica whose package is not installed must not leave
-    another replica's model loaded."""
+    """Resolve every child engine before starting any model load.
+
+    Start one engine per card group and return a ReplicaEngine to route requests."""
     from serve import replicas as rp
     n = len(groups)
     backends = rp.replica_backends(cfg)
@@ -9802,9 +9783,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, 
               flush=True)
     engines: list = [None] * n
     errors = []
-    # the replicas' resolved engine versions (their package's BUILD.json, the way the engine reads it) and whether the
-    # build runs on strata-q4-lite (whose engine does not take --shared-expert-arena): the plan refuses a shared arena
-    # when the versions differ or the flag cannot reach the engine
+    # Sharing depends on the versions of the resolved engines and support for the arena flag.
     versions = []
     for (_, _, exe_i, _) in plans:
         try:

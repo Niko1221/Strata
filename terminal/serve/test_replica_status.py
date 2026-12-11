@@ -69,7 +69,7 @@ def service_for(engine):
 
 
 class ReplicaBreakdown(unittest.TestCase):
-    """Finding 1: /v1/status and /metrics describe replica 0 only; the breakdown lists every replica beside them."""
+    """Status and metrics include a row for each replica."""
 
     def engines(self):
         a = Child(0, version="0.1.77", vram={"total_mib": 12000, "used_mib": 9000})
@@ -119,7 +119,7 @@ class ReplicaBreakdown(unittest.TestCase):
 
 
 class ConvCacheAcrossReplicas(unittest.TestCase):
-    """Finding 2: the conversation-cache counters read only replica 0's log; every replica's log is read and added."""
+    """Conversation-cache totals include every replica log."""
 
     def logs(self, d):
         l0, l1 = Path(d) / "r0.log", Path(d) / "r1.log"
@@ -168,7 +168,7 @@ class ConvCacheAcrossReplicas(unittest.TestCase):
 
 
 class DeadReplicaDiagnostics(unittest.TestCase):
-    """Finding 2: the crash diagnostics read replica 0's log, error and pid; they must name the dead replica's own."""
+    """Crash diagnostics identify the failed replica and its own process and log."""
 
     def test_the_fatal_gpu_line_names_the_dead_replica_and_its_own_words(self):
         with tempfile.TemporaryDirectory() as d:
@@ -246,8 +246,7 @@ class DeadReplicaDiagnostics(unittest.TestCase):
 
 
 class ArenaPlanGuards(unittest.TestCase):
-    """Finding 3: the Windows section came before the incompatible-args check, engine-version skew was unguarded,
-    and a .strata build's engine (strata-q4-lite) does not take --shared-expert-arena at all."""
+    """Arena planning checks engine versions, model support, and incompatible flags."""
 
     CFG = {"replica_shared_arena": True, "args": ["--pack", "/p"], "gpu": [0, 1]}
 
@@ -305,7 +304,7 @@ class ArenaPlanGuards(unittest.TestCase):
 
 
 class ArenaMibsAndLogs(unittest.TestCase):
-    """Finding 4 and the log/diagnostics plumbing: the per-replica views the server reads."""
+    """Replica views report arena sizes, logs, and exit details in replica order."""
 
     def test_arena_mibs_list_every_replica(self):
         eng = ReplicaEngine([Child(0, arena_mib=47000), Child(1, arena_mib=47000)])

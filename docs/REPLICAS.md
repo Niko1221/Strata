@@ -1,18 +1,16 @@
 # Data-parallel replicas
 
-This page is for people who want several conversations answered at once on one PC: copies of the whole model, each on its
-own cards, behind one address. It is opt-in. Nothing changes until the run config or the `--replicas` flag says otherwise.
+Data-parallel replicas let one PC answer several conversations at once. Enable them with `--replicas` or in the run
+config. Each replica runs a full copy of the model on its own cards, and all replicas share one server address.
 
 > **On this page:** [What replicas do](#what-replicas-do) · [Turning it on](#turning-it-on) ·
 > [NVIDIA with AMD on one PC](#nvidia-with-amd-on-one-pc) · [How requests are routed](#how-requests-are-routed) ·
-> [Memory and CPU cores](#memory-and-cpu-cores) · [Limits](#limits)
+> [Memory and CPU cores](#memory-and-cpu-cores) · [Monitoring](#monitoring) · [Limits](#limits)
 
 ## What replicas do
 
-A layer split ([MULTI_GPU.md](MULTI_GPU.md)) cuts one model into pieces and every card works on the one pipeline; the
-stages wait on each other. Replicas do the opposite: each replica holds the whole model on its own cards, and the
-replicas run independent pipelines. A model that fits two cards runs as two whole copies better than as one split across
-four cards, because nothing waits on another card.
+A replica can use one card or a [layer split](MULTI_GPU.md) across several cards. Each replica runs independently, so
+two replicas can answer two conversations at the same time.
 
 The server keeps its one address, its one API and its one set of endpoints. A router in front of the engines spreads
 requests over the replicas: different conversations go to different replicas at the same time, and one conversation's
@@ -51,9 +49,9 @@ Split-serving and replicas are different features and cannot be combined in one 
 
 ## NVIDIA with AMD on one PC
 
-One engine drives one make of card. An entry may name its own `"backend"` - an engine family (`cuda`, `hip`, `sycl`) or
-a make (`nvidia`, `amd`, `intel`) - and that replica then runs that family's engine package beside the others. A PC with
-an RTX 4070 Ti and an RX 7900 XTX can answer as two replicas:
+Set `"backend"` on a replica entry to select its engine family (`cuda`, `hip`, `sycl`, or `metal`). The names `nvidia`,
+`amd`, and `intel` map to `cuda`, `hip`, and `sycl`. Each family must be supported on the host platform. This config
+runs one replica on the first NVIDIA card and one on the first AMD card.
 
 ```json
 {
@@ -76,62 +74,55 @@ In PowerShell, `--%` passes the quoted pipe through to the batch file. In Comman
 The batch file uses the model selected in that checkout. The Terminal saves the topology with a named launch preset
 when you pass `--save-preset NAME`. Explicit groups supply the card selection, so leave out `--gpu` and `--gpu-roles`
 (`--gpus` in source setup). Separate groups with `|` and the cards in each group with commas. An entry without a family
-uses the primary engine. `--backend` cannot be combined with a `--replicas` spec that names families: the spec names
-each replica's family, and the launch refuses the pair.
+uses the primary engine. Omit `--backend` when `--replicas` names engine families.
 
 **Each family numbers its own cards.** A CUDA entry's card `0` is the first NVIDIA card, numbered as `nvidia-smi`
-numbers them; a HIP entry's card `0` is the first AMD card, numbered as the HIP runtime numbers them. The same number
-can name a different physical card in two entries. A card cannot be in two replicas of its own family; the server
-refuses at start and says which.
+numbers them. A HIP entry's card `0` is the first AMD card in HIP runtime order. Each card can appear in only one replica.
+The server rejects duplicate assignments within a family at startup.
 
 **Both engine packages must be installed.** Terminal launch can fetch missing standard packages, and
 `strata update --backend amd` or `strata update --backend nvidia` can install them ahead of time. For a model with
 its own engine component, such as Qwen4-35B-A3B, install that model's engine package for each family first.
-Source startup checks before it compiles or downloads that every family the spec names has its engine package
-installed, and names the missing one with the `strata update --backend <family>` hint. For a run config with a fixed
-local engine executable, give each replica that
-uses a different backend its own executable in the JSON config. The startup lines name the engine family and cards
-assigned to each replica.
+Source setup checks for the required packages before compiling or downloading anything. The server resolves the engine
+for every replica before starting any of them. Install a missing package with `strata update --backend <family>`.
+
+An entry can override `"exe"` with a path or a `component:` reference. If the primary `"exe"` is a fixed local path,
+each replica on a different family needs its own `"exe"`. The startup output names the GPU assignments.
 
 ## How requests are routed
 
-Each request goes to the replica with the lowest cost: the prompt tokens that replica would have to read again (it
-holds the start of a conversation in its cache) plus 3000 tokens for every request already running there. A
-conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
-reading the prompt again is cheaper than waiting.
+The router estimates the cost of a request from the prompt tokens a replica would need to read again and the requests
+it already has in flight. Each in-flight request adds a cost equivalent to 3,000 prompt tokens. A cached prefix can
+make the previous replica cheaper for the conversation's next turn.
 
-With replicas of different speeds - an NVIDIA card and an AMD card are that - the measured prefill rates price the
-prompt cost, the measured decode rates break ties, and a replica with a free slot goes ahead of full ones. No setting
-names the cards' speeds; the engines report them.
+For replicas with different capacities or measured speeds, the router prefers a free slot. It uses measured prefill
+rates once every live replica has reported one. Until then, measured decode rates can break ties between idle replicas.
 
-A replica that dies is started again, at most once a minute. Conversations have no hand-over between replicas: a turn
-runs on the replica the router picked, and its state stays there.
+A crashed replica can restart at most once a minute. Session state stays on the replica that handled the turn. If a
+later turn goes to another replica, that replica processes any prompt prefix it does not have cached.
 
 ## Memory and CPU cores
 
-Host RAM: every engine keeps its own copy of the experts, so two replicas need two copies. `"replica_shared_arena":
-true` (opt-in) backs all replicas' expert arenas with one shared memory object, so the experts are in RAM once; the
-first engine to start reads them in and the others skip the read. Without it each replica's start reads its own copy.
-The arena is refused, with a logged reason, when the replicas' engines are different versions or the model is a .strata
-build: that engine does not take the flag.
+**Host RAM.** Each engine normally keeps its own copy of the experts. On Linux and Windows, `"replica_shared_arena": true`
+can let compatible engines share one copy. Strata logs why sharing is unavailable when known engine versions differ,
+a `.strata` build uses `strata-q4-lite`, or engine settings prevent sharing.
 
-Graphics memory: each replica holds the whole model plus its own session state, as one engine on one card group does.
+**Graphics memory.** Each replica holds the model and its own session state on its card group.
 
-CPU cores: on Linux the replicas get disjoint physical cores, so the engines' host threads do not compete.
-`"replica_cpus": false` turns that off.
+**CPU cores.** On Linux, Strata assigns separate physical cores to each replica when it can. Set `"replica_cpus": false`
+to let the replicas share cores.
+
+## Monitoring
+
+The Monitor and the web page show each card's readings. Mixed runs label cards by family, for example `GPU 0 CUDA` and
+`GPU 0 HIP`. The PCIe bottleneck note identifies the slowest link by family and card number. `/v1/status` and `/metrics`
+include a `replicas` list with each engine's family, reported version, VRAM, and running state.
 
 ## Limits
 
 - The desktop app has no replica picker.
-- The Monitor, the web page, the stall detector and the free-VRAM guard read each replica's card with its own engine
-  family, and label cards with their family when a run spans families (GPU 0 CUDA, GPU 0 HIP). The PCIe-bottleneck
-  note names the slowest-link card by family and index, so on a mixed run it never points at an index two cards share.
-- The image reader (`strata-vision`) is the server's own one process, whatever the number of replicas; it follows the
-  FIRST replica entry's engine family and card, so order the entries so the family that can read pictures for the model
-  comes first. A request with pictures goes through the same router as any other.
-- The two engines can answer the same prompt differently. Builds for different card families are not bit-identical;
-  that is expected, not a defect to report.
-- No session hand-over between replicas (unlike split-serving, [SPLIT_SERVE.md](SPLIT_SERVE.md)): a conversation stays
-  on the replica the router picked for it.
-- Every replica serves the one configured model. Several different models on several cards is the app's feature
-  ([MULTI_GPU.md](MULTI_GPU.md)).
+- The server runs one image reader (`strata-vision`). By default it uses the first replica entry's family and card
+  selection. Put the family that supports pictures for your model first. The router handles image requests in the same
+  way as text requests.
+- Replicas on different engine families can give different answers to the same prompt.
+- All replicas serve the same model. See [Multi-GPU](MULTI_GPU.md) to run different models on separate cards.
