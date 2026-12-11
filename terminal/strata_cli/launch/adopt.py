@@ -321,23 +321,38 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
         from strata_control import qwen4_family
         folder = Path(model_dir)
-        trunk = folder / qwen4_family.gguf_trunk_view(model)
-        shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
+        if folder.is_file():
+            folder = folder.parent
+        source = qwen4_family.local_ple(folder, model)
+        prepared = folder
+        if "shard2" in qwen4_family.GGUF_QUANTS[model]:
+            from strata_control import prepared_files
+            hidden = qwen4_family.gsq_hidden(model, backend)
+            if hidden:
+                return None, [hidden]
+            if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
+                prepared = Path(data_dir) / "models" / family / "prepared" / model
+                saved = prepared / qwen4_family.gguf_trunk_view(model)
+                first = folder / qwen4_family.gguf_files(model)["shard1"][0]
+                if prepared_files.source_state(saved, first, qwen4_family.gguf_split_args(model)) != "same":
+                    return None, [f"{saved.name} needs setup for these source files."]
+        trunk = prepared / qwen4_family.gguf_trunk_view(model)
+        shard2 = qwen4_family.runtime_ple(prepared, model, source)
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
             problems.append(f"{qwen4_family.gguf_trunk_view(model)} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
-        if not shard2.is_file():
-            problems.append(f"{shard2.name} (it holds the PLE table) is not in {folder}")
+        if not qwen4_family.ple_ready(shard2, model, source):
+            problems.append(f"{shard2.name} (the runtime PLE table) needs preparation in {folder}")
         if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:
             return None, problems
         places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
         mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
-        mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
+        mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in dict.fromkeys([prepared, *places])) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
-        profile = folder / qwen4_family.GGUF_PROFILE_FILE
+        profile = prepared / qwen4_family.GGUF_PROFILE_FILE
         if not profile.is_file():
             try:
                 qwen4_family.write_uniform_profile(profile)

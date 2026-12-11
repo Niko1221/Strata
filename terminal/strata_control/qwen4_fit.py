@@ -14,6 +14,8 @@ marked ESTIMATE so a lane that measures can change one line.
 
 from __future__ import annotations
 
+from strata_control import qwen4_atomic
+
 GIB = 1 << 30
 GIB_TO_GB = 1.073741824
 
@@ -30,6 +32,7 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
 GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES += qwen4_atomic.BUILDS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
@@ -315,8 +318,14 @@ def gguf_trunk_bytes(build: str | None = None) -> int:
 def gguf_ple_bytes(build: str | None = None) -> int:
     """Shard 2 of a quant (the PLE table, which the engine holds in RAM): IQ4_NL 11.5 GB, Q5_1 15.4 GB (UD-Q5_K_XL) or Q8_0 21.8 GB (UD-Q6_K_XL, UD-Q8_K_XL); GGUF_PLE_BYTES is the IQ4_NL one."""
     from strata_control import qwen4_family
+    if "shard2" in gguf_quant(build):
+        return gguf_quant(build)["shard2"][1]
     kind = qwen4_family.gguf_ple_kind(build)
     return int(qwen4_family.GGUF_PLE_SHARDS[kind][1] or GGUF_PLE_BYTES_BY_KIND[kind])        # an unpinned size (a test fixture) takes the real one
+
+
+def gguf_runtime_ple_bytes(build=None):
+    return gguf_quant(build).get("ple_q5_1_bytes") or gguf_ple_bytes(build)
 
 
 def gguf_mtp_bytes(build: str | None = None) -> int:
@@ -339,7 +348,7 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (gguf_mtp_bytes(build) if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = gguf_ple_bytes(build) / GIB
+    ple = gguf_runtime_ple_bytes(build) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"

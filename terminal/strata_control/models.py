@@ -273,6 +273,12 @@ def _gguf_header(path: Path) -> dict:
 
 
 def _candidate_selection(shards: list[Path]) -> dict | None:
+    from strata_control import qwen4_family
+    build = qwen4_family.published_pair(shards)
+    if build:
+        return {"family": qwen4_family.FAMILY, "model": build, "basis": "published_shard_pair",
+                "expected_expert_types": [], "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", build,
+                                                                "--gguf-dir", str(shards[0].parent)]}
     fingerprint_file = ROOT / "data" / "gguf_fingerprints.json"
     try:
         if fingerprint_file.stat().st_size > 128 * 1024:
@@ -882,6 +888,26 @@ def _split_groups(shards: list[Path]) -> dict:
         match = SHARD.fullmatch(item.name)
         key = (match.group(1), int(match.group(3))) if match else (item.name, 1)
         groups.setdefault(key, []).append(item)
+    # Some published PLE shards are byte-identical under another split prefix.
+    from strata_control import qwen4_family
+    aliases_used = set()
+    for key, members in groups.items():
+        if len(members) != 1:
+            continue
+        build = qwen4_family.build_of_gguf_file(members[0].name)
+        row = qwen4_family.GGUF_QUANTS.get(build, {})
+        if "shard2" not in row or members[0].name != row["shard1"][0]:
+            continue
+        source = qwen4_family.local_ple(members[0].parent, build)
+        match = SHARD.fullmatch(source.name)
+        if match:
+            alias = (match.group(1), int(match.group(3)))
+            if alias != key and source in groups.get(alias, []):
+                members.append(source)
+                if groups[alias] == [source]:
+                    aliases_used.add(alias)
+    for alias in aliases_used:
+        del groups[alias]
     return groups
 
 
@@ -1020,6 +1046,18 @@ def plan_import(raw_path: str) -> dict:
                 raise ProfileError("GGUF shard count must be in 1..128", 5)
             shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
                       for i in range(1, total + 1)]
+            if total == 2 and not shards[1].exists():
+                from strata_control import qwen4_family
+                build = qwen4_family.build_of_gguf_file(shards[0].name)
+                if "shard2" in qwen4_family.GGUF_QUANTS.get(build, {}):
+                    shards[1] = qwen4_family.local_ple(path.parent, build)
+            if total == 2 and not shards[0].exists() and path == shards[1]:
+                nearby = _split_groups(_list_gguf(path.parent)[0])
+                matches = [group for group in nearby.values() if path in group and len(group) == 2]
+                if len(matches) == 1:
+                    shards = list(matches[0])
+                elif matches:
+                    issues.append("multiple_model_groups")
         else:
             shards = [path]
     else:
@@ -1049,6 +1087,7 @@ def plan_import(raw_path: str) -> dict:
             sample = next((SHARD.fullmatch(item.name) for item in members if SHARD.fullmatch(item.name)), None)
             if sample and total <= MAX_IMPORT_SHARDS:        # #3478: name the files that are not there
                 missing_shards = [f"{sample.group(1)}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1) if i not in found]
+    shards.sort(key=lambda item: int(match.group(2)) if (match := SHARD.fullmatch(item.name)) else 0)
     files = []
     for item in shards:
         if missing_shards and not item.exists():
@@ -1154,13 +1193,13 @@ def plan_import(raw_path: str) -> dict:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "published_shard_pair"):
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
-        official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
+        official = basis in ("published_shard_pair", "known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
         _custom_candidate_info(candidate, official=official, kind="gguf",

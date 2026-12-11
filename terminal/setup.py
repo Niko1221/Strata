@@ -11560,7 +11560,7 @@ QWEN4_FAMILIES = {
         "license": qwen4_family.LICENSE_NOTE,
         "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
                    # Unsloth's GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): never recommended by the rule; the second file holds the PLE table
-                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.gguf_ple_bytes(b)) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.gguf_runtime_ple_bytes(b)) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
     }
 }
 
@@ -11811,6 +11811,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
     PLE table that Strata keeps under the Q4_K_XL name; the picture reader may be mmproj-F16.gguf or mmproj-F32.gguf.  The build's own name wins, then another quant's.  None when there is none."""
     try:
         if role == "shard2":
+            if "shard2" in qwen4_family.GGUF_QUANTS.get(build, {}):
+                return qwen4_family.local_ple(folder, build)
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
             if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo
@@ -11903,7 +11905,12 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if last is not None:
             raise last
     if size is not None and sha:
-        verify_sha256(dst, size, sha, own=own)
+        if own and role in ("shard1", "shard2") and "shard2" in qwen4_family.GGUF_QUANTS.get(build, {}):
+            from strata_control.model_scan import published_file_matches
+            if not published_file_matches(dst, size, sha, hash_file=_hash_file):
+                fail(f"{base} does not match the published {build} {role}", "check the selected file against the published SHA-256")
+        else:
+            verify_sha256(dst, size, sha, own=own)
     elif size is not None and dst.stat().st_size != size and not own:
         fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
     else:
@@ -12393,6 +12400,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
         prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
         say(f"  The install also writes about {extra_gb:.0f} GB of prepared files to {prep}" + (" (not in your folder)." if prep != folder else " beside the download."))
+    if qwen4_fit.gguf_quant(model).get("ple_q5_1_bytes"):
+        ple_source = own_file_map(a).get("shard2") or qwen4_family.local_ple(folder, model)
+        prep_need += qwen4_family.ple_preparation_bytes(prep, model, ple_source) / 1e9
     if prep != folder and prep_need:
         nearest = next((p for p in (prep, *prep.parents) if p.exists()), None)      # the first folder of that path that is there: the same drive
         pfree = free_gb(nearest) if nearest is not None else None
@@ -12443,6 +12453,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         ok(f"prepared files go to {prep} (your folder is not written to)")
     trunk = qwen4_gguf_prepare(prep, shard1, pack, model)
     ok(f"model prepared: {trunk}")
+    ple_view = qwen4_family.runtime_ple(prep, model, shard2)
+    if ple_view != shard2:
+        if not qwen4_family.ple_ready(ple_view, model, shard2):
+            run([sys.executable, str(ROOT / "tools" / "qwen4_ple_q4_1.py"), str(shard2), str(ple_view)])
+            prepared_files.stamp(ple_view, "qwen4_ple_q4_1", version=1, source=prepared_files.source_identity(shard2))
+        shard2 = ple_view
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
         tokdir = qwen4_tokenizer_dir(trunk, tokdir, None, folder) or tokdir
@@ -13180,8 +13196,6 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
-    if model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
-        fail(qwen4_family.gsq_hidden(model, backend), "choose another build")
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
             model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
@@ -13200,6 +13214,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             for i, line in enumerate(lines, 1):
                 say(f"  {i}) {line}")
             model = menu[int(ask("Which build?", [str(i) for i in range(1, len(menu) + 1)], str(menu.index(rec["build"]) + 1), a.yes)) - 1]
+    hidden = qwen4_family.gsq_hidden(model, backend)
+    if hidden:
+        fail(hidden, "choose another build")
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
