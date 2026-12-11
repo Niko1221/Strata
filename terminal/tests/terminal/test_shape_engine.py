@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
 
 import feed_tool  # noqa: E402
 import package_engine  # noqa: E402
-from strata_control import components, engine_component as ec, feed as feedmod, shape_engine, signing, updater  # noqa: E402
+from strata_control import components, engine_component as ec, feed as feedmod, qwen4_family, shape_engine, signing, updater  # noqa: E402
 from strata_control.targets import host_platform  # noqa: E402
 from tests.terminal import update_fixture as fx  # noqa: E402
 
@@ -76,6 +76,55 @@ def model_entry(**kw) -> dict:
                      "files": [{"name": "Q4Lite-Q4_K_M.gguf", "size": 1000, "sha256": "a" * 64}]}]}
     m.update(kw)
     return m
+
+
+class GsqVersionGate(unittest.TestCase):
+    @mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.29"})
+    @mock.patch.object(ec, "nvidia_driver_version", return_value="595.112.07")
+    @mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"])
+    def test_catalog_uses_the_engine_selected_for_the_card(self, _archs, _driver):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            comp = scratch / "components"
+            root = shape_engine.root(SHAPE, comp)
+            engine_dir = root / "engine"
+            engine_dir.mkdir(parents=True)
+            target = host_platform()
+            if target.startswith("macos"):
+                self.skipTest("CUDA package selection is a Windows or Linux case")
+
+            def install(version, archs):
+                out = scratch / "built"
+                out.mkdir(exist_ok=True)
+                folder = package_engine.build(stub_source(scratch, version), "cuda", version, target, out,
+                                              entry=EXE, archs=archs, min_driver={"nvidia": "580.65"},
+                                              variant="cuda13", shape=SHAPE)
+                return Path(shutil.move(folder, engine_dir))
+
+            def check(selected, offered):
+                build_name = "GSQ-RCO-IQ3_S"
+                self.assertEqual(shape_engine.find(SHAPE, comp, backend="cuda").version, selected)
+                self.assertEqual(build_name in qwen4_family.offered_builds("cuda", comp), offered)
+                reason = qwen4_family.gsq_hidden(build_name, "cuda", comp)
+                if offered:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn(f"this PC has {selected}", reason)
+
+            old = install("0.1.75.1", ("sm_86",))
+            check("0.1.75.1", False)
+            new = install("0.1.77", ("sm_86",))
+            check("0.1.77", True)
+            state = root / ec.UPDATE_STATE
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({"engine": {"pinned": old.name}}), encoding="utf-8")
+            check("0.1.75.1", False)
+            state.unlink()
+            shutil.rmtree(new)
+            install("0.1.78", ("sm_120",))
+            check("0.1.75.1", False)
+            shutil.rmtree(old)
+            self.assertIn("GSQ-RCO-IQ3_S", qwen4_family.offered_builds("cuda", comp))
 
 
 class Base(unittest.TestCase):
