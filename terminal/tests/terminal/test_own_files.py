@@ -360,5 +360,89 @@ class Table(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+
+
+class PublishedQwen4Pair(Base):
+    def test_import_of_original_pair_and_identical_alias_rejects_changed_payload(self):
+        import hashlib
+        from unittest.mock import patch
+        from strata_control import model_scan, qwen4_family as family
+
+        build = "AD-Uncensored-Q5_K_M"
+        row = family.GGUF_QUANTS[build]
+        trunk_name, ple_name = row["shard1"][0], row["shard2"][0]
+        alias_name = family.GGUF_PLE_SHARDS["Q5_1"][0]
+        folder = self.base / "weights"
+        folder.mkdir()
+        trunk, ple = folder / trunk_name, folder / ple_name
+        trunk.write_bytes(gguf_bytes(["Q8_0"]))
+        ple.write_bytes(gguf_bytes([], metadata=False))
+        def pin(path):
+            return path.name, path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest()
+        with patch.dict(row, shard1=pin(trunk), shard2=pin(ple)), patch.dict(
+                family.GGUF_PLE_SHARDS, {"Q5_1": (alias_name, *pin(ple)[1:], alias_name)}), patch.object(
+                    model_scan, "state_folder", return_value=self.base / "cache"):
+            self.assertFalse((self.base / "cache").exists())
+            for name in (ple_name, alias_name):
+                ple = ple.rename(folder / name)
+                for target in (folder, trunk, ple):
+                    plan = models.plan_import(str(target))
+                    self.assertEqual(plan["issues"], [], plan)
+                    self.assertEqual(plan["candidate_selection"]["model"], build)
+                    self.assertFalse(plan["candidate_selection"].get("custom"))
+            self.assertFalse((self.base / "cache").exists())
+            bad = bytearray(trunk.read_bytes())
+            bad[-1] ^= 1
+            trunk.write_bytes(bad)
+            self.assertFalse(model_scan.published_file_matches(trunk, *row["shard1"][1:],
+                             hash_file=lambda path, size: hashlib.sha256(path.read_bytes()).hexdigest()))
+            self.assertNotEqual((models.plan_import(str(folder))["candidate_selection"] or {}).get("model"), build)
+
+    def test_adopt_requires_complete_current_runtime_ple(self):
+        from unittest.mock import patch
+        from strata_cli.launch import adopt
+        from strata_control import prepared_files, qwen4_family as family, qwen4_fit
+
+        build = "AD-Uncensored-IQ4_XS"
+        row = family.GGUF_QUANTS[build]
+        source = self.base / row["shard2"][0]
+        source.write_bytes(b"input")
+        trunk = self.base / family.gguf_trunk_view(build)
+        trunk.touch()
+        table = family.runtime_ple(self.base, build, source)
+        tokenizer = self.base / "packs" / (family.TAG + build).lower() / "tokenizer"
+        tokenizer.mkdir(parents=True)
+        (tokenizer / "vocab.json").touch()
+        def restore():
+            return adopt.plan(family=family.FAMILY, model=build, model_dir=self.base, data_dir=self.base,
+                              src=self.base, context=2048, kv=None, model_name=build, family_def={},
+                              log=self.base / "log", backend="cuda")
+        self.assertEqual(row["ple_q5_1_bytes"], 15_360_344_256)
+        self.assertEqual(qwen4_fit.gguf_plan(80, 256, build=build)[1], row["ple_q5_1_bytes"] / 2**30 + qwen4_fit.OS_RESERVE_GIB)
+        with patch.dict(row, ple_q5_1_bytes=4):
+            prepared_files.stamp(table, "qwen4_ple_q4_1", version=1, source=prepared_files.source_identity(source))
+            for bad in (b"", b"abc"):
+                table.write_bytes(bad)
+                self.assertIsNone(restore()[0])
+                self.assertEqual(family.ple_preparation_bytes(self.base, build, source), 4)
+            table.write_bytes(b"view")
+            cfg, issues = restore()
+            self.assertEqual(issues, [])
+            self.assertIn(str(table), cfg["args"])
+            self.assertNotIn(str(source), cfg["args"])
+            self.assertEqual(family.ple_preparation_bytes(self.base, build, source), 0)
+            prepared = self.base / "models" / family.FAMILY / "prepared" / build
+            prepared.mkdir(parents=True)
+            first = self.base / row["shard1"][0]
+            first.write_bytes(b"trunk source")
+            moved = trunk.rename(prepared / trunk.name)
+            prepared_files.stamp(moved, "qwen4_split_gguf", source=prepared_files.source_identity(first, family.gguf_split_args(build)))
+            table.rename(prepared / table.name)
+            prepared_files.stamp_path(table).rename(prepared_files.stamp_path(prepared / table.name))
+            self.assertIn(str(prepared / table.name), restore()[0]["args"])
+            source.write_bytes(b"edited")
+            self.assertIsNone(restore()[0])
+
+
 if __name__ == "__main__":
     unittest.main()

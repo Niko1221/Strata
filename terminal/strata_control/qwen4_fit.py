@@ -324,6 +324,10 @@ def gguf_ple_bytes(build: str | None = None) -> int:
     return int(qwen4_family.GGUF_PLE_SHARDS[kind][1] or GGUF_PLE_BYTES_BY_KIND[kind])        # an unpinned size (a test fixture) takes the real one
 
 
+def gguf_runtime_ple_bytes(build=None):
+    return gguf_quant(build).get("ple_q5_1_bytes") or gguf_ple_bytes(build)
+
+
 def gguf_mtp_bytes(build: str | None = None) -> int:
     """What the draft layer's runtime holds on the card for this build: the BF16-route runtime (GGUF_MTP_BYTES, 923 MiB) for the Unsloth builds, the row's own "mtp_bytes" for a GSQ-RCO build (blk.40 of the
     file, Q4_K: 576 MiB, PR #8499)."""
@@ -344,7 +348,7 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (gguf_mtp_bytes(build) if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = gguf_ple_bytes(build) / GIB
+    ple = gguf_runtime_ple_bytes(build) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"

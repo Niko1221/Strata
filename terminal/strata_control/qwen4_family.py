@@ -132,7 +132,7 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
     if str(backend or "").lower() != "metal" or build not in GGUF_BUILDS or not ram_gb or engine_has("metal_q5_q8", components):
         return False
     try:
-        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_ple_bytes(build)) / 1e9
+        files_gb = (qwen4_fit.gguf_trunk_bytes(build) + qwen4_fit.gguf_runtime_ple_bytes(build)) / 1e9
         return float(ram_gb) < files_gb + METAL_STREAM_FREE_GB
     except Exception:                                        # noqa: BLE001 - not judged: offered
         return False
@@ -142,7 +142,7 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
     NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
     is not judged (the install fetches the current one)."""
-    if build in qwen4_atomic.BUILDS and str(backend or "cuda").lower() != "cuda":
+    if GGUF_QUANTS.get(build, {}).get("backends") == ("cuda",) and str(backend or "cuda").lower() != "cuda":
         return "AtomicChat Uncensored GGUF builds have been validated on CUDA only."
     if build not in GSQ_BUILDS:
         return None
@@ -1603,6 +1603,8 @@ def gguf_ple_files_of(build=None) -> list[tuple]:
     """Every PLE table file the engine reads for this build, the pinned one first: [(name, bytes, sha256)] (the row's "ple" shard, then its "ple_extra" tables)."""
     q = _quant(build)
     out = [gguf_files(q)["shard2"]]
+    if "shard2" in GGUF_QUANTS[q]:
+        out.extend(pin[:3] for pin in GGUF_PLE_SHARDS.values() if pin[1:3] == out[0][1:] and pin[0] != out[0][0])
     out += [GGUF_PLE_EXTRA[k][:3] for k in GGUF_QUANTS[q].get("ple_extra") or ()]
     return out
 
@@ -1615,6 +1617,52 @@ def gguf_trunk_view(build=None) -> str:
     """The prepared trunk view's file name: `trunk40.gguf` for the default build (what every earlier install wrote), `trunk40-<quant>.gguf` for another, so two quants share one folder."""
     q = _quant(build)
     return GGUF_TRUNK_VIEW if q == GGUF_BUILD else GGUF_TRUNK_VIEW.replace(".gguf", "-" + q + ".gguf")
+
+
+def published_pair(shards):
+    """Match both immutable release files, using size, cached checksums, and the published names of identical PLEs."""
+    from strata_control.model_scan import published_file_matches
+    if len(shards) != 2:
+        return None
+    for trunk, ple in (shards, reversed(shards)):
+        build = build_of_gguf_file(trunk.name)
+        row = GGUF_QUANTS.get(build, {})
+        if "shard2" not in row or trunk.name != row["shard1"][0]:
+            continue
+        pins = gguf_ple_files_of(build)
+        if any(ple.name == name and published_file_matches(ple, size, digest) for name, size, digest in pins):
+            if published_file_matches(trunk, *row["shard1"][1:]):
+                return build
+    return None
+
+
+def local_ple(folder, build):
+    """Preferred published PLE or a byte-identical published alias."""
+    for name, _, _ in gguf_ple_files_of(build):
+        path = Path(folder) / name
+        if path.is_file():
+            return path
+    return Path(folder) / gguf_files(build)["shard2"][0]
+
+
+def runtime_ple(folder, build, source):
+    if GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes"):
+        return Path(folder) / "ple-q5_1.gguf"
+    return source
+
+
+def ple_ready(path, build, source):
+    from strata_control import prepared_files
+    size = GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes")
+    if not size:
+        return path.is_file()
+    return (path.is_file() and path.stat().st_size == size and prepared_files.version_of(path) == 1
+            and prepared_files.source_state(path, source) == "same")
+
+
+def ple_preparation_bytes(folder, build, source):
+    size = GGUF_QUANTS[_quant(build)].get("ple_q5_1_bytes", 0)
+    return size if size and not ple_ready(runtime_ple(folder, build, source), build, source) else 0
 
 
 def gguf_title(build=None) -> str:

@@ -35,8 +35,9 @@ def rows():
             "repo": REPO, "revision": REVISION, "remote": first,
             "shard1": (first, first_size, first_sha),
             "shard2": (name + "-00002-of-00002.gguf", second_size, second_sha),
-            "mtp_in_file": True, "top1": None, "kl": None,
+            **({"ple_q5_1_bytes": 15_360_344_256} if quant == "IQ4_XS" else {}),
+            "backends": ("cuda",), "mtp_in_file": True, "top1": None, "kl": None,
             # Estimated space for the prepared trunk, pack and draft runtime.
-            "extra_gb": round((first_size + (second_size * 1.2 if quant == "IQ4_XS" else 0)) / 1e9 + 3, 1),
+            "extra_gb": round(first_size / 1e9 + 3, 1),
             "vram_min_gib": round(first_size / 2**30 + 4, 1),
         }

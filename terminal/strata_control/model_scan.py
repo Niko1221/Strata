@@ -230,7 +230,7 @@ def build_sets(setup=None) -> list[dict]:
                 # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
                 have = {p["name"] for p in ple_pins}
                 ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
-            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
+            sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "pinned_pair": "shard2" in quant, "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
                 {"role": "mmproj", "pins": [gp("mmproj", True)], "optional": True},
@@ -353,6 +353,27 @@ def _cache_write(cache: dict) -> None:
         atomic.write_text(folder / "hashes.json", json.dumps(cache))
     except OSError:
         pass                                              # a cache that cannot be written only costs a re-hash
+
+
+def published_file_matches(path: Path, size: int, digest: str, *, hash_file=None) -> bool:
+    """Preview uses size and any cached digest. Setup supplies its progress-reporting hasher."""
+    try:
+        st = path.stat()
+        if st.st_size != size:
+            return False
+        key = _key(path, st)
+        cache = _cache_read()
+        if key not in cache:
+            if hash_file is None:
+                return True
+            actual = hash_file(path, size)
+            if _key(path, path.stat()) != key:
+                return False
+            cache[key] = actual
+            _cache_write(cache)
+        return cache[key] == digest
+    except OSError:
+        return False
 
 
 def sha256_of(path: Path, progress: Callable[[int, int], None] | None = None, chunk: int = 8 << 20) -> str:
@@ -505,7 +526,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             hit = None
             for pin in slot["pins"]:
                 r = by_pin.get((pin["family"], pin["name"].lower()))
-                if r is not None:
+                if r is not None and not (s.get("pinned_pair") and r["verified"] == "mismatch"):
                     hit = (pin, r)
                     break
             slots_found.append((slot, hit))
