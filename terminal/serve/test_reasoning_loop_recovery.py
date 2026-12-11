@@ -1,4 +1,6 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
+import contextlib
+import io
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
@@ -116,11 +118,26 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = "stop"
-        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         self.assertEqual(len(engine.calls), 1)                   # no second pass
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertIn("the thinking repeated the same passages", out.getvalue())
+        self.assertNotIn("reached max tokens while still thinking", out.getvalue())
+
+    def test_single_token_stop_does_not_log_budget_advice(self):
+        service = Service(RecordingEngine(self.tok, ['x' * 1000]), self.tok, None)
+        service.answer_room = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(events[-1][1]['finish'], 'length')
+        self.assertLess(events[-1][1]['completion_tokens'], 1000)
+        self.assertIn("the reply repeated one token", out.getvalue())
+        self.assertNotIn("reached max tokens while still thinking", out.getvalue())
 
     def test_stop_mode_ends_a_loop_written_as_one_long_word(self):
         """#1753: the word count never sees the digits, so only the tail's period ends the reply."""
