@@ -940,6 +940,7 @@ FILES_EARLIER = {"Qwen4-35B-A3B-MTP.strata": ("a88c15d27b271bb379ff03755c49bea76
 #: where a file is on the default source when that is NOT its local name.  The new sidecar is a new file in the repo (the old one stays for the Controls that pin it): same local name, same size.
 REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"}
 BUILD_ABOUT = {
+    "AD-Uncensored-IQ2_XXS": "AtomicChat Qwen4 Uncensored IQ2_XXS GGUF, prepared at install",
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
@@ -975,7 +976,7 @@ GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
     "AD-Uncensored-IQ2_XXS": {
-        "title": "AtomicChat Uncensored IQ2_XXS", "hint": "AtomicChat's uncensored GGUF",
+        "title": "AD-Uncensored-IQ2_XXS (AtomicChat GGUF)", "hint": "AtomicChat's uncensored GGUF",
         "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "220263cd4e7087d6f95292b1facd6445b2326a07",
         "remote": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf", "shard1": ('Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf', 11619170592, '939428dc41eecfbc28140bf0890d91b1d0d8ef59f7c153491ec0048e85521fc8'),
         "shard2": ('Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00002-of-00002.gguf', 11520258240, '49b857ad091ade192fedea77effbb613853803ec78cfef2a021d0502106ad089'), "mtp_in_file": True,
