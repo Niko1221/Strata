@@ -1,9 +1,11 @@
 """Static contract tests for STRATA_HC_SOA128 in engine/src/kernels/cuda/fused_gr.cu and gr_parity.cpp.
 
 Guards against four regressions discovered during CUDA 13.3 + W64 validation:
-  1. BUG A: 0-ULP down kernels (gr_down_q8_soa128_kernel, gr_down_q8_q4_kernel, gr_down_q8_nospill_kernel)
-     must lock ssp[k] with explicit fmaf(..., __fmul_rn(...)) (via gr_ssp4_locked or inline) rather than
-     unconstrained `ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w`.
+  1. BUG A: 0-ULP down kernels (gr_down_q8_soa128_kernel, gr_down_q8_q4_kernel, gr_down_q8_nospill_kernel,
+     gr_down_q8_fast_kernel) must lock ssp[k] with explicit fmaf(..., __fmul_rn(...)) (via gr_ssp4_locked or
+     inline) rather than unconstrained `ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w`.
+     gr_down_q8_fast_kernel is the sm_80+ default decode down kernel: CUDA 13.2/13.3 flipped only its
+     <T=1, RPW=1, PFS> instantiation by 1 ULP in rs, so it must be locked like the opt-in kernels.
   2. BUG B: fused_gr_q8_wide (n_tok > 8, W64 / B >= 9) must reject SoA128-repacked pointers via
      hc_soa128_lookup so AoS wide kernels never read SoA128 bytes as FP16 scales.
   3. BUG C: fused_gr_hc_soa128_enabled() must require hc_q8_tc_mode() == 1 so STRATA_HC_Q8_TC=0|2
@@ -71,7 +73,8 @@ def audit_hc_soa128_sources(fused_gr_src: str, gr_parity_src: str) -> list[str]:
     helper_body = extract_function_body(fused_gr_src, "gr_ssp4_locked")
     helper_locked = bool(helper_body and _LOCKED_SSP_EXPR_RE.search(helper_body))
 
-    for kname in ("gr_down_q8_soa128_kernel", "gr_down_q8_q4_kernel", "gr_down_q8_nospill_kernel"):
+    for kname in ("gr_down_q8_soa128_kernel", "gr_down_q8_q4_kernel", "gr_down_q8_nospill_kernel",
+                  "gr_down_q8_fast_kernel"):
         body = extract_function_body(fused_gr_src, kname)
         if not body:
             continue
