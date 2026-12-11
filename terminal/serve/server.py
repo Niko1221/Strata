@@ -5067,6 +5067,14 @@ class Service:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
         if self.vision is not None:
+            # A Strata engine started without --vision refuses every picture ("this engine was started without
+            # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
+            # section (Qwen4's: an engine or build that reads no pictures).  /health, /v1/models and the ready line
+            # then said images were on.  The reader alone is not enough; an engine that keeps no start arguments
+            # (a stand-in, a replica set) is taken at the config's word, as before.
+            spawn = getattr(self.engine, "spawn", None)
+            if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list) and "--vision" not in spawn[1]:
+                return False
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
