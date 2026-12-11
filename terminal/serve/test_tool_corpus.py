@@ -125,6 +125,17 @@ add("4077-closer-in-the-answer-text-is-kept-mid-line", "Reasoning.\n</think>\n\n
 add("4077-no-second-closer-is-the-normal-case", "Reasoning.\n</think>\n\n" + qwen("read", path="a.txt"),
     [("read", {"path": "a.txt"})], thinking=True, reasoning="Reasoning.\n", source="control")
 
+# ---- #8084: a backtick that CLOSED an inline span right before the tag ---------------------------------------------
+add("8084-adjacent-spans", "Check `x`</think>`y` next.\nCall it: " + qwen("read", path="a.txt"),
+    [("read", {"path": "a.txt"})], thinking=True, reasoning="Check `x`", content="`y` next.\nCall it:",
+    source="#8084 inklife: a closing backtick before the tag, a new span after it, then a call")
+add("8084-semicolon-before-closing-backtick", "Fix: `const g = GRAY[(b0 << 1) | b1] ?? 0;`</think>" + qwen("edit", path="a.py"),
+    [("edit", {"path": "a.py"})], thinking=True, reasoning="Fix: `const g = GRAY[(b0 << 1) | b1] ?? 0;`",
+    source="#8084 PapyKahan: `...?? 0;`</think> (OpenCode, RTX 3090) — the call arrived as reasoning text")
+add("8084-odd-parity-quote-after-closed-spans", "I closed `a`. The marker `</think>` stays here.\nDone.\n</think>\n\nAnswer.",
+    thinking=True, reasoning="I closed `a`. The marker `</think>` stays here.\nDone.\n", content="Answer.",
+    source="#8084 boundary (control): an odd-parity literal `</think>` after closed spans stays reasoning")
+
 # ---- the Qwen3.8-Flash-Next form and its slips ------------------------------------------------------------------
 add("qwen-one-call", "I will read it.\n\n" + qwen("read", path="a.txt"), [("read", {"path": "a.txt"})],
     content="I will read it.", source="the template's own form")

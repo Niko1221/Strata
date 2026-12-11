@@ -2385,6 +2385,20 @@ class OutputParser:
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
             # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
             return False
+        if before == "`" and self.schemas:
+            # #8084: with tools declared, a single backtick right before the tag that CLOSED an inline span cannot be opening a `</think>` quote: the tag is the
+            # real end of the thinking ("Fix: `const g = GRAY[...] ?? 0;`</think>" — PapyKahan; "Check `x`</think>`y` next. Call it: <tool_call>..." —
+            # inklife).  As EMPTY-0229's rule requires, the parity comes from the tracked state, not from the backticks of `head`: _track(buf[:i])
+            # folds in every backtick that has gone out — the fragments of the current line and the completed lines — so pieces of any width
+            # agree.  Even including that backtick: the span closed and the tag ends the thinking.  Odd: the tag may be quoted, and the rules
+            # below decide.  A request that declares no tools keeps the old answer (test_without_declared_tools_nothing_changes pins it): the parser has no
+            # schemas to match a call against.
+            snap = self._snap()
+            self._track(self.buf[:i])
+            line_now, ticks_now = self.line, self.ticks
+            self._restore(snap)
+            if (ticks_now + line_now.count("`")) % 2 == 0:
+                return False
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
