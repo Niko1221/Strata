@@ -1,0 +1,56 @@
+{
+  "schema": "bench-agent-baseline-v1",
+  "created_utc": "2026-12-10T01:03:41Z",
+  "dataset_fingerprint": "78748d0f4f3a01fd",
+  "metrics": {
+    "live-0.1.75.1|no_context|provider-resolution": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 38.6249,
+      "latency_s": 8.7249,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|mcp-tooling": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 38.4787,
+      "latency_s": 10.0055,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|gateway-session-routing": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 38.505,
+      "latency_s": 13.7644,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|delegation-routing": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 37.7722,
+      "latency_s": 10.2986,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|model-selection": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 38.1055,
+      "latency_s": 17.9764,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|negative-control": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 36.5171,
+      "latency_s": 6.6544,
+      "n": 1
+    },
+    "live-0.1.75.1|no_context|provenance-cardinality": {
+      "completed": 1,
+      "held": 0,
+      "tok_s": 38.5034,
+      "latency_s": 10.6224,
+      "n": 1
+    }
+  }
+}
