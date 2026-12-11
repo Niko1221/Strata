@@ -112,6 +112,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
+#include "strata/core/drift_guard.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -17846,6 +17847,20 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
             }
         }
+        const strata::core::DriftGuardConfig dg_cfg = strata::core::DriftGuardConfig::from_env();
+        strata::core::DriftGuardVocab dg_vocab;
+        if (dg_cfg.enabled) {
+            const std::string vocab_path = !o.native_dense_gguf.empty() ? o.native_dense_gguf.front()
+                                         : (!o.native_shards.empty() ? o.native_shards.front() : std::string());
+            if (!vocab_path.empty() && dg_vocab.load_from_gguf(vocab_path, o.eos_ids)) {
+                std::fprintf(stderr,
+                             "strata serve: STRATA_DRIFT_GUARD is ON (D_max=%g gamma=%g red_zone=%zu/%zu (%.1f%%); changes greedy acceptance)\n",
+                             (double) dg_cfg.d_max, (double) dg_cfg.gamma, dg_vocab.red_count(), dg_vocab.size(),
+                             100.0 * (double) dg_vocab.red_count() / (double) dg_vocab.size());
+            } else {
+                std::fprintf(stderr, "strata serve: STRATA_DRIFT_GUARD is off: GGUF tokenizer vocabulary unavailable for Red-Zone mask\n");
+            }
+        }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
@@ -23574,6 +23589,15 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            strata::core::DriftGuard req_dg;
+            std::vector<float> req_dg_logits;
+            {
+                const bool dg_eligible = dg_cfg.enabled && !dg_vocab.empty() && req_sp.greedy && req_bias.empty() &&
+                                         req_allowed.empty() &&
+                                         (req_sp.penalty_last_n <= 0 ||
+                                          (req_sp.penalty_repeat == 1.0f && req_sp.penalty_freq == 0.0f && req_sp.penalty_present == 0.0f));
+                req_dg.begin(dg_cfg, &dg_vocab, dg_eligible);
+            }
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -24527,7 +24551,17 @@ int main(int argc, char** argv) {
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
                     int a = 0;
-                    while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    if (req_dg.active() && A.T > 1) {
+                        a = req_dg.accept_window(&dg_vocab, A.tok, outp.data(), A.T,
+                                                 [&](int row, int32_t y, int32_t d, strata::core::DriftRowProbe& pr) {
+                                                     const int64_t nv = V1(A).vocab();
+                                                     if ((int64_t) req_dg_logits.size() != nv) req_dg_logits.resize((size_t) nv);
+                                                     if (!V1(A).copy_logits(row, req_dg_logits.data())) return false;
+                                                     return strata::core::drift_probe_from_logits(req_dg_logits.data(), nv, y, d, pr);
+                                                 });
+                    } else {
+                        while (a < A.T - 1 && A.tok[a + 1] == outp[(size_t) a]) ++a;
+                    }
                     if (stop_bound || hold_on)   // (a hold always bounds the commit: the server's next pass continues from it)
                         a = strata::core::serve_stop_bound(a + 1, strata::core::serve_hold_remaining(a + 1, produced_n, max_new,
                                                                hold_on ? req_hold_n : -1, req_hold_id, outp.data()),
@@ -25243,7 +25277,17 @@ int main(int argc, char** argv) {
                     }
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                if (!merged && fol == nullptr && req_dg.active() && T > 1) {
+                    a = req_dg.accept_window(&dg_vocab, window.data(), outv.data(), T,
+                                             [&](int row, int32_t y, int32_t d, strata::core::DriftRowProbe& pr) {
+                                                 const int64_t nv = ver.vocab();
+                                                 if ((int64_t) req_dg_logits.size() != nv) req_dg_logits.resize((size_t) nv);
+                                                 if (!ver.copy_logits(row, req_dg_logits.data())) return false;
+                                                 return strata::core::drift_probe_from_logits(req_dg_logits.data(), nv, y, d, pr);
+                                             });
+                } else {
+                    while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -25462,6 +25506,8 @@ int main(int argc, char** argv) {
                 b.tps[w] = b.n[w] == 0 ? tps : 0.65 * b.tps[w] + 0.35 * tps;
                 ++b.n[w];
             }
+            if (const std::string dgs = req_dg.summary(); !dgs.empty())
+                std::fprintf(stderr, "strata serve: %s\n", dgs.c_str());
             if (draft_log && use_df2)
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
