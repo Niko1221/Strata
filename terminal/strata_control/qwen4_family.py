@@ -1829,6 +1829,16 @@ def build_of_config(cfg, args=None) -> str | None:
     return None
 
 
+def build_of_custom_strata(cfg: dict) -> str | None:
+    """The known native tier recorded by the importer for a renamed Qwen4 .strata file."""
+    if cfg.get("custom") is not True or cfg.get("base_family") != FAMILY:
+        return None
+    if not str(model_arg(cfg.get("args")) or "").lower().endswith(".strata"):
+        return None
+    base = cfg.get("base_model")
+    return base if base in BUILDS else None
+
+
 def build_of_file(path) -> str | None:
     """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
