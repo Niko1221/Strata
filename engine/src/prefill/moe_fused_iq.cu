@@ -1053,6 +1053,12 @@ __global__ void __launch_bounds__(W8 ? W8_THREADS : NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if __CUDA_ARCH__ >= 800
+    // W8 is Turing's alone (the sm_80+ stage loops and epilogue keep the block-wide barrier; the host never launches it
+    // there): its sm_80+ instances trap, and the discarded else keeps the body out of them (a multi-arch build fails otherwise)
+    if constexpr (W8) { __trap(); } else
+#endif
+    {
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
     constexpr int WLDX = F16 ? WLDH : WLD;
@@ -1084,9 +1090,6 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     uint8_t* sraw = sgrid + grid_bytes(WT);                           // staged: [2][WR][SW_ROW] the slots' raw bytes (16-byte aligned: every size before it is a multiple of 16)
 
     static_assert(!W8 || (NT == THREADS && WW == 2 && !F16 && !SWT && !TWO_PASS && AST == 2), "W8: the Turing WW 2 instances");
-#if __CUDA_ARCH__ >= 800
-    if constexpr (W8) { __trap(); }   // (W8 is Turing's alone: the sm_80+ stage loops and epilogue keep the block-wide barrier; the host never launches it there)
-#endif
     constexpr int NBW = W8 ? 4 : 2;                                   // n8 tiles a product warp
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const bool cons = !W8 || warp >= W8_PROD / 32;                    // W8: the warps after the producers run the products
@@ -1822,6 +1825,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         }
         if constexpr (COALESCED_EP) __syncthreads();
         if constexpr (W8) qbase += NS;   // (the consumers' count; the producers add theirs before their continue)
+    }
     }
 #endif
 }
