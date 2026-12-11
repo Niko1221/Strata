@@ -1,4 +1,4 @@
-# Community benchmark: RTX 5060 Ti 16 GB / Qwen4-35B-A3B trunk-40 UD-IQ3_XXS + PLE Q8_0
+# Community benchmark: RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q8_0
 
 Measured on 2026-12-11 with `tools/strata_bench.py` (suite 1, 3 runs per test, medians with ranges). Speeds are the engine's own timings; first-token times are measured by the client over HTTP. Speed only: no correctness check was run.
 
@@ -90,10 +90,15 @@ Per-request data: `results.json`. Engine log lines from the start: `engine-log-e
 
 Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded by the tool and is listed above by hand. Total time of the suite: 64 s.
 
-Not tested here: long-context recall, coding tasks with tests, image questions, concurrency (`--clients`), the 32K
-prompt (`--long`), and any before/after comparison of the Q8_0 PLE against the Q4_K_XL table the installer's config
-points at. The numbers are one configuration measured once, three runs per test; the ranges are run-to-run spread, not a
-confidence interval.
+Not tested here: long-context recall, coding tasks with tests, image questions, concurrency (`--clients`) and the 32K
+prompt (`--long`). The numbers are one configuration measured once, three runs per test; the ranges are run-to-run spread,
+not a confidence interval.
+
+**The before/after comparison this report originally listed as missing was measured afterwards**, on the same machine and
+day: [`2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl`](../2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl/README.md)
+is the installer's own configuration (PLE table in Q4_K_XL, 10.7 GiB) and its *A/B* section compares it with this one —
+same engine, same settings, `--ple-gguf` the only change. Summary: no measurable speed difference in either direction, and
++9.6 GiB of locked RAM for the Q8_0 table.
 
 Comparability: this is the installer's own model choice (menu option 12) with one flag changed, so a stock install of
 that choice on similar hardware should be close except where the larger PLE table costs RAM; a report on a different

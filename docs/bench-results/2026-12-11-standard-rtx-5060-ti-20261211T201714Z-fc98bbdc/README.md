@@ -1,4 +1,4 @@
-# Strata standard benchmark (draft, nonconforming): RTX 5060 Ti 16 GB / Qwen4-35B-A3B trunk-40 UD-IQ3_XXS + PLE Q8_0
+# Strata standard benchmark (draft, nonconforming): RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q8_0
 
 Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261211T201714Z-fc98bbdc`, started 2026-12-11T20:17:14Z. **Status: nonconforming.**
 
@@ -128,6 +128,14 @@ standard Flash-Next result even if it were complete; it is pilot evidence for a 
 `[-4, 1, 2, 9]` inside a ```` ```json ```` fence — the correct value, wrapped. That is the same failure mode reported
 for another Qwen4 pack (`2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco`). The other 11 cases (instruction,
 recall, tool calls) passed, tool calls 4/4.
+
+**The same suite with the Q4_K_XL table scored 10 of 12** — it failed I2 and R4, both times with the **correct** value
+inside the same ```` ```json ```` fence (R4 answered `{"north": "N-124", "south": "S-875"}` at 16361 prompt tokens), so the
+11-versus-10 difference between the two tables is a formatting coin-flip at the protocol's temperature 1.0, **not** a recall
+difference. That run is
+[`2026-12-11-standard-rtx-5060-ti-20261211T231858Z-d98647ea`](../2026-12-11-standard-rtx-5060-ti-20261211T231858Z-d98647ea/README.md);
+the A/B of both configurations, community suite included, is in
+[`2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl`](../2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl/README.md#ab-ple-table-q4_k_xl-the-setup-default-vs-q8_0).
 
 **Build.** The engine is the untouched prebuilt component `strata-q4-lite` `0.1.77-linux-x86_64-cuda-cuda13`. The git
 tree around it (`2b280a170`, Strata 0.2.29) carries local patches on `terminal/serve/` to the streaming tool-call parser
