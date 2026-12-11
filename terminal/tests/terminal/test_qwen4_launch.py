@@ -88,6 +88,20 @@ class Which(unittest.TestCase):
         for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
             self.assertNotIn(flag, args)
 
+    def test_darwin_setup_arguments_keep_loop_and_ple(self):
+                                                                                                        # #8997: the darwin allow-list dropped --loop/--ple before setup saw them
+        r = runner_for(FAM, model="Balanced", context=32768, vision="off", ple="q8", loop="on", mtp="off")
+        r._catalog = mock.Mock()
+        r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+        r.feed = None
+        r.move_data = False
+        r.existing_data_dir = lambda: None
+        r.installed_card_args = lambda: []
+        with mock.patch.object(R.sys, "platform", "darwin"), mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+            args = r.setup_args()
+        self.assertEqual(value(args, "--ple"), "q8")
+        self.assertEqual(value(args, "--loop"), "on")
+
 
 class Config(unittest.TestCase):
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
