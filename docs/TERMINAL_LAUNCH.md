@@ -18,6 +18,16 @@ strata launch --stop
 
 `strata launch --help` lists every flag with examples. An unknown model or flag gets a plain message with the closest match.
 
+### Local AtomicChat Qwen4 Uncensored GGUFs on NVIDIA
+
+Download both numbered shards of one quant from the [AtomicChat Uncensored GGUF release](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) into the same folder and keep their original names. For example, put the two IQ2_XXS files in `~/models/qwen4-uncensored-iq2` and run
+
+```sh
+strata launch --model-path ~/models/qwen4-uncensored-iq2 --yes --no-tui
+```
+
+The first launch prepares the files for the engine. Allow disk space for the prepared model and keep the original shards available on subsequent launches.
+
 ## Install (one line)
 
 Linux and Mac:
