@@ -321,3 +321,10 @@ For the fourth case, initialization must explicitly:
 6. Keep repack-required formats, Layer-Split peer overflow, and any unsupported GGUF layouts on the resident path.
 
 This finding supersedes any implication in Section 15 that the current GGUF loader already activates the generic CUDA ColdStore path. Section 15 describes the execution mechanisms available in `InkHybridEngine`; this section records the missing loader/source wiring in the current runner. No runtime change or test execution is claimed.
+
+
+### `--ssd-experts` is not proof of CUDA GGUF disk residency
+
+The CUDA backend passes `opts.ssd_experts` and `opts.ram_experts_gb` into `InkCudaModel::load_from_model_file()`. In the inspected GGUF/HF host-spill branch, however, if `safe_host_ram_cap()` is below the planned host bytes, the code emits a note that the soft RAM cap is exceeded and then still calls `hybrid.alloc_host_arena(uh)` for the full host-tier budget. The subsequent expert loop copies each complete `layer_bodies[r]` into that arena and stores a non-null `host_meta[key].body`.
+
+Therefore, for this current GGUF/HF CUDA path, do not interpret `--ssd-experts` or a zero RAM cap as evidence that expert bodies are actually left on disk or that host RAM is bounded. The source-backed CPU path in `ink_cpu_backend.cpp` is a separate implementation and must not be conflated with CUDA GGUF loading. A future CUDA GGUF ColdStore implementation must change the residency planner and arena sizing as well as add the reader callback; merely toggling `cold_ssd` after the current allocation would not solve the memory problem.
