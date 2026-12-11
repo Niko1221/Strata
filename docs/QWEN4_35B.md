@@ -511,8 +511,8 @@ Qwen3.8-Flash-Next Gyro shapes, so they do nothing for these files.
 "Identical" means the same log-probabilities to the last digit.  The 2080 Ti rows are the exactness check:
 `STRATA_TQ_SUB8_Q4` is on by default there, so that column ran the 8-lane rows and still matched main.  The last column
 sets every sm_75 switch of the table (and `STRATA_NEON_EXPERT=3`, which does nothing here).  Its decode rows move too
-because each text starts with a 1,024-token read, which goes through the fused prompt kernels.  For both models the change is
-about the same size: prompt KLD up by 0.0033 (Gyro-M) and 0.0002 (Gyro-L), perplexity up 1.7% for each.
+because each text starts with a 1,024-token read, which goes through the fused prompt kernels.  Prompt KLD goes up by
+0.0033 for Gyro-M and 0.0002 for Gyro-L, decode KLD by 0.0003 and 0.0020, and prompt perplexity by 1.7% for each.
 
 The 4090 rows cannot show exactness: the 4090 runs do not repeat themselves (not traced; it happens with all of Gyro-M's
 10,240 experts in VRAM, and Gyro-L kept only 7,624).  On Gyro-M, main against a second run of main differs by KLD 0.0002, and
@@ -572,12 +572,13 @@ Decode after those prompts did not change (92 to 105 tok/s in both).
 On sm_80 and newer cards `STRATA_PF_FUSED_TQ=1` alone puts Gyro-L's experts on those kernels.  It has to be set by the user:
 a build without MMQ (the q4_lite one) sets that switch itself, and for Gyro-L that value is ignored, so it stays an opt-in
 there too.  On the 4090 only part of Gyro-L's experts fit in VRAM, and then only prompt pieces of 4,096 tokens or more take
-the fused kernels, so with `--prefill 2048` the switch changes nothing.  With `--prefill 4096` (6,519 experts resident with
-or without the switch) a ~19k-token prompt took 7.9 s on the FP16 path and 4.6 s with the switch (mean of six reads over
+the fused kernels, so with `--prefill 2048` they are never reached (the engine says so in its log at start).  With `--prefill 4096` (6,519 experts resident with
+or without the switch, which leaves 344 MiB less VRAM free) a ~19k-token prompt took 7.9 s on the FP16 path and 4.6 s with the switch (mean of six reads over
 two server starts each).  KLD against fp16 memory, 512-token steps with `STRATA_PREFILL_STREAM_MIN=512` so that every step
 takes the fused kernels: 0.0147 with the switch, 0.0197 and 0.0143 for two runs without it; the switch's run differs from
-the first run without it by 0.0128, the second run without it by 0.0127, so on the 4090 it stays inside the card's own
-run-to-run spread.
+the two runs without it by 0.0128 and 0.0130, about as much as those two differ from each other (0.0127 to 0.0134), so on
+the 4090 it stays inside the card's own run-to-run spread.  Top-1 agreement with fp16 memory was lower with the switch
+(91.5% against 93.6% and 94.7%), on only 94 positions.
 `--mtp-q4 head` and `STRATA_BATCH_DRAFT_OVERLAP` gave nothing measurable on Gyro-M here (one chat, where the overlap has
 no second slot to wait on).  At four chats on the 4090 the overlap was inside noise, and `--mtp-q4 head` measured +3% in one
 test and the same speed in a second.  The long-prompt answers are no
