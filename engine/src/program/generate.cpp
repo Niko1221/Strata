@@ -25088,10 +25088,13 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
+            const bool copy_ahead_on = strata::spec::suffix_copy_ahead_enabled();
 #if defined(STRATA_GPU_METAL)
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
+            const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                                   : strata::spec::df2_lookup_skip_min(8);
 #else
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+            const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                                   : strata::spec::df2_lookup_skip_min(0);
 #endif
             const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
             bool df2_deferred = false;
@@ -25100,7 +25103,7 @@ int main(int argc, char** argv) {
             int32_t dfr_anchor = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min): the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
+                if (o.suffix_draft <= 0 || gated_proposal || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
                 if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -25219,13 +25222,16 @@ int main(int argc, char** argv) {
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
+                if (df2_deferred) {   // the draft skipped for a long lookup match: copy-ahead or policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                    if (kd > 0 && pk.lookup) {
-                        dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                    const strata::spec::SuffixCopyDecision scd = strata::spec::decide_deferred_suffix_window(
+                        copy_ahead_on, df2_skip_min, S_mtp, S_look, kd, md, sfx.last_source(), shadow_skip_min,
+                        pk.lookup, pk.t);
+                    if (scd.take_copy) {
+                        dfr_lookup = true; dfr_T = scd.window_t; dfr_match = md;
                         if (solo_df2_defer && n_stages == 1) {
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
@@ -27839,10 +27845,13 @@ int main(int argc, char** argv) {
             }).detach();
         }
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
+        const bool copy_ahead_on = strata::spec::suffix_copy_ahead_enabled();
 #if defined(STRATA_GPU_METAL)
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
+        const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                               : strata::spec::df2_lookup_skip_min(8);
 #else
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+        const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                               : strata::spec::df2_lookup_skip_min(0);
 #endif
         const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
         bool df2_deferred = false;
@@ -27865,7 +27874,7 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
+                if (o.suffix_draft > 0 && !gated_proposal && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
                     if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -27934,13 +27943,16 @@ int main(int argc, char** argv) {
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-            if (df2_deferred) {   // the draft this round skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps, same rows)
+            if (df2_deferred) {   // the draft this round skipped for a long lookup match: copy-ahead or policy takes it, else the draft now (same taps, same rows)
                 df2_deferred = false;
                 const int kd = sfx.propose(o.spec - 1, sbuf.data());
                 const int md = sfx.last_match();
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                if (kd > 0 && pk.lookup) {
-                    dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                const strata::spec::SuffixCopyDecision scd = strata::spec::decide_deferred_suffix_window(
+                    copy_ahead_on, df2_skip_min, S_mtp, o.spec, kd, md, sfx.last_source(), shadow_skip_min,
+                    pk.lookup, pk.t);
+                if (scd.take_copy) {
+                    dfr_lookup = true; dfr_T = scd.window_t; dfr_match = md;
                     if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 } else {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
