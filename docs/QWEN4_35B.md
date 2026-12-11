@@ -528,6 +528,11 @@ thinking off; on a second run main repeated all 562 answers and the PR with ever
 instead of 146 of 150, long context 20 of 20 for both.  That cost is why it stays opt-in.  On tau2-bench (airline and
 retail, 164 agent tasks, thinking on, one trial each, the customer simulated by Gyro-M on a 4090) every switch on passed 142
 against main's 136, 8 tasks lost and 14 won, so the cost did not show there.
+With thinking on it does not show on coding either: HumanEval at reasoning effort xhigh with the server's own sampling,
+three passes per setting, every other switch on, passed 470 of 492 with `STRATA_PF_FUSED_SM75_TQ=1` and 465 with it off
+(per task 13 better, 10 worse, p 0.68).  A needle test (one code hidden at depths 5 to 95% in prompts of 7k, 32k, 66k, 125k
+and 198k tokens, two per cell, thinking on, `--kv int8`) found 50 of 50 either way; the 198k prompt took 78 s with the
+switch and 97 s without.
 
 **Measured: speed** on 2x RTX 2080 Ti 22 GB (layer split, all experts in VRAM, `--kv int8`, `--spec 3`, `--batch 16`), the same
 run config for every row, each row adding one change to the row above.  One chat = median tok/s of 16 agentic tasks;
