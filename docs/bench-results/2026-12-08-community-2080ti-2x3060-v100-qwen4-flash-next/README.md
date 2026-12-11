@@ -2,7 +2,7 @@
 
 Two kinds of measurement on my own server:
 
-- **Standard benchmark**, 2026-12-11: `strata bench run` (draft protocol `strata-qwen38-thinking-v1-draft.1`) on four
+- **Standard benchmark**, 2026-12-11: `strata bench run` (draft protocol `strata-qwen38-thinking-v1-draft.1`) on three
   setups, each on a freshly started engine. The full output of each run is in [`standard/`](standard/). See
   [Standard benchmark](#standard-benchmark-strata-bench-run).
 - **My own scripts**, 2026-12-06 to 2026-12-08: direct single-request timings (in `scripts/`), for decode, thinking
@@ -27,7 +27,8 @@ Two kinds of measurement on my own server:
   -DCMAKE_INSTALL_RPATH=$ORIGIN` added (#7894).
 - The build tree was a clean checkout of the `v0.2.27` tag; the only extra file was the generated Dockerfile with the
   RPATH flags and the two extra builds. No tracked file was changed.
-- The Swift row ran that image (`local/strata:0.2.27-cuda12-p100-v100-q4`) as built. Every Qwen4 row ran
+- The UD-IQ4_XS run with `STRATA_PF_FUSED=0` ran that image (`local/strata:0.2.27-cuda12-p100-v100-q4`) as built.
+  Every Qwen4 row ran
   `local/strata:qwen4-vision-1`, which is that image plus one layer: two server-side Python files
   (`serve/qwen4_kind.py`, `serve/server.py`) patched so the picture reader starts on this quant (UD-Q6_K_XL is not in
   0.2.27's quant list) and `/health` reports pictures only when the engine was started with `--vision`. Nothing in the
@@ -43,7 +44,7 @@ Two kinds of measurement on my own server:
   | File | sha256 | Used by |
   | --- | --- | --- |
   | `/opt/strata/q4gguf/strata` | `79d7af3ddc44a5289037f95f753c320309b0df4a9fbd520805d3d76583c8bced` | every Qwen4 row |
-  | `components/engine/0.1.74.2-linux-x86_64-cuda-cuda12/strata`, stock | `9b1f4eff38a6b6b8d46fd30897019fd2c9f293a5db288ab4509564fd4f0d627a` | Swift rows; UD-IQ4_XS with `STRATA_PF_FUSED=0` |
+  | `components/engine/0.1.74.2-linux-x86_64-cuda-cuda12/strata`, stock | `9b1f4eff38a6b6b8d46fd30897019fd2c9f293a5db288ab4509564fd4f0d627a` | UD-IQ4_XS with `STRATA_PF_FUSED=0` |
   | same file with `82df26cb3` | `7782be1e10058d560c2aecaba65b6c73947d5f0fd1b481c28069cd71e7411b13` | UD-IQ4_XS, fused-buffer fix |
   | `strata-vision` (picture reader, idle in every run) | `5c7e271e87cca2f858319719ef904a8cc1b3c5606e194d4b8a14d3ce0a05c8f6` | all |
 
@@ -73,21 +74,6 @@ Two kinds of measurement on my own server:
   - The uniform 40 x 256 expert profile (`make_profile.py`). Every expert fits in VRAM (10,240 of 10,240 pairs).
 
   No weights were changed beyond these steps.
-- **Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S** (two-shard GGUF) with a native-experts pack, the shipped expert profile and
-  Strata's Q2_0 MTP drafter with its default draft vocabulary. About 16,800 of 24,576 expert pairs fit in VRAM. The
-  files were downloaded on 2026-10-16, and I cannot name their source revision. Their sha256s are
-  `9cdb79ad99ef066064628f13b67ace8ef077d02d9d3848a53b11d5c3cbe94332` and
-  `04e1f010edbeacbce3a8948abf0044e858d73a37fc74a0e58abeeff98cbe4f0f`. They are **not** the IQ3_S files in the public
-  [`ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF):
-  - The file names, sizes and tensor layout are the same.
-  - The sha256s match none of that repository's commits (there it is `46cb3996...` and `70ce6fb4...`).
-  - In a byte comparison at 1,000 places per shard, the routed gate/up experts and the other sampled tensors match.
-    Every sample in the expert down projections (`ffn_down_exps`) differs, and so does every sample in `ssm_out` and
-    `attn_output`.
-
-  So the Swift rows measure another build of this quant, not the published one. The Swift standard run's
-  `model.revision` text says the files came from "a ukisai Swift repo that is no longer public". That was my
-  guess when I started the run, and I have not confirmed it.
 - **Qwen3.8-Flash-Next UD-IQ4_XS** (standard runs only),
   [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) at revision
   `f5d175de2cf7f720d45d6064019a81fcf056e986`: the four `UD-IQ4_XS` shards and the repository's Q8_0 engram table
@@ -101,15 +87,15 @@ Two kinds of measurement on my own server:
 The saved profiles are in `config/` and the exact config each run started with is in `config/runs/` (paths replaced
 by placeholders). The parts of the saved profiles that matter most:
 
-| | Qwen4 (`qwen4-q6-3s-agent-v7`) | Swift (`swift-iq3-agent-v4`) | UD-IQ4_XS (`fn-ud-iq4xs-agent`) |
-| --- | --- | --- | --- |
-| Slots x context | 3 x 371,712 | 3 x 262,144 | 3 x 178,176 |
-| Layer split | `9,19,28` | `12,25,34` | `12,25,34` |
-| KV | `int8`, `--kv-resident 20480` | `int8`, `--kv-resident 20480` | `int8`, `--kv-resident 20480` |
-| Prompt chunk | `--prefill 1536` | `--prefill auto --prefill-pipe 12288` | `--prefill auto --prefill-pipe 12288` |
-| Drafting | MTP, `--spec 2 --spec-min-p 0.5` | MTP, `--spec 3 --spec-min-p 0.5` | MTP, `--spec 3 --spec-min-p 0.5` |
-| Decode | `--pipeline-windows 2`, `STRATA_PW_WITH_BATCH=1`, `STRATA_PIPELINE_HIT_MIN=0` | same | same |
-| Other | `STRATA_EXP_MODE=8`, `STRATA_ARGMAX_ROWS_SM70=1`, `STRATA_PIPED_CONCURRENT=1`, `--pool-workers 10` | `STRATA_EXP_MODE=8`, `--pool-workers 9`, `--adapt-*` | `STRATA_EXP_MODE=8`, `--pool-workers 9`, `--adapt-*` |
+| | Qwen4 (`qwen4-q6-3s-agent-v7`) | UD-IQ4_XS (`fn-ud-iq4xs-agent`) |
+| --- | --- | --- |
+| Slots x context | 3 x 371,712 | 3 x 178,176 |
+| Layer split | `9,19,28` | `12,25,34` |
+| KV | `int8`, `--kv-resident 20480` | `int8`, `--kv-resident 20480` |
+| Prompt chunk | `--prefill 1536` | `--prefill auto --prefill-pipe 12288` |
+| Drafting | MTP, `--spec 2 --spec-min-p 0.5` | MTP, `--spec 3 --spec-min-p 0.5` |
+| Decode | `--pipeline-windows 2`, `STRATA_PW_WITH_BATCH=1`, `STRATA_PIPELINE_HIT_MIN=0` | same |
+| Other | `STRATA_EXP_MODE=8`, `STRATA_ARGMAX_ROWS_SM70=1`, `STRATA_PIPED_CONCURRENT=1`, `--pool-workers 10` | `STRATA_EXP_MODE=8`, `--pool-workers 9`, `--adapt-*` |
 
 The UD-IQ4_XS run on the stock engine used `config/runs/bench-fn-ud-iq4xs-stock.json`. That is
 `fn-ud-iq4xs-agent` with one line added, `STRATA_PF_FUSED=0`, and the log name changed.
@@ -131,19 +117,17 @@ The exact command of each run, with every note, is in its `results.json` (`run.c
 | Setup | Image / engine | Prompt tok/s 4K | Prompt tok/s 16K | Decode tok/s short / 4K / 16K | TTFT 16K | Sanity | Folder |
 | --- | --- | ---: | ---: | --- | ---: | --- | --- |
 | Qwen4-35B-A3B UD-Q6_K_XL, `qwen4-q6-3s-agent-v7` | `qwen4-vision-1`, stock | 2,699 | 4,518 | 134.6 / 130.0 / 127.3 | 3.65 s | 10/12 | [link](standard/qwen4-35b-a3b-ud-q6-k-xl-v7/) |
-| Swift-Qwen3.8-Flash-Next IQ3_S, `swift-iq3-agent-v4` | 0.2.27, stock | 684 | 1,426 | 87.0 / 77.0 / 77.9 | 11.53 s | 12/12 | [link](standard/swift-flash-next-iq3-s-v4/) |
 | Qwen3.8-Flash-Next UD-IQ4_XS, `STRATA_PF_FUSED=0` | 0.2.27, stock | 566 | 1,165 | 81.8 / 75.5 / 73.1 | 14.11 s | 12/12 | [link](standard/flash-next-ud-iq4-xs-stock-pf-fused-0/) |
 | Qwen3.8-Flash-Next UD-IQ4_XS, `fn-ud-iq4xs-agent` | `qwen4-vision-3`, fused-buffer fix | 548 | 1,232 | 83.3 / 82.4 / 72.5 | 13.33 s | 12/12 | [link](standard/flash-next-ud-iq4-xs-fused-fix/) |
 
-Each cell is the median of 3. The ranges, first-answer times and totals are in each folder's `README.md`. All four
+Each cell is the median of 3. The ranges, first-answer times and totals are in each folder's `README.md`. All three
 runs are `complete`: 21 of 21 required requests, 0 failed, 0 skipped.
 
 Read these with the following in mind:
 
 - **Only the two UD-IQ4_XS runs are inside the protocol's profile.** The profile `qwen3.8-flash-next-thinking` covers
-  Qwen/Qwen3.8-Flash-Next and its quantizations. It says Swift and other derivative models need a separate profile,
-  and Qwen4-35B-A3B is a different model. The Qwen4 and Swift rows used the same requests and settings, but they are
-  not comparable standard results.
+  Qwen/Qwen3.8-Flash-Next and its quantizations, and Qwen4-35B-A3B is a different model. The Qwen4 row used the
+  same requests and settings, but it is not a comparable standard result.
 - **Qwen4's two failed sanity checks** (I2, R4) had the right values, but the model wrapped them in a ```` ```json ````
   code fence. The check accepts only one strict JSON value. Its tool calls passed 4/4.
 - **The fused-buffer fix against `STRATA_PF_FUSED=0`**: 16K prompt reading is 6% faster with the fix (1,232 against
@@ -166,11 +150,11 @@ Read these with the following in mind:
 ## How I measured (my own scripts)
 
 Every step waited until the server had no request in flight for 120 s, and was redone if another request arrived
-meanwhile (`scripts/live-sniff-swift.py`). All runs below were clean.
+meanwhile (`scripts/live-sniff-swift.py`, named after the model it was first written for). All runs below were clean.
 
 - Short decode: `scripts/sniff-qwen4.py`, two fresh prompts asking for about 350 words, 400 tokens out, thinking off,
   temperature 0. The table gives the median of the two and the two runs.
-- 16K prompt: one fresh prompt of 13,568 tokens (Qwen4) or 13,556 (Swift), 24 tokens out.
+- 16K prompt: one fresh prompt of 13,568 tokens, 24 tokens out.
 - Thinking decode: one coding question, reasoning effort high, temperature 0, 3,000 tokens out.
 - Long prompts: `scripts/benchmark-60k.py`, one fresh prompt of the given size, then 512 tokens decoded.
 
@@ -212,16 +196,6 @@ the saved v7 profile, which does not have the flag, measured 147.8 short / 145.1
 
 So prompt reading gets slower as the configured context grows (-24% at 512K and -46% at 1M for a 16K prompt), even
 for prompts that are much shorter than the context. Decode does not.
-
-Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S, the saved profile with no flags added (raw label `swift-3s-256k`):
-
-| Test | Result |
-| ---: | --- |
-| Short decode | 84.0 tok/s (83.9, 84.1), expert cache hits 96.4% |
-| Thinking decode, 3,000 tokens | 95.8 tok/s |
-| 16K prompt | 1,263 tok/s |
-| 60K prompt, then 512 tokens | 2,414 tok/s, then 92.0 tok/s |
-| 240K prompt, then 512 tokens | 3,002 tok/s, then 82.7 tok/s |
 
 ## What this does not cover
 
