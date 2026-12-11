@@ -380,3 +380,48 @@ The current abstraction is `InkModelFile` in `engine/src/inkling2/ink_manifest.h
 The CUDA backend's `init(const InkModelFile& mf, const BackendOpts& opts, ...)` passes `opts.vram_experts_gb`, `opts.ram_experts_gb` and `opts.ssd_experts` unchanged into `InkCudaModel::load_from_model_file(mf, ...)`. The CLI/options plumbing is therefore already present; the missing behavior is in the GGUF residency planner and adapter contract, not in adding a new command-line flag.
 
 Because `InkModelFile` currently owns the adapter through a `unique_ptr`, an asynchronous ColdStore callback must not capture an unowned raw adapter pointer and outlive its owner. Either make the source-reader state independently shared-owned by the ColdStore worker callbacks, or enforce and test that the `InkModelFile` remains alive until the hybrid worker pool and ColdStore scheduler have fully stopped. In either design, model reload/cleanup must drain the asynchronous readers before resetting `gguf_adapter`.
+
+
+
+## 18. Existing hybrid consumers: cold-aware paths and explicit exclusions
+
+A second source audit of `ink_hybrid.cuh` and the model's elastic/tiering consumers confirms that the hybrid engine already contains useful cold-source execution paths, but they are not interchangeable. The initial GGUF implementation must select a narrow supported subset rather than assuming every host-expert path accepts `body == nullptr`.
+
+### Cold-aware execution paths already present
+
+- **M=1 non-exact doorbell:** before dispatch, the master thread calls `demand_begin(key, layer, generation, slot)` for entries with `cold_ssd && !body`. The worker waits for gate/up, evaluates while down is pending, then waits for down. The master unpins the slot only after worker jobs have completed and before acknowledging the doorbell. This is the best first decode target.
+- **M=2..16 SSD-only ping-pong:** the `M <= 16 || ssd_only` branch builds the active expert set, classifies off-GPU experts with `body != nullptr || cold_ssd`, plans cold waves, starts demand reads, waits for gate/up and down, stages the bodies to VRAM, and retains each pinned slot until its DMA event has completed. This is a separate supported route, conditional on the model actually entering `ssd_only`.
+- **M>16 ping-pong:** the final branch uses the same `is_off_gpu` predicate and therefore recognizes cold entries. It shares the chunked prefill staging mechanism and its pin-until-DMA-complete discipline.
+
+### Mixed-residency gap in ordinary M=2..16 mode
+
+In the first `M <= 16 && !ssd_only` branch, `host_list` is populated only when `host_meta[key].body != nullptr`. A cold-only expert (`body == nullptr && cold_ssd`) is therefore not included in the ordinary host miss list, even though the broader `is_off_gpu` predicate recognizes it elsewhere. The later cold-wave logic is in the `M <= 16 || ssd_only` alternative, not in this branch.
+
+Consequently, a future mixed RAM + GGUF-ColdStore configuration must not claim generic M=2..16 support by merely setting `cold_ssd`. Either route such configurations through the SSD-only wave path, or implement and test a deliberate mixed-residency scheduler that includes cold entries without breaking CPU/GPU miss sharing. The narrow initial scope should avoid this mode until that work is complete.
+
+### Promotion and adaptive tiering
+
+- `step_promote()` is cold-aware: it accepts `!body && cold_ssd`, obtains a ColdStore demand slot, copies the body to the promotion pool, and unpins after the promotion stream is synchronized.
+- When a promoted cold expert is later evicted from the promotion slot, its demotion descriptor uses `orig_host_off[key]`. For a genuinely cold-only key this value is intentionally zero; correctness depends on tier-2 dispatch ignoring `body_off` and resolving the source through `host_meta.cold_ssd`/ColdStore. This needs a dedicated promote-then-demote test before enabling promotion for GGUF.
+- `tier_round()` is not cold-aware: it explicitly skips entries whose `host_meta.body` is null. Do not enable the adaptive tier policy for cold-only GGUF entries in the first cut.
+- `tier_shrink()`/elastic VMM paths use `orig_host_off` and resident host-body reload callbacks. The separate elastic eviction path copies from VRAM into a host arena and sets `cold_ssd=false`; its regrow path refuses entries without `host_meta.body`. These paths must remain disabled for cold-only GGUF until their state transitions are redesigned.
+- The ordinary M=1 doorbell is explicitly gated by `!exact_mode`. The exact graph preparation path assumes resident/pinned bodies and has an `ssd_only` early-return. Exact mode is out of scope.
+
+### Cleanup and asynchronous ownership
+
+`InkHybridEngine::close()` stops and joins the master and worker threads before resetting `cold_store`, then releases pinned arenas and other resources. Preserve this order. The GGUF source-reader owner must remain valid until after those workers and the ColdStore scheduler have stopped; do not let the callback retain only a raw pointer to a temporary adapter or shard table.
+
+### Supported first-cut matrix
+
+| Execution mode | Existing cold-aware mechanism | First-cut decision |
+|---|---|---|
+| M=1, non-exact, static tier 2 | Doorbell demand + CPU evaluation | **Target first** |
+| M=2..16, SSD-only | Cold waves + ping-pong DMA | Follow after M=1 parity |
+| M=2..16, mixed RAM + cold, non-SSD-only | Ordinary host list omits cold-only entries | Exclude until redesigned |
+| M>16 | Cold-aware ping-pong predicate | Later validation |
+| Dynamic promotion | Cold-aware demand/copy; demotion relies on zero `orig_host_off` | Exclude until round-trip test |
+| Adaptive `tier_round` | Skips `body == nullptr` | Exclude |
+| Elastic VMM / regrow | Resident host-arena assumptions | Exclude |
+| Exact graph | Resident/pinned assumptions; SSD-only early-return | Exclude |
+
+This section is an implementation boundary, not a claim that the GGUF source adapter has been implemented. No runtime code or tests were changed or executed.
