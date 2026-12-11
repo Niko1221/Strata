@@ -2,7 +2,7 @@
 
 Two kinds of measurement on my own server:
 
-- **Standard benchmark**, 2026-12-11: `strata bench run` (draft protocol `strata-qwen38-thinking-v1-draft.1`) on three
+- **Standard benchmark**, 2026-12-11: `strata bench run` (draft protocol `strata-qwen38-thinking-v1-draft.1`) on two
   setups, each on a freshly started engine. The full output of each run is in [`standard/`](standard/). See
   [Standard benchmark](#standard-benchmark-strata-bench-run).
 - **My own scripts**, 2026-12-06 to 2026-12-08: direct single-request timings (in `scripts/`), for decode, thinking
@@ -27,13 +27,12 @@ Two kinds of measurement on my own server:
   -DCMAKE_INSTALL_RPATH=$ORIGIN` added (#7894).
 - The build tree was a clean checkout of the `v0.2.27` tag; the only extra file was the generated Dockerfile with the
   RPATH flags and the two extra builds. No tracked file was changed.
-- The UD-IQ4_XS run with `STRATA_PF_FUSED=0` ran that image (`local/strata:0.2.27-cuda12-p100-v100-q4`) as built.
-  Every Qwen4 row ran
-  `local/strata:qwen4-vision-1`, which is that image plus one layer: two server-side Python files
+- Every Qwen4 row ran `local/strata:qwen4-vision-1`. That is this build (`local/strata:0.2.27-cuda12-p100-v100-q4`)
+  plus one layer: two server-side Python files
   (`serve/qwen4_kind.py`, `serve/server.py`) patched so the picture reader starts on this quant (UD-Q6_K_XL is not in
   0.2.27's quant list) and `/health` reports pictures only when the engine was started with `--vision`. Nothing in the
-  engine or the text path changed: both images carry the same engine files.
-- One standard run (UD-IQ4_XS, fused-buffer fix) ran `local/strata:qwen4-vision-3`. This is `qwen4-vision-1` with
+  engine or the text path changed: it carries the build's own engine files.
+- The UD-IQ4_XS standard run ran `local/strata:qwen4-vision-3`. This is `qwen4-vision-1` with
   the main engine rebuilt from v0.2.27 plus one prompt-reading change, fork commit
   [`82df26cb3`](https://github.com/Joe11221/Strata/commit/82df26cb3eae4f48639d3c715b873cc934b38b88)
   (`engine/src/prefill/prefill.cpp`, +18/-2). It decides the fused prompt kernel per card, so the RTX 3060s no
@@ -44,8 +43,7 @@ Two kinds of measurement on my own server:
   | File | sha256 | Used by |
   | --- | --- | --- |
   | `/opt/strata/q4gguf/strata` | `79d7af3ddc44a5289037f95f753c320309b0df4a9fbd520805d3d76583c8bced` | every Qwen4 row |
-  | `components/engine/0.1.74.2-linux-x86_64-cuda-cuda12/strata`, stock | `9b1f4eff38a6b6b8d46fd30897019fd2c9f293a5db288ab4509564fd4f0d627a` | UD-IQ4_XS with `STRATA_PF_FUSED=0` |
-  | same file with `82df26cb3` | `7782be1e10058d560c2aecaba65b6c73947d5f0fd1b481c28069cd71e7411b13` | UD-IQ4_XS, fused-buffer fix |
+  | `components/engine/0.1.74.2-linux-x86_64-cuda-cuda12/strata` with `82df26cb3` | `7782be1e10058d560c2aecaba65b6c73947d5f0fd1b481c28069cd71e7411b13` | UD-IQ4_XS |
   | `strata-vision` (picture reader, idle in every run) | `5c7e271e87cca2f858319719ef904a8cc1b3c5606e194d4b8a14d3ce0a05c8f6` | all |
 
   For the standard runs I checked the engine's sha256 inside the running container before each run.
@@ -97,9 +95,6 @@ by placeholders). The parts of the saved profiles that matter most:
 | Decode | `--pipeline-windows 2`, `STRATA_PW_WITH_BATCH=1`, `STRATA_PIPELINE_HIT_MIN=0` | same |
 | Other | `STRATA_EXP_MODE=8`, `STRATA_ARGMAX_ROWS_SM70=1`, `STRATA_PIPED_CONCURRENT=1`, `--pool-workers 10` | `STRATA_EXP_MODE=8`, `--pool-workers 9`, `--adapt-*` |
 
-The UD-IQ4_XS run on the stock engine used `config/runs/bench-fn-ud-iq4xs-stock.json`. That is
-`fn-ud-iq4xs-agent` with one line added, `STRATA_PF_FUSED=0`, and the log name changed.
-
 ## Standard benchmark (`strata bench run`)
 
 Run on 2026-12-11 between 15:02 and 15:34 UTC, one run per setup. Each setup was a fresh `docker compose up` of
@@ -117,23 +112,18 @@ The exact command of each run, with every note, is in its `results.json` (`run.c
 | Setup | Image / engine | Prompt tok/s 4K | Prompt tok/s 16K | Decode tok/s short / 4K / 16K | TTFT 16K | Sanity | Folder |
 | --- | --- | ---: | ---: | --- | ---: | --- | --- |
 | Qwen4-35B-A3B UD-Q6_K_XL, `qwen4-q6-3s-agent-v7` | `qwen4-vision-1`, stock | 2,699 | 4,518 | 134.6 / 130.0 / 127.3 | 3.65 s | 10/12 | [link](standard/qwen4-35b-a3b-ud-q6-k-xl-v7/) |
-| Qwen3.8-Flash-Next UD-IQ4_XS, `STRATA_PF_FUSED=0` | 0.2.27, stock | 566 | 1,165 | 81.8 / 75.5 / 73.1 | 14.11 s | 12/12 | [link](standard/flash-next-ud-iq4-xs-stock-pf-fused-0/) |
 | Qwen3.8-Flash-Next UD-IQ4_XS, `fn-ud-iq4xs-agent` | `qwen4-vision-3`, fused-buffer fix | 548 | 1,232 | 83.3 / 82.4 / 72.5 | 13.33 s | 12/12 | [link](standard/flash-next-ud-iq4-xs-fused-fix/) |
 
-Each cell is the median of 3. The ranges, first-answer times and totals are in each folder's `README.md`. All three
+Each cell is the median of 3. The ranges, first-answer times and totals are in each folder's `README.md`. Both
 runs are `complete`: 21 of 21 required requests, 0 failed, 0 skipped.
 
 Read these with the following in mind:
 
-- **Only the two UD-IQ4_XS runs are inside the protocol's profile.** The profile `qwen3.8-flash-next-thinking` covers
+- **Only the UD-IQ4_XS run is inside the protocol's profile.** The profile `qwen3.8-flash-next-thinking` covers
   Qwen/Qwen3.8-Flash-Next and its quantizations, and Qwen4-35B-A3B is a different model. The Qwen4 row used the
   same requests and settings, but it is not a comparable standard result.
 - **Qwen4's two failed sanity checks** (I2, R4) had the right values, but the model wrapped them in a ```` ```json ````
   code fence. The check accepts only one strict JSON value. Its tool calls passed 4/4.
-- **The fused-buffer fix against `STRATA_PF_FUSED=0`**: 16K prompt reading is 6% faster with the fix (1,232 against
-  1,165 tok/s), and 4K prompt reading is 3% slower (548 against 566). Decode is within the run-to-run range. One run
-  each, so this is not a measured speed-up. The fix makes the fused path run on this split; it does not buy much speed
-  here.
 - **Fields the runner left empty, with its reasons in `results.json` `missing`.**
   - `source_revision` and `tokenizer_revision`: not given. Unsloth does not state which Qwen commit it quantized from.
   - `model_card_revision`: the protocol is still a draft.
