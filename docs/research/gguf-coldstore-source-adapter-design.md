@@ -124,3 +124,25 @@ Only after these tests should a GPU runtime parity test be considered. Performan
 - No automatic conversion/repacking in the first phase.
 - No change to native `.strata` on-disk format.
 - No claim of runtime compatibility or performance until executed evidence exists.
+
+
+## 10. Implementation-critical findings from the current upstream code audit
+
+The source seam is real, but it is not yet wired through `InkColdStore`:
+
+- `TwoPriorityExpertScheduler::ReadChunkFn` already receives `file_idx`, 64-bit offset, destination and length, and `StreamExpertReq::make_three_proj()` can describe three independent spans.
+- The current `InkColdStore::open()` does **not** accept a source reader. Its `sched_.start()` callback explicitly ignores `file_idx` and calls `read_raw(off, dst, len)` against one owned file descriptor/handle. `InkColdExpertDesc` also still stores one `file_off`, one body length and one down offset. Therefore the scheduler API alone does not make GGUF streaming possible.
+- The minimal integration seam is an alternate/injected read callback plus a descriptor/request path that preserves the existing native `.strata` open path. Native descriptors must continue to resolve to the existing direct-file reader; GGUF descriptors resolve through validated source IDs and offsets. Avoid changing the meaning of native `file_off`.
+
+The current GGUF loader also needs metadata work before descriptors can be built safely:
+
+- `GgufAdapter::tensor_ptr()` calls `GgufModel::find(name, &shard_index)` and returns `shard(shard_index).tensor_data(tensor)`, but `LayerExpertMeta` retains only raw pointers and per-expert strides. It does not retain source/shard identity, tensor file offset, or shard length. The descriptor builder must capture those from the actual shard/tensor metadata while it is available; pointer arithmetic alone is not a durable source contract.
+- The loader currently materializes each native `GGUF_RAW` expert body by copying gate/up/down bytes into the canonical body layout, then calls `release_mapped_pages()` on the source ranges. A streamed path must branch before that eager copy/release behavior, retain the owning `GgufModel`/mappings for the full reader lifetime, and keep the resident path unchanged for ineligible formats.
+- Fused gate/up tensors need an explicitly validated split into gate and up spans using their actual tensor geometry. A single fused span must not be silently treated as two independent projection payloads.
+
+Scheduler behavior relevant to lifetime and correctness:
+
+- Demand reads call the source callback once per non-empty projection span and publish each span's readiness after that callback returns. The demand path currently does not chunk a large span or inspect cancellation between spans; prefetch has chunk-boundary cancellation/preemption. The first adapter should keep demand reads bounded by validated expert/projection spans and must not advertise partial bytes as ready.
+- `InkColdStore::close()` stops/joins the idle preloader and scheduler before closing its file handle and releasing the ring. This is a useful lifetime pattern: a GGUF source owner must likewise remain alive until scheduler workers have joined. The GGUF model/mappings must be released after, never before, that join.
+
+These are integration gaps, not defects in the generic scheduler. The design should add the adapter at the `InkColdStore` boundary and preserve the existing native path and its tests.
