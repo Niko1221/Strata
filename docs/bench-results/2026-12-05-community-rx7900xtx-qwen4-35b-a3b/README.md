@@ -8,6 +8,7 @@ Measured on 2026-12-05 with `tools/strata_bench.py` (suite 1, 2 runs per test, m
 - CPU: Intel(R) Core(TM) i9-14900KF (24 cores, 32 threads); installed RAM: 63.8 GiB; storage: KINGSTON SNV3S2000G SSD/NVMe (the weights and the PLE shard), WD My Passport 25E2 USB HDD
 - OS: Windows 11 (10.0.26200); GPU driver: 32.0.32029.2010; CUDA (driver supports up to): not read
 - Strata: project 0.1.74.2, commit not a git checkout; engine 0.1.74.2, built from this tree for Windows with the HIP backend and `-DSTRATA_GEOMETRY=q4_lite`
+- Related RDNA3 report on this card: [2026-12-06, 32 GB RAM, official 0.2.28 desktop package](../2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md) — a different quant (`UD-Q4_K_XL`) and a different install; the numbers here come from a source build with the converted MTP sidecar
 - Background workloads: not recorded (GPU power limit/draw read above)
 
 ## Model and configuration
