@@ -76,6 +76,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_gr_postops.cu
                           src/kernels/cuda/native_router.cu
                           src/kernels/cuda/route_prior.cu
+                          src/kernels/cuda/coprune.cu
                           src/kernels/cuda/native_gdn_preprocess.cu
                           src/kernels/cuda/native_qsa.cu
                           src/kernels/cuda/native_rope.cu
@@ -1167,6 +1168,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(route_prior_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME route_prior_parity COMMAND route_prior_parity)
   set_tests_properties(route_prior_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # STRATA_COPRUNE: core-anchored window-coherent MoE pruning parity + zero-skip combine NaN safety
+  add_executable(coprune_parity src/kernels/coprune_parity.cu)
+  target_include_directories(coprune_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(coprune_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME coprune_parity COMMAND coprune_parity)
+  set_tests_properties(coprune_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the gated combine (STRATA_LFUSE) rounds the shared expert row's product on its own, bitwise the scale-rows-then-add path (#5100; GPU, synthetic, no model)
   add_executable(native_moe_gated_test tests/cuda/native_moe_gated_test.cu)
   target_include_directories(native_moe_gated_test PRIVATE ${_strata_gpu_include_directories})
