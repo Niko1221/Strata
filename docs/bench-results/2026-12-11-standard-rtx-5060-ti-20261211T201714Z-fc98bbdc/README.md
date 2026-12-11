@@ -103,8 +103,8 @@ short 152.6 tok/s (133.7-163.0); 4K prompt 134.7 / 143.9 / 130.8; 16K prompt 152
 requests (the warm-up excluded) took 2 min 32 s. Requests capped at 512 tokens are `truncated`, which is a cap
 truncation, not an answer: every performance case hit the cap with reasoning still running.
 
-**Hardware that explains these numbers.** The card sits on a **Gen3 x8** link (the engine's own probe: 6.9 GB/s
-host-to-device), the RAM is 2 x 32 GB DDR4 ECC **running at 2133 MT/s** in 2 of the platform's 4 channels, and
+**Hardware that explains these numbers.** The card is a **PCIe 5.0 x8** part on a Gen3 platform, so the link runs at **Gen3 x8** (the engine's own probe:
+6.9 GB/s host-to-device, 88 % of what Gen3 x8 allows), the RAM is 2 x 32 GB DDR4 ECC **running at 2133 MT/s** in 2 of the platform's 4 channels, and
 95.7-97.8 % of the expert lookups came from the 9.36 GiB VRAM expert cache. The full part list, and which part
 contributes to which number, is in [the community report of this configuration](../2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q8_0/README.md#cpu-memory-and-the-pcie-link-detail-the-generated-block-does-not-carry).
 
