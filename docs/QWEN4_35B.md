@@ -77,6 +77,65 @@ context is 3.09 GiB.
 
 Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
 
+## 4b. One Radeon RX 7900 XTX on Windows (HIP)
+
+The same model runs on a single 24 GiB RDNA3 card through the HIP backend.  Measured on 2026-12-05 (Windows 11,
+ROCm from TheRock 10.2, `-DSTRATA_GEOMETRY=q4_lite`, Unsloth UD-Q4_K_M): chat decode 117.0 tok/s, 4K prompt
+3,688.6 tok/s, 16K 3,941.3, 32K 3,891.6, agent session 106.1 tok/s with 71.3 % conversation-cache hits.
+Full report: [2026-12-05-community-rx7900xtx-qwen4-35b-a3b](bench-results/2026-12-05-community-rx7900xtx-qwen4-35b-a3b/README.md).
+
+Build (Visual Studio 2022 Build Tools, the HIP toolchain on `PATH`):
+
+```sh
+cmake -S engine -B build-q4lite-hip -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DSTRATA_ENABLE_HIP=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF ^
+      -DSTRATA_GEOMETRY=q4_lite -DCMAKE_HIP_ARCHITECTURES=gfx1100 ^
+      -DHIP_PLATFORM=amd ^
+      -DCMAKE_C_FLAGS="--rocm-device-lib-path=<rocm>/lib/llvm/amdgcn/bitcode" ^
+      -DCMAKE_CXX_FLAGS="--rocm-device-lib-path=<rocm>/lib/llvm/amdgcn/bitcode"
+cmake --build build-q4lite-hip --target strata -j 16
+```
+
+Two Windows details the HIP build needs: `HIP_PLATFORM=amd` on the CMake command line (TheRock's `hip-config.cmake`
+does not read the environment variable), and the device-library path in `CMAKE_C_FLAGS`/`CMAKE_CXX_FLAGS` — on
+Windows ggml and the engine compile `.cu` files with the C++ compiler plus `-x hip`, so `CMAKE_HIP_FLAGS` never
+reaches them.  Build the `strata` target only: some bench executables assume `-mavx2`.
+
+Steps 2 and 3 are the same as above:
+
+```sh
+python tools/qwen4_split_gguf.py --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out qwen4-35b-a3b-trunk40.gguf
+python tools/iq_pack.py --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+python tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out expert-profile.bin
+python tools/mtp_qwen4_rt.py --gguf mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt
+```
+
+The single-card config this report used (`--kv int8`, the KV streamed above 20,480 cells, MTP drafting on):
+
+```JSON
+{
+ "exe": "build-q4lite-hip/strata.exe",
+ "args": ["--pack", "pack-trunk40",
+          "--native", "qwen4-35b-a3b-trunk40.gguf",
+          "--native-dense-gguf", "qwen4-35b-a3b-trunk40.gguf",
+          "--ple-gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "--expert-profile", "expert-profile.bin",
+          "--expert-cache", "auto", "--prefill", "4096",
+          "--max-context", "131072", "--kv", "int8", "--kv-resident", "20480",
+          "--mtp", "mtp/rt", "--spec", "4", "--spec-min-p", "0.5",
+          "--vram-reserve-mib", "512"],
+ "tokenizer": "pack-trunk40/tokenizer", "model_name": "qwen4-35b-a3b",
+ "backend": "hip", "port": 8080
+}
+```
+
+`STRATA_HIPBLASLT_TUNING` should name the table that matches the bundled hipBLASLt (`terminal/tools/hip/gfx1100-hipblaslt-<version>.txt`);
+with a mismatched table the engine prints `hipBLASLt version mismatch` and falls back to hipBLASEx.
+
+At 24 GiB the expert cache holds most of the 40 x 256 experts and the rest stream from the GGUF over PCIe/DMA; a
+2K prompt prefill reads about 2.4 k expert blobs and decode keeps 640-660 experts swapped in the adaptive tier.
+`--expert-cache auto` fills VRAM with the profile order; there was no gain from a larger `--vram-reserve-mib`.
+
 ## 5. Not yet
 
 - **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
