@@ -15,6 +15,7 @@
 // `--plans` top-10 routings (0% or 50% of a token's experts shared with the previous token's), every plan's out rows
 // compared byte for byte first; interleaved trials, medians.  `--mode`: both arms' layout (-1 the card's default, a
 // GP100's mode 8; 0 the CUDA layout); `--variant`: the 4-bit gate/up kernel (-1 per format, 0 S, 1 P).
+#include "strata/core/geometry.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -60,7 +61,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // the expert geometry the kernels are built for (-DSTRATA_GEOMETRY; Flash-Next 2560 / 640, q4_lite 2048 / 512): a fixed
+    // 2560 / 640 refused every q4_lite layer ("expert geometry is not whole blocks")
+    const int64_t H = strata::core::kCompiledGeometry.n_embd, FF_FULL = strata::core::kCompiledGeometry.n_ff, FF = FF_FULL;
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
