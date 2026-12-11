@@ -430,6 +430,17 @@ class RunConfig(unittest.TestCase):
         self.assertFalse(desc_matches({**d, "images": "cpu"}, S.LaunchSettings(context=32768, vision="off")))
         self.assertFalse(desc_matches(d, S.LaunchSettings(context=32768, kv="q4_0")))
 
+    def test_explicit_q36_kv_only_reuses_an_installed_matching_format(self):
+        for context in (8192, 32768):
+            for requested, stored in (("int8", "fp8"), ("q4_0", "fp4"), ("fp16", "fp16")):
+                with self.subTest(context=context, requested=requested):
+                    settings = S.LaunchSettings(family="qwen36", context=context, kv=requested)
+                    desc = {"context": context, "images": "off"}
+                    self.assertFalse(desc_matches(desc, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": stored}, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": requested}, settings))
+                    self.assertFalse(desc_matches({**desc, "kv": "fp32"}, settings))
+
     def test_tune_words(self):
         self.assertEqual(tune_words({"outcome": "improved", "gain_pct": 4.2})[0], "faster")
         self.assertEqual(tune_words({"outcome": "default_confirmed"})[0], "already fastest")
@@ -1601,16 +1612,14 @@ class GpuRolesFlag(unittest.TestCase):
         self.assertEqual(cfg["gpu"], 0)
         self.assertNotIn("--peer-device", cfg["args"])
 
-    def test_q36_kv_in_apply_choices_uses_its_own_widths_not_flash_nexts(self):
-        # Flash-Next's int8 default (and q4_0/k8v4) are not q36 --kv values; the preview must not write them.
+    def test_q36_kv_in_apply_choices_uses_its_own_widths(self):
         from strata_cli.launch.runner import apply_choices
         cfg = {"exe": "/x/strata", "arch": "qwen35moe", "args": ["--native", "/m.gguf", "--max-context", "65536"]}
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536))
-        self.assertNotIn("--kv", out["args"])                       # no --kv asked: none written (the engine's own fp32 default)
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="fp16"))
-        self.assertEqual(out["args"][out["args"].index("--kv") + 1], "fp16")
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="int8"))
-        self.assertNotIn("--kv", out["args"])                       # a Flash-Next value: not q36's, so not written
+        for requested, expected in ((None, []), ("fp16", ["--kv", "fp16"]), ("int8", ["--kv", "fp8"]),
+                                    ("q4_0", ["--kv", "fp4"]), ("k8v4", [])):
+            with self.subTest(requested=requested):
+                settings = S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv=requested)
+                self.assertEqual(apply_choices(cfg, settings)["args"], cfg["args"] + expected)
 
 
 if __name__ == "__main__":
