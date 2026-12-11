@@ -21,7 +21,10 @@
 #else
 #define STRATA_KVF8_MEMCPY std::memcpy
 #endif
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(__forceinline__)
+// Some HIP translation units include this header before the runtime compatibility header.
+#define STRATA_KVF8_HD __host__ __device__ __inline__ __attribute__((always_inline))
+#elif defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_KVF8_HD __host__ __device__ __forceinline__
 #else
 #define STRATA_KVF8_HD inline
