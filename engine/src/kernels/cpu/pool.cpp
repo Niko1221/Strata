@@ -862,6 +862,31 @@ void ExpertPool::diag(std::FILE* f) const {
 #endif
 }
 
+#if defined(_WIN32)
+// The CPU's L3 cache domains (one per CCD on AMD Ryzen) as Windows reports them; pick_pool_l3_domain (pool_plan.hpp) chooses.
+static std::vector<L3Domain> l3_domains() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (len == 0) return {};
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) return {};
+    std::vector<L3Domain> doms;
+    for (const char* p = buf.data(); p < buf.data() + len;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            L3Domain d;
+            d.bytes = e->Cache.CacheSize;
+            const GROUP_AFFINITY& g = e->Cache.GroupMask;
+            for (int bit = 0; bit < 64; ++bit)
+                if (g.Mask & (KAFFINITY(1) << bit)) d.lps.push_back((int) g.Group * 64 + bit);
+            doms.push_back(std::move(d));
+        }
+        p += e->Size;
+    }
+    return doms;
+}
+#endif
+
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
@@ -900,6 +925,35 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             explicit_cores_ = true;
         }
     }
+#if defined(_WIN32)
+    // On an X3D part the default pool keeps to the V-Cache die's L3 domain (pick_pool_l3_domain, pool_plan.hpp).  Not with
+    // --pool-cores, a configured --pool-workers or a hybrid (P/E) part.  STRATA_POOL_ONE_L3=0 spans every core as before;
+    // STRATA_POOL_ONE_L3=1 also applies it to a configured --pool-workers count.
+    {
+        const char* e = std::getenv("STRATA_POOL_ONE_L3");
+        const bool off = e != nullptr && e[0] == '0', force = e != nullptr && e[0] == '1';
+        if (!off && !explicit_cores_ && !topo_.is_hybrid && (n_workers <= 0 || force)) {
+            const std::vector<int> dom = pick_pool_l3_domain(l3_domains());
+            if (!dom.empty()) {
+                std::vector<int> cores, pkgs;
+                for (size_t i = 0; i < topo_.worker_cores.size(); ++i)
+                    if (std::find(dom.begin(), dom.end(), topo_.worker_cores[i]) != dom.end()) {
+                        cores.push_back(topo_.worker_cores[i]);
+                        pkgs.push_back(i < topo_.worker_package.size() ? topo_.worker_package[i] : -1);
+                    }
+                if (!cores.empty() && cores.size() < topo_.worker_cores.size()) {
+                    static std::atomic<bool> told{false};   // (a throw-away pool of --pool-affinity measure plans again)
+                    if (!told.exchange(true))
+                        std::fprintf(stderr, "strata cpu pool: %zu of %zu worker cores share the larger (V-Cache) L3: the pool stays on that CCD "
+                                             "(STRATA_POOL_ONE_L3=0 spans every core)\n", cores.size(), topo_.worker_cores.size());
+                    topo_.worker_cores = std::move(cores);
+                    topo_.worker_package = std::move(pkgs);
+                    if (n_workers <= 0 || n_workers > (int) topo_.worker_cores.size()) n_workers = (int) topo_.worker_cores.size();
+                }
+            }
+        }
+    }
+#endif
     // the split needs workers on both nodes: its cores are taken round-robin over the nodes (the packages when a core's node
     // is unknown), so any count under the core count (the default or a configured one) spans them evenly (one node: the order
     // is kept)

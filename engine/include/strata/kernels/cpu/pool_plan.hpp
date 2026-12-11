@@ -348,4 +348,36 @@ inline std::vector<size_t> interleave_packages(const std::vector<int>& package) 
     return order;
 }
 
+/// One L3 cache domain (a CCD on AMD Ryzen): its size in bytes and the logical processors that share it.
+struct L3Domain {
+    unsigned long long bytes = 0;
+    std::vector<int> lps;
+};
+
+/// The logical processors the default expert pool keeps to on an X3D part: the one L3 domain that is strictly larger than
+/// every other (the 3D V-Cache die).  Empty otherwise - one L3, or several of equal size (a 7950X / 9950X) - so those CPUs
+/// keep the plan as it was: no measurement here says one CCD is faster on them, and #6083 keeps a 9950X's workers spread
+/// over both CCDs for die temperature.
+///
+/// Why: in decode the pool's work per layer is small (a few expert misses per window when most experts sit in VRAM), so
+/// waking the workers costs more than the arithmetic.  Workers on the second CCD wake across the die boundary, and under
+/// Windows' Balanced plan the V-Cache driver parks that die.  Measured on a Ryzen 9 9950X3D (two 8-core CCDs, 96 MB L3 on
+/// CCD0, 32 MB on CCD1), Windows 11 Balanced, RX 9070 XT, Qwen4-35B-A3B UD-IQ3_XXS, one binary, STRATA_POOL_ONE_L3=0 and
+/// the default interleaved over three rounds of ~630 decode windows each: 15 workers over both CCDs took 4.9-6.9 ms of CPU
+/// expert time per window and 17.9-19.5 ms per window; 7 workers on CCD0 took 1.0-1.2 ms and 12.9-13.2 ms (decode
+/// 98-106 -> 141-145 tok/s, the same tokens per window; prompt reading unchanged).
+inline std::vector<int> pick_pool_l3_domain(const std::vector<L3Domain>& doms) {
+    const L3Domain* big = nullptr;
+    bool unique = false;
+    int usable = 0;
+    for (const L3Domain& d : doms) {
+        if (d.lps.empty()) continue;
+        ++usable;
+        if (big == nullptr || d.bytes > big->bytes) { big = &d; unique = true; }
+        else if (d.bytes == big->bytes) unique = false;
+    }
+    if (usable < 2 || !unique) return {};
+    return big->lps;
+}
+
 }  // namespace strata::kernels::cpu
