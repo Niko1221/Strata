@@ -12445,6 +12445,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         ok(f"prepared files go to {prep} (your folder is not written to)")
     trunk = qwen4_gguf_prepare(prep, shard1, pack, model)
     ok(f"model prepared: {trunk}")
+    if model == "AD-Uncensored-IQ4_XS":
+        ple_view = prep / "ple-q5_1.gguf"
+        if prepared_files.source_state(ple_view, shard2) != "same" or not ple_view.is_file():
+            run([sys.executable, str(ROOT / "tools" / "qwen4_ple_q4_1.py"), str(shard2), str(ple_view)])
+            prepared_files.stamp(ple_view, "qwen4_ple_q4_1", version=1, source=prepared_files.source_identity(shard2))
+        shard2 = ple_view
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
         tokdir = qwen4_tokenizer_dir(trunk, tokdir, None, folder) or tokdir
