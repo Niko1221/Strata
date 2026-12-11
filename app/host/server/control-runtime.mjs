@@ -13,7 +13,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
@@ -99,6 +99,8 @@ export function controlEnvironment(control, { env = process.env, components = co
     STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
     PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8',
+    // A Python import must not add __pycache__ to the signed macOS app's resources.
+    ...(control?.dir?.endsWith(`.app${sep}${join('Contents', 'Resources', 'control')}`) ? { PYTHONDONTWRITEBYTECODE: '1' } : {}),
     STRATA_NO_ACQUIRE: '1', STRATA_COMPONENTS_DIR: components,
     // The app's own settings file, beside its components: Control and the installer never read or write the file an older
     // command-line Strata keeps in %APPDATA% / ~/.config (its list of Strata folders), so an old install is never adopted.
