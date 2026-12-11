@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include "strata/spec/ubtree.hpp"
+#include "strata/spec/dflash2_vocab_band.hpp"
 
 #include <vector>
 
@@ -181,8 +182,8 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, bool full_vocab = true);
+    bool capture(int n, const float* taps, std::string& err, bool full_vocab = true);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -249,6 +250,11 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+    cudaGraphExec_t exec_tree_full_[kRows + 1] = {};
+    int64_t head_row_bytes_ = 0;
+    strata::spec::Df2VocabBand vocab_band_{};
+    strata::spec::Df2MidVocabState midvocab_{};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
