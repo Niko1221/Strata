@@ -146,3 +146,19 @@ Scheduler behavior relevant to lifetime and correctness:
 - `InkColdStore::close()` stops/joins the idle preloader and scheduler before closing its file handle and releasing the ring. This is a useful lifetime pattern: a GGUF source owner must likewise remain alive until scheduler workers have joined. The GGUF model/mappings must be released after, never before, that join.
 
 These are integration gaps, not defects in the generic scheduler. The design should add the adapter at the `InkColdStore` boundary and preserve the existing native path and its tests.
+
+
+## 11. Recommended first implementation boundary
+
+Prefer one cache/scheduler implementation with a pluggable source reader over a second GGUF-specific cache. The existing scheduler already models source-indexed projection spans, while duplicating the LRU, slot pinning, prefetch promotion, readiness and generation logic would create two implementations of the same concurrency contract.
+
+Keep the public native `open(strata_path, ...)` behavior as-is. Internally, let it construct the existing native reader and route through the same private initialization path as a new reader-backed entry point. The reader contract should own source-specific semantics:
+
+- `read(source_id, offset, dst, bytes) -> bool` with validated source IDs and 64-bit bounds;
+- native reader retains its current direct-I/O alignment, fallback and file-handle behavior;
+- GGUF reader performs bounded copies from already-open shard mappings and makes no O_DIRECT claim;
+- the scheduler callback captures shared ownership of the reader/source set, and `close()` joins workers before releasing that ownership.
+
+The cache descriptor/request path must also become span-aware. A callback alone is insufficient because current `demand_begin()` and `prefetch_hint()` derive one aligned contiguous file range from `file_off/body_bytes/dn_off`. GGUF requests must instead enqueue the validated gate/up/down spans through `make_three_proj()`, preserving each source ID, source offset and destination offset. Native requests should continue using the existing contiguous split path.
+
+This keeps one implementation of slot ownership and scheduler policy, but it does require a carefully isolated second request-construction path. Do not force GGUF mappings through native sector alignment or padded reads. The first implementation should keep prefetch disabled for GGUF until its split-span cancellation and accounting behavior has dedicated tests.
