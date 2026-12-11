@@ -320,3 +320,28 @@ The append/write direction has the symmetric ordering constraint. Current append
 The existing `kv_stream_parity.cpp` compares streamed attention with the fully resident path for F16, INT8, Q4 and K8V4 formats, including map consistency and ring restore. That is a useful baseline, but it does not exercise host I/O, graph segmentation, stale completions, cancellation, short reads/writes, queue saturation or staging reuse. Those need dedicated deterministic tests before hardware benchmarks.
 
 This section is based on static source inspection of `layer.cpp`, `session.cpp`, `kv_stream.cu`, `kv_q8.cu`, `kv_stream.hpp` and `kv_stream_parity.cpp`. No runtime behavior, synchronization cost, or performance improvement is claimed.
+
+
+## 16. TileKV: separate KV read cost from KV placement
+
+TileKV, “Rearchitecting the KV Cache for On-CPU LLM Serving” (arXiv:2612.12029, 2026-12-07), complements rather than replaces the MFlashKV-inspired tiering work. The two address different costs:
+
+- **MFlashKV / this proposal:** where live KV blocks reside, how they move between VRAM, host RAM and NVMe, and how asynchronous I/O, prefetch, cancellation and back-pressure are coordinated.
+- **TileKV:** how attention consumes KV once it is resident, including opportunities to reuse a KV-head read across the corresponding GQA query-head group and to improve CPU-side data movement.
+
+This distinction matters because moving a block closer to the accelerator does not guarantee that attention reads it efficiently. Conversely, reducing repeated reads does not solve a capacity limit that requires eviction to NVMe.
+
+### Proposed Strata evaluation order
+
+1. Establish an attention-consumer baseline before changing placement. Count logical K/V elements and bytes actually consumed by a named kernel variant; identify the execution, layer, head group and logical block where possible.
+2. Keep logical bytes, observed memory traffic, host/device transfer bytes and NVMe bytes as separate metrics. A host copy or cache allocation is not evidence of physical DRAM traffic.
+3. Evaluate GQA shared-read reuse as an independent opt-in experiment. Require output/logit parity under the backend's established tolerance and compare identical inputs, masks, positions, dtype and kernel selection.
+4. Only after the baseline is trustworthy, combine the measured access pattern with lookahead (#8643) and tiering/prefetch (#8664). A storage policy must not infer future demand from aggregate byte counters alone.
+
+### Instrumentation boundary and status
+
+The complementary caller-owned, per-execution instrumentation RFC is tracked in the contributor fork's [KV read baseline PR #4](https://github.com/robertosantosx2/Strata/pull/4). It identifies CPU attention-kernel hooks and a scoped per-worker metrics context, but remains documentation-only. No runtime counters, shared-read kernel, physical DRAM measurement or performance improvement is claimed here.
+
+TileKV therefore adds a measurement and scheduling question to this proposal; it does not expand the initial NVMe milestone into a combined attention-kernel rewrite. Keep the first storage milestone focused on block identity, bounded staging, async completion/lifetime, cancellation and back-pressure.
+
+Reference: https://arxiv.org/abs/2612.12029
