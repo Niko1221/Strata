@@ -156,7 +156,13 @@ screens; leave out what you do not care about.
 | `TUNE_ALLOW_SMALL` | `1` passes `--tune-allow-small` to `launch` (allow tuning on a small card) | `0` |
 | `PORT` | the port inside the container | `8080` |
 | `PRESET` | the preset name in `/data` | `docker` |
-| `STRATA_SET` | advanced engine settings, space separated, like `strata launch --set` (`"prefill=65536 STRATA_PIN_BY_NEED=1"`) | none |
+| `STRATA_SET` | advanced launch settings, space separated, like `strata launch --set` (`"prefill=65536 STRATA_PIN_BY_NEED=1"`) | none |
+| `STRATA_LAZY_LOAD` | `true` starts the API without loading the model. `false` starts it loaded. Lazy loading requires a text-only configuration. | none |
+| `STRATA_IDLE_UNLOAD_S` | seconds of inactivity before unloading the model. `0` keeps it loaded. | none |
+
+`STRATA_SET` can also set `lazy-load` and `idle-unload`. The dedicated variables take precedence over `STRATA_SET`
+and saved settings. Leaving them out uses the usual preset behavior. Use `VISION=off` to launch a picture-capable model in text-only mode.
+Lazy startup skips the automatic drafting speed measurement. It can run on a later eager start.
 
 The route tail skip (skipping rarely used parts of the model) is off in the container, as everywhere. `STRATA_SET="STRATA_ROUTE_TAIL_SKIP=7"` turns it on;
 the numbers for both choices are in [DETAILS.md](DETAILS.md#route-tail-skip-strata_route_tail_skip-off-by-default-since-0217).

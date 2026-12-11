@@ -399,6 +399,25 @@ class RunConfig(unittest.TestCase):
         with self.assertRaises(LaunchError):
             derive_config(self.BASE, S.LaunchSettings(extra={"--idle-unload": "soon"}), bool_flags=frozenset())
 
+    def test_lazy_load_and_zero_idle_time_are_server_settings(self):
+        prev = {**self.BASE, "lazy_load": True, "idle_unload_s": 90}
+        for value, expected in (("true", True), ("false", False)):
+            with self.subTest(lazy_load=value):
+                settings = S.LaunchSettings(extra={"--lazy-load": value, "--idle-unload": "0"})
+                cfg = derive_config(self.BASE, settings, bool_flags=frozenset(), prev=prev)
+                self.assertIs(cfg["lazy_load"], expected)
+                self.assertEqual(cfg["idle_unload_s"], 0)
+                self.assertNotIn("--lazy-load", cfg["args"])
+                self.assertNotIn("--idle-unload", cfg["args"])
+
+    def test_lazy_load_checks_the_requested_value_and_picture_reader(self):
+        settings = S.LaunchSettings(extra={"--lazy-load": "true"})
+        with self.assertRaisesRegex(LaunchError, "lazy loading is text-only"):
+            derive_config({**self.BASE, "vision": {"gpu": True}}, settings, bool_flags=frozenset())
+        settings = S.LaunchSettings(extra={"--lazy-load": "maybe"})
+        with self.assertRaisesRegex(LaunchError, "not a boolean"):
+            derive_config(self.BASE, settings, bool_flags=frozenset())
+
     def test_settings_view_keys_are_all_carried_or_the_launchers_own(self):
         # serve/runconfig.py lists what the Settings view can write; the carry list must agree with it, key for key.
         from serve.runconfig import EDITABLE
