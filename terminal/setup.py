@@ -9367,16 +9367,24 @@ def saved_draft_vocab(cfg_path: Path) -> str | None:
     return v if v in DRAFT_VOCABS else None
 
 
-def vision_tokens(asked: int | None, vision: str, earlier: Path | None) -> int:
+def saved_vision_section(earlier: Path | None) -> dict | None:
+    """Return the saved vision dict from an earlier config path, or None if missing or invalid."""
+    if earlier is None:
+        return None
+    try:
+        v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -> int:
     """#625: the most image tokens a picture becomes (the config's vision.max_tokens): --vision-tokens N, else what an
     earlier config of this model chose for the same encoder device (a setup run again keeps it), else the device's
     default (VISION).  More is allowed with a note on the time it takes: setup recommends, it does not cap."""
     default = VISION[vision]["max_tokens"]
     if asked is None and earlier is not None:
-        try:
-            v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
-        except (OSError, ValueError, AttributeError):
-            v = None
+        v = earlier if isinstance(earlier, dict) else saved_vision_section(earlier)
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
         if isinstance(mt, int) and mt > 0 and mt != default:
             asked = mt
@@ -12493,9 +12501,25 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
-    if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
-        cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
-                         "threads": vision_threads()}
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    adopted_cfg = adopted if adopted is not None and adopted.name == cfg_path.name else None
+    if mmproj is not None:
+        earlier_cfg = cfg_path if cfg_path.is_file() else adopted_cfg
+        saved_vision = saved_vision_section(earlier_cfg)
+        use_gpu = (
+            backend == "cuda"
+            and getattr(a, "vision", None) != "cpu"
+            and saved_vision is not None
+            and saved_vision.get("gpu") is True
+        )
+        cfg["vision"] = {
+            "exe": str(reader),
+            "mmproj": str(mmproj),
+            "model": str(trunk),
+            "gpu": use_gpu,
+            "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "gpu" if use_gpu else "cpu", saved_vision),
+            "threads": vision_threads(),
+        }
     if mtp_rt is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
@@ -12514,8 +12538,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
-    cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted_cfg, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()

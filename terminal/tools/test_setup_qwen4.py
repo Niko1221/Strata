@@ -509,6 +509,9 @@ class GgufBuild(unittest.TestCase):
             vram = kw.pop("vram_gb", 24.0)
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
+            saved_vision_tokens = kw.pop("saved_vision_tokens", None)
+            saved_vision_gpu = kw.pop("saved_vision_gpu", False)
+            adopt_vision_config = kw.pop("adopt_vision_config", False)
             seed = kw.pop("seed", ())                                  # "shards": the model's two shards are already on the disk; "rt": and the draft layer's runtime too
             backend_name = kw.pop("backend_name", None)                # "metal": the install runs as on a Mac
             mtp_here = kw.pop("mtp_here", False)                       # (Mac) MTP.strata is already on the disk
@@ -520,6 +523,14 @@ class GgufBuild(unittest.TestCase):
             eng = root / "engine"
             eng.mkdir()
             (eng / setup.VEXE).write_bytes(b"vision")           # the picture reader program of the engine package
+            adopted = None
+            if saved_vision_tokens is not None:
+                previous_dir = root / "adopted" if adopt_vision_config else root
+                previous_dir.mkdir(exist_ok=True)
+                previous = previous_dir / f"strata-qwen4-35b-a3b-{model.lower()}.json"
+                previous.write_text(json.dumps({"vision": {"gpu": bool(saved_vision_gpu), "max_tokens": saved_vision_tokens}}), encoding="utf-8")
+                if adopt_vision_config:
+                    adopted = previous
             if seed:
                 folder0 = root / "models" / "qwen4-35b-a3b"
                 folder0.mkdir(parents=True, exist_ok=True)
@@ -534,6 +545,14 @@ class GgufBuild(unittest.TestCase):
                 downloaded.append(url)
                 Path(dst).parent.mkdir(parents=True, exist_ok=True)
                 Path(dst).write_bytes(BLOB)
+
+            write_config = setup.write_setup_config
+
+            def capture_config(path, cfg, *args, **kwargs):
+                if saved_vision_tokens is not None:
+                    write_config(path, cfg, *args, **kwargs)
+                    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+                written.update(path=path, cfg=cfg)
 
             def fake_run(cmd, *x, **y):
                 ran.append([str(c) for c in cmd])
@@ -561,7 +580,7 @@ class GgufBuild(unittest.TestCase):
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
                            pip_install=lambda *x, **y: None, runtime_packages=lambda: [], engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"),
                            data_folder_for=lambda a: (root / "data", False), free_gb=lambda p: 1000.0, home=lambda: root, ROOT=fake_root, run=fake_run, download=fake_download,
-                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           write_setup_config=capture_config, write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
             if backend_name:
@@ -593,7 +612,7 @@ class GgufBuild(unittest.TestCase):
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
-                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, adopted)
             return rc, written, says, ran, downloaded, root
 
     def test_an_existing_model_with_drafting_auto_never_fetches_the_draft_layer(self):
@@ -698,6 +717,28 @@ class GgufBuild(unittest.TestCase):
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
+
+    def test_setup_keeps_the_gguf_picture_budget_unless_it_is_explicitly_changed(self):
+        for adopt in (False, True):
+            for saved_gpu in (False, True):
+                for requested, expected in ((None, 1024), (2048, 2048)):
+                    with self.subTest(adopt=adopt, saved_gpu=saved_gpu, requested=requested):
+                        rc, written, *_ = self.run_install(seed=("shards",), saved_vision_tokens=1024,
+                                                           saved_vision_gpu=saved_gpu, adopt_vision_config=adopt,
+                                                           vision_tokens=requested)
+                        self.assertEqual(rc, 0)
+                        self.assertIs(written["cfg"]["vision"]["gpu"], saved_gpu)
+                        self.assertEqual(written["cfg"]["vision"]["max_tokens"], expected)
+
+    def test_setup_uses_cpu_picture_default_when_explicitly_switched_from_saved_gpu(self):
+        for adopt in (False, True):
+            with self.subTest(adopt=adopt):
+                rc, written, *_ = self.run_install(seed=("shards",), saved_vision_tokens=1024,
+                                                   saved_vision_gpu=True, adopt_vision_config=adopt,
+                                                   vision="cpu")
+                self.assertEqual(rc, 0)
+                self.assertIs(written["cfg"]["vision"]["gpu"], False)
+                self.assertEqual(written["cfg"]["vision"]["max_tokens"], 300)
 
     def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
         rc, w, says, ran, downloaded, root = self.run_install()
