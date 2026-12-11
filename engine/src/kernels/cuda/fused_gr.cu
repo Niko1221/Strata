@@ -4740,6 +4740,30 @@ static bool hc_q8_sm80_fast() {
 #endif
 }
 
+// Turing (sm_75, the sm75_series default set): the sm_80+ default pair, gr_down_q8_fast_kernel through launch_down_fast_pfs +
+// gr_up_q8_fast_kernel (the transposed butterfly sums in another order: not bitwise the previous read; force_check.py gate PASS,
+// UD-Q4_K_XL on a Quadro RTX 6000 and UD-IQ3_XXS on a Tesla T4).  Read T 1..8 (fused_gr_bench, cold weights): Quadro
+// 18.7 / 21.7 / 25.1 / 29.6 / 34.1 / 39.4 / 43.8 / 48.9 -> 18.7 / 20.6 / 22.9 / 26.4 / 29.7 / 33.1 / 36.3 / 40.5 us, T4
+// 31.7 / 43.2 / 53.7 / 64.8 / 77.1 / 88.9 / 103.7 / 117.4 -> 30.3 / 38.7 / 45.1 / 54.0 / 65.3 / 73.6 / 83.9 / 97.1 us.
+// STRATA_TSUM=0 or STRATA_GR_Q8_PFS=0 give the previous kernels back.
+static bool hc_q8_sm75_fast() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int ma = 0, mi = 0;
+        const bool got = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!got) (void) cudaGetLastError();
+        ok[dev] = got && strata::sm75_default(ma, mi) ? 1 : -1;
+    }
+    return ok[dev] > 0;
+#endif
+}
+
 static int hc_q8_bf16tc_mode() {
 #if defined(__HIPCC__)
     return 0;
@@ -4868,8 +4892,8 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
         return (v && std::atoi(v) == 2) ? 2 : 1;
     }();
-    const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
-    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+    const bool ts = (ts_env >= 0) ? (ts_env != 0) : (hc_q8_sm80_fast() || hc_q8_sm75_fast());
+    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : (hc_q8_sm80_fast() || hc_q8_sm75_fast());
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
