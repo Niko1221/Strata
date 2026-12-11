@@ -510,6 +510,7 @@ class GgufBuild(unittest.TestCase):
             ram = kw.pop("ram", 64)
             model = kw.pop("model", "UD-Q4_K_XL")
             saved_vision_tokens = kw.pop("saved_vision_tokens", None)
+            saved_vision_gpu = kw.pop("saved_vision_gpu", False)
             adopt_vision_config = kw.pop("adopt_vision_config", False)
             seed = kw.pop("seed", ())                                  # "shards": the model's two shards are already on the disk; "rt": and the draft layer's runtime too
             backend_name = kw.pop("backend_name", None)                # "metal": the install runs as on a Mac
@@ -527,7 +528,7 @@ class GgufBuild(unittest.TestCase):
                 previous_dir = root / "adopted" if adopt_vision_config else root
                 previous_dir.mkdir(exist_ok=True)
                 previous = previous_dir / f"strata-qwen4-35b-a3b-{model.lower()}.json"
-                previous.write_text(json.dumps({"vision": {"gpu": False, "max_tokens": saved_vision_tokens}}), encoding="utf-8")
+                previous.write_text(json.dumps({"vision": {"gpu": bool(saved_vision_gpu), "max_tokens": saved_vision_tokens}}), encoding="utf-8")
                 if adopt_vision_config:
                     adopted = previous
             if seed:
@@ -719,12 +720,25 @@ class GgufBuild(unittest.TestCase):
 
     def test_setup_keeps_the_gguf_picture_budget_unless_it_is_explicitly_changed(self):
         for adopt in (False, True):
-            for requested, expected in ((None, 1024), (2048, 2048)):
-                with self.subTest(adopt=adopt, requested=requested):
-                    rc, written, *_ = self.run_install(seed=("shards",), saved_vision_tokens=1024,
-                                                       adopt_vision_config=adopt, vision_tokens=requested)
-                    self.assertEqual(rc, 0)
-                    self.assertEqual(written["cfg"]["vision"]["max_tokens"], expected)
+            for saved_gpu in (False, True):
+                for requested, expected in ((None, 1024), (2048, 2048)):
+                    with self.subTest(adopt=adopt, saved_gpu=saved_gpu, requested=requested):
+                        rc, written, *_ = self.run_install(seed=("shards",), saved_vision_tokens=1024,
+                                                           saved_vision_gpu=saved_gpu, adopt_vision_config=adopt,
+                                                           vision_tokens=requested)
+                        self.assertEqual(rc, 0)
+                        self.assertIs(written["cfg"]["vision"]["gpu"], saved_gpu)
+                        self.assertEqual(written["cfg"]["vision"]["max_tokens"], expected)
+
+    def test_setup_uses_cpu_picture_default_when_explicitly_switched_from_saved_gpu(self):
+        for adopt in (False, True):
+            with self.subTest(adopt=adopt):
+                rc, written, *_ = self.run_install(seed=("shards",), saved_vision_tokens=1024,
+                                                   saved_vision_gpu=True, adopt_vision_config=adopt,
+                                                   vision="cpu")
+                self.assertEqual(rc, 0)
+                self.assertIs(written["cfg"]["vision"]["gpu"], False)
+                self.assertEqual(written["cfg"]["vision"]["max_tokens"], 300)
 
     def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
         rc, w, says, ran, downloaded, root = self.run_install()
