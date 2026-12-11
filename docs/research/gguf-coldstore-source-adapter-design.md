@@ -218,3 +218,23 @@ A further reader audit found an existing capability that improves the proposed s
 Therefore the first GGUF source reader should call the owning shard's `pread_at()` with the descriptor's absolute file offset, rather than dereferencing `tensor_data()` pointers. This avoids introducing a new pointer-copy path on Linux and reuses the reader's existing file-bound checks and thread-safe positional-read semantics. It is still buffered `pread()`, not `O_DIRECT`, and does not prove a hard bound on total host RAM or OS page-cache residency.
 
 This changes one implementation detail in Sections 11 and 12: retain the `GgufModel`/shard owners because `pread_at()` needs their open file handles (and Windows uses their mappings), but the POSIX hot path need not read by dereferencing mapped tensor pointers. The tensor metadata remains the authority for source offsets and payload bounds. Keep the existing mapped pointer path only as a documented platform fallback inherent in `GgufFile::pread_at()`, not as the primary POSIX design.
+
+
+## 14. Canonical GGUF expert header must be synthesized before projection readiness
+
+The streamed body is not just the concatenated tensor payloads. The current resident loader writes a 32-byte `GgufExpertHeader` at body offset 0 before copying the projection bytes. Its fields are:
+
+- magic `0x47475546`;
+- gate/up GGML type IDs;
+- down GGML type ID;
+- flags (currently zero for split gate rows followed by up rows);
+- per-expert gate, up and down scales;
+- reserved zero.
+
+The CUDA consumer reads this header to select GGUF row decoders and apply the correct scales. A source-reader callback that only copies gate/up/down spans would leave the ring slot with an invalid header. The GGUF request path must initialize the header and any canonical padding for the selected expert before enqueueing the request, and only publish projection readiness after the header and the corresponding payload bytes are valid. Header construction should use the exact same metadata and scale values as the current resident `emit_expert` path; do not assume every scale is 1.0.
+
+For fused gate/up, the resident loader copies the entire fused per-expert payload at body offset 32 and the CUDA kernel interprets it as the canonical gate rows followed by up rows. Preserve that exact byte sequence and validate its shape/stride against the expected `2 * inter` rows. The scheduler request uses a non-empty fused span 0 and an empty span 1; the empty span completes the second readiness flag, while span 0's completion gates the actual fused bytes. For separate gate/up, use two non-overlapping spans at the resident loader's exact destination offsets.
+
+The CUDA GGUF header declares the supported type gate through `ink_gguf_has_gpu_kernel(type)`. Use that current consumer capability check (and any path-specific restrictions) as an eligibility filter rather than assuming every valid GGUF quant type is consumable. Keep types requiring conversion/repacking on the resident path. In particular, the resident loader's NVFP4-to-SF4 branch changes both payload representation and header/body layout; it cannot be streamed by copying the original NVFP4 payload bytes into a GGUF_RAW body.
+
+Finally, the body padding and `dn_offset` must reproduce the resident loader's canonical calculations exactly (including 32-byte alignment). A parity test must compare the complete constructed body, including header, payloads, padding and down offset, against the bytes produced by the resident loader for the same layer/expert.
