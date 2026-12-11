@@ -142,6 +142,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
                         "gpu / cpu choose one; off turns pictures off")
+    g.add_argument("--video", type=_choice("a video setting", S.VIDEO_MODES), metavar="on|off",
+                   help="let the model read videos too, through the picture reader (Qwen models with Strata's own reader; "
+                        "needs ffmpeg). A video takes many tokens: about 230 per second of 640x360 at 2 frames a second, at most "
+                        "about 16,000 for one video. Default: off")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -371,6 +375,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.kv = a.kv
     if a.vision:
         s.vision = a.vision
+    if a.video:
+        s.video = a.video
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:

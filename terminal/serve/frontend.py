@@ -79,7 +79,7 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_media(m.get("content")) and not m.get("tool_calls"))]
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -195,6 +195,8 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+VIDEO_PARTS = ("video_url", "input_video", "video")
+MEDIA_PARTS = IMAGE_PARTS + VIDEO_PARTS
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -285,6 +287,14 @@ def _has_image(content) -> bool:
     return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
 
 
+def _has_video(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in VIDEO_PARTS for p in content)
+
+
+def _has_media(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in MEDIA_PARTS for p in content)
+
+
 def _image_source(part: dict) -> str:
     """An image part's source as one string: a data: URL, an http(s) URL or a local file path.
     OpenAI: {"type": "image_url", "image_url": {"url": ...}} (or "image_url": "..."), Responses-style
@@ -301,10 +311,41 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
+def _video_source(part: dict) -> tuple[str, float | None]:
+    """A video part's (source, optional_fps): data: URL, http(s) URL, or local file path.
+    Supports OpenAI/vLLM {"type": "video_url", "video_url": {"url": ..., "fps": ...}} (or string),
+    {"type": "input_video", "video_url": ...}, and {"type": "video", "video": ... | "source": ...}.
+    An fps that is not a finite number above 0 is a 400 naming the field."""
+    fps = part.get("fps")
+    v = part.get("video_url")
+    if isinstance(v, dict) and fps is None:
+        fps = v.get("fps")
+    if fps is not None:
+        raw = fps
+        try:
+            fps = float(fps) if not isinstance(fps, bool) else None
+        except (TypeError, ValueError):
+            fps = None
+        if fps is None or not math.isfinite(fps) or fps <= 0:
+            raise ValueError(f"a video part's fps must be a number above 0, not {raw!r}")
+    if part.get("type") == "video":
+        if isinstance(part.get("video"), str):
+            return part["video"], fps
+        src = part.get("source") or {}
+        if isinstance(src, str):
+            return src, fps
+        if src.get("type") == "base64":
+            return f"data:{src.get('media_type', 'video/mp4')};base64,{src.get('data', '')}", fps
+        return (src.get("url") or src.get("path") or ""), fps
+    if isinstance(v, dict):
+        v = v.get("url")
+    return (v or ""), fps
+
+
 def _parts_of(content):
-    """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
-    template's list form - text items and image items, in order - whose image items carry their source."""
-    if not _has_image(content):
+    """Message content for the template: a string when there is no image/video (unchanged behaviour), otherwise the
+    template's list form - text, image, and video items, in order - carrying their sources."""
+    if not _has_media(content):
         return _text_of(content)
     items = []
     for part in content:
@@ -312,6 +353,12 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in VIDEO_PARTS:
+            src, fps = _video_source(part)
+            item = {"type": "video", "source": src}
+            if fps is not None:
+                item["fps"] = fps
+            items.append(item)
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -321,7 +368,7 @@ def _parts_of(content):
 # redacted_thinking is allowed only to be dropped without an error: another server's encrypted reasoning, which
 # carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
 # encrypted_content.
-ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
+ANTHROPIC_BLOCKS = ("text",) + MEDIA_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking",
                                                "tool_addition")
 
 
@@ -364,6 +411,18 @@ def images_of(messages: list[dict]) -> list[str]:
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def videos_of(messages: list[dict]) -> list[dict]:
+    """The video items of the rendered conversation, in prompt order."""
+    return [item for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") == "video"]
+
+
+def media_of(messages: list[dict]) -> list[dict]:
+    """All image and video items of the rendered conversation, in prompt order."""
+    return [item for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") in ("image", "video")]
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -746,10 +805,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         role = m.get("role")
         if role == "developer":
             role = "system"
-        # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
+        # an image or video is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               TEXT_PARTS + MEDIA_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
@@ -923,7 +982,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
+        if m.get("role") == "user" and _has_media(content) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
@@ -935,7 +994,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if kind == "text":
                 text.append(block.get("text", ""))
                 parts.append(block)
-            elif kind in IMAGE_PARTS:
+            elif kind in MEDIA_PARTS:
                 parts.append(block)
             elif kind == "thinking":
                 thinking = block.get("thinking", "")
@@ -967,8 +1026,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
-            # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            # an image or a video sent beside tool results stays in this turn instead of being dropped
+            out = {"role": m["role"], "content": _parts_of(parts) if _has_media(parts) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:

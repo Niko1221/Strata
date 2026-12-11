@@ -18004,6 +18004,7 @@ int main(int argc, char** argv) {
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        constexpr int64_t kVideoPad = 248057;   // <|video_pad|>: native video temporal-pair cells (PLE keeps original token ID)
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -20960,22 +20961,23 @@ int main(int argc, char** argv) {
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                        const int64_t pad_id = ids[(size_t) i];
+                        if (pad_id != kImagePad && pad_id != kVideoPad) { put(i, p, p, p); ++p; ++i; continue; }
+                        if (k >= imgs.size()) { ve = "the prompt has more visual groups than the embeddings file"; break; }
                         const Img& im = imgs[k++];
-                        {   // what the conversation cache compares: a picture is its grid and its embeddings
-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
+                        {   // what the conversation cache compares: a visual group is its grid, pad kind, and embeddings
+                            const int64_t grid[4] = {im.n, im.nx, im.ny, pad_id};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for visual group k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                                     " rows but fewer <|image_pad|> tokens";
+                            if (i + j >= n || ids[(size_t) (i + j)] != pad_id)
+                                ve = "visual group " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                                     " rows but fewer visual pad tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
@@ -20984,8 +20986,9 @@ int main(int argc, char** argv) {
                         i += im.n;
                         p += std::max(im.nx, im.ny);
                     }
-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
-                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
+                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more visual groups than the prompt";
+                    if (ve.empty() && n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kVideoPad))
+                        ve = "the prompt cannot end in a visual token";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
