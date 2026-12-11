@@ -167,6 +167,17 @@ class Sidecars(unittest.TestCase):
         self.assertNotIn(F.MTP_MODE_KEY, off)
         self.assertNotIn(F.MTP_CONFIG_KEY, self.d())                                  # nothing said: no sidecar is looked for
 
+    def test_custom_gguf_keeps_its_saved_mtp_sidecar(self):
+        custom = {**self.base, "model_name": "qwen4-35b-a3b-custom-test", "backend": "cuda",
+                  "args": ["--model", str(self.td / "trunk40-GSQ-RCO-IQ3_XXS.gguf")],
+                  F.MTP_CONFIG_KEY: str(self.td / "mtp-rt"), F.MTP_MODE_KEY: "on"}
+        on = R.derive_config(custom, S.LaunchSettings(family=FAM, mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertEqual(on[F.MTP_CONFIG_KEY], custom[F.MTP_CONFIG_KEY])
+        self.assertEqual(on[F.MTP_MODE_KEY], "on")
+        off = R.derive_config(custom, S.LaunchSettings(family=FAM, mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertNotIn(F.MTP_CONFIG_KEY, off)
+        self.assertNotIn(F.MTP_MODE_KEY, off)
+
     @mock.patch.dict(F.LOOP_READY, ALL_READY)          # the engine supports Loop: the behaviour of the switch on
     def test_loop_is_off_unless_asked(self):
         self.assertNotIn(F.LOOP_CONFIG_KEY, self.d())
