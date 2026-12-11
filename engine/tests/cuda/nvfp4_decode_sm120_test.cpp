@@ -519,7 +519,7 @@ void dequant_nvfp4_row_host(const uint8_t* row, int k_len, double* dst) {
 }
 
 std::vector<int> build_zipf_group_counts(int total_entries) {
-    // Explicit counts spanning 1..32+ and crossing the cnt=4/5 Hot/Cold boundary.
+    // Explicit counts spanning 1..32+ and crossing the cnt=12/13 Hot/Cold boundary.
     static constexpr int kPattern[] = {32, 24, 19, 17, 16, 12, 9, 8, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1};
     std::vector<int> counts;
     int rem = total_entries;
@@ -579,7 +579,7 @@ void run_mxf4_tier2_case(const char* label, int n_embd, int n_ff, int n_tok, int
     for (int g = 0; g < n_groups; ++g) {
         h_grp_start[g] = cur;
         const int cnt = counts[g];
-        if (cnt <= 4 && first_cold_idx < 0) first_cold_idx = cur;
+        if (cnt <= strata::kernels::kTcHotMaxCnt && first_cold_idx < 0) first_cold_idx = cur;
         for (int j = 0; j < cnt; ++j) {
             const int idx = cur + j;
             // Co-prime stride (7 vs power-of-2 total_entries) creates a non-trivial scatter permutation.
@@ -587,7 +587,7 @@ void run_mxf4_tier2_case(const char* label, int n_embd, int n_ff, int n_tok, int
             const bool make_zero = (g == 0 && j == cnt - 1) || (idx == first_cold_idx);
             const int tok = make_zero ? zero_tok : ((idx * 5 + g) % std::max(1, n_tok - 1));
             h_ent_tok[idx] = tok;
-            h_entry_is_hot[idx] = (cnt >= 5) ? 1u : 0u;
+            h_entry_is_hot[idx] = (cnt >= strata::kernels::kTcHotMinCnt) ? 1u : 0u;
             h_entry_is_zero[idx] = (tok == zero_tok) ? 1u : 0u;
         }
         cur += cnt;
@@ -763,16 +763,27 @@ void run_mxf4_tier2_case(const char* label, int n_embd, int n_ff, int n_tok, int
         ck(cudaMemcpy(h_tc.data(), d_out_tc, h_tc.size() * sizeof(float), cudaMemcpyDeviceToHost), "t2 d2h tc");
         eval_w4a4(ov == 3 ? "ov=3 All-TC" : "ov=2 Hot/Cold", h_tc, ov == 2);
 
-        // Verify direct nvfp4_decode_sm120_grouped(..., hq_ptr) (All-TC trailing-slack path).
+        // Legacy nvfp4_decode_sm120_grouped has no allow_hot_cold: mode 2 must refuse instead of
+        // silently escalating to full W4A4; mode 3 keeps the All-TC trailing-slack path.
         ck(cudaMemsetAsync(d_out_grp, 0xff, h_grp.size() * sizeof(float), st), "t2 poison grp");
-        if (!nvfp4_decode_sm120_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
-                                        n_groups, total_entries, d_xq, hq_ptr, d_out_grp, st)) {
-            std::fprintf(stderr, "nvfp4_decode_sm120_grouped failed at override=%d\n", ov);
-            std::exit(1);
+        const bool grp_ok = nvfp4_decode_sm120_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst,
+                                                       d_ent_tok, n_groups, total_entries, d_xq, hq_ptr,
+                                                       d_out_grp, st);
+        if (ov == 2) {
+            if (grp_ok) {
+                std::fprintf(stderr, "nvfp4_decode_sm120_grouped must refuse mode 2 without allow_hot_cold\n");
+                std::exit(1);
+            }
+            std::printf("  TIER2 %-24s (ov=2 legacy refuse): OK\n", label);
+        } else {
+            if (!grp_ok) {
+                std::fprintf(stderr, "nvfp4_decode_sm120_grouped failed at override=%d\n", ov);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "t2 grp sync");
+            ck(cudaMemcpy(h_grp.data(), d_out_grp, h_grp.size() * sizeof(float), cudaMemcpyDeviceToHost), "t2 d2h grp");
+            eval_w4a4("ov=3 grouped_api", h_grp, false);
         }
-        ck(cudaStreamSynchronize(st), "t2 grp sync");
-        ck(cudaMemcpy(h_grp.data(), d_out_grp, h_grp.size() * sizeof(float), cudaMemcpyDeviceToHost), "t2 d2h grp");
-        eval_w4a4(ov == 3 ? "ov=3 grouped_api" : "ov=2 grouped_api", h_grp, false);
 
         if (test_graph) {
             cudaGraph_t graph = nullptr;

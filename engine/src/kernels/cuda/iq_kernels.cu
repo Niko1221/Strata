@@ -7664,8 +7664,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify/decode:
     //   - mode 1: INT8 W4A8 m16n8k16 (cap_entries > 10)
-    //   - mode 2: native mxf4nvf4.m16n8k64 W4A4 Hot/Cold (cnt > 4 on mxf4nvf4, cnt <= 4 on cold W4A8; cap_entries > 10)
-    //   - mode 3: native mxf4nvf4.m16n8k64 W4A4 all active groups (all cap_entries)
+    //   - mode 2: native mxf4nvf4.m16n8k64 W4A4 Hot/Cold (cnt >= kTcHotMinCnt on mxf4nvf4, cnt <= kTcHotMaxCnt
+    //     on cold W4A8; cap_entries > 10). Without allow_hot_cold the bridge refuses and the normal W4A8 path runs.
+    //   - mode 3: native mxf4nvf4.m16n8k64 W4A4 all active groups (all cap_entries; cap_entries > 10)
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)
     const int em0_pre = exp_mode();
@@ -7676,7 +7677,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0_pre = 0;
 #endif
     if (!g_grouped_v1 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
-        ((cap_entries > 10) || nvfp4_decode_sm120_mode() == 3) && nvfp4_decode_sm120_available()) {
+        (cap_entries > 10) && nvfp4_decode_sm120_available()) {
         const bool allow_hot_cold = (em0_pre == 8 && cap_entries > 10 && L.n_embd <= 4096 && L.n_ff <= 4096 && (L.n_ff % 32) == 0);
         bool nvfp4_hot_only = false;
         if (nvfp4_decode_sm120_grouped_tc(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
@@ -7693,21 +7694,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
             if (nvfp4_gu_sub16_on() && L.n_embd == 2048 && L.n_ff == 512)
-                launch_pdl(native_gu_fused_kernel<40, 256, true, true, false, 4>, gl_gu, dim3(256), sh_gu, s,
+                launch_pdl(native_gu_fused_kernel<40, 256, true, true, false, strata::kernels::kTcHotMaxCnt>, gl_gu, dim3(256), sh_gu, s,
                            grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             else
 #endif
-                launch_pdl(native_gu_fused_kernel<40, 256, true, false, false, 4>, gl_gu, dim3(256), sh_gu, s,
+                launch_pdl(native_gu_fused_kernel<40, 256, true, false, false, strata::kernels::kTcHotMaxCnt>, gl_gu, dim3(256), sh_gu, s,
                            grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
             const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
             const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
             if (nvfp4_down_sub8_on() && L.n_ff == 512)
-                launch_pdl(native_down_lds_kernel<40, 256, true, true, false, 4>, gl_dn, dim3(256), sh_dn, s,
+                launch_pdl(native_down_lds_kernel<40, 256, true, true, false, strata::kernels::kTcHotMaxCnt>, gl_dn, dim3(256), sh_dn, s,
                            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else
 #endif
-                launch_pdl(native_down_lds_kernel<40, 256, true, false, false, 4>, gl_dn, dim3(256), sh_dn, s,
+                launch_pdl(native_down_lds_kernel<40, 256, true, false, false, strata::kernels::kTcHotMaxCnt>, gl_dn, dim3(256), sh_dn, s,
                            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             check("native_expert_grouped/nvfp4_cold");
             strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);

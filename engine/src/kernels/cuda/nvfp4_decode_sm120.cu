@@ -1099,12 +1099,18 @@ const EnvConfig& env_config() {
         } else if (std::strcmp(v, "w4a4") == 0) {
             c.raw_mode = 2;
             c.check_in_scale = true;
-        } else if (std::strcmp(v, "2") == 0 || std::strcmp(v, "w4a4_force") == 0) {
+        } else if (std::strcmp(v, "2") == 0) {
+            c.raw_mode = 2;
+            c.check_in_scale = true;
+        } else if (std::strcmp(v, "w4a4_force") == 0) {
             c.raw_mode = 2;
         } else if (std::strcmp(v, "w4a4_all") == 0) {
             c.raw_mode = 3;
             c.check_in_scale = true;
-        } else if (std::strcmp(v, "3") == 0 || std::strcmp(v, "w4a4_all_force") == 0) {
+        } else if (std::strcmp(v, "3") == 0) {
+            c.raw_mode = 3;
+            c.check_in_scale = true;
+        } else if (std::strcmp(v, "w4a4_all_force") == 0) {
             c.raw_mode = 3;
         } else {
             c.raw_mode = 0;
@@ -1157,12 +1163,21 @@ bool launch_grouped_impl(const NativeExpertLayout& L, const unsigned long long* 
     if (cap_groups <= 0 || cap_entries <= 0) return true;
 
     const bool hot_only = (mode == 2) && allow_hot_cold && (scratch != nullptr);
+    if (mode == 2 && !hot_only) {
+        // Hot/Cold mode must not silently escalate to full W4A4 (different numerics, no input_scale
+        // guarantee). Refuse so the caller runs the lossless W4A8 path instead. Explicit even though
+        // the entry already zeroed it, so future callers that forget to init stay safe.
+        if (ran_hot_only != nullptr) *ran_hot_only = false;
+        return false;
+    }
     if (ran_hot_only != nullptr) *ran_hot_only = hot_only;
 
-    const int min_cnt = hot_only ? 5 : 1;
-    const int max_tiles = hot_only ? (int) (cap_entries / 5) : (int) cap_entries;
-    if (hot_only && max_tiles <= 0) {
-        return true;  // All entries must be cold (cnt <= 4); caller handles cold-only path.
+    const int min_cnt = hot_only ? kTcHotMinCnt : 1;
+    // kTcMaxTilesDiv is a provable upper bound on the real tile count; the builder drops
+    // tiles past it silently, so never tighten it without re-proving the invariant in the header.
+    const int max_tiles = hot_only ? (int) (cap_entries / kTcMaxTilesDiv) : (int) cap_entries;
+    if (hot_only && (max_tiles <= 0 || cap_entries < kTcHotMinCnt)) {
+        return true;  // No group can reach the hot threshold (cnt <= kTcHotMaxCnt); caller handles the cold-only path.
     }
 
     const size_t h_row_bytes = (size_t) (L.n_ff / 64) * kTcActBlk;
