@@ -1628,7 +1628,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 }
 
 #if !defined(__HIPCC__)
-// ---- STRATA_Q8_V70=1 (opt-in, Volta sm_70 only): the dense Q8_0 GEMV of 2..4 columns with its block loop unrolled.
+// ---- STRATA_Q8_V70=1 (opt-in, Volta sm_70 and Turing sm_75): the dense Q8_0 GEMV of 2..4 columns, block loop unrolled.
 // The default multi-column kernel (native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NCOLS, WARPS, 2>) walks a row's
 // blocks in a loop whose trip count is only known at run time, so a thread has one block of weights in flight at a time;
 // with the 34-byte blocks (16-bit loads) a V100 reads Flash-Next's 6144 -> 2560 projections (ssm_out, attn_output) at
@@ -1637,15 +1637,15 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // 32 it, the same two ints), adds F::apply's values in the same order per (column, row), and the cross-warp sum and xor
 // tree are the default's, so every output is bitwise the default kernel's (and so a single-column call's).
 // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
-// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 only (an
-// empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0).
+// reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70 and sm_75 only
+// (an empty kernel elsewhere, never launched: q8_v70_on asks for compute capability 7.0 or 7.5).
 template<typename F, int NCOLS, int NIT>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
                               int n_in, int n_out) {
     static_assert(F::BPI == 32 && F::T == 4, "the Q8_0 traits' thread layout");
     static_assert(NCOLS >= 2 && NCOLS <= 4 && NIT >= 2 && NIT <= 8, "q8_v70_launch's instantiations");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 750
     (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
 #else
     constexpr int ROWS = 2;
@@ -1701,7 +1701,7 @@ bool q8_v70_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && maj == 7 && mnr == 0 ? 2 : 1;
+        per_dev[dev] = ok && maj == 7 && (mnr == 0 || mnr == 5) ? 2 : 1;
         if (per_dev[dev] == 2) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
                                                     "(bitwise the default kernel)\n", dev);
     }
