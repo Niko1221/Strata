@@ -1,0 +1,65 @@
+// dspark_score_512_sk6.comp - port of ink_metal_dspark.metal:dspark_score_512_sk6
+// grid (16,1,1), 256 threads. S6_K unembed rows: 1782 B/row, 9 superb * 198 B.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer W8 { uint8_t w[]; };
+layout(set=0, binding=1) readonly buffer Corr { float corr[]; };
+layout(set=0, binding=2) readonly buffer CandV { float cv[]; };
+layout(set=0, binding=3) readonly buffer CandI { int ci[]; };
+layout(set=0, binding=4) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=5) writeonly buffer PartI { int pi[]; };
+
+shared float sh_v[8];
+shared int sh_i[8];
+
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int c0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    const uint rowb = 9u * 198u;
+    float vals[4];
+    int ids[4];
+    for (int r = 0; r < 4; ++r) {
+        const int id = ci[c0 + r];
+        ids[r] = id;
+        const uint rp = uint(id) * rowb;
+        float acc = 0.0;
+        for (int unit = int(lane); unit < 288; unit += 32) {
+            const int sbi = unit >> 5, u = unit & 31, g = u >> 3, j = (g << 6) + ((u & 7) << 3);
+            const uint blk = rp + uint(sbi) * 198u;
+            const uint s16 = uint(w[blk]) | (uint(w[blk + 1]) << 8);
+            const float eff = unpackFloat2x16(s16).x * (float(w[blk + 2 + uint(g)]) * (1.0 / 255.0));
+            const uint pl = blk + 6u;
+            const uint jh = uint(j) >> 1;
+            const uint lo = uint(w[pl + jh]) | (uint(w[pl + jh + 1]) << 8);
+            const uint hi = uint(w[pl + jh + 2]) | (uint(w[pl + jh + 3]) << 8);
+            const uint hh = uint(w[pl + 128u + (uint(j) >> 2)]) | (uint(w[pl + 128u + (uint(j) >> 2) + 1]) << 8);
+            const vec4 w0 = vec4(float((lo & 15u) | ((hh & 3u) << 4)),
+                                 float(((lo >> 4) & 15u) | (((hh >> 2) & 3u) << 4)),
+                                 float(((lo >> 8) & 15u) | (((hh >> 4) & 3u) << 4)),
+                                 float((lo >> 12) | (((hh >> 6) & 3u) << 4))) - 31.5;
+            const vec4 w1 = vec4(float((hi & 15u) | (((hh >> 8) & 3u) << 4)),
+                                 float(((hi >> 4) & 15u) | (((hh >> 10) & 3u) << 4)),
+                                 float(((hi >> 8) & 15u) | (((hh >> 12) & 3u) << 4)),
+                                 float((hi >> 12) | (((hh >> 14) & 3u) << 4))) - 31.5;
+            const uint xb = uint(sbi) * 256u + uint(j);
+            const vec4 x0 = vec4(corr[xb], corr[xb + 1], corr[xb + 2], corr[xb + 3]);
+            const vec4 x1 = vec4(corr[xb + 4], corr[xb + 5], corr[xb + 6], corr[xb + 7]);
+            acc = fma(eff, dot(w0, x0) + dot(w1, x1), acc);
+        }
+        vals[r] = cv[c0 + r] + simd_sum(acc);
+    }
+    if (lane == 0) {
+        float bv = vals[0]; int bi = ids[0];
+        for (int r = 1; r < 4; ++r)
+            if (vals[r] > bv || (vals[r] == bv && ids[r] < bi)) { bv = vals[r]; bi = ids[r]; }
+        sh_v[sg] = bv; sh_i[sg] = bi;
+    }
+    barrier();
+    if (tid == 0) {
+        float bv = sh_v[0]; int bi = sh_i[0];
+        for (int s = 1; s < 8; ++s)
+            if (sh_v[s] > bv || (sh_v[s] == bv && sh_i[s] < bi)) { bv = sh_v[s]; bi = sh_i[s]; }
+        pv[gl_WorkGroupID.x] = bv; pi[gl_WorkGroupID.x] = bi;
+    }
+}

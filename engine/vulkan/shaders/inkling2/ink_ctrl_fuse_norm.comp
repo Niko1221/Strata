@@ -1,0 +1,23 @@
+// ink_ctrl_fuse_norm.comp - grid (M,1,1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=1) readonly buffer MsgB { float msg[]; };
+layout(set=0, binding=2) readonly buffer SgB { float sg[]; };
+layout(set=0, binding=3) readonly buffer SfB { float sf[]; };
+layout(set=0, binding=4) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=5) buffer OutB { float outb[]; };
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = uint(m) * INK_D;
+    float ss = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float v = (1.0 - tanh(clamp(sf[off + d], -15.0, 15.0))) * cur[off + d]
+                      + tanh(clamp(sg[off + d], -15.0, 15.0)) * msg[off + d];
+        outb[off + d] = v;
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    for (uint d = tid; d < INK_D; d += 256) outb[off + d] = outb[off + d] * inv * nw[d];
+}

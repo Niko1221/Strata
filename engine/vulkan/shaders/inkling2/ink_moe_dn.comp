@@ -1,0 +1,52 @@
+// ink_moe_dn.comp - mixed-codec MoE down projection. grid (144, n_uniq), 256 thr.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+void main() {
+    const int yy = int(gl_WorkGroupID.y);
+    if (yy >= int(meta[0])) return;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int rp = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (rp >= 1152) return;
+
+    const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
+    const uint dn_code = ED_DN(exb, e);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint dn_off = ED_DNOFF(exb, e);
+
+    for (int t0 = 0; t0 < n; t0 += MOE_TB) {
+        const int mm = min(MOE_TB, n - t0);
+        uint pid[MOE_TB];
+        float a0[MOE_TB], a1[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) {
+            pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+            a0[i] = 0.0; a1[i] = 0.0;
+        }
+        if (dn_code == 15u)
+            sf4_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+        else if (dn_code == 16u)
+            mx8_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+        else if (dn_code == 20u)
+            gguf_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+        else
+            sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float v0 = simd_sum(a0[i]);
+            const float v1 = simd_sum(a1[i]);
+            if (lane == 0) {
+                const float rw = topk_w[pid[i]];
+                const uint yb = pid[i] * 2304 + uint(2 * rp);
+                y_pairs[yb] = v0 * rw;
+                y_pairs[yb + 1] = v1 * rw;
+            }
+        }
+    }
+}

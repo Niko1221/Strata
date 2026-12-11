@@ -1,0 +1,82 @@
+// dspark_block_attn.comp - port of ink_metal_dspark.metal:dspark_block_attn
+// grid (8, 24, 1), 128 threads (4 SGs x 32 lanes, 4 dims/lane). Online softmax
+// over [ctx_kv | draft_kv], non-causal.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer QB { float qb[]; };
+layout(set=0, binding=1) readonly buffer KD { float kd[]; };
+layout(set=0, binding=2) readonly buffer VD { float vd[]; };
+layout(set=0, binding=3) readonly buffer CK { float16_t ck[]; };
+layout(set=0, binding=4) readonly buffer CV { float16_t cv[]; };
+layout(set=0, binding=5) writeonly buffer OB { float ob[]; };
+layout(push_constant) uniform PC {
+    int slot; int apos; int is_swa; int swa_win; int kv_stride;
+} pc;
+
+shared float sh_m[4];
+shared float sh_l[4];
+shared float sh_o[4 * INK_HD];
+
+#define LD4(b, off) vec4(b[off], b[(off)+1], b[(off)+2], b[(off)+3])
+#define LD4H(b, off) vec4(float(b[off]), float(b[(off)+1]), float(b[(off)+2]), float(b[(off)+3]))
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int b = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const int kh = h / 3;
+    const float scale = 0.08838834764831845;
+    const uint qoff = (uint(b) * uint(INK_NH) + uint(h)) * INK_HD + lane * 4u;
+    const vec4 qv = LD4(qb, qoff) * scale;
+
+    const int c0 = (pc.is_swa != 0) ? max(0, pc.apos - pc.swa_win + 1) : 0;
+    const int n_ctx = max(0, pc.apos - c0);
+    const int total_k = n_ctx + 8;
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    vec4 o_acc = vec4(0.0);
+
+    const uint slot_base = uint(uint(pc.slot)) * uint(uint(pc.kv_stride));
+    for (int idx = int(sg); idx < total_k; idx += 4) {
+        vec4 kv, vv;
+        if (idx < n_ctx) {
+            const int pp = (c0 + idx) % pc.kv_stride;
+            const uint off = ((slot_base + uint(uint(pp))) * INK_NKV + uint(kh)) * INK_HD + lane * 4u;
+            kv = LD4H(ck, off);
+            vv = LD4H(cv, off);
+        } else {
+            const int db = idx - n_ctx;
+            const uint off = (uint(db) * INK_NKV + uint(kh)) * INK_HD + lane * 4u;
+            kv = LD4(kd, off);
+            vv = LD4(vd, off);
+        }
+        const float sc = simd_sum(dot(qv, kv));
+        const float mn = max(m_max, sc);
+        const float corr = exp(m_max - mn);
+        const float p = exp(sc - mn);
+        l_sum = l_sum * corr + p;
+        m_max = mn;
+        o_acc = o_acc * corr + p * vv;
+    }
+
+    if (lane == 0) { sh_m[sg] = m_max; sh_l[sg] = l_sum; }
+    sh_o[sg * INK_HD + lane * 4u + 0] = o_acc.x;
+    sh_o[sg * INK_HD + lane * 4u + 1] = o_acc.y;
+    sh_o[sg * INK_HD + lane * 4u + 2] = o_acc.z;
+    sh_o[sg * INK_HD + lane * 4u + 3] = o_acc.w;
+    barrier();
+
+    if (sg == 0) {
+        const float gm = max(max(sh_m[0], sh_m[1]), max(sh_m[2], sh_m[3]));
+        float gl = 0.0;
+        vec4 go = vec4(0.0);
+        for (int s = 0; s < 4; ++s) {
+            const float w = exp(sh_m[s] - gm);
+            gl += sh_l[s] * w;
+            go += vec4(sh_o[s * INK_HD + lane * 4u], sh_o[s * INK_HD + lane * 4u + 1],
+                       sh_o[s * INK_HD + lane * 4u + 2], sh_o[s * INK_HD + lane * 4u + 3]) * w;
+        }
+        const uint oo = (uint(b) * uint(INK_NH) + uint(h)) * INK_HD + lane * 4u;
+        go *= (1.0 / gl);
+        ob[oo] = go.x; ob[oo + 1] = go.y; ob[oo + 2] = go.z; ob[oo + 3] = go.w;
+    }
+}

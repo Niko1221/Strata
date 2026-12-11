@@ -959,8 +959,21 @@ public:
         };
 
         // Prelude: physical layers 0..5
+        FILE* vdump = nullptr;
+        int vdump_n = 0;
+        if (const char* vp = std::getenv("INK_CPU_VISIT_DUMP")) {
+            vdump = std::fopen(vp, "wb");
+            if (vdump) {
+                int nv = 48, bb = B, dd = D;
+                std::fwrite(&nv, 4, 1, vdump); std::fwrite(&bb, 4, 1, vdump); std::fwrite(&dd, 4, 1, vdump);
+            }
+        }
+        auto maybe_dump = [&]() {
+            if (vdump) { std::fwrite(cur.data(), 4, cur.size(), vdump); ++vdump_n; }
+        };
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, 0, nullptr)) return false;
+            maybe_dump();
         }
 
         // Looped Core: physical layers 6..17 x 3 passes
@@ -989,13 +1002,16 @@ public:
                     msgs_ptr = &msgs;
                 }
                 if (!run_visit(ip, p_idx, msgs_ptr)) return false;
+                maybe_dump();
             }
         }
 
         // Coda: physical layers 18..23
         for (int ip = c_.core_end; ip < c_.n_phys; ++ip) {
             if (!run_visit(ip, 0, nullptr)) return false;
+            maybe_dump();
         }
+        if (vdump) { std::fclose(vdump); fprintf(stderr, "[visit-dump cpu] %d visits B=%d D=%d\n", vdump_n, B, D); }
 
         // 3. Output depth mix + output_norm
         const auto& out_q = trunk_f32_.at("model.llm.attn_res.output_query");
@@ -1010,6 +1026,9 @@ public:
             rms_norm_f32(h_out.data(), out_nw.data(), h_norm.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
         }
         maybe_tap(c_.n_visits, h_norm);
+        if (const char* vp = std::getenv("INK_CPU_VISIT_DUMP")) {
+            if (FILE* vf = std::fopen(vp, "ab")) { std::fwrite(h_norm.data(), 4, h_norm.size(), vf); std::fclose(vf); }
+        }
 
         // Update slot seq_len and DSpark context cache
         for (int b = 0; b < B; ++b) {

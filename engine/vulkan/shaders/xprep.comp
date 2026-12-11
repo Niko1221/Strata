@@ -1,0 +1,58 @@
+// engine/vulkan/shaders/xprep.comp - GLSL port of kernels/units.metal:xprep.
+// One thread per 16 consecutive values of one token row:
+//   XP = [4 kinds][n_tok][n] floats, then S16 [n_tok][n / 16] floats.
+// When XH16 (spec const 0): three f16 planes after S16, as in
+// quant.metal:put_x16 - raw, x*4^-(i%4), x*2^-8 at odd i - packed into xp's
+// tail (xp is declared uint so both float and half writes land byte-exact).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) buffer XP { uint xp[]; };
+
+layout(push_constant) uniform Args {
+    uint n;
+    uint n_tok;
+};
+
+layout(constant_id = 0) const uint XH16 = 0;  // bool spec consts can't come from VkSpecializationInfo data
+
+void main() {
+    const uint per = n / 16;
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= per * n_tok) return;
+    const uint t = gid / per, i = gid % per;
+    const uint base = t * n + 16 * i;
+    const uint plane = n_tok * n;
+    float v[16];
+    for (int j = 0; j < 16; ++j) v[j] = uintBitsToFloat(x[base + j]);
+    float s0 = 0.0, s1 = 0.0;
+    for (int j = 0; j < 16; j += 2) { s0 += v[j]; s1 += v[j + 1]; }
+    const float q2s[8] = float[8](1.0, 0.25, 0.0625, 0.015625, 0.00390625,
+                                  0.0009765625, 0.000244140625, 0.00006103515625);
+    const float p4s[4] = float[4](1.0, 0.00390625, 1.52587890625e-05,
+                                  5.9604644775390625e-08);
+    for (int j = 0; j < 16; ++j) {
+        xp[base + j] = floatBitsToUint(v[j]);
+        xp[plane + base + j] = floatBitsToUint(v[j] * q2s[j & 7]);
+        xp[2 * plane + base + j] = floatBitsToUint(v[j] * p4s[j & 3]);
+        xp[3 * plane + base + j] =
+            floatBitsToUint((j & 1) != 0 ? v[j] * 0.00390625 : v[j]);
+    }
+    xp[4 * plane + t * per + i] = floatBitsToUint(s0 + s1);
+
+    if (XH16 != 0u) {
+        // xh[0] is a half* over xp + 4*plane + plane/16 (float elements)
+        // -> in uint-element units, half index base xh0 = (4*plane + plane/16)*2
+        const uint xh0 = (4 * plane + plane / 16) * 2;
+        const float q2b[4] = float[4](1.0, 0.25, 0.0625, 0.015625);
+        for (int j = 0; j < 16; j += 2) {
+            xp[(xh0 + base + j) >> 1] = packHalf2x16(vec2(v[j], v[j + 1]));
+            xp[(xh0 + plane + base + j) >> 1] =
+                packHalf2x16(vec2(v[j] * q2b[j & 3], v[j + 1] * q2b[(j + 1) & 3]));
+            xp[(xh0 + 2 * plane + base + j) >> 1] =
+                packHalf2x16(vec2(v[j], v[j + 1] * 0.00390625));
+        }
+    }
+}

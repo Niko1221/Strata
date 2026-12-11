@@ -1,0 +1,147 @@
+// ink_relpos_gqa_splitk.comp - grid (M, 8, S_PARTS=8), 128 threads (4 sgs).
+// GQA-grouped 3-Q-per-KV split-K. Sinks deferred to the reduce kernel.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer QB { float qb[]; };
+layout(set=0, binding=1) readonly buffer RB { float rb[]; };
+layout(set=0, binding=2) readonly buffer RelT { float16_t rt[]; };
+layout(set=0, binding=3) readonly buffer KC { float16_t kc[]; };
+layout(set=0, binding=3) readonly buffer KC8 { uint8_t kc8[]; };
+layout(set=0, binding=4) readonly buffer VC { float16_t vc[]; };
+layout(set=0, binding=4) readonly buffer VC8 { uint8_t vc8[]; };
+layout(set=0, binding=5) readonly buffer SlotIds { int sl[]; };
+layout(set=0, binding=6) readonly buffer PosB { int pos[]; };
+layout(set=0, binding=7) writeonly buffer PartO { float po[]; };
+layout(set=0, binding=8) writeonly buffer PartML { float pm[]; };
+layout(push_constant) uniform PCA { InkAttnArgs A; } pc;
+
+#define S_PARTS 8
+shared float sh_m[3][4];
+shared float sh_l[3][4];
+shared float sh_o[3][4 * INK_HD];
+shared float sh_r[3][16];
+#ifdef INK_KV_FP8_PATH
+// e4m3 has 256 values: a shared LUT turns the per-element decode (a branchy
+// exponent/mantissa expansion) into one shared load.
+shared float sh_fp8lut[256];
+#endif
+
+vec4 load_k4(uint off, uint lane) {
+#ifdef INK_KV_FP8_PATH
+    if (pc.A.kv_fp8 != 0) {
+        const uint b = off + uint(lane) * 4;
+        return vec4(sh_fp8lut[uint(kc8[b])], sh_fp8lut[uint(kc8[b+1])],
+                    sh_fp8lut[uint(kc8[b+2])], sh_fp8lut[uint(kc8[b+3])]);
+    }
+#endif
+    return vec4(float(kc[off + lane*4]), float(kc[off + lane*4+1]),
+                float(kc[off + lane*4+2]), float(kc[off + lane*4+3]));
+}
+vec4 load_v4(uint off, uint lane) {
+#ifdef INK_KV_FP8_PATH
+    if (pc.A.kv_fp8 != 0) {
+        const uint b = off + uint(lane) * 4;
+        return vec4(sh_fp8lut[uint(vc8[b])], sh_fp8lut[uint(vc8[b+1])],
+                    sh_fp8lut[uint(vc8[b+2])], sh_fp8lut[uint(vc8[b+3])]);
+    }
+#endif
+    return vec4(float(vc[off + lane*4]), float(vc[off + lane*4+1]),
+                float(vc[off + lane*4+2]), float(vc[off + lane*4+3]));
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
+    const uint lane = (gl_LocalInvocationIndex & 31u);
+    const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y), sp = int(gl_WorkGroupID.z);
+    const int h0 = kh * 3;
+    const int slot = sl[m];
+    const int qpos = pos[m];
+    if (sg < 3 && lane < 16) {
+        sh_r[sg][lane] = rb[(uint(uint(m)) * INK_NH + uint(h0 + int(sg))) * INK_DREL + lane];
+    }
+#ifdef INK_KV_FP8_PATH
+    sh_fp8lut[gl_LocalInvocationIndex] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex);
+    sh_fp8lut[gl_LocalInvocationIndex + 128u] = ops_fp8_e4m3_to_f32(gl_LocalInvocationIndex + 128u);
+#endif
+    barrier();
+    const uint hb0 = (uint(uint(m)) * INK_NH + uint(h0)) * INK_HD;
+    const vec4 q0 = vec4(qb[hb0 + lane*4], qb[hb0+lane*4+1], qb[hb0+lane*4+2], qb[hb0+lane*4+3]) * pc.A.scale;
+    const vec4 q1 = vec4(qb[hb0+INK_HD + lane*4], qb[hb0+INK_HD+lane*4+1], qb[hb0+INK_HD+lane*4+2], qb[hb0+INK_HD+lane*4+3]) * pc.A.scale;
+    const vec4 q2 = vec4(qb[hb0+2*INK_HD + lane*4], qb[hb0+2*INK_HD+lane*4+1], qb[hb0+2*INK_HD+lane*4+2], qb[hb0+2*INK_HD+lane*4+3]) * pc.A.scale;
+    const int k_lo = (pc.A.is_swa != 0) ? max(0, qpos - pc.A.swa_win + 1) : 0;
+    const int k_hi = qpos + 1;
+    const int k_tot = k_hi - k_lo;
+    const int chunk = (k_tot + S_PARTS - 1) / S_PARTS;
+    const int p_start = k_lo + sp * chunk;
+    const int p_end = min(k_hi, p_start + chunk);
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0;
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+    const uint slot_kv_base = uint(uint(slot)) * uint(uint(pc.A.kv_stride));
+    const int kv_stride = pc.A.kv_stride;
+    const int k_init = p_start + int(sg);
+    int kidx = (pc.A.is_swa != 0 && k_init < p_end) ? (k_init % kv_stride) : k_init;
+    for (int k = k_init; k < p_end; k += 4) {
+        const uint kv_off = ((slot_kv_base + uint(uint(kidx))) * INK_NKV + uint(kh)) * INK_HD;
+        const vec4 kv = load_k4(kv_off, lane);
+        const vec4 vv = load_v4(kv_off, lane);
+        const int dist = min(qpos - k, pc.A.rel_extent);
+        const float rp = (lane < 16) ? float(rt[uint(uint(dist)) * 16 + lane]) : 0.0;
+        {
+            const float sc = sg32_sum(dot(q0, kv)) + sg32_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0);
+            const float mn = max(m0, sc);
+            const float corr = exp(m0 - mn);
+            const float p = exp(sc - mn);
+            l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
+        }
+        {
+            const float sc = sg32_sum(dot(q1, kv)) + sg32_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0);
+            const float mn = max(m1, sc);
+            const float corr = exp(m1 - mn);
+            const float p = exp(sc - mn);
+            l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
+        }
+        {
+            const float sc = sg32_sum(dot(q2, kv)) + sg32_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0);
+            const float mn = max(m2, sc);
+            const float corr = exp(m2 - mn);
+            const float p = exp(sc - mn);
+            l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
+        }
+        kidx += 4;
+        if (pc.A.is_swa != 0 && kidx >= kv_stride) kidx -= kv_stride;
+    }
+    if (lane == 0) {
+        sh_m[0][sg] = m0; sh_l[0][sg] = l0;
+        sh_m[1][sg] = m1; sh_l[1][sg] = l1;
+        sh_m[2][sg] = m2; sh_l[2][sg] = l2;
+    }
+    const uint ob0 = sg * INK_HD + lane * 4;
+    sh_o[0][ob0] = o0.x; sh_o[0][ob0+1] = o0.y; sh_o[0][ob0+2] = o0.z; sh_o[0][ob0+3] = o0.w;
+    sh_o[1][ob0] = o1.x; sh_o[1][ob0+1] = o1.y; sh_o[1][ob0+2] = o1.z; sh_o[1][ob0+3] = o1.w;
+    sh_o[2][ob0] = o2.x; sh_o[2][ob0+1] = o2.y; sh_o[2][ob0+2] = o2.z; sh_o[2][ob0+3] = o2.w;
+    barrier();
+    if (sg < 3) {
+        const int qi = int(sg);
+        const int h = h0 + qi;
+        const float gm = max(max(sh_m[qi][0], sh_m[qi][1]), max(sh_m[qi][2], sh_m[qi][3]));
+        float gl = 0.0;
+        vec4 go = vec4(0.0);
+        if (gm > -1e29) {
+            for (int s = 0; s < 4; ++s) {
+                const float w = (sh_m[qi][s] > -1e29) ? exp(sh_m[qi][s] - gm) : 0.0;
+                gl += sh_l[qi][s] * w;
+                go += vec4(sh_o[qi][s*INK_HD + lane*4], sh_o[qi][s*INK_HD + lane*4+1],
+                           sh_o[qi][s*INK_HD + lane*4+2], sh_o[qi][s*INK_HD + lane*4+3]) * w;
+            }
+        }
+        const uint pidx = (uint(uint(m)) * INK_NH + uint(uint(h))) * S_PARTS + uint(uint(sp));
+        po[pidx * INK_HD + lane*4] = go.x;
+        po[pidx * INK_HD + lane*4+1] = go.y;
+        po[pidx * INK_HD + lane*4+2] = go.z;
+        po[pidx * INK_HD + lane*4+3] = go.w;
+        if (lane == 0) {
+            pm[pidx * 2 + 0] = gm;
+            pm[pidx * 2 + 1] = gl;
+        }
+    }
+}

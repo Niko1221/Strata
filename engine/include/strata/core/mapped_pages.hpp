@@ -18,6 +18,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -31,7 +32,12 @@ inline bool keep_mapped_pages() {
 // Returns the number of bytes handed back (0 when off, too small, or the OS call failed).
 inline size_t release_mapped_pages(const void* p, size_t n) noexcept {
     if (!p || n == 0 || keep_mapped_pages()) return 0;
+#ifdef _WIN32
     constexpr uintptr_t kPage = 4096;
+#else
+    // 16 KiB on Apple silicon Linux kernels: madvise refuses a range that is only 4 KiB aligned there
+    static const uintptr_t kPage = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+#endif
     const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + kPage - 1) & ~(kPage - 1);
     const uintptr_t e = (reinterpret_cast<uintptr_t>(p) + n) & ~(kPage - 1);
     if (e <= b) return 0;

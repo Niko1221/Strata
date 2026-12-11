@@ -1,0 +1,112 @@
+// ink_logits_top128_reduce.comp - merge the 16 exact partition top-128 lists of a row into its exact top-K (K<=128).
+// grid (M,1,1), 256 threads. Every token of the row's top-K is in its partition's top-128, so the K best of the
+// 2048 candidates are the row's top-K. Same order and the same key / id threshold search as the partition kernel.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PId { int pid[]; };
+layout(set=0, binding=1) readonly buffer PVal { float pvl[]; };
+layout(set=0, binding=2) readonly buffer PFin { uint8_t pf[]; };
+layout(set=0, binding=3) writeonly buffer OId { int oid[]; };
+layout(set=0, binding=4) writeonly buffer OVal { float ov[]; };
+layout(set=0, binding=5) writeonly buffer OFin { uint8_t of_[]; };
+layout(push_constant) uniform PC { int K; } pc;
+
+const int TK = 128, NC = 16 * TK, PER = NC / 256;
+shared uint sh_cnt[64];   // one per subgroup: 256 threads in subgroups of 4 or more
+shared uint sh_n;
+shared uint sh_key[TK];
+shared int sh_id[TK];
+shared float sh_val[TK];
+
+uint okey(float v) {
+    const uint u = floatBitsToUint(v == 0.0 ? 0.0 : v);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+uint block_sum(uint c) {
+    c = sg32_sum(c);
+    if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_cnt[(gl_LocalInvocationIndex >> 5u)] = c;
+    barrier();
+    uint t = 0u;
+    for (uint s = 0u; s < ((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z) / 32u); ++s) t += sh_cnt[s];
+    barrier();
+    return t;
+}
+
+bool before(uint ka, int ia, uint kb, int ib) { return ka > kb || (ka == kb && uint(ia) < uint(ib)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m = gl_WorkGroupID.x;
+    const int K = min(pc.K, TK);
+
+    // Each thread holds PER candidates; an empty one has id -1 and key 0 (below every finite logit).
+    uint key[PER]; int id[PER]; float val[PER];
+    uint n = 0u;
+    for (int e = 0; e < PER; ++e) {
+        const uint q = m * uint(NC) + uint(e) * 256u + tid;
+        id[e] = pid[q]; val[e] = pvl[q];
+        key[e] = id[e] >= 0 ? okey(val[e]) : 0u;
+        if (id[e] >= 0) ++n;
+    }
+    const uint total = block_sum(n);
+
+    uint T = 0u;
+    int J = 1 << 30;
+    if (total > uint(K)) {
+        for (int b = 31; b >= 0; --b) {
+            const uint cand = T | (1u << uint(b));
+            uint c = 0u;
+            for (int e = 0; e < PER; ++e) if (id[e] >= 0 && key[e] >= cand) ++c;
+            if (block_sum(c) >= uint(K)) T = cand;
+        }
+        uint gt = 0u;
+        for (int e = 0; e < PER; ++e) if (id[e] >= 0 && key[e] > T) ++gt;
+        const uint need = uint(K) - block_sum(gt);
+        int X = -1;
+        for (int b = 29; b >= 0; --b) {
+            const int cand = X + (1 << b);
+            uint c = 0u;
+            for (int e = 0; e < PER; ++e) if (id[e] >= 0 && key[e] == T && id[e] <= cand) ++c;
+            if (block_sum(c) < need) X = cand;
+        }
+        J = X + 1;
+    }
+
+    if (tid == 0u) sh_n = 0u;
+    if (tid < uint(TK)) { sh_key[tid] = 0u; sh_id[tid] = -1; sh_val[tid] = -1e30; }
+    barrier();
+    for (int e = 0; e < PER; ++e) {
+        if (id[e] >= 0 && (key[e] > T || (key[e] == T && id[e] <= J))) {
+            const uint slot = atomicAdd(sh_n, 1u);
+            if (slot < uint(TK)) { sh_key[slot] = key[e]; sh_id[slot] = id[e]; sh_val[slot] = val[e]; }
+        }
+    }
+    barrier();
+
+    for (uint k = 2u; k <= uint(TK); k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            if (tid < uint(TK)) {
+                const uint o = tid ^ j;
+                if (o > tid) {
+                    const bool asc = (tid & k) == 0u;
+                    const bool swap = asc ? before(sh_key[o], sh_id[o], sh_key[tid], sh_id[tid])
+                                          : before(sh_key[tid], sh_id[tid], sh_key[o], sh_id[o]);
+                    if (swap) {
+                        const uint tk = sh_key[tid]; sh_key[tid] = sh_key[o]; sh_key[o] = tk;
+                        const int ti = sh_id[tid]; sh_id[tid] = sh_id[o]; sh_id[o] = ti;
+                        const float tv = sh_val[tid]; sh_val[tid] = sh_val[o]; sh_val[o] = tv;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    const uint ob = m * uint(pc.K);
+    if (tid < uint(K)) { oid[ob + tid] = sh_id[tid]; ov[ob + tid] = sh_val[tid]; }
+    if (tid == 0u) {
+        uint8_t fin = uint8_t(1);
+        for (int p = 0; p < 16; ++p) if (pf[m * 16u + uint(p)] == uint8_t(0)) fin = uint8_t(0);
+        of_[m] = fin;
+    }
+}

@@ -1,0 +1,33 @@
+// dspark_ctx_kv_store_tree.comp - port of ink_metal_dspark.metal:dspark_ctx_kv_store_tree
+// grid (M, 8, 1), 128 threads. dst = tree_k/v[m] (no slot/kv_stride).
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer KIn { float ki[]; };
+layout(set=0, binding=1) readonly buffer VIn { float vi[]; };
+layout(set=0, binding=2) readonly buffer KNW { float knw[]; };
+layout(set=0, binding=3) writeonly buffer TK { float16_t tk[]; };
+layout(set=0, binding=4) writeonly buffer TV { float16_t tv[]; };
+layout(set=0, binding=5) readonly buffer PosB { int pos[]; };
+layout(push_constant) uniform PC { float theta; } pc;
+
+shared float kn[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const int p = pos[m];
+    const uint src = (uint(m) * INK_NKV + uint(kh)) * INK_HD;
+    const float kv = ki[src + tid];
+    const float inv = inversesqrt(ops_tg_sum(kv * kv, tid, 128u) / float(INK_HD) + INK_RMS_EPS);
+    kn[tid] = kv * inv * knw[tid];
+    barrier();
+    const uint dst = (uint(m) * INK_NKV + uint(kh)) * INK_HD;
+    if (tid < 64) {
+        const float freq = 1.0 / pow(pc.theta, float(2 * tid) / float(INK_HD));
+        const float ang = float(p) * freq;
+        const float cs = cos(ang), sn = sin(ang);
+        const float x0 = kn[tid], x1 = kn[tid + 64];
+        tk[dst + tid]      = float16_t(x0 * cs - x1 * sn);
+        tk[dst + tid + 64] = float16_t(x0 * sn + x1 * cs);
+    }
+    tv[dst + tid] = float16_t(vi[src + tid]);
+}

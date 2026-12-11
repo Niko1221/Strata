@@ -1,0 +1,71 @@
+// ink_attn_res_mix_norm.comp - port of ink_metal_ops.metal:ink_attn_res_mix_norm
+// norm_w0/w1/w2 chosen by query index (Metal passed 3 pointers, one per query).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Blocks { float blk[]; };
+layout(set=0, binding=1) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=2) readonly buffer Queries { float qv[]; };
+layout(set=0, binding=3) readonly buffer NW0 { float nw0[]; };
+layout(set=0, binding=4) readonly buffer NW1 { float nw1[]; };
+layout(set=0, binding=5) readonly buffer NW2 { float nw2[]; };
+layout(set=0, binding=6) buffer OutB { float outb[]; };
+layout(push_constant) uniform PC {
+    int n_blocks; int block_stride; int M_stride; int n_queries;
+} pc;
+
+shared float inv_s[8];
+shared float probs[4][8];
+
+float state_at(int s, uint m, uint d) {
+    return (s < pc.n_blocks)
+        ? blk[uint(s) * uint(uint(pc.block_stride)) + uint(m) * INK_D + d]
+        : cur[uint(m) * INK_D + d];
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const int S = pc.n_blocks + 1;
+    for (int s = 0; s < S; ++s) {
+        float ss = 0.0;
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float v = state_at(s, m, d);
+            ss += v * v;
+        }
+        const float tot = ops_tg_sum(ss, tid, 256u);
+        if (tid == 0) inv_s[s] = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
+    }
+    barrier();
+    const float inv_sqrt_d = 1.0 / 48.0;
+    for (int qq = 0; qq < pc.n_queries; ++qq) {
+        const uint qb = uint(qq) * INK_D;
+        for (int s = 0; s < S; ++s) {
+            float dt = 0.0;
+            for (uint d = tid; d < INK_D; d += 256) dt += state_at(s, m, d) * qv[qb + d];
+            const float score = ops_tg_sum(dt, tid, 256u) * inv_s[s] * inv_sqrt_d;
+            if (tid == 0) probs[qq][s] = score;
+        }
+        barrier();
+        if (tid == 0) {
+            float mx = -1e30;
+            for (int s = 0; s < S; ++s) mx = max(mx, probs[qq][s]);
+            float sum = 0.0;
+            for (int s = 0; s < S; ++s) { probs[qq][s] = exp(probs[qq][s] - mx); sum += probs[qq][s]; }
+            const float isum = 1.0 / sum;
+            for (int s = 0; s < S; ++s) probs[qq][s] *= isum * inv_s[s];
+        }
+        barrier();
+        const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
+        float ss = 0.0;
+        for (uint d = tid; d < INK_D; d += 256) {
+            float acc = 0.0;
+            for (int s = 0; s < S; ++s) acc = fma(probs[qq][s], state_at(s, m, d), acc);
+            outb[dst + d] = acc;
+            ss += acc * acc;
+        }
+        const float invn = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float nwv = (qq == 0) ? nw0[d] : ((qq == 1) ? nw1[d] : nw2[d]);
+            outb[dst + d] = outb[dst + d] * invn * nwv;
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// dspark_init_block_q8row.comp - port of ink_metal_dspark.metal:dspark_init_block_q8row
+// grid (8, 1, 1), 256 threads. embed_w aliased: f32 scales + int8 rows (one buffer).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer EmbedSc { float esc[]; };
+layout(set=0, binding=0) readonly buffer EmbedW { int8_t ew[]; };
+layout(set=0, binding=1) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=2) readonly buffer MaskE { float me[]; };
+layout(set=0, binding=3) writeonly buffer CurO { float co[]; };
+layout(push_constant) uniform PC { int anchor_tok; int V_padded; } pc;
+
+void main() {
+    const uint b = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+    const uint d0 = b * INK_D;
+    if (b == 0) {
+        const float sc = esc[pc.anchor_tok];
+        const uint r0 = uint(pc.V_padded) * 4 + uint(pc.anchor_tok) * INK_D;
+        float ss = 0.0;
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float v = float(ew[r0 + d]) * sc;
+            ss += v * v;
+        }
+        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) co[d0 + d] = float(ew[r0 + d]) * sc * inv * nw[d];
+    } else {
+        for (uint d = tid; d < INK_D; d += 256) co[d0 + d] = me[d];
+    }
+}

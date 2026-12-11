@@ -1,0 +1,64 @@
+// ink_unembed_argmax_m_q8row.comp - port of ink_metal_codecs.metal:ink_unembed_argmax_m_q8row
+// grid (nparts,1,1), 256 threads. W aliased: f32 scales [N] + int8 rows [N,K].
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WSc { float wsc[]; };
+layout(set=0, binding=0) readonly buffer W8 { int8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=3) writeonly buffer PartI { int pi[]; };
+layout(push_constant) uniform PC { int N; int K; int M; int nparts; } pc;
+
+shared float sh_v[64];
+shared int sh_i[64];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    const bool h0 = row0 < pc.N, h1 = (row0 + 1) < pc.N;
+    const float sc0 = h0 ? wsc[row0] : 0.0;
+    const float sc1 = h1 ? wsc[row0 + 1] : 0.0;
+    const uint qb = uint(pc.N) * 4u;
+    const uint w0b = qb + uint(h0 ? row0 : 0) * uint(pc.K);
+    const uint w1b = qb + uint(h1 ? (row0 + 1) : 0) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+
+    for (int m0 = 0; m0 < pc.M; m0 += 8) {
+        const int mm = min(8, pc.M - m0);
+        float a0[8] = float[8](0,0,0,0,0,0,0,0), a1[8] = float[8](0,0,0,0,0,0,0,0);
+        if (h0) {
+            for (int k = int(lane); k < K4; k += 32) {
+                const uint b0 = w0b + uint(k) * 4u, b1 = w1b + uint(k) * 4u;
+                const vec4 w0 = vec4(float(w[b0]), float(w[b0+1]), float(w[b0+2]), float(w[b0+3]));
+                const vec4 w1 = h1 ? vec4(float(w[b1]), float(w[b1+1]), float(w[b1+2]), float(w[b1+3])) : vec4(0.0);
+                for (int i = 0; i < mm; ++i) {
+                    const uint xb = uint(m0 + i) * uint(pc.K) + uint(k) * 4u;
+                    const vec4 xv = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+                    a0[i] += dot(w0, xv);
+                    if (h1) a1[i] += dot(w1, xv);
+                }
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            float bv = h0 ? (simd_sum(a0[i]) * sc0) : -1e30;
+            int bi = row0;
+            if (h1) {
+                const float v1 = simd_sum(a1[i]) * sc1;
+                if (v1 > bv) { bv = v1; bi = row0 + 1; }
+            }
+            if (lane == 0u) { sh_v[i * 8 + sg] = bv; sh_i[i * 8 + sg] = bi; }
+        }
+        barrier();
+        if (tid < uint(mm)) {
+            const int i = int(tid);
+            float tv = sh_v[i * 8 + 0]; int ti = sh_i[i * 8 + 0];
+            for (int s = 1; s < 8; ++s) {
+                const float sv = sh_v[i * 8 + s]; const int si = sh_i[i * 8 + s];
+                if (sv > tv || (sv == tv && si < ti)) { tv = sv; ti = si; }
+            }
+            pv[uint(m0 + i) * uint(pc.nparts) + gl_WorkGroupID.x] = tv;
+            pi[uint(m0 + i) * uint(pc.nparts) + gl_WorkGroupID.x] = ti;
+        }
+        barrier();
+    }
+}

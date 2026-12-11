@@ -1,0 +1,16 @@
+// dspark_score_512_reduce.comp - port of ink_metal_dspark.metal:dspark_score_512_reduce
+// grid (1,1,1): single thread reduces 16 partials -> tok_chain[slot_i]
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) writeonly buffer TokC { int tc[]; };
+layout(push_constant) uniform PC { int slot_i; } pc;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        float bv = pv[0]; int bi = pi[0];
+        for (int i = 1; i < 16; ++i)
+            if (pv[i] > bv || (pv[i] == bv && pi[i] < bi)) { bv = pv[i]; bi = pi[i]; }
+        tc[pc.slot_i] = bi;
+    }
+}

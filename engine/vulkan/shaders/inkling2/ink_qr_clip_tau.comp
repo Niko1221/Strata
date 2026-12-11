@@ -1,0 +1,30 @@
+// ink_qr_clip_tau.comp - grid (M, 24, 1), 128 threads
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) buffer QB { float qb[]; };
+layout(set=0, binding=1) readonly buffer QS { float qs[]; };
+layout(set=0, binding=2) buffer RB { float rb[]; };
+layout(set=0, binding=3) readonly buffer RS { float rs[]; };
+layout(set=0, binding=4) readonly buffer PosB { int pos[]; };
+layout(push_constant) uniform PC { int is_swa; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const float tau = (pc.is_swa != 0) ? 1.0 : log_pos_tau(pos[m]);
+    const uint qoff = (uint(uint(m)) * INK_NH + uint(h)) * INK_HD;
+    const float qv = qb[qoff + tid] * qs[h * INK_HD + tid];
+    const float qss = ops_tg_sum(qv * qv, tid, 128u);
+    const float qfac = min(1.0, 22.627416997969522 / (sqrt(qss) + 1e-6)) * tau;
+    qb[qoff + tid] = qv * qfac;
+    if (tid < 16) {
+        const uint roff = (uint(uint(m)) * INK_NH + uint(h)) * INK_DREL;
+        const float rv = rb[roff + tid] * rs[h * INK_DREL + tid];
+        float rss = rv * rv;
+        rss += subgroupShuffleXor(rss, 1);
+        rss += subgroupShuffleXor(rss, 2);
+        rss += subgroupShuffleXor(rss, 4);
+        rss += subgroupShuffleXor(rss, 8);
+        const float rfac = min(1.0, 8.0 / (sqrt(rss) + 1e-6)) * tau;
+        rb[roff + tid] = rv * rfac;
+    }
+}

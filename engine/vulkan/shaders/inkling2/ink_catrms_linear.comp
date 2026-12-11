@@ -1,0 +1,54 @@
+// ink_catrms_linear.comp - fused RMS-norm + concat + f32 GEMV for the
+// controllers' down_weight (M==1 only). Replaces ink_ctrl_cat_rms +
+// ink_linear_f32: y[row] = W[row] . [cur*invc | msg*invm] with the cat
+// vector materialized per workgroup instead of through b_cat.
+// Bit-exact with the two-dispatch pipeline: the norms reuse
+// ink_ctrl_cat_rms's identical tid-strided partials and ops_tg_sum tree;
+// each lane accumulates dot(w4, x4) over the same lane-strided chunk order
+// as ink_linear_f32's M==1 path, so every fma order is preserved.
+// grid (ceil(N/8),1,1), 256 threads = 8 subgroups, one output row each.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { float w[]; };
+layout(set=0, binding=1) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=2) readonly buffer MsgB { float msg[]; };
+layout(set=0, binding=3) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    // Phase 1: whole workgroup reduces rms(cur) and rms(msg) exactly as
+    // ink_ctrl_cat_rms (M==1 -> m=0, src_off folded into the bound range).
+    // Must run before any early-out: ops_tg_sum barriers the workgroup.
+    float ssc = 0.0, ssm = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float cv = cur[d], mv = msg[d];
+        ssc += cv * cv;
+        ssm += mv * mv;
+    }
+    const float invc = inversesqrt(ops_tg_sum(ssc, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    const float invm = inversesqrt(ops_tg_sum(ssm, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    // Phase 2: subgroup sg computes output row wg.x*8+sg with the same
+    // lane-strided vec4 chunk order as ink_linear_f32's M==1 path. The cat
+    // elements (cur*invc / msg*invm) are the same products the materialized
+    // b_cat held, so every per-lane dot term is identical.
+    const int row = int(gl_WorkGroupID.x) * 8 + int(tid >> 5);
+    if (row >= pc.N) return;
+    const uint lane = tid & 31u;
+    const uint wb = uint(row) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+    float acc = 0.0;
+    for (int k = int(lane); k < K4; k += 32) {
+        const uint e = uint(k) * 4;
+        const vec4 wv = vec4(w[wb+e], w[wb+e+1], w[wb+e+2], w[wb+e+3]);
+        vec4 xv;
+        if (e < INK_D) {
+            xv = vec4(cur[e], cur[e+1], cur[e+2], cur[e+3]) * invc;
+        } else {
+            const uint me = e - INK_D;
+            xv = vec4(msg[me], msg[me+1], msg[me+2], msg[me+3]) * invm;
+        }
+        acc += dot(wv, xv);
+    }
+    const float v = simd_sum(acc);
+    if (lane == 0) y[row] = v;
+}

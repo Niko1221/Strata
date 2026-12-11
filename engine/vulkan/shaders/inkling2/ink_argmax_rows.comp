@@ -1,0 +1,35 @@
+// ink_argmax_rows.comp - deterministic first-max argmax. grid (M,1,1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Logits { float lg[]; };
+layout(set=0, binding=1) writeonly buffer OutIds { int oi[]; };
+layout(push_constant) uniform PC { int V; } pc;
+
+shared float sh_v[256];
+shared int sh_i[256];
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint row = uint(m) * uint(uint(pc.V));
+    float bv = -1e30;
+    int bi = 0;
+    for (int i = int(tid); i < pc.V; i += 256) {
+        const float v = lg[row + uint(uint(i))];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    sh_v[tid] = bv;
+    sh_i[tid] = bi;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v1 = sh_v[tid + s];
+            const int i1 = sh_i[tid + s];
+            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
+                sh_v[tid] = v1;
+                sh_i[tid] = i1;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) oi[m] = sh_i[0];
+}

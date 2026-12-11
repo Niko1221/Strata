@@ -1,0 +1,81 @@
+// ink_unembed_argmax_m_sk6.comp - port of ink_metal_codecs.metal:ink_unembed_argmax_m_sk6
+// grid (nparts,1,1), 256 threads. row0 = tg*16 + sg*2, S6_K rows.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=3) writeonly buffer PartI { int pi[]; };
+layout(push_constant) uniform PC { int N; int K; int M; int nparts; } pc;
+
+shared float sh_v[64];
+shared int sh_i[64];
+
+#define SK_SB 198
+
+float blk_eff(uint blk, uint g) {
+    return LD_HF(w, blk) * (float(w[blk + 2 + g]) * (1.0 / 255.0));
+}
+void sk_dec(uint blk6, uint j, out vec4 w0, out vec4 w1) {
+    SK_W8(w, blk6, int(j), 6, w0, w1)
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    const bool h0 = row0 < pc.N, h1 = (row0 + 1) < pc.N;
+    const int nsb = pc.K >> 8;
+    const uint rowb = uint(nsb * SK_SB);
+    const uint r0 = uint(h0 ? row0 : 0) * rowb;
+    const uint r1 = h1 ? (r0 + rowb) : r0;
+
+    for (int m0 = 0; m0 < pc.M; m0 += 8) {
+        const int mm = min(8, pc.M - m0);
+        float a0[8] = float[8](0,0,0,0,0,0,0,0), a1[8] = float[8](0,0,0,0,0,0,0,0);
+        if (h0) {
+            for (int unit = int(lane); unit < nsb * 32; unit += 32) {
+                const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
+                const uint j = uint((g << 6) + ((u & 7) << 3));
+                const uint b0 = r0 + uint(sbi * SK_SB);
+                const float e0 = blk_eff(b0, uint(g));
+                vec4 w00, w01, w10, w11;
+                sk_dec(b0 + 6, j, w00, w01);
+                float e1 = 0.0;
+                w10 = vec4(0.0); w11 = vec4(0.0);
+                if (h1) {
+                    const uint b1 = r1 + uint(sbi * SK_SB);
+                    e1 = blk_eff(b1, uint(g));
+                    sk_dec(b1 + 6, j, w10, w11);
+                }
+                for (int i = 0; i < mm; ++i) {
+                    const uint xb = uint(m0 + i) * uint(pc.K) + uint(sbi) * 256u + j;
+                    const vec4 x0 = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+                    const vec4 x1 = vec4(x[xb+4], x[xb+5], x[xb+6], x[xb+7]);
+                    a0[i] = fma(e0, dot(w00, x0) + dot(w01, x1), a0[i]);
+                    if (h1) a1[i] = fma(e1, dot(w10, x0) + dot(w11, x1), a1[i]);
+                }
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            float bv = h0 ? simd_sum(a0[i]) : -1e30;
+            int bi = row0;
+            if (h1) {
+                const float v1 = simd_sum(a1[i]);
+                if (v1 > bv) { bv = v1; bi = row0 + 1; }
+            }
+            if (lane == 0u) { sh_v[i * 8 + sg] = bv; sh_i[i * 8 + sg] = bi; }
+        }
+        barrier();
+        if (tid < uint(mm)) {
+            const int i = int(tid);
+            float tv = sh_v[i * 8 + 0]; int ti = sh_i[i * 8 + 0];
+            for (int s = 1; s < 8; ++s) {
+                const float sv = sh_v[i * 8 + s]; const int si = sh_i[i * 8 + s];
+                if (sv > tv || (sv == tv && si < ti)) { tv = sv; ti = si; }
+            }
+            pv[uint(m0 + i) * uint(pc.nparts) + gl_WorkGroupID.x] = tv;
+            pi[uint(m0 + i) * uint(pc.nparts) + gl_WorkGroupID.x] = ti;
+        }
+        barrier();
+    }
+}

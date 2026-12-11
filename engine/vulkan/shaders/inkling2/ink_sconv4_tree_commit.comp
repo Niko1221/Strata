@@ -1,0 +1,28 @@
+// ink_sconv4_tree_commit.comp - port of ink_metal_ops.metal:ink_sconv4_tree_commit
+// grid (ceil(C/256), 1, 1), 256 threads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Raw { float rs[]; };
+layout(set=0, binding=1) buffer Hist { float hp[]; };
+layout(set=0, binding=2) readonly buffer Path { int path[]; };
+layout(push_constant) uniform PC { int slot; int L; int C; } pc;
+
+void main() {
+    const int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.C) return;
+    const uint hb = uint(pc.slot) * 3u * uint(pc.C);
+    const float o1 = hp[hb + 1u * uint(pc.C) + uint(c)];
+    const float o2 = hp[hb + 2u * uint(pc.C) + uint(c)];
+    if (pc.L >= 3) {
+        hp[hb + 0u * uint(pc.C) + uint(c)] = rs[uint(path[pc.L - 3]) * uint(pc.C) + uint(c)];
+        hp[hb + 1u * uint(pc.C) + uint(c)] = rs[uint(path[pc.L - 2]) * uint(pc.C) + uint(c)];
+        hp[hb + 2u * uint(pc.C) + uint(c)] = rs[uint(path[pc.L - 1]) * uint(pc.C) + uint(c)];
+    } else if (pc.L == 2) {
+        hp[hb + 0u * uint(pc.C) + uint(c)] = o2;
+        hp[hb + 1u * uint(pc.C) + uint(c)] = rs[uint(path[0]) * uint(pc.C) + uint(c)];
+        hp[hb + 2u * uint(pc.C) + uint(c)] = rs[uint(path[1]) * uint(pc.C) + uint(c)];
+    } else {
+        hp[hb + 0u * uint(pc.C) + uint(c)] = o1;
+        hp[hb + 1u * uint(pc.C) + uint(c)] = o2;
+        hp[hb + 2u * uint(pc.C) + uint(c)] = rs[uint(path[0]) * uint(pc.C) + uint(c)];
+    }
+}
