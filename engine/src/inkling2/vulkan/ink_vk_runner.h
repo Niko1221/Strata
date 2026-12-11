@@ -181,7 +181,7 @@ struct InkVulkanRunner {
     uint32_t layer_dn_mask[24]{};
 
     vk::Pipeline p_emb_bf16, p_emb_q8;
-    vk::Pipeline p_attn_res_mix, p_attn_res_mix_norm, p_ctrl_cat, p_ctrl_apply, p_ctrl_gf_64, p_ctrl_fuse_norm, p_rms_norm, p_add;
+    vk::Pipeline p_attn_res_mix, p_attn_res_mix_norm, p_ctrl_cat, p_ctrl_cat_lin, p_ctrl_apply, p_ctrl_gf_64, p_ctrl_fuse_norm, p_rms_norm, p_add;
     vk::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_commit;
     vk::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
     vk::Pipeline p_qr_clip_tau, p_kv_store_f16, p_kv_store_tree_f16, p_kv_tree_commit_f16;
@@ -457,6 +457,7 @@ struct InkVulkanRunner {
         p_attn_res_mix        = cx->pipeline(lib_ops, "ink_attn_res_mix");
         p_attn_res_mix_norm   = cx->pipeline(lib_ops, "ink_attn_res_mix_norm");
         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
+        p_ctrl_cat_lin        = cx->pipeline(lib_ops, "ink_catrms_linear");
         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
         p_ctrl_fuse_norm      = cx->pipeline(lib_ops, "ink_ctrl_fuse_norm");
@@ -1592,7 +1593,16 @@ struct InkVulkanRunner {
                 // Run all 3 (attn, k, v) controllers CONCURRENTLY in 3 barriers instead of 9 (saves 144+ barriers/tok)!
                 const char* cnames[3] = {"attn", "k", "v"};
                 const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
-                for (int j = 0; j < 3; ++j) {
+                // M==1 + f32 down_weight: fuse cat_rms+down GEMV into one
+                // dispatch per controller (skips the b_cat round-trip and the
+                // cat->linear barrier; bit-exact norm+dot order preserved).
+                auto dn_is_f32_2d = [&](const char* cn) {
+                    const auto& ti = mod->man.get(p + ".controllers." + cn + ".down_weight");
+                    return ti.fmt == FMT_F32 && ti.cols() == (size_t)(2 * D);
+                };
+                const bool cat_fused = (M == 1) && !std::getenv("STRATA_VK_NO_CATFUSE") &&
+                    dn_is_f32_2d("attn") && dn_is_f32_2d("k") && dn_is_f32_2d("v");
+                for (int j = 0; j < 3 && !cat_fused; ++j) {
                     const size_t src_off = is_swa ? 0 : ((size_t)j * M_stride * 4);
                     const size_t moff = (size_t)j * M_stride * 4;
                     const size_t coff = (size_t)j * (size_t)M * 2 * D * 4;
@@ -1706,10 +1716,26 @@ struct InkVulkanRunner {
                     }
                 } else {
                     for (int j = 0; j < 3; ++j) {
-                        const size_t coff = (size_t)j * (size_t)M * 2 * D * 4;
-                        const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
-                        push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".down_weight",
-                                          vk::Arg::B(b_cat, coff), vk::Arg::B(b_ctrl_gate, goff), M, -1, (j == 0));
+                        if (cat_fused) {
+                            const std::string dn_key = p + ".controllers." + cnames[j] + ".down_weight";
+                            const auto& ti = mod->man.get(dn_key);
+                            const int N = (int)ti.rows(), K = (int)ti.cols();
+                            const size_t src_off = is_swa ? 0 : ((size_t)j * M_stride * 4);
+                            const size_t moff = (size_t)j * M_stride * 4;
+                            const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
+                            vk::Dispatch d;
+                            d.barrier = (j == 0);
+                            d.p = &p_ctrl_cat_lin;
+                            d.grid[0] = (uint32_t)((N + 7) / 8); d.tg[0] = 256;
+                            d.args = {mod->tw(dn_key), vk::Arg::B(b_in3, src_off), vk::Arg::B(b_msgs, moff),
+                                      vk::Arg::B(b_ctrl_gate, goff), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M)};
+                            ds.push_back(std::move(d));
+                        } else {
+                            const size_t coff = (size_t)j * (size_t)M * 2 * D * 4;
+                            const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
+                            push_trunk_linear(ds, p + ".controllers." + cnames[j] + ".down_weight",
+                                              vk::Arg::B(b_cat, coff), vk::Arg::B(b_ctrl_gate, goff), M, -1, (j == 0));
+                        }
                     }
                     // 40-core parallel ink_ctrl_gf_64 (144 TGs each!) writing to scratch b_cat[0..2] -> ALL 3 run 100% CONCURRENTLY even for is_swa (-12 barriers!)
                     for (int j = 0; j < 3; ++j) {
@@ -2180,7 +2206,10 @@ struct InkVulkanRunner {
                               vk::Arg::V(nq), vk::Arg::V(boff)};
                     ds.push_back(std::move(d));
                 }
-                {
+                const auto& mlp_dn_ti = mod->man.get(p + ".controllers.mlp.down_weight");
+                const bool cat_fused_mlp = (M == 1) && !std::getenv("STRATA_VK_NO_CATFUSE") &&
+                    mlp_dn_ti.fmt == FMT_F32 && mlp_dn_ti.cols() == (size_t)(2 * D);
+                if (!cat_fused_mlp) {
                     vk::Dispatch d;
                     d.p = &p_ctrl_cat; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
                     d.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_msgs, (size_t)3 * M_stride * 4), vk::Arg::B(b_cat)};
@@ -2229,7 +2258,20 @@ struct InkVulkanRunner {
                         ds.push_back(std::move(df));
                     }
                 } else {
-                    push_trunk_linear(ds, p + ".controllers.mlp.down_weight", vk::Arg::B(b_cat), vk::Arg::B(b_ctrl_gate), M);
+                    if (cat_fused_mlp) {
+                        const std::string dn_key = p + ".controllers.mlp.down_weight";
+                        const auto& ti = mod->man.get(dn_key);
+                        const int N = (int)ti.rows(), K = (int)ti.cols();
+                        vk::Dispatch d;
+                        d.p = &p_ctrl_cat_lin;
+                        d.grid[0] = (uint32_t)((N + 7) / 8); d.tg[0] = 256;
+                        d.args = {mod->tw(dn_key), vk::Arg::B(b_mlp_in),
+                                  vk::Arg::B(b_msgs, (size_t)3 * M_stride * 4), vk::Arg::B(b_ctrl_gate),
+                                  vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M)};
+                        ds.push_back(std::move(d));
+                    } else {
+                        push_trunk_linear(ds, p + ".controllers.mlp.down_weight", vk::Arg::B(b_cat), vk::Arg::B(b_ctrl_gate), M);
+                    }
                     vk::Dispatch d;
                     d.p = &p_ctrl_gf_64; d.grid[0] = 144; d.grid[1] = (uint32_t)M; d.tg[0] = 256;
                     d.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_msgs, (size_t)3 * M_stride * 4), vk::Arg::B(b_ctrl_gate),

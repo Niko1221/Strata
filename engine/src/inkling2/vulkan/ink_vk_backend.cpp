@@ -67,7 +67,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // Ops family (queried from lib_ops; moe_red8_sconv_add lives here too).
     static const char* kOps[] = {
         "ink_add", "ink_argmax_rows", "ink_attn_res_mix", "ink_attn_res_mix_norm",
-        "ink_copy_f32", "ink_ctrl_apply_norm", "ink_ctrl_cat_rms", "ink_ctrl_fuse_norm",
+        "ink_copy_f32", "ink_ctrl_apply_norm", "ink_ctrl_cat_rms", "ink_catrms_linear", "ink_ctrl_fuse_norm",
         "ink_ctrl_gf_64", "ink_embed_bf16", "ink_embed_q8row", "ink_kv_commit_pf_swa",
         "ink_kv_norm_store_f16", "ink_kv_norm_store_pf_swa_f16", "ink_moe_red8_sconv_add",
         "ink_qr_clip_tau", "ink_relpos_gqa_splitk", "ink_relpos_gqa_splitk_reduce",

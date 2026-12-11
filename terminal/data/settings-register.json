@@ -71907,37 +71907,76 @@
    "retired_in": ""
   },
   {
-    "name": "STRATA_VK_OVERLAP",
-    "backends": [
-      "vulkan"
-    ],
-    "reads": [
-      {
-        "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
-        "line": 2906,
-        "backend": "vulkan",
-        "fn": "getenv"
-      }
-    ],
-    "parse": "flag",
-    "default_state": "on",
-    "code_default": null,
-    "engine_sets": [],
-    "engine_defaults": [],
-    "launch_files": [],
-    "launch_sets": [],
-    "launch_reads": [],
-    "doc_mentions": [],
-    "first_commit": "f4282cf55e",
-    "first_date": "2026-12-09",
-    "since": null,
-    "last_commit": "f4282cf55e",
-    "last_date": "2026-12-09",
-    "status": "default",
-    "owner": "engine/vulkan",
-    "note": "tape-overlap in the inkling2 Vulkan record path: unset it is on where it was measured faster (NVIDIA, RADV); =1 / =0 forces it on / off (ink_vk_runner.h:2903)",
-    "retire_after": "",
-    "retired_in": ""
+   "name": "STRATA_VK_NO_CATFUSE",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 1603,
+     "backend": "vulkan",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2210,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-11",
+   "status": "rollback",
+   "owner": "w7T",
+   "note": "kill switch: unfuse ctrl_cat_rms + down linear_f32 at M==1 (PR #44)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_OVERLAP",
+   "backends": [
+    "vulkan"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2906,
+     "backend": "vulkan",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f4282cf55e",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "f4282cf55e",
+   "last_date": "2026-12-09",
+   "status": "default",
+   "owner": "engine/vulkan",
+   "note": "tape-overlap in the inkling2 Vulkan record path: unset it is on where it was measured faster (NVIDIA, RADV); =1 / =0 forces it on / off (ink_vk_runner.h:2903)",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_VNNI_TIER",
