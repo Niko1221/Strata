@@ -259,7 +259,7 @@ struct InkVulkanRunner {
     vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
-    vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
+    vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_logits_host, b_argmax;
     vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
 
     // DSpark Block-8 scratch buffers (M=8)
@@ -702,6 +702,7 @@ struct InkVulkanRunner {
         // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
         const size_t logits_bytes = (size_t)std::min(max_batch, 64) * c.vocab_padded * 4;
         b_logits    = cx->alloc_device(logits_bytes);
+        b_logits_host = cx->alloc(logits_bytes);  // tail copy target: logits read without a second submit
         cx->reserve_transfer(logits_bytes);  // host reads of b_logits stage through this
         b_argmax    = cx->alloc(MB * 4);
         bd_part_val = cx->alloc(16ul * 16384ul * 4);
@@ -2895,6 +2896,18 @@ struct InkVulkanRunner {
                 }
             }
         }
+        // Fold the logits readout into the tape: the copy to a host-visible
+        // tail buffer removes a second submit + fence per call (eGPU latency).
+        // STRATA_VK_LOGITS_XFER=1 restores the post-tape transfer path.
+        if (step.compute_logits && logits_out && b_logits_host.ptr && !std::getenv("STRATA_VK_LOGITS_XFER")) {
+            vk::Dispatch d;
+            d.p = &p_copy_f32;
+            d.grid[0] = (uint32_t)((n_lg * c.vocab_unpadded + 255) / 256); d.tg[0] = 256;
+            d.args = {vk::Arg::B(b_logits), vk::Arg::B(b_logits_host),
+                      vk::Arg::V(n_lg * c.vocab_unpadded)};
+            d.host_sync = true;  // host memcpys b_logits_host after the tape fence
+            ds.push_back(std::move(d));
+        }
         return true;
     }
 
@@ -3099,6 +3112,9 @@ struct InkVulkanRunner {
 
         if (step.compute_logits && n_lg > 0) {
             if (logits_out) {
+            if (b_logits_host.ptr && !std::getenv("STRATA_VK_LOGITS_XFER"))
+                std::memcpy(logits_out, b_logits_host.ptr, (size_t)n_lg * c.vocab_unpadded * sizeof(float));
+            else
                 cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
             }
             if (cand_out) {

@@ -71868,6 +71868,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_LOGITS_XFER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 2902,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/vulkan/ink_vk_runner.h",
+     "line": 3115,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a9033d9599",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "a9033d9599",
+   "last_date": "2026-12-11",
+   "status": "rollback",
+   "owner": "w8Y",
+   "note": "kill switch: restores the post-tape transfer logits readout (PR #39)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
     "name": "STRATA_VK_OVERLAP",
     "backends": [
       "vulkan"

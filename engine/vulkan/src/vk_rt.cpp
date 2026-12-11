@@ -2620,6 +2620,21 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         if (time_graph)
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool,
                                 (uint32_t)k + 1);
+        if (d.host_sync) {
+            // Host reads this dispatch's writes after the tape fence: a
+            // COMPUTE->HOST edge is required for write visibility (mirrors
+            // the transfer path's trailing TRANSFER->HOST barrier).
+            std::vector<VkBufferMemoryBarrier> vbs;
+            for (VkBuffer b : wset)
+                vbs.push_back({VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                               b, 0, VK_WHOLE_SIZE});
+            if (!vbs.empty())
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                     0, nullptr, (uint32_t)vbs.size(), vbs.data(), 0, nullptr);
+        }
     }
     if (bar_stat) {
         fprintf(stderr, "[bar] tape: kept=%ld skipped=%ld\n", bar_kept, bar_skip);

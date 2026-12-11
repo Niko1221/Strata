@@ -111,6 +111,7 @@ struct Dispatch {
     const Buffer* indirect = nullptr; // grid read from a GPU buffer (vkCmdDispatchIndirect)
     size_t ind_off = 0;
     bool barrier = true;              // vkCmdPipelineBarrier before this dispatch
+    bool host_sync = false;           // COMPUTE->HOST barrier after, exposing writes to host reads
 };
 
 struct FlatArg {
