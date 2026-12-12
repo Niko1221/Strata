@@ -124,6 +124,7 @@
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/photon_dsa.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -862,6 +863,14 @@ struct Options {
     /// exact-position skip-KV; the last 1024 tokens stay exact. The front-anchor and Mode-B
     /// knobs nefon exposes are later phases.
     std::string photon_adapter;
+    /// PHOTON-DSA v2 (nefon v0.2.5 port): query-relevance exact-tile selection + washout.
+    /// -1 / "" = unset (the --prefill-profile preset fills it); explicit flags override the preset.
+    int photon_dsa = -1;                 // --photon-dsa / --no-photon-dsa
+    int64_t photon_dsa_min_tail = -1;    // --photon-dsa-min-tail
+    int64_t photon_front_exact = -1;     // --photon-front-exact
+    int photon_dsa_budget = -1;          // --photon-dsa-budget
+    int photon_dsa_max_coh = -1;         // --photon-dsa-max-coh
+    std::string prefill_profile;         // --prefill-profile: default|lossless|photon-dsa|photon-dsa-fast
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -4137,6 +4146,13 @@ int main(int argc, char** argv) {
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--photon") o.photon_adapter = next("--photon");
+        else if (a == "--photon-dsa") o.photon_dsa = 1;
+        else if (a == "--no-photon-dsa") o.photon_dsa = 0;
+        else if (a == "--photon-dsa-min-tail") o.photon_dsa_min_tail = std::stoll(next("--photon-dsa-min-tail"));
+        else if (a == "--photon-front-exact") o.photon_front_exact = std::stoll(next("--photon-front-exact"));
+        else if (a == "--photon-dsa-budget") o.photon_dsa_budget = std::stoi(next("--photon-dsa-budget"));
+        else if (a == "--photon-dsa-max-coh") o.photon_dsa_max_coh = std::stoi(next("--photon-dsa-max-coh"));
+        else if (a == "--prefill-profile") o.prefill_profile = next("--prefill-profile");
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -5486,6 +5502,27 @@ int main(int argc, char** argv) {
         strata::kernels::photon_post_l2_configure(o.photon_adapter);
         std::fprintf(stderr, "strata generate: PHOTON v3 post-L2 compression armed (%s); prompts of at least %lld tokens take it\n",
                     o.photon_adapter.c_str(), static_cast<long long>(strata::kernels::kPhotonPostL2MinPromptTokens));
+        // PHOTON-DSA v2: apply the --prefill-profile preset, then explicit flag overrides.
+        {
+            strata::prefill::PhotonDsaConfig dcfg;
+            if (o.prefill_profile == "photon-dsa") {
+                dcfg.enabled = true; dcfg.min_tail = 12288; dcfg.front_exact = 8192;
+                dcfg.params.budget_tiles = 42; dcfg.params.max_coh = 3;
+            } else if (o.prefill_profile == "photon-dsa-fast") {
+                dcfg.enabled = true; dcfg.min_tail = 12288; dcfg.front_exact = 8192;
+                dcfg.params.budget_tiles = 72; dcfg.params.max_coh = 2;
+            }
+            if (o.photon_dsa >= 0) dcfg.enabled = (o.photon_dsa != 0);
+            if (o.photon_dsa_min_tail >= 0) dcfg.min_tail = o.photon_dsa_min_tail;
+            if (o.photon_front_exact >= 0) dcfg.front_exact = o.photon_front_exact;
+            if (o.photon_dsa_budget >= 0) dcfg.params.budget_tiles = o.photon_dsa_budget;
+            if (o.photon_dsa_max_coh >= 0) dcfg.params.max_coh = o.photon_dsa_max_coh;
+            strata::prefill::photon_dsa_configure(dcfg);
+            if (dcfg.enabled)
+                std::fprintf(stderr, "strata generate: PHOTON-DSA v2 armed (min_tail=%lld front_exact=%lld budget=%d max_coh=%d)\n",
+                             static_cast<long long>(dcfg.min_tail), static_cast<long long>(dcfg.front_exact),
+                             dcfg.params.budget_tiles, dcfg.params.max_coh);
+        }
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
