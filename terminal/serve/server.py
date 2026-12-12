@@ -830,6 +830,15 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def prefill_yield_limit(value: str | None) -> int:
+    """The #656 give-way limit per request; zero disables prefill give-way."""
+    try:
+        limit = int(value) if value is not None else 2
+    except ValueError:
+        return 2
+    return limit if limit >= 0 else 2
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -2055,7 +2064,7 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = prefill_yield_limit(os.environ.get("STRATA_YIELDS_MAX"))
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
