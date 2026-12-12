@@ -11989,6 +11989,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_AB_MULTI_EXACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1841,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "gdn_ab_multi (the GDN alpha/beta projection of a verify window) uses exact <7,true> / <8,true> kernel instances for 7- and 8-token windows; unset, those windows keep the <8,false> instance. Off unless set to a value other than empty or 0. Same per-token FMA order and the same reduction, so the results should be bitwise equal; no card has compared them yet.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_BV8",
    "backends": [
     "cuda-hip"
