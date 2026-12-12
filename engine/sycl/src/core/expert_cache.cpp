@@ -13,7 +13,7 @@
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#define STRATA_EC_NO_VMM 1   // SYCL port: no driver virtual memory management on Level Zero (--vram-elastic is CUDA-only, #533)
+#define STRATA_EC_NO_VMM 1   // The CUDA elastic cache is separate from the fixed SYCL arena below.
 
 #if !defined(STRATA_EC_NO_VMM)
    // #533: the virtual memory management types (the functions come through the
@@ -35,7 +35,122 @@
 #include <windows.h>
 #endif
 
+#if defined(_WIN32) && __has_include(<sycl/ext/oneapi/virtual_mem/virtual_mem.hpp>)
+#define STRATA_SYCL_FIXED_EXPERT_ARENA 1
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <sycl/ext/oneapi/virtual_mem/virtual_mem.hpp>
+#endif
+
 namespace strata::core {
+
+#if defined(STRATA_SYCL_FIXED_EXPERT_ARENA)
+namespace vm = sycl::ext::oneapi::experimental;
+
+namespace {
+Microsoft::WRL::ComPtr<IDXGIAdapter3> find_uma_adapter() {
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    static const auto module = LoadLibraryW(L"dxgi.dll");
+    const auto create = module
+        ? reinterpret_cast<CreateFactory>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
+        return {};
+    const auto device = dpct::get_current_device().get_device_info();
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> found;
+    for (UINT i = 0; ; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(i, adapter.GetAddressOf()))) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != 0x8086 ||
+            desc.DeviceId != static_cast<UINT>(device.get_device_id())) continue;
+        if (found || FAILED(adapter.As(&found))) return {};
+    }
+    return found;
+}
+
+IDXGIAdapter3* uma_adapter() {
+    static const auto adapter = find_uma_adapter();
+    return adapter.Get();
+}
+}  // namespace
+
+class SyclFixedExpertArena {
+public:
+    explicit SyclFixedExpertArena(sycl::queue& queue) : context_(queue.get_context()) {}
+    ~SyclFixedExpertArena() {
+        if (!address_) return;
+        try {
+            std::size_t offset = 0;
+            for (const auto& allocation : allocations_) {
+                if (offset == mapped_) break;
+                vm::unmap(reinterpret_cast<void*>(address_ + offset), allocation.size(), context_);
+                offset += allocation.size();
+            }
+            allocations_.clear();
+            vm::free_virtual_mem(address_, reserved_, context_);
+        } catch (const sycl::exception& error) {
+            std::fprintf(stderr, "SYCL expert arena cleanup: %s\n", error.what());
+        }
+    }
+
+    uint8_t* open(sycl::queue& queue, uint64_t bytes) {
+        const auto page = vm::get_mem_granularity(queue.get_device(), context_);
+        if (page == 0) return nullptr;
+        // Arc on WDDM reports 64 KiB for virtual addresses, but physical allocations
+        // need 2 MiB alignment. The final chunk is usually shorter than 1 GiB.
+        const auto alignment = std::max<std::size_t>(page, 2ull << 20);
+        const auto segment = (1ull << 30) / alignment * alignment;
+        if (!segment) return nullptr;
+        reserved_ = (bytes + alignment - 1) / alignment * alignment;
+        allocations_.reserve((reserved_ + segment - 1) / segment);
+        address_ = vm::reserve_virtual_mem(reserved_, context_);
+        if (!address_) return nullptr;
+        while (mapped_ < reserved_) {
+            const auto size = std::min<uint64_t>(segment, reserved_ - mapped_);
+            allocations_.emplace_back(queue, size);
+            if (allocations_.back().map(address_ + mapped_, size, vm::address_access_mode::read_write) !=
+                reinterpret_cast<void*>(address_ + mapped_)) return nullptr;
+            mapped_ += size;
+        }
+        return reinterpret_cast<uint8_t*>(address_);
+    }
+
+private:
+    sycl::context context_;
+    std::vector<vm::physical_mem> allocations_;
+    uintptr_t address_ = 0;
+    std::size_t reserved_ = 0;
+    std::size_t mapped_ = 0;
+};
+#endif
+
+bool sycl_fixed_expert_cache_enabled() {
+#if defined(STRATA_SYCL_FIXED_EXPERT_ARENA)
+    const char* option = std::getenv("STRATA_SYCL_EXPERT_VMM");
+    return option && std::strcmp(option, "1") == 0 && device_unified_memory() &&
+           dpct::device_count() == 1 &&
+           dpct::get_in_order_queue().get_device().has(sycl::aspect::ext_oneapi_virtual_mem) &&
+           uma_adapter() != nullptr;
+#else
+    return false;
+#endif
+}
+
+size_t expert_cache_available_bytes() {
+#if defined(STRATA_SYCL_FIXED_EXPERT_ARENA)
+    if (sycl_fixed_expert_cache_enabled()) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(uma_adapter()->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) &&
+            info.Budget > 0) {
+            const uint64_t budget_room = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
+            return std::min<uint64_t>(uma_free_bytes(0), budget_room);
+        }
+    }
+#endif
+    return device_free_bytes();
+}
+
 
 // Local (card) memory this process holds, from the DRM clients' fdinfo (i915: drm-total-local0, xe: drm-total-vram0).
 // Level Zero's free-memory query reads the constant total on an Arc A750 (i915): the engine then sized its caches
@@ -686,7 +801,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     */
     if (DPCT_CHECK_ERROR(
             dpct::get_current_device().get_memory_info(free_b, total_b)) == 0) {
-        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        free_b = expert_cache_available_bytes();
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -714,6 +829,28 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
         base_ = r->base();
         vmm_ = std::move(r);
+#if defined(STRATA_SYCL_FIXED_EXPERT_ARENA)
+    } else if (sycl_fixed_expert_cache_enabled()) {
+        auto& queue = dpct::get_in_order_queue();
+        auto arena = std::make_shared<SyclFixedExpertArena>(queue);
+        try {
+            auto* mapped = arena->open(queue, want);
+            if (!mapped) {
+                err = "ExpertCache: Level Zero did not map the fixed expert arena";
+                return false;
+            }
+            if (strata::arena_alias_guard_enabled() && strata::arena_alias_check(queue, mapped, want) != 0) {
+                err = "ExpertCache: Level Zero virtual expert cache pages alias";
+                return false;
+            }
+            base_ = mapped;
+        } catch (const sycl::exception& error) {
+            err = std::string("ExpertCache: Level Zero virtual mapping failed: ") + error.what();
+            return false;
+        }
+        strata::device_alloc_register(base_, static_cast<size_t>(want));
+        sycl_fixed_arena_ = std::move(arena);
+#endif
     } else if (DPCT_CHECK_ERROR(
                    base_ = (uint8_t *)strata::malloc_device_guarded(
                        (size_t)want, dpct::get_in_order_queue(), "expert cache arena")) != 0 ||
@@ -819,6 +956,13 @@ void ExpertCache::close() {
         vmm_.reset();   // unmaps and frees every chunk it still holds
         strata::device_alloc_unregister(base_);
         base_ = nullptr;
+#if defined(STRATA_SYCL_FIXED_EXPERT_ARENA)
+    } else if (sycl_fixed_arena_) {
+        dpct::get_current_device().queues_wait_and_throw();
+        strata::device_alloc_unregister(base_);
+        sycl_fixed_arena_.reset();
+        base_ = nullptr;
+#endif
     } else if (base_ != nullptr) {
         strata::device_alloc_unregister(base_);
         sycl::free(base_, dpct::get_in_order_queue());
