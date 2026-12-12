@@ -95,6 +95,7 @@ bool Window::pc_setup(int C) {
                                         t == ref::IQ3_XXS || t == ref::IQ2_S || t == ref::IQ4_XS || t == ref::IQ3_S || t == ref::IQ2_XS || t == ref::IQ2_XXS ||
                                         t == ref::NVFP4; };
         auto dn_ok = [](int t) { return t == ref::Q5_1 || t == ref::Q8_0 || t == ref::Q5_0 || t == ref::IQ4_NL || t == ref::Q2_0 || t == ref::IQ3_XXS ||
+                                        t == ref::IQ2_XXS || t == ref::IQ2_XS || t == ref::IQ2_S ||   // the GSQ-RCO Qwen4 packs' IQ2 downs
                                         t == ref::NVFP4 || t == ref::Q2_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::Q3_K ||
                                         t == ref::IQ4_XS || t == ref::IQ3_S; };   // (the last seven: Q4-KQ, UD downs at widths divisible by 256)
         bool types_ok = true;

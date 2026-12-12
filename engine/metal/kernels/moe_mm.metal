@@ -276,6 +276,7 @@ kernel void mm_combine(device const float* YE [[buffer(0)]], device const int* p
 #define MM_DN_SET(F) MMDN(F, 32, 64, 64, 4) MMDN(F, 64, 64, 64, 4) MMDN(F, 16, 64, 64, 2) MMDN(F, 32, 32, 64, 2)
 MM_GU_SET(T_Q2_0) MM_GU_SET(T_IQ3_XXS) MM_GU_SET(T_IQ2_XXS) MM_GU_SET(T_IQ2_XS) MM_GU_SET(T_IQ2_S) MM_GU_SET(T_IQ3_S) MM_GU_SET(T_IQ1_M) MM_GU_SET(T_NVFP4)
 MM_DN_SET(T_Q2_0) MM_DN_SET(T_IQ4_NL) MM_DN_SET(T_Q5_0) MM_DN_SET(T_IQ3_XXS) MM_DN_SET(T_NVFP4)
+MM_DN_SET(T_IQ2_XXS) MM_DN_SET(T_IQ2_XS) MM_DN_SET(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs (as IQ3_XXS: UNIT 16)
 
 // ---- v2: activations gathered once per layer as fp16 rows, read by matmul2d from device memory ---------------------
 // mm_gather: XS[row][k] = half(x[srt_tok[row]][k]) (0 on padding rows).  grid (rows), 256 threads.
@@ -410,6 +411,9 @@ MM_GU2_KQ(T_Q4_K) MM_GU2_KQ(T_Q5_K) MM_GU2_KQ(T_Q6_K) MM_GU2_U32(T_Q8_0) MM_GU2_
 // K-quant / IQ4_XS / IQ3_S down experts (a UD file's downs at expert widths divisible by 256: Q4-KQ): the staged K chunk
 // follows the same rule as the gate/up's (Q4_K / Q5_K / Q6_K 128, Q3_K / Q2_K and IQ4_XS 32, IQ3_S / IQ3_XXS / NVFP4 16)
 MMDN2(T_IQ3_XXS, 16, 64, 16, 2) MMDN2(T_IQ3_XXS, 16, 64, 32, 2) MMDN2(T_IQ3_XXS, 16, 32, 32, 2)
+MMDN2(T_IQ2_XXS, 16, 64, 16, 2) MMDN2(T_IQ2_XXS, 16, 64, 32, 2) MMDN2(T_IQ2_XXS, 16, 32, 32, 2)
+MMDN2(T_IQ2_XS, 16, 64, 16, 2) MMDN2(T_IQ2_XS, 16, 64, 32, 2) MMDN2(T_IQ2_XS, 16, 32, 32, 2)
+MMDN2(T_IQ2_S, 16, 64, 16, 2) MMDN2(T_IQ2_S, 16, 64, 32, 2) MMDN2(T_IQ2_S, 16, 32, 32, 2)
 MM_GU2_SET(T_NVFP4) MM_DN2_SET(T_NVFP4)
 #ifdef STRATA_KQ_DOWN   // (see moe.metal)
 #define MM_DN2_KQ(F) MMDN2(F, 16, 16, 128, 2) MMDN2(F, 16, 32, 128, 2) MMDN2(F, 32, 32, 128, 2) MMDN2(F, 16, 32, 128, 4)
@@ -1233,6 +1237,7 @@ MM3_GU(T_Q2_K) MM3_GU(T_Q3_K) MM3_GU(T_Q4_K) MM3_GU(T_Q5_K) MM3_GU(T_Q6_K) MM3_G
 MM3_GU(T_TQP5) MM3_GU(T_TQP6) MM3_GU(T_TQP7)   // the pair trellis on the register-operand chain (COOP_K4)
 MM3_GU(T_IQ1_M)   // the GSQ IQ2_XS pack's IQ1_M expert gate/up on the register-operand chain (W8<T_IQ1_M> above; #4886 added mm_gu and mm_gu2 only)
 MM3_DN(T_Q2_0) MM3_DN(T_IQ4_NL) MM3_DN(T_Q5_1) MM3_DN(T_Q5_0) MM3_DN(T_Q8_0) MM3_DN(T_IQ3_XXS) MM3_DN(T_NVFP4)
+MM3_DN(T_IQ2_XXS) MM3_DN(T_IQ2_XS) MM3_DN(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs
 #ifdef STRATA_KQ_DOWN
 MM3_DN(T_Q2_K) MM3_DN(T_Q4_K) MM3_DN(T_Q5_K) MM3_DN(T_Q6_K) MM3_DN(T_Q3_K) MM3_DN(T_IQ4_XS) MM3_DN(T_IQ3_S)
 #endif
@@ -1616,6 +1621,7 @@ MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
 #define MM6_DN1(F) MMDN6(F, 4, 32, 32, 4)
 MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_NVFP4)
 MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_NVFP4)
+MM6_DN1(T_IQ2_XXS) MM6_DN1(T_IQ2_XS) MM6_DN1(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs
 #ifdef STRATA_KQ_DOWN
 MM6_DN1(T_Q2_K) MM6_DN1(T_Q4_K) MM6_DN1(T_Q5_K) MM6_DN1(T_Q6_K) MM6_DN1(T_Q3_K) MM6_DN1(T_IQ4_XS) MM6_DN1(T_IQ3_S)
 #endif
