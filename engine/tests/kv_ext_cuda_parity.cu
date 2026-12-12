@@ -379,7 +379,7 @@ static void fused_window_parity(const Stream& stream, KvExtFormat format) {
         CHECK(kv_ext_prepare_window(cache.desc.ptr, append.ptr, query.ptr, current, steps.ptr, rows, rows + 1,
                                     nullptr, nullptr, stream, true) == cudaErrorInvalidValue);
         CUDA(kv_ext_prepare_window(cache.desc.ptr, append.ptr, query.ptr, current, steps.ptr, rows, 0,
-                                   k_fp.ptr, v_fp.ptr, stream, true));
+                                   k_fp.ptr, v_fp.ptr, stream, true, start));
         stream.sync();
         const auto rotated_k = current_k.get(), rotated_v = current_v.get();
         for (int row = 0; row < rows * heads; ++row) {
@@ -422,6 +422,46 @@ static void fused_window_parity(const Stream& stream, KvExtFormat format) {
         CHECK(status.get_one() == 8);
         CHECK(cache.state.get_one().committed_end == start + keep && cache.state.get_one().epoch == 3);
     }
+}
+
+static void prompt_position_parity(const Stream& stream) {
+    // A state-only chunk has no attention launch to catch a stale position.
+    // Stage a long first chunk and a partial second one on the same stream,
+    // then submit a step matching the device frontier but not the host start.
+    constexpr uint32_t rows = 1024, end = rows + 17;
+    const auto k = input(end, true), v = input(end, false);
+    std::vector<float> keys(k.size()), values(v.size());
+    for (size_t i = 0; i < k.size(); ++i) {
+        keys[i] = f32_from_f16(k[i]);
+        values[i] = f32_from_f16(v[i]);
+    }
+    Buffer<float> k_fp(k.size()), v_fp(v.size());
+    k_fp.put(keys.data(), keys.size());
+    v_fp.put(values.data(), values.size());
+    Buffer<uint16_t> ck(rows * stride), cv(rows * stride);
+    const KvExtCurrent current{ck.ptr, cv.ptr};
+    Buffer<KvExtAppend> append(1);
+    Buffer<KvExtQuerySrc> query(1);
+    const int32_t starts[] = {0, rows, end};
+    Buffer<int32_t> steps(3);
+    steps.put(starts, 3);
+    Cache cache(end + 1, 128, 128, 0, stream, KvExtFormat::K8V4);
+    auto run = [&](int index, uint32_t pos, uint32_t n) {
+        const size_t offset = starts[index] == end ? 0 : starts[index] * stride;
+        CUDA(kv_ext_prepare_window(cache.desc.ptr, append.ptr, query.ptr, current, steps.ptr + index, n, 0,
+                                   k_fp.ptr + offset, v_fp.ptr + offset, stream, false, pos));
+        CUDA(kv_ext_commit_exact_dev(cache.desc.ptr, append.ptr, current, stride, n, stream, cache.ring_rows));
+        CUDA(kv_ext_publish_dev(cache.desc.ptr, append.ptr, stream));
+    };
+    run(0, 0, rows);
+    run(1, rows, end - rows);
+    stream.sync();
+    verify_exact(cache, k, v, end, 3);
+    run(2, end - 1, 1);
+    stream.sync();
+    const auto failed = cache.state.get_one();
+    CHECK(failed.status == static_cast<uint32_t>(KvExtStatus::InvalidAppend));
+    CHECK(failed.committed_end == end && failed.epoch == 3);
 }
 
 __global__ void classify_sources(const KvExtDesc* desc, const int32_t* positions,
@@ -868,6 +908,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || (argc == 2 && std::strcmp(argv[1], "--sanitizer") == 0));
     width_parity(stream);
     stage_and_fwht(stream);
+    prompt_position_parity(stream);
     stage_commit_parity(stream);
     const bool sanitizer = argc == 2;
     for (uint32_t bits = 2; bits <= 8; ++bits) {

@@ -279,9 +279,12 @@ cudaError_t kv_ext_prepare_dev(const KvExtDesc* desc, const KvExtAppend* append,
 // [0, offset) is already staged. k/v start at the first unstaged row and each
 // supply (rows - offset) FP32 rows. Attention steps start at offset. Call with
 // offset < rows and keep all bindings live through stream completion.
+// Prompt callers know the expected start. A graph replay instead takes it
+// from the live step. Both must match the current committed frontier.
 cudaError_t kv_ext_prepare_window(const KvExtDesc* desc, KvExtAppend* append, KvExtQuerySrc* source,
                                   KvExtCurrent current, const int32_t* steps, uint32_t rows, uint32_t offset,
-                                  const float* k, const float* v, cudaStream_t stream, bool rotate = false);
+                                  const float* k, const float* v, cudaStream_t stream, bool rotate = false,
+                                  uint32_t expected_pos = UINT32_MAX);
 // Commit uses the same steps and current buffers as prepare. accepted_rows,
 // when present, points to a device count no greater than max_rows. Serialize
 // prepare, attention and commit on the same layer epoch. A successful commit

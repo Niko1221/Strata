@@ -4363,14 +4363,12 @@ struct PfTimer {
 
 #if defined(STRATA_HAS_KV_EXT)
 struct ExtendedPrompt {
-    strata::kernels::KvExtAppend append{};
-
     template<class Mem>
     bool prepare(const core::QsaState& st, const Mem& m, int64_t pos, int64_t rows,
                  cudaStream_t cs, std::string& err) {
         return !st.extended || core::prepare_extended_prompt(*st.extended, m.Kc, m.Vc, m.k_exact, m.v_exact,
             m.steps_dev, (uint32_t) pos, (uint32_t) rows, cs,
-            strata::kernels::kv_ext_group_size(st.extended->binding) && st.kv_rot, append, err);
+            strata::kernels::kv_ext_group_size(st.extended->binding) && st.kv_rot, err);
     }
 
     template<class Mem>
@@ -4385,7 +4383,7 @@ struct ExtendedPrompt {
             }
             pt.mark(kPfQsaPrep, timing_stream);
         }
-        if (core::commit_extended_prompt(st, append, m.k_exact, m.v_exact, cs)) return true;
+        if (core::commit_extended_prompt(st, (uint32_t) rows, m.k_exact, m.v_exact, cs)) return true;
         err = state_only ? "prefill: extended KV state-only commit failed" : "prefill: extended KV commit failed";
         return false;
     }
@@ -8859,6 +8857,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the cyclic layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (!core::session_extended_kv_ok(ss, err)) return false;
             if (cyc_vis_->owner_last) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
@@ -8908,7 +8907,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             } else if (p2p_stage) {
-                if (on_stage_chunk && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                if ((on_stage_chunk || core::qsa_kv_extended()) && cudaStreamSynchronize(m.cs) != cudaSuccess) {
                     err = std::string("prefill: the layer split's P2P hand-off sync: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -8917,6 +8916,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            // The hand-off fence covers all per-layer status copies. Check
+            // them before exposing a failed chunk to another stage or cache.
+            if (!core::session_extended_kv_ok(ss, err)) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             // Deliver this stage's prompt taps before handing off the chunk.
             // The drafter's landing waits for every stage that supplies taps.
@@ -9021,6 +9023,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_rows > 0 && on_taps) {
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            if (!core::session_extended_kv_ok(ss, err)) return false;
             if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
 #endif
@@ -9031,6 +9034,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             const auto toc2 = Clock::now();
+            if (!core::session_extended_kv_ok(ss, err)) return false;
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
@@ -10359,6 +10363,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
+                        if (!core::session_extended_kv_ok(*ssp, err)) return false;
                         lm_mid_ = c != last_seg0 && last_seg0 >= 0;
                         if (sub.seg == 0) {   // (the reports are the first prompt's; the others only fill their sessions)
                             if (on_stage_chunk && !lm_mid_ && !on_stage_chunk(p0 + T, err)) return false;
@@ -10706,6 +10711,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_HAVE_DFLASH2)
         if (tap_on && tap_super_rows > 0) {   // every layer of the super-chunk is done: its tapped rows, in position order (DF-08)
             if (cudaStreamSynchronize(cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            if (!core::session_extended_kv_ok(*ss_of(0), err)) return false;
             if (!on_taps(tap_dev_, tap_super_rows, super_pos + tap_s0, err)) return false;
         }
 #endif
@@ -10715,6 +10721,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                       cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (core::qsa_kv_extended())
+                for (size_t i = 0; i < segs.size(); ++i)
+                    if (!core::session_extended_kv_ok(*ss_of(i), err)) return false;
             if (on_stage_chunk && last_seg0 >= 0 &&
                 !on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                 return false;

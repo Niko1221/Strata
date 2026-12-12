@@ -135,7 +135,7 @@ __device__ void rotate_to_exact(KvExtState& state, const float* input, uint16_t*
 template<bool Rotate>
 __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, KvExtQuerySrc* source,
                                 KvExtCurrent current, const int32_t* steps, uint32_t rows, uint32_t offset,
-                                const float* k, const float* v) {
+                                const float* k, const float* v, uint32_t expected_pos) {
     auto& state = *desc->state;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const uint32_t pos = static_cast<uint32_t>(*steps);
@@ -145,7 +145,8 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
                                 nullptr, pos, rows, nullptr, state.epoch, 0};
         if (atomicAdd(&state.status, 0u) == 0) {
             ExactRange range;
-            const auto error = exact_range(*desc, append, rows, range);
+            const auto error = expected_pos != UINT32_MAX && pos != expected_pos
+                ? KvExtStatus::InvalidAppend : exact_range(*desc, append, rows, range);
             if (error == KvExtStatus::Ok) {
                 state.pending_end = append.end;
                 state.pending_sealed_until = range.sealed_until;
@@ -155,15 +156,17 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
         }
     }
     if constexpr (Rotate) {
-        const uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-        if (warp >= (rows - offset) * (2 * kKvExtKvHeads)) return;
-        const bool value = warp & 1;
-        const uint32_t channel = (warp / 2) * kKvExtHeadDim;
-        auto* output = const_cast<uint16_t*>(value ? current.v : current.k) + offset * window_stride + channel;
-        rotate_to_exact(state, (value ? v : k) + channel, output, threadIdx.x & 31);
+        // The grid is capped even when prefill stages a very large chunk.
+        for (uint64_t warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+             warp < uint64_t{rows - offset} * (2 * kKvExtKvHeads); warp += gridDim.x * blockDim.x / 32) {
+            const bool value = warp & 1;
+            const uint64_t channel = (warp / 2) * kKvExtHeadDim;
+            auto* output = const_cast<uint16_t*>(value ? current.v : current.k) + uint64_t{offset} * window_stride + channel;
+            rotate_to_exact(state, (value ? v : k) + channel, output, threadIdx.x & 31);
+        }
     } else {
-        stage_fp16_rows(&state, k, v, const_cast<uint16_t*>(current.k) + offset * window_stride,
-                        const_cast<uint16_t*>(current.v) + offset * window_stride, (rows - offset) * window_stride);
+        stage_fp16_rows(&state, k, v, const_cast<uint16_t*>(current.k) + uint64_t{offset} * window_stride,
+                        const_cast<uint16_t*>(current.v) + uint64_t{offset} * window_stride, uint64_t{rows - offset} * window_stride);
     }
 }
 
@@ -379,14 +382,15 @@ cudaError_t kv_ext_prepare_dev(const KvExtDesc* desc, const KvExtAppend* append,
 
 cudaError_t kv_ext_prepare_window(const KvExtDesc* desc, KvExtAppend* append, KvExtQuerySrc* source,
                                   KvExtCurrent current, const int32_t* steps, uint32_t rows, uint32_t offset,
-                                  const float* k, const float* v, cudaStream_t stream, bool rotate) {
-    if (rows <= offset) return cudaErrorInvalidValue;
+                                  const float* k, const float* v, cudaStream_t stream, bool rotate, uint32_t expected_pos) {
+    if (rows <= offset || !desc || !append || !source || !current.k || !current.v || !steps || !k || !v)
+        return cudaErrorInvalidValue;
     if (rotate)
-        prepare_window<true><<<blocks((rows - offset + 1) / 2), threads, 0, stream>>>(
-            desc, append, source, current, steps, rows, offset, k, v);
+        prepare_window<true><<<blocks((uint64_t{rows - offset} + 1) / 2), threads, 0, stream>>>(
+            desc, append, source, current, steps, rows, offset, k, v, expected_pos);
     else
-        prepare_window<false><<<blocks((rows - offset) * window_stride / threads), threads, 0, stream>>>(
-            desc, append, source, current, steps, rows, offset, k, v);
+        prepare_window<false><<<blocks(uint64_t{rows - offset} * window_stride / threads), threads, 0, stream>>>(
+            desc, append, source, current, steps, rows, offset, k, v, expected_pos);
     return cudaGetLastError();
 }
 
