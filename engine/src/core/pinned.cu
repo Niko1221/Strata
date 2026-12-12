@@ -293,18 +293,45 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
         const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
-        void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                               PAGE_READWRITE);
-        if (p) {
-            got = PageBacking::LargePages;
-            note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
-            return p;
+        // Chunked commit: a single MEM_LARGE_PAGES call for the whole arena asks the large-page pool for the
+        // full 19-20 GB in ONE contiguous run and is refused with 1450 (ERROR_NO_SYSTEM_RESOURCES) on a
+        // desktop whose free physical memory cannot cover it contiguously - measured on a 32 GB RTX 2070
+        // machine with SeLockMemoryPrivilege held (SYSTEM token): the 20,153,630,720 B arena was refused
+        // outright, while smaller pieces succeed.  Reserve the VA range plain and commit it with large pages
+        // in pieces: each piece only needs its own contiguity, the VA stays one block, and the arena's
+        // single-pointer users see no difference.  All-or-nothing: a refused piece releases the whole
+        // reservation and the 4 KB fallback below runs, so no mixed backing ever reaches the PageBacking
+        // consumers (each of them treats LargePages and NormalPages differently).
+        void* rsv = VirtualAlloc(nullptr, lbytes + large, MEM_RESERVE, PAGE_READWRITE);
+        if (rsv) {
+            // MEM_LARGE_PAGES commits must be large-page-aligned; MEM_RESERVE only guarantees 64 KB granular.
+            uint8_t* lbase = (uint8_t*) (((uintptr_t) rsv + (uintptr_t) large - 1) & ~((uintptr_t) large - 1));
+            const SIZE_T kChunk = (SIZE_T) 1 << 29;   // 512 MiB a piece: 1/40th of the arena per commit
+            SIZE_T done = 0;
+            for (; done < lbytes; done += kChunk) {
+                const SIZE_T part = (std::min)(kChunk, lbytes - done);
+                if (VirtualAlloc(lbase + done, part, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE) == nullptr) break;
+            }
+            if (done >= lbytes) {
+                got = PageBacking::LargePages;
+                note = "large pages (" + std::to_string((unsigned long long) large) + " B, " +
+                       std::to_string((unsigned long long) (lbytes / kChunk)) + " pieces)";
+                return lbase;
+            }
+            // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
+            // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
+            const DWORD piece_err = GetLastError();
+            const SIZE_T got_bytes = done;
+            VirtualFree(rsv, 0, MEM_RELEASE);
+            note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B in " +
+                   std::to_string((unsigned long long) kChunk) + " B pieces (GetLargePageMinimum=" +
+                   std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
+                   std::to_string((unsigned long long) piece_err) + " at " +
+                   std::to_string((unsigned long long) got_bytes) + " B); using 4 KB pages";
+        } else {
+            note = "large pages refused: no VA for the reserve (VirtualAlloc error " +
+                   std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
         }
-        // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
-        // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
-        note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
-               std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
-               std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
     } else if (numa_arena) {
         note = "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages";
     } else if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
