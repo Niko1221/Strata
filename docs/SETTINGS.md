@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (619)
+## Switches you can turn on (630)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -63,8 +63,19 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_CUDA_PEER_PINNED` | number | NVIDIA and AMD | - |
 | `STRATA_DBG_GDN` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_DENSE_F32` | number | NVIDIA | [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-12-p40-sm61-kernels/README.md) |
+| `STRATA_DENSE_I8` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
+| `STRATA_DENSE_I8_CHECK` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_CLIP` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_F32O` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_MIN_N` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_QV2` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT64` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_ROT_BLOCK` | number | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_SKIP_K` | number | NVIDIA and AMD | - |
 | `STRATA_DENSE_I8_TC` | number | NVIDIA and AMD | - |
 | `STRATA_DENSE_I8_TC_L2ACT` | on / off | NVIDIA and AMD | - |
+| `STRATA_DENSE_I8_UPMIX` | on / off | NVIDIA and AMD | - |
 | `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
 | `STRATA_DENSE_XMX` | on / off | Intel Arc | - |
 | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |

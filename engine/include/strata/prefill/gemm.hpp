@@ -66,6 +66,11 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+    /// STRATA_DENSE_I8_UPMIX=1 (HIP gfx103x): the next product, when it runs whole as int8 with N == 4 n_embd, writes gr_mix_r's
+    /// outputs (mixed / mixed16 / mixed_h from R, rs, w) instead of Y; take_upmixed says whether it did and clears the request
+    struct Upmix { const float* R; const float* rs; const float* w; float* mixed; uint16_t* mixed16; uint16_t* mixed_h; int64_t n_embd; };
+    void upmix_once(const Upmix& u) { upmix_ = u; upmix_set_ = true; upmixed_ = false; }
+    bool take_upmixed() { const bool u = upmixed_; upmix_set_ = false; upmixed_ = false; return u; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -117,6 +122,8 @@ private:
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    Upmix upmix_{};
+    bool upmix_set_ = false, upmixed_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
@@ -145,7 +152,11 @@ private:
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
-    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    /// w_scratch: W is the scratch this call's weight was just written into - STRATA_DENSE_I8 may overwrite it.
+    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                     bool w_scratch = false);
+    bool w_scratch_once_ = false;   // native() sets it right before f16() on its scratch; f16() clears it
+    void* i8_buf_ = nullptr;        // StrataDenseI8Buf (dense_i8.h)
     bool mxfp8_nocache_ = false;
 };
 
