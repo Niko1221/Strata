@@ -37,7 +37,7 @@ inline constexpr KvExtFormatTraits kKvExtFormats[] = {
     {"int8",   kernels::KvExtFormat::Int8,   1, false, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Int8},
     {"fp8",    kernels::KvExtFormat::Fp8,    2, false, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Fp8},
     {"q4_0",   kernels::KvExtFormat::Q4_0,   3, false, 0,   0, true,  true,  false, 288, 288, kernels::KvExtFormat::Q4_0},
-    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::K8V4},
+    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::Int8},
     {"kvarn2", kernels::KvExtFormat::Kvarn2, 6, true,  2, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
     {"kvarn3", kernels::KvExtFormat::Kvarn3, 7, true,  3, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
     {"kvarn4", kernels::KvExtFormat::Kvarn4, 5, true,  4, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},

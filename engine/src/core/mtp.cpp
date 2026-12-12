@@ -731,44 +731,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
     if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
-    using strata::kernels::KvExtFormat;
     const auto* traits = qsa_kv_extended() ? kv_ext_traits(qsa_extended_policy().format) : nullptr;
     if (qsa_kv_extended() && !traits) { err = "mtp: unsupported extended KV format"; return false; }
-    const bool hybrid_draft = traits && traits->draft_format == KvExtFormat::K8V4;
-    if (hybrid_draft) ring = -1;
-    uint64_t sb = 0;
-    {
-        struct RestoreKvFlags {
-            bool int8 = qsa_kv_int8(), q4 = qsa_kv_q4(), hybrid = qsa_kv_hybrid();
-            ~RestoreKvFlags() {
-                qsa_set_kv_int8(int8);
-                qsa_set_kv_q4(q4);
-                qsa_set_kv_hybrid(hybrid);
-            }
-        } restore;
-        if (traits) {
-            const auto draft = traits->draft_format;
-            qsa_set_kv_q4(draft == KvExtFormat::Q4_0);
-            qsa_set_kv_hybrid(hybrid_draft);
-            qsa_set_kv_int8(draft == KvExtFormat::Int8 || draft == KvExtFormat::Fp8);
-        } else if (restore.hybrid) {
-            qsa_set_kv_hybrid(false);
-            qsa_set_kv_int8(true);
-        }
+    uint64_t sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
+    if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
+    if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        cudaGetLastError();
+        cudaFree(state_arena_);
+        st_ = QsaState{};
+        ring = -1;   // fully resident
         sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-            if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-            std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-            cudaGetLastError();
-            cudaFree(state_arena_);
-            st_ = QsaState{};
-            ring = -1;   // fully resident
-            sb = qsa_state_bytes(g, max_cells, KvPoolRole::Draft, false, ring);
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-            if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
-        }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, KvPoolRole::Draft, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
     }
+    if (traits)
+        std::fprintf(stderr, "strata mtp: target K/V %s, draft K/V %s (mode %d)\n", traits->name.data(),
+                     kv_ext_traits(traits->draft_format)->name.data(), st_.kv_mode);
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
@@ -1589,25 +1569,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
-        } else if (st_.kv_hybrid) {
-            fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
-        if (st_.kv_hybrid) {
-            if (!no_batch_kv) {
-                kv_append_q8_steps(st_.k_q, st_.k_q, st_.k_scale, st_.k_scale, st_.page_table, step, 4,
-                                   kcur_, kcur_, (int) (NKV * HD), T, s, cs, nullptr);
-                kv_append_q4_steps(st_.v_q4, st_.v_q4, st_.page_table, step, 4, T, vcur_, vcur_, s, cs);
-            } else {
-                for (int t = 0; t < T; ++t) {
-                    const float* k = kcur_ + t * NKV * HD;
-                    const float* v = vcur_ + t * NKV * HD;
-                    kv_append_q8_step(st_.k_q, st_.k_q, st_.k_scale, st_.k_scale, st_.page_table, step + t * 4,
-                                      k, k, s, cs);
-                    kv_append_q4_step(st_.v_q4, st_.v_q4, st_.page_table, step + t * 4, v, v, s, cs);
-                }
-            }
-        } else if (!no_batch_kv && st_.kv_q4)
+        if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
@@ -1684,7 +1648,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
-        if (st_.kv_rot || st_.kv_hybrid) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
@@ -2899,7 +2863,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                                           step_d + t * 4, cap_, s, attn_scratch_, attn_ + (size_t) t * NH * HD, 1, cs);
             }
         }
-        if (st_.kv_rot || st_.kv_hybrid) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+        if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);

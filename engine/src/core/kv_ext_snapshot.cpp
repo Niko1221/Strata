@@ -219,6 +219,10 @@ void add_kv_ext_fingerprint(SessionIdentityBuilder& b, const SessionConfig& c) {
         b.u64("kv.iterations", p.iterations);
         b.u64("kv.record_bytes", strata::kernels::kv_ext_kvarn_record_bytes(bits));
         b.u64("kv.rotation_abi", 1);
+        // Older K8V4 tail sessions stored a hybrid draft instead of INT8.
+        // Bind the corrected draft only when MTP is present (-1 means absent).
+        if (format && format->format == KvExtFormat::K8V4 && c.mtp_window >= 0)
+            b.u64("kv.draft", kv_ext_traits(format->draft_format)->wire_id);
     }
 }
 

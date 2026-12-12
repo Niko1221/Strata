@@ -700,6 +700,27 @@ void extended_kv_roundtrip(KvExtFormat format) {
     cuda_check(cudaMalloc(&arena, bytes));
     check(qsa_state_init(g, capacity, arena, st, KvPoolRole::Target) <= bytes && st.extended,
           "extended state fits its session byte estimate");
+    if (format == KvExtFormat::K8V4) {
+        // The tail changes only the target. The draft must still qualify
+        // for the same batched prompt path and use identically sized pools.
+        uint64_t plain_bytes = 0;
+        for (bool tail : {false, true}) {
+            qsa_set_kv_extended(tail ? policy : KvExtPolicy{});
+            QsaState draft;
+            const auto size = qsa_state_bytes(g, capacity, KvPoolRole::Draft, false);
+            if (!tail) plain_bytes = size;
+            check(size == plain_bytes && size > 0, "tail preserves the draft memory estimate");
+            void* storage = nullptr;
+            cuda_check(cudaMalloc(&storage, size));
+            const auto used = qsa_state_init(g, capacity, storage, draft, KvPoolRole::Draft, &st);
+            check(used && used <= size && draft.kv_int8 && !draft.kv_hybrid && !draft.kv_q4 &&
+                  !draft.extended && draft.k_q && draft.v_q && draft.k_scale && draft.v_scale &&
+                  st.kv_hybrid && qsa_kv_hybrid() && !qsa_kv_int8(), "K8V4 target keeps a plain INT8 draft");
+            cuda_check(cudaFreeHost(draft.host_step));
+            cuda_check(cudaFreeHost(draft.host_pos));
+            cuda_check(cudaFree(storage));
+        }
+    }
     qsa_state_zero(st, g, nullptr);
     const auto& x = *st.extended;
     const auto& d = x.binding;

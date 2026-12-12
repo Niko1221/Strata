@@ -99,7 +99,9 @@ const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int
     if (found == std::end(kKvExtFormats) || found->format == fp8)
         return "--kv must be fp16, int8, q4_0, k8v4 or kvarn2 through kvarn8";
 #endif
-    const auto legacy = found->draft_format;
+    // KVarN has no legacy target pools. For an overlay preserve the target
+    // format even when its draft uses a different representation (K8V4).
+    const auto legacy = found->is_kvarn ? found->draft_format : found->format;
     qsa_set_kv_int8(legacy == KvExtFormat::Int8 || legacy == fp8);
     qsa_set_kv_q4(legacy == KvExtFormat::Q4_0);
     qsa_set_kv_hybrid(legacy == KvExtFormat::K8V4);
