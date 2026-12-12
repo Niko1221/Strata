@@ -85,18 +85,29 @@ DEFAULT_KV = "fp16"                # the format of the .strata builds and of eve
 KVARN_FORMATS = tuple(f"kvarn{bits}" for bits in range(2, 9))
 
 
+def kvarn_sides(kv: str | None) -> tuple[str, str] | None:
+    """The two formats in the engine's reporting name, e.g. kvarn6/kvarn4."""
+    k, sep, v = str(kv).lower().partition("/")
+    if not sep:
+        return (k, k) if k in KVARN_FORMATS else None
+    if k not in KVARN_FORMATS or v not in KVARN_FORMATS:
+        raise ValueError("A mixed KVarN cache requires two KVarN formats.")
+    return k, v
+
+
 def kv_bytes_per_token(kv: str | None = None) -> int:
     """Body bytes per token. Use kv_cache_bytes for a context including the exact ring."""
     word = str(kv or DEFAULT_KV).lower()
-    if word in KVARN_FORMATS:
-        # Two planes × ten layers × four 128-channel records per 128 tokens.
-        return 2 * 10 * 4 * (2048 * int(word[-1]) + 768) // 128
+    sides = kvarn_sides(word)
+    if sides:
+        # Ten layers × four 128-channel records per plane and 128 tokens.
+        return 10 * 4 * sum(2048 * int(side[-1]) + 768 for side in sides) // 128
     return KV_BYTES_PER_TOKEN.get(word, KV_BYTES_PER_TOKEN[DEFAULT_KV])
 
 
 def kv_cache_bytes(ctx: int, kv: str | None = None, tail: int | None = None) -> int:
     """Target K/V body and exact ring. Excludes scratch, drafts and the indexer."""
-    grouped = str(kv).lower() in KVARN_FORMATS
+    grouped = kvarn_sides(kv) is not None
     if tail is None:
         tail = 128 if grouped else 0
     if tail < 0 or tail > ctx or tail % 128:

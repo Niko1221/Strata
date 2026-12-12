@@ -17,7 +17,7 @@ from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
-from strata_control.qwen4_fit import KVARN_FORMATS
+from strata_control.qwen4_fit import KVARN_FORMATS, kvarn_sides
 
 SCHEMA = "strata.launch/1"
 
@@ -50,7 +50,8 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8") + KVARN_FORMATS
+KV_MODES = ("int8", "q4_0", "q4", "k8v4", "fp16", "fp8", "k8v8") + KVARN_FORMATS
+KV_SIDE_MODES = ("int8", "q4_0", "q4", "fp16", "fp8") + KVARN_FORMATS
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -529,8 +530,37 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     return out
 
 
+def resolve_kv(base: str | None, k: str | None, v: str | None) -> str:
+    """Apply per-side overrides after --kv or a saved preset. Qwen4 GGUF defaults to int8."""
+    base = base or "int8"
+    if base == "k8v4":
+        inherited = ("int8", "q4_0")
+    elif base in KV_SIDE_MODES or "/" in base:
+        inherited = kvarn_sides(base) or (base, base)
+    else:
+        raise ValueError(f"--kv {base} does not support --k or --v.")
+    k, v = k or inherited[0], v or inherited[1]
+    k, v = ("q4_0" if side == "q4" else side for side in (k, v))
+    if k == v:
+        return k
+    if (k, v) == ("int8", "q4_0"):
+        return "k8v4"
+    if k in KVARN_FORMATS and v in KVARN_FORMATS:
+        return f"{k}/{v}"
+    raise ValueError("Use matching --k and --v formats, int8/q4_0, or two KVarN formats.")
+
+
+def kv_args(kv: str) -> list[str]:
+    sides = kvarn_sides(kv)
+    if sides and sides[0] != sides[1]:
+        return ["--k", sides[0], "--v", sides[1]]
+    return ["--kv", sides[0] if sides else kv]
+
+
 def extended_kv(s: LaunchSettings) -> bool:
-    return getattr(s, "kv", None) in KVARN_FORMATS or getattr(s, "kv_tail", None) is not None or getattr(s, "kv_kvarn_iters", None) is not None
+    kv = getattr(s, "kv", None)
+    return (kv in KVARN_FORMATS or "/" in str(kv) or getattr(s, "kv_tail", None) is not None
+            or getattr(s, "kv_kvarn_iters", None) is not None)
 
 
 def extended_kv_bytes(s: LaunchSettings) -> int:
@@ -540,15 +570,16 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
         raise ValueError("Extended KV requires a Qwen4-35B-A3B GGUF build on CUDA.")
     if (s.parallel or 1) > 1 or s.loop == "on":
         raise ValueError("Extended KV requires one request at a time and Loop off.")
-    if s.kv_kvarn_iters is not None and (s.kv not in KVARN_FORMATS or s.kv_kvarn_iters not in (8, 16)):
+    sides = kvarn_sides(s.kv)
+    if s.kv_kvarn_iters is not None and (not sides or s.kv_kvarn_iters not in (8, 16)):
         raise ValueError("--kv-kvarn-iters requires KVarN and a value of 8 or 16.")
     if s.kv_tail is not None and type(s.kv_tail) is not int:
         raise ValueError("--kv-tail requires an integer.")
-    if s.kv not in (None, "int8", "fp8", "q4_0", "k8v4", *KVARN_FORMATS):
+    if not sides and s.kv not in (None, "int8", "fp8", "q4_0", "k8v4"):
         raise ValueError("Use --kv int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8 with --kv-tail.")
     if not s.context or s.context > qwen4_fit.max_context_for(s.model):
         raise ValueError("Extended KV requires a context within the model's supported range.")
-    if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident", "--max-context")):
+    if any(k in s.extra for k in ("--kv", "--k", "--v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident", "--max-context")):
         raise ValueError("Use the launch memory and context options without duplicate --set overrides.")
     return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail)
 
@@ -777,7 +808,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
-            parts.append(f"--kv {s.kv}")
+            parts.extend(kv_args(s.kv))
         if s.kv_tail is not None:
             parts.append(f"--kv-tail {s.kv_tail}")
         if s.kv_kvarn_iters is not None:

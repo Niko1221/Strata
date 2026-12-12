@@ -138,6 +138,9 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4). Experimental kvarn2 through kvarn8 require an installed Qwen4 GGUF CUDA engine with extended KV support.")
+    for flag, side in (("--k", "key"), ("--v", "value")):
+        g.add_argument(flag, type=_choice("a cache format", S.KV_SIDE_MODES), metavar="FORMAT",
+                       help=f"override the {side} format of --kv. Use matching formats, int8/q4_0, or two KVarN formats.")
     g.add_argument("--kv-tail", type=int, metavar="N", help="Qwen4 GGUF CUDA only. Keep recent rows in FP16, zero or a multiple of 128. KVarN also keeps its open group.")
     g.add_argument("--kv-tail-tokens", type=int, metavar="N", help="alias for --kv-tail")
     g.add_argument("--kv-kvarn-iters", type=int, choices=(8, 16), help="KVarN fitting iterations (default 16)")
@@ -371,7 +374,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.context:
         s.context = a.context
     if a.kv:
-        s.kv = a.kv
+        s.kv = "q4_0" if a.kv == "q4" else a.kv
+    k, v = getattr(a, "k", None), getattr(a, "v", None)
+    if k or v:
+        s.kv = S.resolve_kv(s.kv, k, v)
     tail, alias = getattr(a, "kv_tail", None), getattr(a, "kv_tail_tokens", None)
     if tail is not None and alias is not None and tail != alias:
         raise ValueError("--kv-tail and --kv-tail-tokens disagree.")

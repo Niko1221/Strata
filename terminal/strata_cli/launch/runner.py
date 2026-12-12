@@ -316,12 +316,12 @@ def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
         raise LaunchError(str(exc), code=2) from None
     if cfg.get(q4.LOOP_CONFIG_KEY):
         raise LaunchError("Extended KV cannot run with Loop.", "Use --loop off.", 2)
-    options = ["--max-context", str(s.context), "--kv", s.kv or "int8", "--kv-resident", "0"]
+    options = ["--max-context", str(s.context), *S.kv_args(s.kv or "int8"), "--kv-resident", "0"]
     if s.kv_tail is not None:
         options += ["--kv-tail", str(s.kv_tail)]
     if s.kv_kvarn_iters is not None:
         options += ["--kv-kvarn-iters", str(s.kv_kvarn_iters)]
-    replaced = {"--max-context", "--max-ctx", "--kv", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"}
+    replaced = {"--max-context", "--max-ctx", "--kv", "--k", "--v", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"}
     for key in ("args", user_args.USER_KEY):
         if key in cfg:
             cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
@@ -1540,9 +1540,14 @@ class Runner:
             raise LaunchError("Could not verify extended KV support.",
                               "Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.", 2) from None
         kv = self.s.kv or "int8"
+        sides = S.kvarn_sides(kv)
         if (not isinstance(caps, dict) or caps.get("version") != 1
-                or not isinstance(caps.get("formats"), list) or kv not in caps["formats"]):
+                or not isinstance(caps.get("formats"), list) or any(side not in caps["formats"] for side in (sides or (kv,)))):
             raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
+        if sides and sides[0] != sides[1]:
+            pair = f"{sides[0][-1]}/{sides[1][-1]}"
+            if not isinstance(caps.get("pairs"), list) or pair not in caps["pairs"]:
+                raise LaunchError(f"This engine did not advertise KVarN pair {pair}.", code=2)
         self.emit("engine", f"Installed Qwen4 CUDA engine supports {kv}.", 100)
 
     def ensure_shape_engine(self, shape: str) -> None:
