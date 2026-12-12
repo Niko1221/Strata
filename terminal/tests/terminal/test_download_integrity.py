@@ -337,7 +337,7 @@ class Misbehaving(DownloadCase):
         self.dst.write_bytes(DATA[:-1] + b"\x00")
         url = self.serve(Behavior())
         self.run_download(url)
-        self.assertIn("Some parts of model.gguf were damaged", self.out)
+        self.assertIn("SHA-256 mismatch for model.gguf", self.out)
         self.assertGood()
         self.assertTrue(self.tmp.joinpath("model.gguf.done").exists())
 
@@ -354,7 +354,7 @@ class Repair(DownloadCase):
 
         out = self.run_download(self.serve(Behavior(plan)))
         self.assertGood()
-        self.assertIn("Some parts of model.gguf were damaged; downloading only those parts again", out)
+        self.assertIn("SHA-256 mismatch for model.gguf. Downloading the whole file again to compare it. Only differing blocks are rewritten.", out)
         self.assertIn("2 of 41 parts were different", out)
         self.assertTrue(self.tmp.joinpath("model.gguf.done").exists())
 

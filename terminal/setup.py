@@ -4284,14 +4284,14 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs
     if digest != sha and repair is not None and not own:
-        say(f"  Some parts of {s.name} were damaged; downloading only those parts again.")
+        say(f"  SHA-256 mismatch for {s.name}. Downloading the whole file again to compare it. Only differing blocks are rewritten.")
         res = repair()
         server_same = res is not None and res[0] == 0
         if res is not None:
             say(f"  {res[0]} of {res[1]} parts were different and have been written again; checking the whole file again ...")
             digest = _hash_file(s, size)
         else:
-            say("  The damaged parts could not be found this way.")
+            say("  Could not compare the file with the server.")
     if digest != sha and digest in also:
         say(f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
         mark(s, f"sha256 {digest}")
