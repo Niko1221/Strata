@@ -729,6 +729,13 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
     return any(str(a).split(":", 1)[0].lower() in have for a in archs)
 
 
+#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
+#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
+#: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
+#: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
+SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
+
+
 def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
     """Why `pkg` cannot run on the machine `hardware` describes; empty when it fits. `hardware` is what
     `updater.detect_hardware()` returns: platform, backend, nvidia driver, cuda archs, gfx names, runtime version."""
@@ -752,6 +759,15 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
         skipped = sorted({str(g).split(":", 1)[0].lower() for g in hardware["gfx"]} - set(counted))
         reasons.append(f"{pkg.label} has code for {', '.join(pkg.archs)}, this PC's GPU is {', '.join(counted)}"
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
+    here = [str(a) for a in (hardware.get("intel_archs") or [])]
+    built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
+    if pkg.backend == "sycl" and built and "spir64" not in pkg.archs and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
+        if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
+        elif pkg.platform.startswith("linux") and not here:
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, and this PC's Intel GPU could not be read")      # Linux follow-up: fail closed, a package with no SPIR-V fallback never goes to a card nobody could identify
+        elif pkg.platform.startswith("linux") and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # the same words as on Windows
     need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
     if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
         reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")
@@ -779,12 +795,25 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
         exact = [p for p in fitting if p.backend == "hip" and p.variant.lower() == wanted_variant]
         if exact:
             fitting = exact
-    best = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0")),
+    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+
+    def every_card(p) -> bool:
+        """A CUDA build that holds code for EVERY NVIDIA card of this PC (#8520, #8209): a start on a card the build has no code for fails ("no kernel image is available"), a build that covers all of them
+        never does.  Only a tie-break after the version: the newest version still wins; among equal versions the build that runs on every card goes before the one that needs the newer driver."""
+        return p.backend != "cuda" or not cards or all(ec.arch_covers(p.archs, [card]) for card in cards)
+
+    best = max(fitting, key=lambda p: (version_key(p.version), every_card(p), ec._version_key(p.min_driver.get("nvidia", "0")),
                                        ec.hip_covers_main(p.archs, hardware.get("gfx_main") or "") if p.backend == "hip" else 1,
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
                                        ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
     kept = str(hardware.get("installed_variant") or "")
-    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+    first = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0"))))
+    if best.backend == "cuda" and first.backend == "cuda" and first.variant != best.variant and version_key(first.version) == version_key(best.version) and not every_card(first):
+        if kept and best.variant == kept:
+            reasons.append(f"the installed {kept} build is kept; {first.variant} would also fit another card in this PC")      # (the wording of #3835: the build that runs here is the one the PC has)
+        else:
+            missing = [card for card in cards if not ec.arch_covers(first.archs, [card])]
+            reasons.append(f"the {best.variant} build is chosen: the {first.variant} build has no code for {', '.join(missing)} ({'a card the model runs on' if hardware.get('cuda_devices') else 'a card in this PC'})")
     serves_every_card = bool(cards) and all(ec.arch_covers(best.archs, [card]) for card in cards)
     if best.backend == "cuda" and kept and best.variant != kept and serves_every_card:
         # The stickiness below protects a card the newer build has no code for. When the best build holds code for EVERY card of this PC the reason is gone: a PC that

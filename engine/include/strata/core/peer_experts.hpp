@@ -117,6 +117,8 @@ public:
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
     double ms_launch = 0;                             ///< host time spent in launch() (grouping, copies, kernel launches)
     int64_t launches = 0;                             ///< layer launches that gave the peer at least one row
+    int64_t rows_sent = 0;                            ///< STRATA_UNIEP_MULTICAST: activation rows sent to the peer ...
+    int64_t rows_window = 0;                          ///< ... out of the window rows of those launches
 
 private:
     int device_ = -1;
@@ -144,6 +146,7 @@ private:
     const float* d_sx_ = nullptr;                     // APR: device sign vectors (x: H, h: FF); nullptr = identity
     const float* d_sh_ = nullptr;
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
+    std::vector<int32_t> uniep_sent_, uniep_compact_; ///< STRATA_UNIEP_MULTICAST: the rows sent, and each row's compact index
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     volatile uint32_t* h_done_seq_ = nullptr;
