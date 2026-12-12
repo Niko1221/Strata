@@ -271,6 +271,31 @@ neighboring tiers. This includes all seven symmetric pairs plus `8/7`, `8/6`, `8
 `STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
 automatically); `0` forces `cudaHostAlloc` first.
 
+#### Experimental KVarN and FP16 tails
+
+These options need a Qwen4-35B-A3B (`q4_lite`) CUDA build with extended KV support.
+Run the native engine with `--kv-capabilities` alone to list the formats it includes.
+Every GPU holding the cache needs compute capability 7.5 or newer. Use one request at
+a time and keep the whole cache on the GPUs (`--kv-resident 0`). Layer splitting is
+supported. Turn off Loop, short attention, tree verification and pipelined windows.
+
+For example, add `--kv kvarn4 --kv-tail 128` to the native command or to `strata launch`.
+The launcher requires a Qwen4 GGUF model and checks the installed CUDA engine before
+setup. It sets full residency for you.
+
+- `--kv kvarn2` through `--kv kvarn8` set the bit width for both keys and values.
+  Fitting takes 16 iterations by default. The other choice is `--kv-kvarn-iters 8`.
+- `--kv-tail N` (also `--kv-tail-tokens N`) takes zero or a multiple of 128 up to the
+  context limit. For `int8`, `k8v4`, `q4_0` and supported `fp8` builds, the last N rows
+  use FP16. The default is zero. KVarN defaults to 128 and also keeps the open group
+  in FP16, adding 1 to 128 rows including the current token even at `--kv-tail 0`.
+  This changes the precision of rows attention selects. It does not force their selection.
+
+Allow extra VRAM for the FP16 buffer. It includes rewind history and rounds up to a
+power of two. Long rewinds can require processing the prompt again. Extended caches
+use version 2 conversation files. Keep the same model and cache settings, including
+tail length and fitting iterations, to resume a saved conversation.
+
 ### Low-RAM modes (chosen by setup)
 
 Normally all of a model's experts are copied into RAM (23-50 GB, pinned) and the GPU holds a copy of the most-used ones.
