@@ -21,15 +21,19 @@ from tests.terminal.launch_support import run_cli
 ROOT = Path(__file__).resolve().parents[2]
 GYRO = "qwen3.8-flash-next-gyro-gyro-s"
 _HARDWARE = mock.patch.object(drafting, "detect_hardware", return_value=("cuda", ["sm_120"]))
+# Direct unittest runs do not load the default vocabulary fixture in terminal/conftest.py.
+_LANGUAGE = mock.patch.object(drafting, "computer_language_signals", return_value={"ui": [], "region": [], "keyboards": []})
 
 
 def setUpModule():
     """These tests are about the table, the flags and the download, on a computer whose engine can run DFlash2 (the box that runs them may have an Intel or no card;
     tests/terminal/test_drafting_hardware.py has the hardware matrix)."""
     _HARDWARE.start()
+    _LANGUAGE.start()
 
 
 def tearDownModule():
+    _LANGUAGE.stop()
     _HARDWARE.stop()
 
 
