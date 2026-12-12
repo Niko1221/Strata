@@ -76,6 +76,12 @@ __device__ __forceinline__ void ext_issue_value(ExtPromptTile& tile, const KvExt
     cp_async_commit_v3();
 }
 
+// Adding one exponent step to each sign-cleared half sets bit 15
+// exactly for exponent 31 (Inf or NaN). Neither sum carries into its neighbour.
+__device__ __forceinline__ uint32_t ext_half_flags(uint32_t pair) {
+    return (pair & 0x7fff7fffu) + 0x04000400u;
+}
+
 template<int Mode, bool Value>
 __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySrc& src, int head) {
     const int t = threadIdx.x;
@@ -87,6 +93,11 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
     const int first_cell = !Value && Mode > 0 ? warp * 8 : warp;
     const int end_cell = !Value && Mode > 0 ? first_cell + 8 : ExtTile;
     const int cell_stride = !Value && Mode > 0 ? 1 : 4;
+    uint32_t flags = 0;
+    // The eight adjacent keys assigned to a warp often share one record.
+    // Keep the packed feature metadata in registers until the group changes.
+    long long last_group = -1;
+    uint4 scale{}, zero{};
     for (int c = first_cell; c < end_cell; c += cell_stride) {
         const Cell cell = sm.cells[c];
         const int d0 = lane * 8;
@@ -109,8 +120,11 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
                                                unpack(v_code<Bits>(codes, j * 2 + 1), sc, zp, other.y));
                 }
             } else {
-                const auto scale = __ldg(reinterpret_cast<const uint4*>(r.scale) + word);
-                const auto zero = __ldg(reinterpret_cast<const uint4*>(r.zp) + word);
+                if (last_group != cell.row) {
+                    scale = __ldg(reinterpret_cast<const uint4*>(r.scale) + word);
+                    zero = __ldg(reinterpret_cast<const uint4*>(r.zp) + word);
+                    last_group = cell.row;
+                }
                 const auto* sc = reinterpret_cast<const __half2*>(&scale);
                 const auto* zp = reinterpret_cast<const __half2*>(&zero);
                 const float other = half_float(__ldg(&r.other[cell.token]));
@@ -138,9 +152,13 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
         } else if (cell.kind != Kind::Mask) {
             staged = __ldg(reinterpret_cast<const uint4*>(exact_row(src, cell, Value, head)) + lane);
         }
+        // Finite affine metadata can still overflow when narrowed for MMA.
+        flags |= ext_half_flags(staged.x) | ext_half_flags(staged.y) |
+                 ext_half_flags(staged.z) | ext_half_flags(staged.w);
         if constexpr (Mode == 8 && Value) __syncwarp();
         reinterpret_cast<uint4*>(Value ? sm.v[c] : sm.k[c])[lane] = staged;
     }
+    if (flags & 0x80008000u) fail(desc.state, KvExtStatus::NonFinite);
 }
 #endif
 
@@ -336,27 +354,34 @@ __global__ void clear_ext_prompt_error(const KvExtQuerySrc* src, float* out, siz
          i < elements; i += static_cast<size_t>(gridDim.x) * blockDim.x) out[i] = 0.0f;
 }
 
+// Zero bytes on success means this device or image needs the SIMT path.
 template<int Mode>
-size_t ext_prompt_smem() {
+cudaError_t ext_prompt_smem(size_t& bytes) {
+    bytes = 0;
     int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (auto e = cudaGetDevice(&dev); e != cudaSuccess) return e;
     static thread_local int cached_dev = -1;
-    static thread_local size_t bytes = 0;
-    if (cached_dev == dev) return bytes;
+    constexpr size_t need = sizeof(ExtPromptSmem);
+    if (cached_dev == dev) {
+        bytes = need;
+        return cudaSuccess;
+    }
     int major = 0, limit = 0;
     cudaFuncAttributes attributes{};
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 8 ||
-        cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode>) != cudaSuccess ||
-        attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return 0;
-    constexpr size_t need = sizeof(ExtPromptSmem);
-    if (need + attributes.sharedSizeBytes > static_cast<size_t>(limit)) return 0;
-    if (need + attributes.sharedSizeBytes > 48 * 1024 &&
-        cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(need)) != cudaSuccess) return 0;
+    if (auto e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev); e != cudaSuccess) return e;
+    if (major < 8) return cudaSuccess;
+    if (auto e = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev); e != cudaSuccess) return e;
+    if (auto e = cudaFuncGetAttributes(&attributes, prompt_attn_ext_kernel<Mode>); e != cudaSuccess) return e;
+    if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80 ||
+        need + attributes.sharedSizeBytes > static_cast<size_t>(limit)) return cudaSuccess;
+    if (need + attributes.sharedSizeBytes > 48 * 1024) {
+        const auto e = cudaFuncSetAttribute(prompt_attn_ext_kernel<Mode>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(need));
+        if (e != cudaSuccess) return e;
+    }
     bytes = need;
     cached_dev = dev;
-    return bytes;
+    return cudaSuccess;
 }
 }  // namespace
 
@@ -366,29 +391,35 @@ cudaError_t qsa_ext_prompt_counter(unsigned long long* value) {
                  : cudaMemcpyToSymbol(ext_tc_launches, &zero, sizeof(zero));
 }
 
-bool qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* src, const int32_t* ids, int64_t cap,
-                          const QsaShapes& s, float* out, int64_t n_q, void* stream, KvExtFormat format) {
+KvExtPromptResult qsa_ext_prompt_batch(const float* q, const KvExtQuerySrc* src, const int32_t* ids, int64_t cap,
+                                       const QsaShapes& s, float* out, int64_t n_q, void* stream, KvExtFormat format) {
+    if (s.n_head != Heads * KvHeads || s.n_head_kv != KvHeads || s.head_dim != HD || s.page_size != kKvExtPageCells ||
+        cap <= 0 || cap > INT32_MAX || n_q <= 0 || n_q > INT32_MAX || !q || !src || !ids || !out)
+        return KvExtPromptResult::Error;
     const char* env = std::getenv("STRATA_PROMPT_ATTN_Q4");
-    if ((env && env[0] == '0' && env[1] == '\0') || s.n_head != Heads * KvHeads ||
-        s.n_head_kv != KvHeads || s.head_dim != HD || s.page_size != kKvExtPageCells ||
-        cap <= 0 || cap > INT32_MAX || n_q <= 0 || n_q > INT32_MAX || !q || !src || !ids || !out) return false;
+    if (env && env[0] == '0' && env[1] == '\0') return KvExtPromptResult::Disabled;
     const auto st = static_cast<cudaStream_t>(stream);
+    size_t bytes = 0;
     const auto status = dispatch(format, [&](auto mode) {
-        const size_t bytes = ext_prompt_smem<mode.value>();
-        if (!bytes) return cudaErrorNotSupported;
+        const auto e = ext_prompt_smem<mode.value>(bytes);
+        if (e != cudaSuccess || !bytes) return e;
         prompt_attn_ext_kernel<mode.value><<<dim3(static_cast<unsigned>(n_q), KvHeads), THREADS, bytes, st>>>(
             q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), out);
         return cudaGetLastError();
     });
-    if (status != cudaSuccess) return false;
+    if (status != cudaSuccess) {
+        std::fprintf(stderr, "qsa_ext_prompt_batch: %s\n", cudaGetErrorString(status));
+        return KvExtPromptResult::Error;
+    }
+    if (!bytes) return KvExtPromptResult::Unsupported;
     const size_t elements = static_cast<size_t>(n_q) * Heads * KvHeads * HD;
     clear_ext_prompt_error<<<128, 256, 0, st>>>(src, out, elements);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
-        std::fprintf(stderr, "qsa_ext_prompt_batch: %s\n", cudaGetErrorString(error));
-        std::exit(1);
+        std::fprintf(stderr, "clear_ext_prompt_error: %s\n", cudaGetErrorString(error));
+        return KvExtPromptResult::Error;
     }
-    return true;
+    return KvExtPromptResult::Launched;
 }
 
 }  // namespace strata::kernels

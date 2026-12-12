@@ -270,7 +270,9 @@ bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int3
                             int64_t cap, int64_t batch, int64_t rows, cudaStream_t stream) {
     using namespace strata::kernels;
     const auto format = static_cast<KvExtFormat>(ext.binding.format);
-    if (qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format)) return true;
+    const auto result = qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format);
+    if (result != KvExtPromptResult::Disabled && result != KvExtPromptResult::Unsupported)
+        return result == KvExtPromptResult::Launched;
     const int64_t width = shape.n_head * shape.head_dim;
     for (int64_t first = 0; first < rows; first += batch) {
         if (kv_ext_set_query_steps(ext.query, steps + first * kStepCount, stream) != cudaSuccess) return false;
