@@ -44,8 +44,9 @@ class ReadPicturesBox(unittest.TestCase):
         self.assertIn("Read pictures is off", lines[0])
 
     def test_a_vision_file_and_the_tuning_flags_go_too(self):
-        self.assertEqual(http_api.strip_vision_flags(["--model", "m", "--vision", "C:/m/Vision.strata", "--vision-device", "cpu", "--vision-max-pixels", "1000000", "--spec", "2"]),
+        self.assertEqual(http_api.strip_vision_flags(["--model", "m", "--vision", "C:/m/Vision.strata", "--vision-device", "cpu", "--vision-max-pixels", "1000000", "--vision-tower-device", "1", "--spec", "2"]),
                          ["--model", "m", "--spec", "2"])
+        self.assertEqual(http_api.strip_vision_flags(["--vision-tower-device", "1", "--x", "1"]), ["--x", "1"])   # the tower flag strips its own value (the 2026-12-11 admission; #5266 policy)
         self.assertEqual(http_api.strip_vision_flags(["--vision", "--spec", "2"]), ["--spec", "2"])              # a bare flag does not take the next flag as its value
         self.assertEqual(http_api.strip_vision_flags(["--x", "1"]), ["--x", "1"])
 
