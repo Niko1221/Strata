@@ -1,5 +1,5 @@
-// src/core/rdna23_match_test.cpp - which cards STRATA_RDNA23 takes (rdna23_match_props, header only, no GPU): the RX 7900 XT and the RX 6700 XT, by
-// name; the PCI ID only when the runtime gives no model name.  The other parts that share the PCI IDs (0x73DF: RX 6750 XT, RX 6800M, RX 6850M XT;
+// src/core/rdna23_match_test.cpp - which cards STRATA_RDNA23 takes (rdna23_match_props, header only, no GPU): the RX 7900 XT and the Navi 22 desktop cards (RX 6700 XT, RX 6750 XT, RX 6700), by
+// name; the PCI ID only when the runtime gives no model name.  The other parts that share the PCI IDs (0x73DF: RX 6800M, RX 6850M XT;
 // 0x744C: RX 7900 XTX, RX 7900 GRE) are refused.
 #include "strata/core/rdna23_opt.hpp"
 
@@ -37,9 +37,10 @@ static Rdna23Props navi31(const char* name, uint16_t pci, int cus, unsigned long
 }
 
 int main() {
-    // Navi 22, PCI 0x73DF: only the 6700 XT
+    // Navi 22, PCI 0x73DF: the desktop cards (6700 XT, 6750 XT, 6700), not the laptop ones
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700 XT", 0x73df)) == Rdna23Card::Rx6700Xt);
-    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x73df)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x73df)) == Rdna23Card::Rx6750Xt);
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x0000)) == Rdna23Card::Rx6750Xt);   // by name, no PCI ID needed
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6800M", 0x73df)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6850M XT", 0x73df)) == Rdna23Card::None);
     // no model name from the runtime: the PCI ID stands in (as q4lite's guard)
@@ -48,6 +49,16 @@ int main() {
     CHECK(rdna23_match_props(navi22("", 0x73df)) == Rdna23Card::Rx6700Xt);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x0000)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x73ff)) == Rdna23Card::None);   // RX 6600 XT's ID
+    // Navi 22 RX 6700 (non-XT): 36 CUs (ROCm reports 18), 10 GB (reported 10720641024 bytes)
+    Rdna23Props r = navi22("AMD Radeon RX 6700", 0x73df, 18, 10);
+    r.totalGlobalMem = 10720641024ull;
+    CHECK(rdna23_match_props(r) == Rdna23Card::Rx6700);
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700", 0x73df, 36, 10)) == Rdna23Card::Rx6700);
+    CHECK(rdna23_match_props(navi22("AMD Radeon", 0x73df, 18, 10)) == Rdna23Card::Rx6700);
+    CHECK(rdna23_match_props(navi22("AMD Radeon", 0x0000, 18, 10)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700 XT", 0x73df, 18, 10)) == Rdna23Card::None);  // an XT name with the 6700's counts
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700", 0x73df, 40, 12)) == Rdna23Card::None);     // the XT's counts, the 6700's name
+    CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x73df, 18, 10)) == Rdna23Card::None);
     // Navi 31, PCI 0x744C: only the 7900 XT
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XT", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 96, 24)) == Rdna23Card::None);
