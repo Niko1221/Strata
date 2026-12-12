@@ -131,5 +131,7 @@
  "q472": "Bei Leerlauf entladen",
  "q473": "Prompt-Cache",
  "q474": "Denkstufe",
- "q475": "Freigehaltener Grafikspeicher"
+ "q475": "Freigehaltener Grafikspeicher",
+ "q476": "Haupt-Strata-Engine verwenden",
+ "q477": "Opt-in: konvertiert den dichten Teil von Compact/Balanced/Ultra einmalig und führt geroutete Experten direkt in der Haupt-Strata-Engine mit CPU-Pool-Auslagerung aus (setzt STRATA_QWEN4_ON_MAIN=1)."
 }

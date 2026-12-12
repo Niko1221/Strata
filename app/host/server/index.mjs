@@ -101,7 +101,8 @@ import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
 import { apiPath } from './api-paths.mjs';
-import { findFreePort, listenProblem } from './ports.mjs';
+import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
+import { copyTree } from './copy-tree.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { createTimeSkip, measureFolder, timeskipRevisionMessage, imageTypeOf, forgetTrial } from './timeskip.mjs';
 
@@ -2324,7 +2325,7 @@ async function api(req, res, path, method, url) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      cpSync(chosen, dest, { recursive: true });
+      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
       return json(res, 200, { added: base });
     } catch (e) {
       // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
@@ -3090,6 +3091,15 @@ server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
   // a taken or Windows-reserved port: one plain sentence instead of a stack trace
   console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+  if (error?.code === 'EADDRINUSE') {
+    // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
+    // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
+    void appHostAnswers(PORT, HOST).then(answers => {
+      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+      process.exit(answers ? 0 : 1);
+    });
+    return;
+  }
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
@@ -3132,6 +3142,16 @@ if (process.env.STRATA_EXIT_WITH_PARENT === '1') {
     try { process.kill(parent, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
   };
   setInterval(() => { if (gone()) void shutdown(); }, 1000).unref();
+}
+// #8819: the same, without guessing from a process id. The Windows/macOS shell starts the host with a pipe as its stdin and keeps the write end open for as long as it lives; the
+// system closes it when the shell ends in any way (window closed, crash, killed in Task Manager, logoff), which a probe of the parent's pid cannot promise (a pid the system gave to another
+// program, or one this user may not open, looks like a parent that is still there). End of input = the shell is gone: stop what this app started and leave.
+if (process.env.STRATA_EXIT_WITH_STDIN === '1') {
+  const lost = () => void shutdown();
+  process.stdin.on('end', lost);
+  process.stdin.on('close', lost);
+  process.stdin.on('error', lost);
+  process.stdin.resume();
 }
 
 export { server, VARIANTS };

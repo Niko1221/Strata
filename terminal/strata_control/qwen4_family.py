@@ -52,8 +52,47 @@ PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip
                              ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
 
 
-def program_for(build=None, backend=None) -> str:
+#: Opt-in switch to run Qwen4-35B-A3B `.strata` builds (Compact / Balanced / Ultra) on the main `strata` engine on CUDA / HIP / SYCL
+#: (converting the small dense half to a GGUF while reading Section 4 experts in place from the `.strata` file).  Unset = `strata-q4-lite`
+#: unless the installed engine manifest explicitly declares ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main"); explicit 0/false/off/no
+#: always stays on `strata-q4-lite`.
+QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
+MAIN_BACKENDS = ("cuda", "hip", "sycl")
+
+
+def qwen4_on_main_enabled(env: dict | None = None, components=None) -> bool:
+    """Is the Qwen4 `.strata`-on-main-`strata` route active?
+    True when STRATA_QWEN4_ON_MAIN is truthy (1/true/on/yes), OR when the installed q4_lite engine declares
+    ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main") and STRATA_QWEN4_ON_MAIN is not explicitly falsy (0/false/off/no).
+    With released 0.2.29 / 0.1.78 manifests (which do not declare "strata_on_main") and STRATA_QWEN4_ON_MAIN unset, returns False."""
+    src = os.environ if env is None else env
+    raw = src.get(QWEN4_ON_MAIN_ENV)
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() not in ("0", "false", "off", "no")
+    return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components)
+
+
+def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
+    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?
+    Per plan §8 Q1, multi-request runs (`parallel > 1`) stay on `strata-q4-lite` until continuous batching is enabled on the main Qwen4 route."""
+    if build not in BUILDS:
+        return False
+    be = str(backend or "cuda").strip().lower()
+    if be not in MAIN_BACKENDS:
+        return False
+    try:
+        par = int(parallel if parallel is not None else 1)
+    except (TypeError, ValueError):
+        par = 1
+    if par > 1:
+        return False
+    return qwen4_on_main_enabled(env=env, components=components)
+
+
+def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> str:
     """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`)."""
+    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel):
+        return GGUF_PROGRAM
     src = "strata" if build in BUILDS else "gguf"
     return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
 
@@ -120,12 +159,12 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
     return None
 
 
-def offered_builds(backend=None, components=None, ram_gb=None) -> tuple:
+def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | None = None) -> tuple:
     """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
     ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
-    tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components))
+    tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
     if str(backend or "").lower() == "sycl":
         return ggufs + tiers                                   # Intel Arc: the UD builds come first (recommended), the tiers follow as options
     return tiers + ggufs
@@ -140,9 +179,9 @@ def default_build_for(backend=None, components=None) -> str:
     return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
 
 
-def uses_standalone_host(build=None, backend=None) -> bool:
-    """Does this build run on the standalone `strata-q4-lite` (a .strata tier on NVIDIA or AMD)?  False for the GGUF build and for every build on a Mac."""
-    return program_for(build, backend) == STRATA_PROGRAM
+def uses_standalone_host(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
+    """Does this build run on the standalone `strata-q4-lite` (a .strata tier on NVIDIA or AMD)?  False for the GGUF build, for every build on a Mac, and for tiers running on main `strata`."""
+    return program_for(build, backend, env=env, components=components, parallel=parallel) == STRATA_PROGRAM
 
 
 def uses_metal_converter(build=None, backend=None) -> bool:
@@ -150,11 +189,11 @@ def uses_metal_converter(build=None, backend=None) -> bool:
     return build in BUILDS and str(backend or "").lower() == "metal"
 
 
-def exe_reference(build=None, backend=None) -> str:
-    """The run config's `exe` of a build: "component:strata-q4-lite" for a build that runs on the component's own program `strata` (the GGUF build, and every build on a Mac: byte-identical to what
+def exe_reference(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> str:
+    """The run config's `exe` of a build: "component:strata-q4-lite" for a build that runs on the component's own program `strata` (the GGUF build, every build on a Mac, and tiers on main `strata`: byte-identical to what
     setup wrote before), "component:strata-q4-lite/strata-q4-lite" for a .strata tier on NVIDIA or AMD (the same folder, the standalone host)."""
     from strata_control import engine_component as ec
-    program = program_for(build, backend)
+    program = program_for(build, backend, env=env, components=components, parallel=parallel)
     return ec.program_reference(COMPONENT, "" if program == GGUF_PROGRAM else program)
 
 
@@ -230,13 +269,16 @@ def loop_source(build) -> str:
     return "gguf" if build in GGUF_BUILDS else "strata"
 
 
-def loop_ready(build, backend=None) -> bool:
+def loop_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
     if build not in ALL_BUILDS:
         return False
+    be = str(backend or "cuda").lower()
+    if uses_main_converter(build, be, env=env, components=components):
+        return bool(LOOP_READY.get(("gguf", be), False))
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["loop"])
-    return bool(LOOP_READY.get((loop_source(build), str(backend or "cuda").lower()), False))
+    return bool(LOOP_READY.get((loop_source(build), be), False))
 
 
 def loop_coming_note(build=None, backend=None) -> str:
@@ -251,13 +293,14 @@ def loop_coda(build) -> str:
     return "compact" if str(build or "") == "Compact" else "universal"
 
 
-def loop_engine_args(path, build=None, backend=None) -> list[str]:
+def loop_engine_args(path, build=None, backend=None, *, env: dict | None = None, components=None) -> list[str]:
     """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
     engine exits 2 on it, the standalone host skips it); it is the Python server's own option, which serve/qwen4_kind.loop_direct_default turns on from the config's Loop key (the server then sends
     loop_passes=1 for requests with thinking disabled; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
-    if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
+    be = str(backend or "").strip().lower()
+    if loop_source(build) == "strata" and be != "metal" and not uses_main_converter(build, be or "cuda", env=env, components=components):   # a .strata tier on a Mac or main `strata` runs qwen4exp: the GGUF spelling below, with the tier's coda (compact only for Compact)
         # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
         return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
     return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
@@ -300,7 +343,7 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
 #: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
 #: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
-ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers"}
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main"}
 
 
 def engine_declares(flag: str, components=None) -> bool:
@@ -610,11 +653,11 @@ def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | Non
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 
-def loop_drops_mtp(build, backend=None, loop=None) -> bool:
-    """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine) and on a .strata tier
-    on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).  The start has no `--mtp` and, where it needs
-    one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
-    return bool(loop) and loop_ready(build, backend) and (is_gguf_build(build) or uses_standalone_host(build, backend))
+def loop_drops_mtp(build, backend=None, loop=None, *, env: dict | None = None, components=None) -> bool:
+    """Does the Loop stand in for the draft layer?  Yes on the GGUF build (CUDA, Metal: Q4-LOOP has not run the MTP drafter together with --loop-adapter on the `strata` engine), on a .strata tier
+    running on main `strata` (CUDA / HIP / SYCL), and on a .strata tier on the standalone strata-q4-lite (the engine turns it off with the Loop); NOT on a .strata tier on a Mac (measured: MTP works there with the Loop).
+    The start has no `--mtp` and, where it needs one (the GGUF pack), the plain `--spec 2`.  `loop` is the Loop file's path or None (Loop off: nothing changes)."""
+    return bool(loop) and loop_ready(build, backend, env=env, components=components) and (is_gguf_build(build) or uses_standalone_host(build, backend, env=env, components=components) or uses_main_converter(build, backend, env=env, components=components))
 
 
 
@@ -817,11 +860,13 @@ def sycl_tier(build, backend=None) -> bool:
     return build in BUILDS and str(backend or "").lower() == "sycl"
 
 
-def mtp_ready(build, backend=None) -> bool:
+def mtp_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata tier on a Mac: yes (the Metal drafter, `--mtp <rt> --spec 2`, Q4-METAL); a .strata
-    tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (yes since Q4-CORE's MTP work: `--mtp <MTP.strata> --spec 2`)."""
+    tier on main `strata` (CUDA / HIP / SYCL): yes (`<D>/mtp/rt` with Q4S experts); a .strata tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (yes since Q4-CORE's MTP work: `--mtp <MTP.strata> --spec 2`)."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["mtp"])
+    if uses_main_converter(build, backend, env=env, components=components):
+        return True
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["mtp"])
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
@@ -851,11 +896,13 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
         return True
 
 
-def vision_ready(build, backend=None) -> bool:
-    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
+def vision_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
+    """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac or main `strata`: yes (Vision.strata converted to the mmproj);
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
+    if uses_main_converter(build, backend, env=env, components=components):
+        return True
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
@@ -1104,6 +1151,190 @@ def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
     """The run config's "vision" section of a Mac tier: the picture reader program `strata-vision` of the engine package, the mmproj converted from Vision.strata, the converted model (opened vocab-only)
     and the Metal tower on (`gpu`: true is the Mac build's default)."""
     return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
+
+
+# ---- the main-engine (`strata`) route for `.strata` tiers on CUDA / HIP / SYCL (STRATA_QWEN4_ON_MAIN=1 or capability "strata_on_main") ----
+#: Everything is prepared once under D = <models>/qwen4-35b-a3b/main/<tier>/:
+#:   D/<Tier>.gguf            qwen4_strata_to_gguf.py (Q4S_ROT=0, un-rotated dense GGUF + qwen4exp.strata_experts pointing at <Tier>.strata)
+#:   D/pack/                  iq_pack.py --compat-bf16, then qwen4_strata_pack_fix.py D/pack --q4s --strata <Tier>.strata (native_experts.txt v6)
+#:   D/profile.bin            calibrated hot-expert STRP v1 profile (CALIBRATED_PROFILE_FILE or .strata expert_hot_order, uniform fallback)
+#:   D/mtp/rt/                qwen4_mtp_strata_rt.py --strata MTP.strata --out D/mtp/rt (dense.bin/dense.txt + experts.txt format=q4s, zero experts.bin copy)
+#:   D/vision/mmproj-...gguf  qwen4_vision_strata_to_gguf.py --strata Vision.strata --out D/vision/mmproj-Qwen4-35B-A3B-Vision.gguf
+MAIN_SUBDIR = "main"
+MAIN_TOOLS = {**METAL_TOOLS, "mtp_rt": "tools/qwen4_mtp_strata_rt.py"}
+MAIN_ENV = {"STRATA_PREFILL_CPU_SHARE": "auto"}
+MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "--prefill", "4096"]
+MAIN_SPEC_ARGS = ["--spec", "2"]
+MAIN_DISK_HEADROOM_BYTES = 5_000_000_000      # 5 GB headroom required above conversion outputs
+MAIN_PACK_OVERHEAD_BYTES = 100_000_000        # pack/ + profile.bin (< 0.1 GB)
+MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 MB experts.bin copy on disk)
+MAIN_VISION_MMPROJ_BYTES = qwen4_fit.GGUF_MMPROJ_BYTES
+
+
+def main_paths(models_folder, build: str) -> dict:
+    """Every file of the CUDA/HIP/SYCL main-engine conversion of one `.strata` tier:
+    {"dir", "hf", "gguf", "pack", "profile", "mtp_dir", "mtp_rt", "vision_dir", "mmproj"}."""
+    d = Path(models_folder) / MAIN_SUBDIR / build.lower()
+    return {
+        "dir": d,
+        "hf": d / "hf",
+        "gguf": d / (build + ".gguf"),
+        "pack": d / "pack",
+        "profile": d / METAL_PROFILE_FILE,
+        "mtp_dir": d / "mtp",
+        "mtp_rt": d / "mtp" / "rt",
+        "vision_dir": d / "vision",
+        "mmproj": d / "vision" / METAL_VISION_GGUF,
+    }
+
+
+def main_disk_need_bytes(build: str, *, mtp: bool = True, vision: bool = True) -> int:
+    """Local disk bytes needed to prepare `build` for the main `strata` engine (excluding the 5 GB headroom)."""
+    dense = qwen4_fit.METAL_DENSE_BYTES.get(build, qwen4_fit.METAL_DENSE_BYTES[DEFAULT_BUILD])
+    return int(dense + MAIN_PACK_OVERHEAD_BYTES + (MAIN_MTP_RT_BYTES if mtp else 0) + (MAIN_VISION_MMPROJ_BYTES if vision else 0))
+
+
+def main_disk_check(models_folder, build: str, *, mtp: bool = True, vision: bool = True, free_bytes: int | None = None) -> tuple[bool, str | None]:
+    """Check whether free disk space at `models_folder` is at least `main_disk_need_bytes(...) + 5 GB`.
+    Returns `(True, None)` when sufficient, or `(False, plain_sentence)` when short so the caller stays cleanly on `strata-q4-lite`."""
+    import shutil
+    need = main_disk_need_bytes(build, mtp=mtp, vision=vision)
+    required = need + MAIN_DISK_HEADROOM_BYTES
+    if free_bytes is None:
+        probe_dir = Path(models_folder)
+        while not probe_dir.exists() and probe_dir != probe_dir.parent:
+            probe_dir = probe_dir.parent
+        try:
+            free_bytes = shutil.disk_usage(probe_dir).free
+        except OSError:
+            return True, None
+    if int(free_bytes) < required:
+        msg = (
+            f"Not enough free disk space to prepare {build} for the main strata engine "
+            f"(need {required / 1e9:.1f} GB including 5 GB headroom, {free_bytes / 1e9:.1f} GB free); "
+            f"staying on {STRATA_PROGRAM}."
+        )
+        return False, msg
+    return True, None
+
+
+def _profile_from_strata_hot_order(strata_path, n_layer: int = 40, n_expert: int = 256) -> bytes | None:
+    """Extract `expert_hot_order` from a `.strata` manifest (if present) and encode as STRP v1 bytes, or None."""
+    import struct
+    try:
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import qwen4_strata_reader as q4s
+        s = q4s.Strata(str(strata_path))
+        try:
+            order = s.manifest.get("expert_hot_order")
+        finally:
+            try:
+                s.mm.close()
+            except Exception:
+                pass
+            try:
+                s.f.close()
+            except Exception:
+                pass
+        if not isinstance(order, list) or len(order) != n_layer * n_expert:
+            return None
+        ranked: list[tuple[int, int]] = []
+        table = [[-1] * n_expert for _ in range(n_layer)]
+        for slot, item in enumerate(order):
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                l, e = int(item[0]), int(item[1])
+            elif isinstance(item, int):
+                l, e = divmod(item, n_expert)
+            else:
+                return None
+            if not (0 <= l < n_layer and 0 <= e < n_expert) or table[l][e] != -1:
+                return None
+            ranked.append((l, e))
+            table[l][e] = slot
+        buf = bytearray(b"STRP" + struct.pack("<5I", 1, n_layer, n_expert, len(ranked), len(ranked)))
+        for l, e in ranked:
+            buf.extend(struct.pack("<HH", l, e))
+        for l in range(n_layer):
+            buf.extend(struct.pack("<%di" % n_expert, *table[l]))
+        return bytes(buf)
+    except Exception:                                        # noqa: BLE001 - optional hot order
+        return None
+
+
+def write_main_profile(out_path, strata_path=None, n_layer: int = 40, n_expert: int = 256, *, calibrated_path: Path | str | None = None) -> str:
+    """Write the STRP v1 expert profile for the main-engine `.strata` route so VRAM always pre-fills the hottest experts first:
+    1) copies `CALIBRATED_PROFILE_FILE` (`terminal/data/qwen4_strp_ranks.bin`) if present and valid;
+    2) else extracts `expert_hot_order` from `strata_path` if provided;
+    3) else falls back to `write_uniform_profile`.
+    Returns which source was written: "calibrated", "strata", or "uniform"."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path)
+    if calibrated is not None:
+        tmp = out.with_name(out.name + ".part")
+        tmp.write_bytes(calibrated)
+        os.replace(tmp, out)
+        return "calibrated"
+    if strata_path is not None:
+        from_strata = _profile_from_strata_hot_order(strata_path, n_layer=n_layer, n_expert=n_expert)
+        if from_strata is not None:
+            tmp = out.with_name(out.name + ".part")
+            tmp.write_bytes(from_strata)
+            os.replace(tmp, out)
+            return "strata"
+    write_uniform_profile(out, n_layer=n_layer, n_expert=n_expert)
+    return "uniform"
+
+
+def main_engine_args(
+    paths: dict,
+    ple,
+    *,
+    ctx=None,
+    kv=None,
+    vision: bool = False,
+    loop=None,
+    build=None,
+    backend=None,
+    mtp_rt=None,
+    spec_k=None,
+) -> list[str]:
+    """The engine's arguments of a `.strata` tier on the main `strata` engine (CUDA / HIP / SYCL):
+    --pack <pack> --native <gguf> --native-dense-gguf <gguf> --ple-gguf <ple> --expert-profile <profile>
+    --ple-io direct --expert-cache auto --kv-grow --prefill 4096 [--kv <int8|...>] [--loop-adapter ... --loop-passes 2 --loop-coda ...]
+    [--vision] [--mtp <mtp_rt> --spec <K> | --spec 2] [--max-context N].
+    Note: `strata` takes bare `--vision` while `cfg["vision"]` passes `--mmproj <mmproj>` to `strata-vision`."""
+    be = str(backend or "cuda").strip().lower()
+    out = [
+        "--pack", str(paths["pack"]),
+        "--native", str(paths["gguf"]),
+        "--native-dense-gguf", str(paths["gguf"]),
+        "--ple-gguf", str(ple),
+        "--expert-profile", str(paths["profile"]),
+        *MAIN_RUN_ARGS,
+    ]
+    if kv_flag_wanted(be):
+        kv_word_s = str(kv or "").strip().lower()
+        out += ["--kv", kv_word_s if kv_ready(GGUF_BUILD, kv_word_s) else kv_default(GGUF_BUILD)]
+    if loop:
+        out += loop_engine_args(loop, build, be, env={QWEN4_ON_MAIN_ENV: "1"})
+    if vision:
+        out += ["--vision"]
+    if mtp_rt and not loop:
+        out += mtp_engine_args(mtp_rt, "auto", main=True, spec_k=spec_k)
+    else:
+        out += list(MAIN_SPEC_ARGS)
+    if ctx:
+        out += ["--max-context", str(int(ctx))]
+    return out
+
+
+def main_vision_section(reader, paths: dict, max_tokens: int, *, gpu: bool = True) -> dict:
+    """The run config's "vision" section of a `.strata` tier on the main `strata` engine:
+    `strata-vision` with the converted `mmproj-Qwen4-35B-A3B-Vision.gguf` and the converted dense GGUF."""
+    return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": bool(gpu), "max_tokens": int(max_tokens)}
 
 
 def build_hf_dir(found: dict, hf) -> Path:
@@ -1550,15 +1781,47 @@ def build_of_model_name(model_name: str | None) -> str | None:
     return None
 
 
+def build_of_converted_file(path) -> str | None:
+    """"Compact.gguf" / "Balanced.gguf" / "Ultra.gguf" (from main_paths / metal_paths) -> build name, else None."""
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    for b in BUILDS:
+        if name == b + ".gguf":
+            return b
+    return None
+
+
+def is_main_converted_config(cfg, args=None) -> bool:
+    """True when `cfg` is a saved run config for a `.strata` tier converted for the main `strata` engine on CUDA / HIP / SYCL
+    (exe is `strata`, args contain `--pack` and `--native <Tier>.gguf` with main-route markers `--kv-grow` or `/main/` path)."""
+    if not isinstance(cfg, dict):
+        return False
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be not in MAIN_BACKENDS:
+        return False
+    if program_of(cfg.get("exe")) != GGUF_PROGRAM:
+        return False
+    arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
+    if "--pack" not in arg_list:
+        return False
+    m = model_arg(arg_list)
+    if not m or not str(m).lower().endswith(".gguf"):
+        return False
+    m_norm = str(m).replace("\\", "/").lower()
+    if "--kv-grow" not in arg_list and f"/{MAIN_SUBDIR}/" not in m_norm:
+        return False
+    build = build_of_model_name(cfg.get("model_name")) or build_of_converted_file(m)
+    return build in BUILDS
+
+
 def build_of_config(cfg, args=None) -> str | None:
-    """The build a run config is for: its model_name when that names one, else the model file its arguments name (a .strata build, or a quant's GGUF shard or trunk view), else None.  A config copied to a
+    """The build a run config is for: its model_name when that names one, else the model file its arguments name (a .strata build, a converted tier GGUF, or a quant's GGUF shard or trunk view), else None.  A config copied to a
     new model_name ("qwen4-35b-a3b-ultra-loop", a profile of the bench) still runs the same file, so every decision that depends on the build (Loop, the draft layer, pictures) reads it from here (#8403)."""
     cfg = cfg if isinstance(cfg, dict) else {}
     named = build_of_model_name(cfg.get("model_name"))
     if named:
         return named
     path = model_arg(args if args is not None else cfg.get("args"))
-    named = build_of_file(path) or build_of_gguf_file(path)
+    named = build_of_file(path) or build_of_converted_file(path) or build_of_gguf_file(path)
     if named:
         return named
     if str(path or "").lower().endswith(".gguf"):             # a GGUF of the person's own (an imported or custom-label build): the engine of the GGUF builds, as the app host reads it (qwen4.mjs qwen4BuildOfConfig)
@@ -1605,10 +1868,11 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     return out
 
 
-def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | None:
+def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False, main: bool = False) -> str | None:
     """The file of the draft layer the run config names that is NOT on the disk (its name), None when the layer is whole.  setup marks a step done once and the start used to trust the config:
     a deleted or moved derived file ended the start with "cannot open ...".  The GGUF builds: the runtime folder holds dense.bin (qwen4_gguf_mtp_rt); a Mac tier: the folder (`rt`) AND
-    the converted GGUF beside it (METAL_MTP_GGUF); a .strata tier on the standalone host: the sidecar file itself."""
+    the converted GGUF beside it (METAL_MTP_GGUF); a main-engine `.strata` tier: `<rt>/{dense.bin, dense.txt, experts.txt}` plus the `strata_file` referenced inside `experts.txt`;
+    a .strata tier on the standalone host: the sidecar file itself."""
     p = Path(str(mtp))
     if metal:
         if not p.is_dir():
@@ -1621,6 +1885,19 @@ def mtp_files_missing(mtp, *, gguf: bool = False, metal: bool = False) -> str | 
                 return METAL_MTP_SOURCE_FILE
         except OSError:
             return METAL_MTP_SOURCE_FILE
+        return None
+    if main:
+        for req in ("dense.bin", "dense.txt", "experts.txt"):
+            if not (p / req).is_file():
+                return str(Path(p.name) / req)
+        try:
+            for line in (p / "experts.txt").read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0] == "strata_file":
+                    if not Path(parts[1].strip()).is_file():
+                        return Path(parts[1].strip()).name
+        except OSError:
+            return str(Path(p.name) / "experts.txt")
         return None
     if gguf:
         return None if (p / "dense.bin").is_file() else str(Path(p.name) / "dense.bin")
@@ -1654,15 +1931,18 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
 SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False) -> list[str]:
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
-    On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
+    On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
+    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2)."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else GGUF_SPEC_DEFAULT_K)]
     if metal:
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
+    if main:
+        return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
     return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k) + (list(SYCL_GGUF_MTP_ARGS) if sycl else [])

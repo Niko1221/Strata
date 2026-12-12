@@ -337,19 +337,19 @@ void dir_s8_nq(int nq, const uint8_t* W, int rows, int K, int N, const GroupWork
 // One tile = one expert, up to NQ * 16 pairs; the A fragments are decoded straight from the slab's wire format into registers (unpack8 + i8_decode8: one 8-weight chunk is exactly one gfx12
 // fragment of the permuted k order), the B fragments are gathered from the int8 activation slices by the pair's row.  No LDS (except the 2 KiB table of codes 1 / 7), no barrier in the loop.
 // The group scale of an accumulator row is computed by the lane that holds that row as its A row and moved with a shuffle.
-template <int C>
+template <int C, int L = 0>
 __device__ __forceinline__ iu8frag_t dirx_afrag(const uint8_t* blk, int g, int h, int j, const uint32_t* s_tab) {
     iu8frag_t f;
 #if defined(__GFX12__)
     uint32_t w0, w1;
-    unpack8<C>(blk, g * 8 + h * 4 + j, s_tab, w0, w1);
+    unpack8<C, L>(blk, g * 8 + h * 4 + j, s_tab, w0, w1);
     const uint2 p = i8_decode8<C>(w0, w1);
     __builtin_memcpy(&f, &p, 8);
 #else
     (void) h;
     uint32_t w0, w1, w2, w3;
-    unpack8<C>(blk, g * 8 + 2 * j, s_tab, w0, w1);
-    unpack8<C>(blk, g * 8 + 2 * j + 1, s_tab, w2, w3);
+    unpack8<C, L>(blk, g * 8 + 2 * j, s_tab, w0, w1);
+    unpack8<C, L>(blk, g * 8 + 2 * j + 1, s_tab, w2, w3);
     const uint2 p = i8_decode8<C>(w0, w1), q = i8_decode8<C>(w2, w3);
     const uint4 u = make_uint4(p.x, p.y, q.x, q.y);
     __builtin_memcpy(&f, &u, 16);
@@ -357,7 +357,7 @@ __device__ __forceinline__ iu8frag_t dirx_afrag(const uint8_t* blk, int g, int h
     return f;
 }
 
-template <int C, bool DN, int NS, int NQ>
+template <int C, bool DN, int NS, int NQ, int L = 0>
 __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                           const int* __restrict__ perm, int e, int jt, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, int top_k, int rows, int K,
                                           int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out,
@@ -368,7 +368,7 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
-    fill_tab<C>(s_tab, e8p, threadIdx.x, 128);   // block-uniform; contains the __syncthreads of the table codes
+    fill_tab<C, L>(s_tab, e8p, threadIdx.x, 128);   // block-uniform; contains the __syncthreads of the table codes
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * 32;
@@ -429,7 +429,7 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) af[t][j] = dirx_afrag<C>(blk[t], g, h, j, s_tab);
+                for (int j = 0; j < 4; ++j) af[t][j] = dirx_afrag<C, L>(blk[t], g, h, j, s_tab);
             float is[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) is[q] = xsr[q][gi];
@@ -489,18 +489,18 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
 #endif
 }
 
-template <int C, bool DN, int NS, int NQ>
+template <int C, bool DN, int NS, int NQ, int L = 0>
 __global__ void __launch_bounds__(128) k_i8_dirx(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1,
                                                  const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
-    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, tile_e[tile], tile_j[tile], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
+    dirx_body<C, DN, NS, NQ, L>(sec4, desc, layer_base, slab_ptrs, perm, tile_e[tile], tile_j[tile], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
 }
 
 // STRATA_RDNA23: compacted per-code tile launch (zero wasted empty blocks for non-matching codes)
-template <int C, bool DN, int NS, int NQ>
+template <int C, bool DN, int NS, int NQ, int L = 0>
 __global__ void __launch_bounds__(128) k_i8_dirx_c(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                    const int* __restrict__ perm, const int* __restrict__ code_tile_e, const int* __restrict__ code_tile_j, int code_stride,
                                                    const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, const int* __restrict__ code_ntiles, int top_k, int rows, int K, int I,
@@ -508,5 +508,5 @@ __global__ void __launch_bounds__(128) k_i8_dirx_c(const uint8_t* __restrict__ s
     const int tile = blockIdx.y;
     if (tile >= code_ntiles[C]) return;
     const int off = C * code_stride + tile;
-    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
+    dirx_body<C, DN, NS, NQ, L>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
 }

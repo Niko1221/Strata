@@ -632,7 +632,7 @@ def _recheck(a: argparse.Namespace, machine: bool) -> int:
     exe = _engine_exe(cfg)
     ident = presets.current_identity(cfg, exe=exe)
     stale = presets.staleness(preset, ident)
-    if stale["state"] == "hard":
+    if stale["state"] == "hard" and not stale["recheck"]:
         return _fail("this PC changed too much for a re-check (" + "; ".join(stale["reasons"]) + "): tune again with strata tune auto", 5, machine)
     saved_choices = preset.get("choices") or {}
     choices = presets.choices_from_config(cfg)
