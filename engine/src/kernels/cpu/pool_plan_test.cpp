@@ -301,6 +301,24 @@ int main() {
         expect(c.cpus.size() == 2 && c.warnings.empty(), "check: an unknown layout cannot tell siblings: no warning");
     }
 
+    {   // pick_pool_l3_domain: on an X3D part the default pool keeps to the larger (V-Cache) L3 domain; otherwise no change
+        auto lps = [](int a, int b) { std::vector<int> v; for (int i = a; i <= b; ++i) v.push_back(i); return v; };
+        const unsigned long long MB = 1024ull * 1024ull;
+        const std::vector<cpu::L3Domain> x3d = {{96 * MB, lps(0, 15)}, {32 * MB, lps(16, 31)}};   // 9950X3D: V-Cache on CCD0
+        expect(cpu::pick_pool_l3_domain(x3d) == lps(0, 15), "l3: X3D: the V-Cache CCD");
+        const std::vector<cpu::L3Domain> x3d_b = {{32 * MB, lps(0, 15)}, {96 * MB, lps(16, 31)}};  // V-Cache die listed second
+        expect(cpu::pick_pool_l3_domain(x3d_b) == lps(16, 31), "l3: X3D, V-Cache die second: that die");
+        const std::vector<cpu::L3Domain> even = {{32 * MB, lps(0, 15)}, {32 * MB, lps(16, 31)}};  // 9950X: two equal CCDs
+        expect(cpu::pick_pool_l3_domain(even).empty(), "l3: equal CCDs (not X3D): no change (#6083)");
+        expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 7)}, {32 * MB, lps(8, 15)}, {16 * MB, lps(16, 23)}}).empty(),
+               "l3: two largest equal: no change");
+        expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 15)}}).empty(), "l3: one L3: no change");
+        expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 7)}, {96 * MB, lps(8, 15)}, {32 * MB, lps(16, 23)}}) == lps(8, 15),
+               "l3: three domains, one larger: that one");
+        expect(cpu::pick_pool_l3_domain({}).empty(), "l3: nothing reported: no change");
+        expect(cpu::pick_pool_l3_domain({{96 * MB, lps(0, 7)}, {32 * MB, {}}}).empty(), "l3: an empty domain does not count");
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "pool_plan_test: %d failure(s)\n", g_fail);
         return 1;
