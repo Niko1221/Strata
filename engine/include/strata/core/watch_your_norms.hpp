@@ -8,7 +8,7 @@
 
 namespace strata::core::watch_your_norms {
 
-inline constexpr float kNormFloor = 6.103515625e-5f; // 2^-14, matching the existing MoE router clamp.
+inline constexpr double kNormFloor = 6.103515625e-5; // 2^-14, matching the existing MoE router clamp.
 
 enum class Mode : uint8_t { None = 0, TopKMass = 1 };
 
@@ -27,14 +27,12 @@ inline constexpr bool valid(const Config& c, int32_t n_expert) {
 // p_top_k_train is the sum of the probabilities of the original model's
 // top-k_train experts, before any runtime-r truncation. The selected top-r
 // probabilities are divided by this mass, NOT by their own sum.
-inline float denominator(double p_top_k_train) {
-    return static_cast<float>(p_top_k_train < static_cast<double>(kNormFloor)
-                                  ? static_cast<double>(kNormFloor)
-                                  : p_top_k_train);
+inline double denominator(double p_top_k_train) {
+    return p_top_k_train < kNormFloor ? kNormFloor : p_top_k_train;
 }
 
 inline float calibrated_weight(double selected_probability, double p_top_k_train) {
-    return static_cast<float>(selected_probability / static_cast<double>(denominator(p_top_k_train)));
+    return static_cast<float>(selected_probability / denominator(p_top_k_train));
 }
 
 } // namespace strata::core::watch_your_norms
