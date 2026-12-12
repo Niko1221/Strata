@@ -407,6 +407,27 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_the_expert_helper_flags_survive_the_gate(self):
+        # 2026-12-12 (review follow-on): the q4 lane renders --expert-helper-device / --expert-helper-budget-mib into the serve config and the engine takes both (q4_main.cpp:191-192, its own validation :443-468).
+        # Before the whitelist line they rode NO table and the gate dropped them ("the engine does not take ..."): the helper arm was silently off at activation.  The tower flag keeps its own vision gate next to them.
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--device", "0", "--expert-helper-device", "1", "--expert-helper-budget-mib", "4096", "--vision-tower-device", "1"]}
+        with mock.patch("builtins.print") as pr:
+            args = K.strata_engine_args(cfg, None, announce=True)
+        said = " ".join(str(c) for c in pr.call_args_list)
+        self.assertNotIn("expert-helper", said)                                          # no "the engine does not take" line for them anymore
+        self.assertEqual(args[args.index("--expert-helper-device") + 1], "1")
+        self.assertEqual(args[args.index("--expert-helper-budget-mib") + 1], "4096")
+        self.assertNotIn("--vision-tower-device", args)                                  # unchanged: the tower flag means nothing without a picture reader (quiet drop, it is in IGNORED)
+
+    def test_the_expert_helper_flags_are_in_the_serve_table_alone(self):
+        # the table discipline the admission follows: FLAGS only (unconditional value-carrying engine start flags, like --vram-budget) — no GATED entry (no serve-side condition gates them), no IGNORED entry (the engine acts on them), not vision family
+        for flag in ("--expert-helper-device", "--expert-helper-budget-mib"):
+            self.assertIn(flag, F.STRATA_SERVE_FLAGS)
+            self.assertEqual(F.STRATA_SERVE_FLAGS[flag], 1)                              # each takes one value (an integer)
+            self.assertNotIn(flag, F.STRATA_SERVE_GATED)
+            self.assertNotIn(flag, F.STRATA_SERVE_IGNORED)
+            self.assertNotIn(flag, F.STRATA_VISION_FLAGS)
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
