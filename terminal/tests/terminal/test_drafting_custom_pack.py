@@ -110,11 +110,46 @@ class TheConfigsOwnPack(Base):
         self.assertNotIn("--draft-tap", cfg["args"], "the default tap (the pinned packs' layer output) adds no flag")
 
     def test_auto_also_takes_the_configs_pack(self):
+        self.exe.write_bytes(self.exe.read_bytes() + b" --draft-tap 512-wide GEMM tiles")
         path = self.pack()
         cfg = self.cfg(draft_model=str(path))                      # no "drafting": Auto
         decision = self.apply(cfg)
         self.assertEqual(decision.drafter, "dflash2")
         self.assertEqual(self.flag(cfg["args"], "--draft-model"), str(path))
+
+    def test_custom_qwen4_pack_needs_a_capable_engine_only_for_auto(self):
+        inputs = dict(model_name=Q4, backend="cuda", archs=["sm_86"], pack=self.pack())
+        self.assertEqual(drafting.decide("auto", **inputs, engine=self.exe, mtp_here=False).drafter, "off")
+        self.assertEqual(drafting.decide("auto", **inputs, engine=self.exe, mtp_here=True).drafter, "mtp")
+        self.assertEqual(drafting.decide("auto", **inputs).drafter, "dflash2")
+        self.assertEqual(drafting.decide("dflash2", **inputs, engine=self.exe).drafter, "dflash2")
+
+    def test_auto_skips_a_custom_qwen4_pack_on_a_flash_next_only_engine(self):
+        from serve import server
+        from strata_control import qwen4_family
+
+        cfg = self.cfg(name="qwen4-35b-a3b-custom-q4-k-s", arch=qwen4_family.ARCH, backend="cuda", drafting="auto",
+                       dflash2={"pack": str(self.pack()), "family": "qwen4", "tap": "block-input"})
+        cfg["args"] = qwen4_family.gguf_engine_args("trunk.gguf", "ple.gguf", pack=self.data / "packs" / "tag", backend="cuda") + ["--draft-cap", "4"]
+        with mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_86"])), \
+             mock.patch.object(server, "drafting_vram_mib", return_value=12288):
+            with mock.patch("builtins.print") as log:
+                args = server.engine_args(cfg, str(self.exe))
+            self.assertNotIn("Drafting: MTP", str(log.call_args_list))
+            self.assertFalse(set(args).intersection(drafting.DRAFT_FLAGS), args)
+            self.assertNotIn("--mtp", args)
+            self.assertEqual(self.flag(args, "--spec"), "2")
+
+            # Even where Auto normally drafts in two slots, the config's arch alone identifies a renamed Qwen4.
+            renamed = {**cfg, "model_name": "my-copy"}
+            self.assertNotEqual(self.apply(renamed, archs=("sm_120",), slots=2, vram_mib=73728).drafter, "dflash2")
+
+            mtp = self.data / "mtp" / "rt"
+            (mtp / "dense.bin").write_bytes(b"stub")
+            cfg.update(model_name="qwen4-35b-a3b-ud-q4_k_xl", qwen4_mtp=str(mtp))
+            args = server.engine_args(cfg, str(self.exe), announce=False)
+            self.assertNotIn("--draft", args)
+            self.assertEqual(self.flag(args, "--mtp"), str(mtp))
 
     def test_a_missing_pack_starts_the_mtp_with_the_reason(self):
         cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(self.root / "not-copied.pack"), "family": "qwen4"})

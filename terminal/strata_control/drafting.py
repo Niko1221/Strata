@@ -2122,7 +2122,9 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
     asked = normalize(mode)
     if asked == "off":
         return Decision(asked, "off")
-    if pack is None and is_qwen4_model(model_name, family, args=args):
+    # A Flash-Next engine can take the flags and still reject Qwen4's geometry. Auto then uses the usual Qwen4 fallback.
+    if is_qwen4_model(model_name, family, args=args) and (
+            pack is None or (asked == "auto" and not engine_reads_qwen4_dflash2(engine))):
         have_mtp = mtp_here is not False
         if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
@@ -2493,13 +2495,16 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     mode = cfg.get("drafting")
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
+    if named_pack is not None and normalize(mode) == "auto" and is_qwen4_model(name, family, args=args, cfg=cfg):
+        from strata_control import qwen4_family
+        family = qwen4_family.FAMILY                           # a renamed model may be known only by the config's arch or engine
     tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
                                          drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
-                      slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
+                      slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap, engine=engine,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
