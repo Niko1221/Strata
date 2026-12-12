@@ -11814,7 +11814,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
             if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo
-                names = [f"Qwen4-35B-A3B-GSQ-RCO-{build[len('GSQ-RCO-'):]}-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]          # the Q8_0 table first: the one Strata pins, and half the RAM of the BF16 one
+                core = str(build).split("GSQ-RCO-", 1)[-1]          # `GSQ-RCO-IQ3_S` and `Swift-GSQ-RCO-IQ3_S` both name the same shard-2 table
+                names = [f"Qwen4-35B-A3B-GSQ-RCO-{core}-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]          # the Q8_0 table first: the one Strata pins, and half the RAM of the BF16 one
                 gsq = [p for n in names for d in (Path(folder), Path(folder) / "ngram") for p in [d / n] if p.is_file()]
                 return (gsq or found or [None])[0]
             return (own_first or found or [None])[0]
