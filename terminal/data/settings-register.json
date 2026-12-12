@@ -7605,6 +7605,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_GEMM_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 1257,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in, off unless set to a number above 0; acts on gfx11 WMMA cards only (RX 7000 series). LOSSY: the drafter's Q8_0 / Q4_0 GEMMs run on FP16 WMMA with FP16-rounded activations; 1 = matrices with 256 rows or more, 2 or more = 1024 rows or more. A startup line says so.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_HEAD",
    "backends": [
     "cuda-hip",
@@ -7674,6 +7702,62 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] on unless set to 0 (src/core/dflash2.cpp:524)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_HEAD_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 604,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in, off unless set to 1. LOSSY: the DFlash2 draft head rows are requantized to Q4_0 at bind; a startup line says so (and one says when it could not be applied). The \", Q4_0\" suffix of the head log line appears only when it was requantized.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_HEAD_Q6P",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 640,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in, off unless set to 1. A Q6_K DFlash2 draft head is repacked for the packed Q6_K matrix-vector kernel when that kernel is enabled (the weights are the same values; no startup line).",
    "retire_after": "",
    "retired_in": ""
   },
