@@ -444,6 +444,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             result["ok"] = False
             result["problems"].append(f"No model files (.gguf or .strata) in {folder}.")
         return result
+    setup = setup if setup is not None else _load_setup()
     reg = registry or Registry(setup)
     cache = _cache_read()
     dirty = False
@@ -535,7 +536,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                        "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
                        "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
     # (before the "other" list below: a PLE file that is shard N of a split set is part of that set, not a stray companion)
-    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    generic = _generic_sets(rows, reg, write_to, used, setup) if not builds else []
     builds += generic
     for r in rows:
         if r["path"] in used:
@@ -562,7 +563,25 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
     return result
 
 
-def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) -> list[dict]:
+def _generic_catalog_choice(setup, members: list[dict], count: int) -> tuple[str, str] | None:
+    """Resolve repository pins to the catalog choice accepted by the installer."""
+    first = members[0]
+    choose = getattr(setup, "gguf_choice", None)
+    choice = choose(first["pinned_name"]) if choose and first.get("pinned_name") else None
+    if not choice:
+        return None
+    family, model = choice
+    cfg = setup.FAMILIES[family]
+    repo = _repo_of(setup.model_hf(cfg, model))
+    if count != setup.model_shards(cfg, model):
+        return None
+    if all(r["family"] == repo and r["pinned_name"] == setup.model_file(cfg, model, int(SHARD.match(r["name"])["no"]))
+           for r in members):
+        return choice
+    return None
+
+
+def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set, setup) -> list[dict]:
     """Split GGUF sets Strata pins file by file (Flash-Next and the like): the set is the shards that share a base name; a shard that is not here is
     listed with its pinned size when setup pins it."""
     groups: dict[str, list[dict]] = {}
@@ -587,20 +606,23 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         count = int(count)
         members.sort(key=lambda r: int(SHARD.match(r["name"]).group("no")))
         have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
+        first = members[0]
+        family, model = first.get("family") or "", first.get("build") or base
+        if "/" in family:
+            family, model = _generic_catalog_choice(setup, members, count) or ("", model)
+        mismatch = any(r["verified"] == "mismatch" for r in members)
         pins = {p["name"].lower(): p for p in reg.generic}
         missing = []
         for i in range(1, count + 1):
             if i in have_no:
                 continue
             name = f"{base}-{i:05d}-of-{count:05d}.gguf"
-            pin = pins.get(name.lower())
+            pin = None if mismatch else pins.get(name.lower())
             missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
                             "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
-        first = members[0]
-        # A set with a per-layer shard of the person's own is not a catalog build: Start would post an install with an empty family. It is a custom set
-        # (the app offers "Use as my own build", which opens Control's import plan, where these shards are accepted).
-        own_set = any(r["role"] == "ple" for r in members) or not first.get("family")          # (no family: Start would post an install with an empty family, "Family must be one of ... (got '')", #8363)
-        build = {"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
+        # A non-catalog set uses Control's own-files import plan instead of Start (#8363).
+        own_set = mismatch or not family or any(r["role"] == "ple" for r in members)
+        build = {"family": family, "model": model, "title": base, "state": "complete" if not missing else "partial",
                  "can_start": not missing and not own_set,
                  "files": [{"role": "ple" if r["role"] == "ple" else "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
                  "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}
