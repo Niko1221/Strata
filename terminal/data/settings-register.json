@@ -25746,34 +25746,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_INK_DF2_KV_COST",
-   "backends": [
-    "hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 800,
-     "backend": "hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "inkling2",
-   "note": "Inkling HIP engine, ink-cap (default off; changes only the DFlash 2 window size, every token is still decided by the verify). A number x in (0, 100]: the window-size model (df2_draft: tokens per cost, cost in plain steps) gets a long-context term x * (position / 32768) * (1 + slope * (rows - 1)); slope 1 while the verify attention reads the committed prefix once per row (the shipped tree kernel), 0.25 with STRATA_INK_GQA_SHARED=1 (a guess). x is what reading a 32K-deep global KV once costs, in plain steps: a third-party SQ-10 curve gives about 0.54 (6.4 ms of 11.8 ms). Windows are smaller deeper in the context. Lossless in the speculative sense (a different window is a different batch shape, so not bit-exact to another window size). Unset, 0, text or out of range = the shipped model. Not used by the R9700 window model.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_INK_DF2_NO_Q4_SCREEN",
    "backends": [
     "sycl"
@@ -27632,7 +27604,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "inkling2",
-   "note": "DEFAULT OFF. LOSSY-SMALL: NOT bit-exact (KL about 0.0024, tokens diverge); +69% / +82% prefill n=2, decode -1.1%. | Inkling HIP engine, ink-port1 (idea from pengin0503/Strata 83d04b4e3, which widened the Strix Halo gate to gfx1101). =1 on gfx1100/1101/1102 (discrete) or gfx1103: the Strix Halo release default set runs there: the fused SWA prefill attention (fp16 WMMA flash kernel, rel_logits_proj fused; single-slot prefill chunks of 64 rows or more), the fused loop controllers (B <= 16, D <= 2304), and the prefill chunk STRATA_INK_GFX11_CHUNK (2048). Since ink-fast it is the five STRATA_INK_FAST_{CHUNK,ATTN_SWA,ATTN_GLOBAL,LOOPCTRL,FLUSH} together (each default off, one part each, with its own exactness class); only the bundle also refuses STRATA_INK_GQA_SHARED / KV_INT8 / VERIFY_ECAP. Not the Q8_G32 trunk, not the Strix Halo UMA extras. NOT bit-exact to the shipped prefill attention. The maintainer never ran Inkling on gfx1100; the fork measured on gfx1101 only. Off by default; ignored (a line says so) on any other card; never with the two-GPU split.",
+   "note": "DEFAULT OFF. LOSSY-SMALL: NOT bit-exact (KL about 0.0024, tokens diverge); prefill +68.7% / +81.9% / +87.4% at 4K / 32K / 64K (n=3, RX 7900 XT, fork dev line), decode within -0.9..+1.9%. | Inkling HIP engine, ink-port1 (idea from pengin0503/Strata 83d04b4e3, which widened the Strix Halo gate to gfx1101). =1 on gfx1100/1101/1102 (discrete) or gfx1103: the Strix Halo release default set runs there: the fused SWA prefill attention (fp16 WMMA flash kernel, rel_logits_proj fused; single-slot prefill chunks of 64 rows or more), the fused loop controllers (B <= 16, D <= 2304), and the prefill chunk STRATA_INK_GFX11_CHUNK (2048). Since ink-fast it is the five STRATA_INK_FAST_{CHUNK,ATTN_SWA,ATTN_GLOBAL,LOOPCTRL,FLUSH} together (each default off, one part each, with its own exactness class); only the bundle also refuses STRATA_INK_GQA_SHARED. Not the Q8_G32 trunk, not the Strix Halo UMA extras. NOT bit-exact to the shipped prefill attention. Measured on gfx1100 only (RX 7900 XT); gfx1101..gfx1103 are accepted but not tested. Off by default; ignored (a line says so) on any other card; never with the two-GPU split.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27917,7 +27889,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "inkling2",
-   "note": "DEFAULT OFF. NEAR class (reduction order differs; deterministic run to run): +20.2% decode at 32K, HTTP text agreement 48% / 85%. | Inkling HIP engine, ink-cap (default off; NOT bit-exact: reduction order, deterministic run to run; generic gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only). 1: the attention of the GLOBAL visits reads each K/V token once for the 3 query heads of a GQA group and, in a DFlash 2 verify window, for up to 4 rows (the shipped tree kernel has one block per (head, row) and no key split, the shipped decode kernel one block per (head, split)); one-token steps (B=1) and verify windows (2..16 rows) use it, split-KV with a log-sum-exp merge, the window's own ancestors in one extra block. Per query the arithmetic of k3_flash_splitkv_part_dyn; only the split boundaries differ. Not with the exact-rows mode. Works on FP16, FP8 and (STRATA_INK_KV_INT8) int8 KV. Not measured on a GPU (compile-checked only). Unset or any other value = shipped kernels.",
+   "note": "DEFAULT OFF. NEAR class (reduction order differs; deterministic run to run): +20.2% decode at 32K, HTTP text agreement 48% / 85%. | Inkling HIP engine, ink-cap (default off; NOT bit-exact: reduction order, deterministic run to run; generic gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only). 1: the attention of the GLOBAL visits reads each K/V token once for the 3 query heads of a GQA group and, in a DFlash 2 verify window, for up to 4 rows (the shipped tree kernel has one block per (head, row) and no key split, the shipped decode kernel one block per (head, split)); one-token steps (B=1) and verify windows (2..16 rows) use it, split-KV with a log-sum-exp merge, the window's own ancestors in one extra block. Per query the arithmetic of k3_flash_splitkv_part_dyn; only the split boundaries differ. Not with the exact-rows mode. Works on FP16 and FP8 KV. Plain decode screen on gfx1100: +2.2% at 4K, +20.2% at 32K (one start per arm); with the DFlash 2 drafter the gain is +4..+7%. Unset or any other value = shipped kernels.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -35401,34 +35373,6 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid (0221 INKPLACE): path of a routing trace file (which experts each token asked for); diagnostic.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_INK_VERIFY_ECAP",
-   "backends": [
-    "hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
-     "line": 776,
-     "backend": "hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "inkling2",
-   "note": "Inkling HIP engine, ink-cap. LOSSY, default off (generic gfx1100..gfx1103 DFlash 2 verify path only). Whole number 0..7: in a verify window each draft row (rows 1..M-1, never row 0) adds at most n experts that row 0 and the rows before it do not already read, per layer visit, in routing-rank order; its other entries get the weight 0 and the id of row 0's rank-0 expert (an expert read anyway), no renormalisation. Same rule and idea as STRATA_VERIFY_ECAP of the Qwen engine (there the cost is PCIe/CPU, here it is HBM bytes of the expert union: about 10.7 ms of expert reads at 8 rows on SQ-10 at an assumed 650 GB/s, an estimate from the code with uniform routing, see the proposal). Also after MoE-Spec (arXiv 2602.16052). Changes the output (a dropped expert can flip a draft row's pick and the acceptance, and the K/V and state a committed draft row writes); needs a token-forcing and a task gate before any use. Not applied where STRATA_INK_TAIL_SKIP is on, nor with the R9700 or Strix Halo sets. Startup line says 'changes the output'. 8 or more, text, negative = off (one line printed); unset = off.",
    "retire_after": "",
    "retired_in": ""
   },

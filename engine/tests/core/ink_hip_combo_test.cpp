@@ -100,17 +100,14 @@ void test_resolve() {
         CHECK(r.fuse == f && !r.bit_exact);
         CHECK(has(r, "bit 4 is not used there") == ((f & p1::kFuseAttn) != 0));
     }
-    // every lossy / reordering switch flips bit_exact; ROUTE_TRACE, DF2_KV_COST and DEC_FUSE do not
-    { Switches s; s.ecap = 2; CHECK(!resolve(s).bit_exact); }
-    { Switches s; s.ecap = 0; CHECK(!resolve(s).bit_exact); }
+    // every lossy / reordering switch flips bit_exact; ROUTE_TRACE and DEC_FUSE do not
     { Switches s; s.dec_splits = 8; CHECK(!resolve(s).bit_exact); }
-    { Switches s; s.trace = true; s.kv_cost = 0.5; s.fuse = 63; CHECK(resolve(s).bit_exact); }
+    { Switches s; s.trace = true; s.fuse = 63; CHECK(resolve(s).bit_exact); }
     // rule lines
     { Switches s; s.gqa = true; s.dec_splits = 16; CHECK(has(resolve(s), "wins over STRATA_INK_DEC_SPLITS")); }
     { Switches s; s.fuse = 4; s.dec_splits = 16; CHECK(has(resolve(s), "DEC_SPLITS>4 wins over STRATA_INK_DEC_FUSE bit 4")); }
     { Switches s; s.trace = true; s.fuse = 8; CHECK(has(resolve(s), "after the fused router")); }
     { Switches s; s.trace = true; s.fuse = 1; CHECK(!has(resolve(s), "after the fused router")); }
-    { Switches s; s.ecap = 1; s.fuse = 31; CHECK(has(resolve(s), "no overlap")); }
     // idempotent: resolving the resolved set changes nothing
     for (unsigned f = 0; f <= p1::kFuseAll; ++f)
         {
@@ -138,14 +135,14 @@ void test_fast() {
         CHECK(r.lines.back().find("combination: bit-exact against the stock build = ") == 0);   // the engine line the box scripts grep, still last
         CHECK(r.lines.back().find(r.bit_exact ? "= yes" : "= NO") != std::string::npos);
     }
-    // the bundle: five lines (one per bit), the rule line that it refuses GQA / ECAP, not exact
+    // the bundle: five lines (one per bit), the rule line that it refuses GQA, not exact
     {
         Switches s; s.fast = p1::kFastAll; s.fast_bundle = true;
         const Resolved r = resolve(s);
         int n_fast = 0; for (const auto& l : r.lines) if (l.find("combination: STRATA_INK_FAST_") != std::string::npos) ++n_fast;
         CHECK(n_fast == 5);
         CHECK(has(r, "is the five STRATA_INK_FAST_* bits together (31)"));
-        CHECK(has(r, "GQA_SHARED and STRATA_INK_VERIFY_ECAP are refused"));
+        CHECK(has(r, "STRATA_INK_GQA_SHARED is refused"));
         CHECK(!r.bit_exact);
         // the same five bits written one by one: the same five lines and the same exactness, without the bundle rule line
         Switches t; t.fast = p1::kFastAll;

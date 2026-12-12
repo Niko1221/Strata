@@ -38,7 +38,7 @@ struct StrixHaloCfg {
     bool attn_global_fused() const noexcept { return gfx11_subset ? (fast_bits & port1::kFastAttnGlobal) != 0u : swa_fused; }
     bool ctrl_fused() const noexcept { return fused_ctrl && (gfx11_subset ? (fast_bits & port1::kFastLoopCtrl) != 0u : true); }   // fused_ctrl is false only for STRATA_INK_Q8_TRUNK=1 alone (ink-q8)
     bool flush_nonblocking() const noexcept { return gfx11_subset ? (fast_bits & port1::kFastFlush) != 0u : true; }
-    // the Strix Halo state exists only to carry the gfx11 sub-switches: it must not stop STRATA_INK_GQA_SHARED / VERIFY_ECAP (the bundle keeps doing so, as before)
+    // the Strix Halo state exists only to carry the gfx11 sub-switches: it must not stop STRATA_INK_GQA_SHARED (the bundle keeps doing so, as before)
     bool gfx11_subset_only() const noexcept { return gfx11_subset && !gfx11_bundle; }
 
     // Lossless / exact-safe workstreams (enabled in both Exact and Fast modes unless overridden)

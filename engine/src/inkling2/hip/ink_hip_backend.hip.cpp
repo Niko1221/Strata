@@ -771,20 +771,8 @@ public:
         (void)opts;
         const char* arch = mem_info_.arch_name;
         const bool gfx11 = strata::inkling2::port1::gfx11_fast_arch(arch);
-        // ink-fast: a Strix Halo state that only carries STRATA_INK_FAST_<NAME> sub-switches does not stop GQA_SHARED / VERIFY_ECAP; the bundle (STRATA_INK_GFX11_FAST=1) does, as before
+        // ink-fast: a Strix Halo state that only carries STRATA_INK_FAST_<NAME> sub-switches does not stop GQA_SHARED; the bundle (STRATA_INK_GFX11_FAST=1) does, as before
         const bool other_set = (r9700_ != nullptr) || (halo_ != nullptr && !halo_->cfg.gfx11_subset_only());
-        const char* ec_txt = std::getenv("STRATA_INK_VERIFY_ECAP");
-        const int ec = cap::verify_ecap_parse(ec_txt);
-        if (ec == -2) {
-            std::fprintf(stderr, "[ink-hip] STRATA_INK_VERIFY_ECAP=%s is not a whole number in 0..7: off\n", ec_txt);
-        } else if (ec >= 0 && (!gfx11 || other_set)) {
-            std::fprintf(stderr, "[ink-hip] STRATA_INK_VERIFY_ECAP=%d is taken on the generic gfx1100..gfx1103 path only (not with the R9700 or Strix Halo sets): off\n", ec);
-        } else if (ec >= 0) {
-            verify_ecap_ = ec;
-            std::fprintf(stderr, "[ink-hip] STRATA_INK_VERIFY_ECAP=%d (changes the output): in a DFlash 2 verify window each draft row (rows 1..M-1, never row 0) adds at most %d "
-                                 "expert(s) that row 0 and the rows before it do not already read, per layer visit, by routing rank; its other entries get weight 0 and an expert "
-                                 "that is read anyway (no renormalisation). Not applied where STRATA_INK_TAIL_SKIP is on\n", ec, ec);
-        }
         if (cap::flag_on(std::getenv("STRATA_INK_GQA_SHARED"))) {
             if (!gfx11 || other_set || !gqa_geom_ok()) {
                 std::fprintf(stderr, "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
@@ -797,14 +785,10 @@ public:
                                      "deterministic run to run\n", 1, gqa_splits_, gqa_chunk_);
             }
         }
-        df2_kv_cost_ = cap::kv_cost_parse(std::getenv("STRATA_INK_DF2_KV_COST"));
-        if (df2_kv_cost_ > 0.0)
-            std::fprintf(stderr, "[ink-hip] STRATA_INK_DF2_KV_COST=%g: the DFlash 2 window model adds %g x (position / 32768) x (1 + %.2f x (rows - 1)) plain steps of verify attention "
-                                 "(only the window size changes; verify still decides every token)\n", df2_kv_cost_, df2_kv_cost_, gqa_shared_ ? cap::kSharedRowSlope : 1.0);
         // ink-all: the rules for combining the ink-fuse / ink-cap / ink-port1 / ink-r2 switches (ink_hip_combo.h); enforced here (bits that cannot run are cleared)
         // and per visit by the shared branch predicates (combo::gqa_decode_visit / gqa_verify_visit / fuse_attn_decode).
         strata::inkling2::combo::Switches cs;
-        cs.fuse = dec_fuse_; cs.gqa = gqa_shared_; cs.dec_splits = dec_splits_; cs.ecap = verify_ecap_; cs.kv_cost = df2_kv_cost_;
+        cs.fuse = dec_fuse_; cs.gqa = gqa_shared_; cs.dec_splits = dec_splits_;
         cs.trace = strata::inkling2::port1::route_trace_on(std::getenv("STRATA_INK_ROUTE_TRACE"));
         cs.q8_trunk = strata::inkling2::q8t::trunk_requested(std::getenv("STRATA_INK_Q8_TRUNK"));
         cs.q8_unembed = strata::inkling2::q8t::unembed_requested(std::getenv("STRATA_INK_Q8_UNEMBED"));
@@ -812,7 +796,7 @@ public:
         cs.fast_bundle = halo_ && halo_->cfg.gfx11_bundle;
         const auto cr = strata::inkling2::combo::resolve(cs);
         dec_fuse_ = cr.fuse;
-        if (cs.fuse != 0 || cs.gqa || cs.ecap >= 0 || cs.dec_splits > 4 || cs.trace || cs.q8_trunk || cs.q8_unembed || cs.fast != 0)
+        if (cs.fuse != 0 || cs.gqa || cs.dec_splits > 4 || cs.trace || cs.q8_trunk || cs.q8_unembed || cs.fast != 0)
             for (const auto& ln : cr.lines) std::fprintf(stderr, "[ink-hip] %s\n", ln.c_str());
     }
 
@@ -4025,7 +4009,7 @@ public:
             if (mb < 3 && df2_plain_ <= 0.0) continue;
             const double e_tok = pref_p[mb - 1];
             const double exp_frac = 1.0 - std::pow(15.0 / 16.0, (double)mb);
-            double rate = e_tok / (1.0 + df2_ratio_ * exp_frac + cap::kv_cost_term(mb, anchor_pos, df2_kv_cost_, gqa_shared_));   // STRATA_INK_DF2_KV_COST: 0 when off
+            double rate = e_tok / (1.0 + df2_ratio_ * exp_frac);
             if (mb < 3) rate *= df2_plain_;
             if (rate > best_rate) { best_rate = rate; best_m = mb; }
         }
@@ -13010,10 +12994,6 @@ private:
                     k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
                 }
             }
-            // STRATA_INK_VERIFY_ECAP (LOSSY, default off; generic path only, never with the R9700 sets): cap the experts the draft rows add (row 0 untouched)
-            if (verify_ecap_ >= 0 && B >= 2 && !tail_a.on && !r9700_tree_defer_topk_dir && !r9700_tree_defer_topk_hyb)
-                k4_verify_ecap<<<1, 32, 0, stream_>>>(tk_i, tk_w, B, c_.top_k, verify_ecap_);
-
             const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
             if (use_direct_moe) {
                 const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
@@ -15667,11 +15647,9 @@ private:
     };
     int blaslt_moe_min_b_ = 999999;
     // ink-cap switches (ink_hip_cap.h), all default off
-    int verify_ecap_ = -1;               // STRATA_INK_VERIFY_ECAP=<n> (LOSSY): new experts one draft row of a verify window may add; -1 = off
     bool gqa_shared_ = false;            // STRATA_INK_GQA_SHARED=1: shared-K/V split-KV attention of the global visits (decode B=1, tree verify)
     int gqa_splits_ = 16;                // STRATA_INK_GQA_SPLITS
     int gqa_chunk_ = 256;                // STRATA_INK_GQA_CHUNK
-    double df2_kv_cost_ = 0.0;           // STRATA_INK_DF2_KV_COST=x: long-context term of the DFlash 2 window model
     GpuBuffer sc_gqa_part_;
     bool gqa_geom_ok() const { return c_.n_head == 3 * c_.n_kv && c_.head_dim == 128; }
     int dec_splits_ = 4;                 // STRATA_INK_DEC_SPLITS (8 / 16 / 32; 4 = shipped): KV splits of the one-token decode attention on the global visits

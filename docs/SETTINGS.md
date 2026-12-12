@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (639)
+## Switches you can turn on (637)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -179,7 +179,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_DEC_FUSE` | on / off | AMD | - |
 | `STRATA_INK_DEC_SPLITS` | text | AMD | - |
 | `STRATA_INK_DEC_SPLITS_MIN_CTX` | on / off | AMD | - |
-| `STRATA_INK_DF2_KV_COST` | on / off | AMD | - |
 | `STRATA_INK_DF2_RING_PLAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -304,7 +303,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_TC_ATTN_SPLITS` | number | NVIDIA and AMD | - |
 | `STRATA_INK_TOPUP_MAXB` | number | AMD | - |
 | `STRATA_INK_TOPUP_MOE` | number | AMD | - |
-| `STRATA_INK_VERIFY_ECAP` | on / off | AMD | - |
 | `STRATA_INK_VERIFY_SHARED_KV` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_VERIFY_SHARED_ROWS` | number | NVIDIA and AMD | - |
 | `STRATA_IO_PF_AHEAD` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
