@@ -78869,6 +78869,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TOPK_REG_MIN_BLOCKS_FAST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4252,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "HIP: the QSA block top-k of a prompt batch takes the register kernel from 2048 active blocks instead of 7168 (the same ids as the reference kernel). Off unless 1. STRATA_TOPK_REG_MIN_BLOCKS and the Strix Halo value 4096 still win.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TOPK_SAMPLE",
    "backends": [
     "cuda-hip"
