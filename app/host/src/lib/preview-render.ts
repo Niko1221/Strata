@@ -9,6 +9,8 @@
  * The components that use them are components/PreviewMarkdown.tsx and components/ArtifactPanel.tsx.
  */
 
+import { closesFence, openFence, type MarkdownFence } from './markdown-fence';
+
 /** Slices of about this many characters; a slice is the unit that is rendered, kept and skipped. */
 export const PREVIEW_SLICE_CHARS = 6000;
 /** Slices drawn at once when a file opens; the rest follow a few at a time, so the first paint is bounded however long the file is. */
@@ -49,7 +51,8 @@ const MATH_LINES = 60;
 export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): PreviewSlice[] {
     const lines = text.split(/\r\n|\r|\n/);
     const slices: PreviewSlice[] = [];
-    let start = 0, size = 0, fenced = false, mathEnd = -1;
+    let start = 0, size = 0, mathEnd = -1;
+    let fenced: MarkdownFence | null = null;
     const emit = (end: number) => {
         const body = lines.slice(start, end).join('\n');
         if (body.trim()) {
@@ -62,10 +65,11 @@ export function splitPreview(text: string, target = PREVIEW_SLICE_CHARS): Previe
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         size += line.length + 1;
-        if (/^\s*```/.test(line)) {
-            fenced = !fenced;
+        if (fenced) {
+            if (closesFence(line, fenced)) fenced = null;
             continue;
         }
+        fenced = openFence(line);
         if (fenced)
             continue;
         const t = line.trim();
