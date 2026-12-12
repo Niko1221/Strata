@@ -623,7 +623,8 @@ struct ExpertDispatch {
     /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is
     /// lazy, this starts the GPU work before the pool instead of after it.
     bool hit_poke = false;
-    bool hit_cpu_order = false;    ///< experimental CPU-order GPU expert arithmetic; opt-in only
+    bool hit_cpu_order = false;
+    bool ep2_sparse_miss = false;  ///< EP2 only: skip zeroing resident hit rows in out and skip actq for miss-free tokens    ///< experimental CPU-order GPU expert arithmetic; opt-in only
     int64_t n_hits = 0;                    ///< this layer's hits
     /// Set by `Launch` and consumed by `Combine`, so a `Combine` with no `Launch` in front of it cannot
     /// add a stale buffer into `parts`.

@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::core { struct Ep2WeightSplit; }
+
 namespace strata::prefill {
 
 /// STRATA_F16_RANGE: count what the gfx103x FP16 route converts on this device - the BF16 weights to FP16 (slot 0)
@@ -59,6 +61,10 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+
+    /// STRATA_EP2=1: reconstructs a TP-split quantized matrix from GPU0 + GPU1 slices into `scratch_` and runs f16().
+    void native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& sp, float* Y,
+                      int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

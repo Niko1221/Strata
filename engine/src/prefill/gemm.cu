@@ -1,6 +1,11 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/core/ep2_policy.hpp"
+#include "strata/core/weights.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/kernels/ep2_kernels.hpp"
+#endif
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -1676,6 +1681,76 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& sp, float* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    (void) X; (void) sp; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
+    std::fprintf(stderr, "prefill gemm: native_split is CUDA-only\n");
+    std::exit(1);
+#else
+    if (ldx > 0 && ldx != K) {
+        const uint16_t* Xu = unpad_x(X, T, K, ldx);
+        if (Xu != nullptr) {
+            native_split(Xu, sp, Y, T, N, K, ldy, beta, 0);
+            return;
+        }
+        std::fprintf(stderr, "prefill gemm: native_split could not unpad X (ldx=%lld K=%lld)\n",
+                     (long long) ldx, (long long) K);
+        std::exit(1);
+    }
+    const int64_t need = strata::core::ep2_split_scratch_elems_needed(
+        sp.split_axis, N, K, sp.rank_cols, sp.rank_bytes[1]);
+    if (need > scratch_elems_) {
+        std::fprintf(stderr, "prefill gemm: native_split scratch too small (need %lld elems, have %lld, N=%lld K=%lld axis=%d)\n",
+                     (long long) need, (long long) scratch_elems_, (long long) N, (long long) K, sp.split_axis);
+        std::exit(1);
+    }
+    if (side_scratch_) {
+        (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_free_[0], 0);
+    }
+    auto align128 = [](int64_t e) { return (e + 127) & ~127ll; };
+    uint16_t* const dst_w = scratch_;
+    int64_t off = align128(N * K);
+    uint16_t* tmp0 = nullptr;
+    uint16_t* tmp1 = nullptr;
+    if (sp.split_axis == 1) {
+        tmp0 = scratch_ + off;
+        off += align128(N * sp.rank_cols);
+        tmp1 = scratch_ + off;
+        off += align128(N * sp.rank_cols);
+    }
+    uint8_t* const stage1 = reinterpret_cast<uint8_t*>(scratch_ + off);
+    const cudaError_t cp_err = sp.p2p
+        ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], (cudaStream_t) stream_)
+        : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, (cudaStream_t) stream_);
+    if (cp_err != cudaSuccess) {
+        std::fprintf(stderr, "prefill gemm: native_split rank1 copy failed (%s)\n", cudaGetErrorString(cp_err));
+        std::exit(1);
+    }
+    if (sp.split_axis == 0) {
+        for (int i = 0; i < sp.n_pieces; ++i) {
+            const auto& pc = sp.pieces[i];
+            const void* qsrc = (pc.rank == 0) ? sp.rank_data[0] : static_cast<const void*>(stage1);
+            strata::kernels::dequant_f16(sp.type, qsrc, pc.src_off, pc.count, K,
+                                         dst_w + (int64_t) pc.dst_off * K, stream_);
+        }
+    } else {
+        strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, stream_);
+        strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, stream_);
+        for (int i = 0; i < sp.n_pieces; ++i) {
+            const auto& pc = sp.pieces[i];
+            const uint16_t* fsrc = (pc.rank == 0) ? tmp0 : tmp1;
+            strata::kernels::ep2_scatter_cols_f16(fsrc, dst_w, (int) N, sp.rank_cols, (int) K,
+                                                  pc.src_off, pc.dst_off, pc.count, stream_);
+        }
+    }
+    f16(X, dst_w, Y, T, N, K, ldy, beta);
+    if (side_scratch_) {
+        (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    }
+#endif
 }
 
 }  // namespace strata::prefill

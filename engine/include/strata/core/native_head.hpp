@@ -23,7 +23,8 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1,
+              bool force_split = false);
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -52,6 +53,11 @@ public:
     bool gather_rows(const int32_t* vocab_host, int64_t n_rows, int dst_dev, uint8_t* dst, std::string& err) const;
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
+    void run_logits_split(const void* xq, float* head_logits_dev0, int T, void* stream0) const;
+    bool run_greedy_prob_split(const void* xq, float* head_logits_dev0,
+                               const float* R_src, int64_t R_stride, const int32_t* row_dev, float* R_dst,
+                               int32_t* out_ids, float* out_probs, int32_t* tok_dst, int32_t* m_out,
+                               int j, float* m_prob, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 
 private:
@@ -75,6 +81,8 @@ private:
     float *max_val0_ = nullptr, *max_val1_ = nullptr, *peer_max_val_ = nullptr;
     int32_t *max_idx0_ = nullptr, *max_idx1_ = nullptr, *peer_max_idx_ = nullptr;
     uint32_t *nf1_ = nullptr, *peer_nf_ = nullptr;
+    void *split_pick_scr0_ = nullptr, *peer_pick_scr_ = nullptr;
+    float *split_stat0_ = nullptr, *split_stat1_ = nullptr, *peer_stat_ = nullptr;
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
