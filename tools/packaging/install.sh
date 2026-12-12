@@ -25,14 +25,31 @@ FEED="${STRATA_FEED:-https://github.com/Niko1221/Strata/releases/latest/download
 FEED="${FEED%/}"
 DATA_DIR="${STRATA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/strata}"
 BIN_DIR="${STRATA_BIN_DIR:-$HOME/.local/bin}"
+BIN_TARGET="$DATA_DIR/terminal/current/bin/strata"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'strata installer: %s\n' "$*" >&2; exit 1; }
+
+bin_link_owned() {
+  [ -L "$BIN_DIR/strata" ] || return 1
+  target=$(readlink "$BIN_DIR/strata") || return 1
+  [ "$target" = "$BIN_TARGET" ]
+}
+
+check_bin_dest() {
+  if [ -L "$BIN_DIR/strata" ] || [ -e "$BIN_DIR/strata" ]; then
+    if ! bin_link_owned; then
+      [ -z "${1:-}" ] || rm -rf "$1"
+      die "$BIN_DIR/strata already exists and is not managed by Strata. Move it or set STRATA_BIN_DIR to install elsewhere."
+    fi
+  fi
+}
 
 [ -n "$FEED" ] || die "this installer does not know where the Strata release folder is. Set STRATA_FEED to its address and run it again, for example: STRATA_FEED=https://example.org/strata sh install.sh"
 
 # Everything below is one function, called on the last line: a download that stops half-way is a syntax error (nothing runs), not a half installer.
 main() {
+  check_bin_dest
   # ---- tools
   # The network rule (strata_control/netpolicy.py): a server that does not answer is given up after 15 s and one more try, and a download stops
   # only when no data comes for 60 s (a slow line that works is never cut). A refused connection or no DNS answer fails at once.
@@ -174,10 +191,14 @@ main() {
   say "  Signature ok."
 
   # ---- 5. in place
+  check_bin_dest "$dest.incoming"
   rm -rf "$dest"
   mv "$dest.incoming" "$dest"
   ln -sfn "$dest" "$DATA_DIR/terminal/current"
-  ln -sf "$DATA_DIR/terminal/current/bin/strata" "$BIN_DIR/strata"
+  if ! bin_link_owned; then
+    # Use the directory as the destination and never replace an entry created since the check.
+    ln -s "$BIN_TARGET" "$BIN_DIR/" || die "could not create $BIN_DIR/strata. Set STRATA_BIN_DIR to install elsewhere."
+  fi
   case ":$PATH:" in
     *":$BIN_DIR:"*) say "Installed. Run: strata launch" ;;
     *) say "Installed. Run: $BIN_DIR/strata launch"
