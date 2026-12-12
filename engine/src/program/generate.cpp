@@ -1296,7 +1296,12 @@ void usage() {
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv kvarn2..kvarn8  CUDA Qwen4-35B KVarN records with a 128-token exact tail by default\n"
-                 "  --kv-tail N          exact tail, zero or a multiple of 128 (alias --kv-tail-tokens)\n"
+                 "  --kv-tail N          FP16 tail for selected rows, zero or a multiple of 128 up to the context size\n"
+                 "                       (alias --kv-tail-tokens). Legacy quantized caches keep the last N rows.\n"
+                 "                       KVarN also keeps the open group, 1 to 128 rows including the query, even at N=0.\n"
+                 "                       KVarN or a positive tail needs fully resident CUDA Qwen4-35B cache, one slot,\n"
+                 "                       and no pipelined windows.\n"
+                 "  --kv-capabilities    list this build's extended cache formats as JSON and exit (standalone)\n"
                  "  --kv-kvarn-iters 8|16  KVarN quantization iterations (default 16)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
@@ -3840,6 +3845,28 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // Build capabilities only. The normal launch still checks devices, the
+    // model's exact geometry, residency and verification route.
+    if (argc == 2 && std::strcmp(argv[1], "--kv-capabilities") == 0) {
+#if defined(STRATA_HAS_KV_EXT)
+        if (std::string_view(strata::core::kGeometryName) == "q4_lite") {
+            std::printf("{\"version\":1,\"formats\":[");
+            bool first = true;
+            for (const auto& entry : strata::core::kKvExtFormats) {
+                if (entry.format == strata::kernels::KvExtFormat::Fp16) continue;
+#if !defined(STRATA_KV_FP8)
+                if (entry.format == strata::kernels::KvExtFormat::Fp8) continue;
+#endif
+                std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
+                first = false;
+            }
+            std::printf("],\"pairs\":[]}\n");
+            return 0;
+        }
+#endif
+        std::fprintf(stderr, "strata: this build does not support extended K/V\n");
+        return 3;
+    }
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
