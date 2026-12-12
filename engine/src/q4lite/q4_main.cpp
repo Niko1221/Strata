@@ -463,6 +463,9 @@ int main(int argc, char** argv) {
         if (o.expert_helper_budget_mib > 0) helper_budget = std::min<uint64_t>(helper_budget, static_cast<uint64_t>(o.expert_helper_budget_mib) << 20);
         std::printf("expert helper: card %d enabled (free %.2f GiB): overflow experts stage on it up to %.2f GiB\n",
                     helper_dev, static_cast<double>(hfree) / 1073741824.0, static_cast<double>(helper_budget) / 1073741824.0);
+    } else if (o.expert_helper_budget_mib > 0) {
+        // a helper budget without a helper card: nothing consumes it — say so instead of silently dropping the option
+        std::fprintf(stderr, "strata-q4-lite: note: --expert-helper-budget-mib %lld is set without --expert-helper-device: ignored\n", o.expert_helper_budget_mib);
     }
     std::string err;
     Q4File f;

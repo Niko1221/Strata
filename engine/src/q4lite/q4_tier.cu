@@ -229,9 +229,8 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     // engine, ever.  Staging is fail-soft: any failure on the helper card leaves the run exactly at today's homes.
     if (plan.helper_device >= 0 && plan.helper_budget_bytes > 0 && host_bytes) {
         const int hd = plan.helper_device;
-        if (cudaSetDevice(hd) == cudaSuccess) {
-            size_t hfr0 = 0, htot = 0;
-            cudaMemGetInfo(&hfr0, &htot);
+        size_t hfr0 = 0, htot = 0;
+        if (cudaSetDevice(hd) == cudaSuccess && cudaMemGetInfo(&hfr0, &htot) == cudaSuccess) {
             std::vector<uint8_t> staged(n, 0);
             std::vector<uint64_t> hpos(n, 0);
             uint64_t hb = 0;
@@ -264,6 +263,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                                  hd, static_cast<unsigned long long>(hb >> 20), cudaGetErrorString(e));
                     (void) cudaGetLastError();
                     if (helper_sec4_) cudaFree(helper_sec4_);
+                    if (helper_slab_tab_) cudaFree(const_cast<uint8_t**>(helper_slab_tab_));   // the mirror of elastic's :597 fail-soft free: an allocated table is never nulled without a free
                     helper_sec4_ = nullptr;
                     helper_slab_tab_ = nullptr;
                 } else {
@@ -273,15 +273,17 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                     experts_helper = nh;
                     expert_helper_home = std::move(staged);
                     size_t hfr1 = 0;
-                    cudaMemGetInfo(&hfr1, &htot);
-                    std::printf("expert helper: %d overflow experts (%.2f GiB) staged on card %d (budget %.2f GiB); card %d free %.2f GiB -> %.2f GiB\n",
-                                nh, static_cast<double>(hb) / 1073741824.0, hd, static_cast<double>(plan.helper_budget_bytes) / 1073741824.0,
-                                hd, static_cast<double>(hfr0) / 1073741824.0, static_cast<double>(hfr1) / 1073741824.0);
+                    const bool r1 = cudaMemGetInfo(&hfr1, &htot) == cudaSuccess;   // the read is reported only when it worked
+                    if (r1) std::printf("expert helper: %d overflow experts (%.2f GiB) staged on card %d (budget %.2f GiB); card %d free %.2f GiB -> %.2f GiB\n",
+                                        nh, static_cast<double>(hb) / 1073741824.0, hd, static_cast<double>(plan.helper_budget_bytes) / 1073741824.0,
+                                        hd, static_cast<double>(hfr0) / 1073741824.0, static_cast<double>(hfr1) / 1073741824.0);
+                    else std::printf("expert helper: %d overflow experts (%.2f GiB) staged on card %d (budget %.2f GiB)\n",
+                                     nh, static_cast<double>(hb) / 1073741824.0, hd, static_cast<double>(plan.helper_budget_bytes) / 1073741824.0);
                 }
             }
             cudaSetDevice(device_);   // the primary card's context, as before this block, for everything below
         } else {
-            std::fprintf(stderr, "strata-q4-lite: expert helper card %d: cudaSetDevice failed: the overflow experts stay in pinned host memory\n", hd);
+            std::fprintf(stderr, "strata-q4-lite: expert helper card %d: cudaSetDevice / cudaMemGetInfo failed: the overflow experts stay in pinned host memory\n", hd);
             (void) cudaGetLastError();
             cudaSetDevice(device_);
         }
