@@ -112,7 +112,7 @@ class Feed(unittest.TestCase):
                 home.mkdir()
                 env = {**os.environ, "HOME": str(home), "STRATA_FEED": url, "STRATA_INSTALL_TEST_TRUST": "1", "STRATA_PYTHON": sys.executable,
                        "PATH": os.environ["PATH"], "STRATA_NO_ACQUIRE": ""}
-                for k in ("XDG_DATA_HOME", "STRATA_UPDATE_TRUSTED_KEYS"):
+                for k in ("XDG_DATA_HOME", "STRATA_DATA_DIR", "STRATA_BIN_DIR", "STRATA_UPDATE_TRUSTED_KEYS"):
                     env.pop(k, None)
                 r = subprocess.run(["sh", str(feed / "install.sh")], capture_output=True, text=True, env=env, timeout=240)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -122,6 +122,47 @@ class Feed(unittest.TestCase):
                 self.assertTrue((home / ".local" / "bin" / "strata").exists())
                 v = subprocess.run([str(home / ".local" / "bin" / "strata"), "--version"], capture_output=True, text=True, env=env, timeout=60)
                 self.assertEqual(v.returncode, 0, v.stderr)
+                install = ["sh", str(feed / "install.sh")]
+                for kind in ("file", "broken link", "directory"):
+                    with self.subTest(existing_command=kind):
+                        other_home = work / kind
+                        other_bin = other_home / ".local" / "bin"
+                        other_bin.mkdir(parents=True)
+                        command = other_bin / "strata"
+                        if kind == "file":
+                            command.write_text("#!/bin/sh\nexit 0\n")
+                            command.chmod(0o755)
+                        elif kind == "broken link":
+                            command.symlink_to(other_bin / "elsewhere")
+                        else:
+                            command.mkdir()
+                        saved_entry = command.lstat()
+                        collision_env = {**env, "HOME": str(other_home)}
+                        refused = subprocess.run(install, capture_output=True, text=True, env=collision_env, timeout=60)
+                        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                        self.assertIn("STRATA_BIN_DIR", refused.stderr)
+                        self.assertEqual(command.lstat().st_ino, saved_entry.st_ino)
+                        self.assertEqual(command.lstat().st_mode, saved_entry.st_mode)
+                        self.assertFalse((other_home / ".local" / "share" / "strata").exists())
+                        if kind == "file":
+                            alternate = other_home / "strata-bin"
+                            installed = subprocess.run(install, capture_output=True, text=True,
+                                                       env={**collision_env, "STRATA_BIN_DIR": str(alternate)}, timeout=60)
+                            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+                            self.assertTrue((alternate / "strata").is_symlink())
+                            self.assertEqual(command.read_text(), "#!/bin/sh\nexit 0\n")
+                        elif kind == "broken link":
+                            self.assertEqual(command.readlink(), other_bin / "elsewhere")
+                        else:
+                            self.assertEqual(list(command.iterdir()), [])
+                owned_link = home / ".local" / "bin" / "strata"
+                current = home / ".local" / "share" / "strata" / "terminal" / "current"
+                current.unlink()
+                self.assertFalse(owned_link.exists())
+                reinstalled = subprocess.run(install, capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(reinstalled.returncode, 0, reinstalled.stdout + reinstalled.stderr)
+                self.assertEqual(owned_link.readlink(), current / "bin" / "strata")
+                self.assertTrue(owned_link.exists())
                 # an archive with one top folder (a terminal archive, not the feed's control package) installs too
                 data = archive.read_bytes()
                 (feed / "top.tar.gz").write_bytes(data)
