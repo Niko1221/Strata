@@ -4908,6 +4908,27 @@ int main(int argc, char** argv) {
                 o.prefill_raise_who = "gfx11";
                 std::fprintf(stderr, "strata generate: gfx11 (Windows): STRATA_GFX11_CHUNK raised --prefill auto up to %lld\n", (long long) top);
             }
+        } else {
+            // gfx1200 / gfx1201 (RDNA4) on Windows take the Linux gfx12 ceiling too (32768; the RAM step-down below still applies).
+            // #1630's 6144 cap was an RX 7900 XTX's commit spike; RX 9070 XT, Windows 11, 64 GB, Qwen4-35B-A3B UD-IQ3_XXS: peak
+            // commit 64.0 GB at 6144, 64.0 at 16384, 64.4 at 32768 (limit 77.6), prompt 8K 2,515 -> 3,272 / 3,310 tok/s, 31K
+            // 2,749 -> 3,764 / 3,761, needle recalled.  STRATA_GFX12_CHUNK=0 (or STRATA_GFX12_DEFAULTS=0) keeps 6144, =16 keeps 16384.
+            const char* c0w = std::getenv("STRATA_GFX12_CHUNK");
+            const char* d0w = std::getenv("STRATA_GFX12_DEFAULTS");
+            cudaDeviceProp g12{};
+            if (strata::core::gfx12_chunk_ceiling(c0w) > 0 && !(d0w != nullptr && d0w[0] == '0') &&
+                cudaGetDeviceProperties(&g12, 0) == cudaSuccess && !g12.integrated &&
+                strata::kernels::gfx_arch_is_gfx12(g12.gcnArchName)) {
+                const int64_t top = strata::core::gfx12_chunk_ceiling(c0w);
+                o.prefill_auto_cap = 0;
+                o.prefill_cap_warn_skip = true;
+                o.prefill_auto_max = top;
+                o.prefill_chunk = top;
+                o.prefill_gfx12_16k = true;
+                o.prefill_raise_who = "gfx12";
+                std::fprintf(stderr, "strata generate: gfx12 (Windows): --prefill auto may take chunks up to %lld (STRATA_GFX12_CHUNK=16 "
+                                     "keeps 16384, =0 keeps 6144)\n", (long long) top);
+            }
         }
         (void) cudaGetLastError();
     }
