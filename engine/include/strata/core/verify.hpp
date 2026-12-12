@@ -46,6 +46,9 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_HAVE_FITQ
+namespace strata::kernels { class FitqMoeStore; }
+#endif
 namespace strata::core {
 
 class PeerExperts;
@@ -524,6 +527,9 @@ public:
     /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
     /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
     void set_pcie_balance(PcieModel* model) { bal_ = model; }
+#ifdef STRATA_HAVE_FITQ
+    void set_fitq_moe(const strata::kernels::FitqMoeStore* m) { fitq_moe_ = m; }
+#endif
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
@@ -885,6 +891,9 @@ private:
     std::vector<int32_t> bal_nc_, bal_np_;
     std::vector<char> bal_ok_;
     PcieModel* bal_ = nullptr;
+#ifdef STRATA_HAVE_FITQ
+    const strata::kernels::FitqMoeStore* fitq_moe_ = nullptr;
+#endif
     bool bal_paused_ = false;
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit

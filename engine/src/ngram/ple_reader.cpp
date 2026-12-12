@@ -109,8 +109,28 @@ struct TicketState {
 struct PleReader::Impl {
     DirectFile file;
     uint64_t table_offset = 0;
+    std::vector<PleReader::ShardSpan> shards;
+    std::vector<uint64_t> shard_offsets;
+    uint64_t uniform_shard_rows = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
+
+    uint64_t row_file_offset(uint32_t row) const {
+        if (shards.empty()) return table_offset + (uint64_t) row * (uint64_t) row_bytes;
+        if (uniform_shard_rows > 0) {
+            const uint64_t si = (uint64_t) row / uniform_shard_rows;
+            const uint64_t loc = (uint64_t) row - si * uniform_shard_rows;
+            return shard_offsets[(size_t) si] + loc * (uint64_t) row_bytes;
+        }
+        size_t lo = 0, hi = shards.size();
+        while (lo + 1 < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (shards[mid].row_start <= (uint64_t) row) lo = mid;
+            else hi = mid;
+        }
+        const auto& sh = shards[lo];
+        return sh.file_offset + ((uint64_t) row - sh.row_start) * (uint64_t) row_bytes;
+    }
     uint32_t max_inflight = 0;
     uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
     std::vector<uint32_t> free_slots;
@@ -199,9 +219,14 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
         Job j;
-        j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
+        if (shards.empty()) {
+            const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+            j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
+        } else {
+            const uint32_t r = n_rows > 0 ? (uint32_t) (rng % n_rows) : 0u;
+            j.offset = (row_file_offset(r) / PAGE) * PAGE;
+        }
         j.length = PAGE;
         j.keepalive = true;
         queue.push_back(std::move(j));
@@ -356,7 +381,80 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    impl_->shards.clear();
+    impl_->shard_offsets.clear();
+    impl_->uniform_shard_rows = 0;
     impl_->table_offset = table_offset;
+    impl_->n_rows = n_rows;
+    impl_->max_inflight = max_inflight;
+    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
+    if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
+    impl_->inflight.assign(max_inflight, Job{});
+    impl_->free_slots.clear();
+    for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+    impl_->cache.init(cache_rows, row_bytes);
+    impl_->error.clear();
+    impl_->keep_us = 0;
+    impl_->last_issue_us = impl_->last_read_us = 0;
+    impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
+    if (impl_->rng == 0) impl_->rng = 1;
+    reset_stats();
+    impl_->stop = false;
+    impl_->threaded = io_thread;
+    if (io_thread) {
+        try {
+            impl_->worker = std::thread([this] { strata::aux_cpus::pin_current_thread(); impl_->worker_loop(); });
+        } catch (const std::exception& e) {
+            err = std::string("PleReader: cannot create I/O worker: ") + e.what();
+            close();
+            return false;
+        } catch (...) {
+            err = "PleReader: cannot create I/O worker";
+            close();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PleReader::open_sharded(const std::string& path, const std::vector<ShardSpan>& shards, uint64_t n_rows,
+                             uint32_t max_inflight, uint64_t cache_rows, std::string& err,
+                             bool io_thread, uint32_t row_bytes) {
+    close();
+    if (shards.empty() || n_rows == 0) { err = "PleReader: empty sharded table"; return false; }
+    if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
+    if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (!impl_->file.open(path, err)) return false;
+    const uint64_t fsz = impl_->file.size();
+    uint64_t expect_row = 0;
+    bool uniform = true;
+    const uint64_t r0 = shards[0].row_count;
+    for (size_t i = 0; i < shards.size(); ++i) {
+        const auto& sh = shards[i];
+        if (sh.row_start != expect_row || sh.row_count == 0) {
+            err = "PleReader: non-contiguous shard rows in " + path;
+            close();
+            return false;
+        }
+        if (sh.file_offset + sh.row_count * (uint64_t) row_bytes > fsz) {
+            err = "PleReader: shard extends past end of " + path;
+            close();
+            return false;
+        }
+        if (sh.row_count != r0) uniform = false;
+        expect_row += sh.row_count;
+    }
+    if (expect_row != n_rows) {
+        err = "PleReader: shard row sum mismatch in " + path;
+        close();
+        return false;
+    }
+    impl_->row_bytes = row_bytes;
+    impl_->table_offset = shards[0].file_offset;
+    impl_->shards = shards;
+    impl_->shard_offsets.resize(shards.size());
+    for (size_t i = 0; i < shards.size(); ++i) impl_->shard_offsets[i] = shards[i].file_offset;
+    impl_->uniform_shard_rows = uniform ? r0 : 0;
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
@@ -482,7 +580,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 ++m.stats.cache_hits;
                 continue;
             }
-            const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            const uint64_t at = m.row_file_offset(rows[i]);
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
@@ -527,7 +625,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 ++m.stats.cache_hits;
                 continue;
             }
-            const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+            const uint64_t at = m.row_file_offset(rows[i]);
             const uint64_t first = at / PAGE * PAGE;
             const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
             auto f = by_page.find(first);

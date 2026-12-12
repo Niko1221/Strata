@@ -66,6 +66,11 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+    void* cublas_handle() const { return handle_; }
+    void* scratch_ptr() const { return scratch_; }
+    size_t scratch_bytes() const { return static_cast<size_t>(scratch_elems_) * 2u; }
+    void mark_scratch_used();
+    void* stream() const { return stream_; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -79,7 +84,6 @@ public:
 
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
-    void* stream() const { return stream_; }
 
 private:
     void* handle_ = nullptr;

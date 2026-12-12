@@ -4326,7 +4326,24 @@ __device__ __forceinline__ U* gr_cl_map(U* p, unsigned rank) {
 static int hc_q8_fast_mode() {
     const char* v = std::getenv("STRATA_HC_Q8_FAST");
     if (v != nullptr && v[0] != '\0') return std::atoi(v);
-    return hc_q8_sm120_q4_opt() ? 1 : 0;
+    if (hc_q8_sm120_q4_opt()) return 1;
+#if !defined(__HIPCC__)
+    static int sm80_ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (sm80_ok[dev] == 0) {
+            int ma = 0;
+            const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            strata::cc_major_of(ma) >= 8;
+            if (!ok) (void) cudaGetLastError();
+            sm80_ok[dev] = ok ? 1 : -1;
+        }
+        if (sm80_ok[dev] > 0) return 1;
+    } else {
+        (void) cudaGetLastError();
+    }
+#endif
+    return 0;
 }
 
 template <int T>
@@ -6486,7 +6503,8 @@ static int hc_wide_fused_mode() {
         int ma = 0, mi = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);
+                        ((strata::is_sm120(ma, mi) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ||
+                         strata::cc_major_of(ma) >= 8);
         if (!ok) (void) cudaGetLastError();
         dev_ok[dev] = ok ? 1 : -1;
     }
@@ -6506,7 +6524,11 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         const char* v = std::getenv("STRATA_HC_WIDE");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
-    if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
+    static const int min_t = [] {
+        const char* v = std::getenv("STRATA_HC_WIDE_MIN_T");
+        return (v != nullptr && v[0] != '\0') ? std::max(1, std::atoi(v)) : 9;
+    }();
+    if (env == 0 || n_tok < min_t || n_tok > 64) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
         (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
     const bool apply = a[0].apply;
@@ -6638,13 +6660,13 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
     }
     bool q8 = false;
-    if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+    if (n_tok >= 2 && fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+    if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
         FusedGrArgs s[kFusedGrMaxT];

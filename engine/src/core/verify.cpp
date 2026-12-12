@@ -74,6 +74,10 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_engine.hpp"
+#include "strata/kernels/fitq_dense.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -637,7 +641,7 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
 
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
-    if (w->native_data == nullptr) {
+    if (w->native_data == nullptr && w->fitq_dense == nullptr) {
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
     }
@@ -1155,7 +1159,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
         return false;
     }
+#ifdef STRATA_HAVE_FITQ
+    if (fitq_moe_ == nullptr && (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr))) {
+#else
     if (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr)) {
+#endif
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with "
               "--expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above "
               "says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, "
@@ -1624,6 +1632,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     all_resident_ = false;
     ar_off_ = false;
     h_res_ = hits.h_res;
+#ifdef STRATA_HAVE_FITQ
+    if (fitq_moe_ != nullptr && fitq_moe_->loaded()) {
+        all_resident_ = true;
+    }
+#endif
     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -2304,11 +2317,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
+        const float* mm_x = xm;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+#ifdef STRATA_HAVE_FITQ
+        const void* fq_rot_x = nullptr;
+        const uint32_t* fq_rot_sign = nullptr;
+        int fq_rot_in = 0, fq_rot_perm = -1;
+#endif
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
+            mm_x = x;
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
@@ -2322,6 +2342,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+#ifdef STRATA_HAVE_FITQ
+            if (w->fitq_dense != nullptr) {
+                const auto& fd = *static_cast<const strata::kernels::FitqDenseTensor*>(w->fitq_dense);
+                const bool reuse = (fq_rot_x == mm_x && fq_rot_sign == fd.isign && fq_rot_in == n_in && fq_rot_perm == fd.perm_in);
+                strata::kernels::fitq_dense_decode(fd, mm_x, out, n, reuse, 0, cs);
+                if (!reuse) { fq_rot_x = mm_x; fq_rot_sign = fd.isign; fq_rot_in = n_in; fq_rot_perm = fd.perm_in; }
+                return;
+            }
+#endif
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -2359,9 +2388,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
                 const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
-                const bool gdn_sidem = sidem && !has_gdn_l;
-                const bool gdn_side_proj = side_proj && !has_gdn_l;
-                const bool gdn_br = br && !has_gdn_l;
+                const bool gdn_sidem = sidem && !has_ab_l;
+                const bool gdn_side_proj = side_proj;
+                const bool gdn_br = br && !has_ab_l;
                 const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
 #else
@@ -2397,7 +2426,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
+#ifdef STRATA_HAVE_FITQ
+                mm_x = xm;
+                if (!q8_attn && (wqkv->fitq_dense == nullptr || wg->fitq_dense == nullptr)) quant_in(xm, (int) N);
+#else
                 if (!q8_attn) quant_in(xm, (int) N);
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
 #else
@@ -2406,6 +2440,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
+#ifdef STRATA_HAVE_FITQ
+                    if (wqkv->fitq_dense != nullptr && wg->fitq_dense != nullptr) {
+                        const auto& fd_qkv = *static_cast<const strata::kernels::FitqDenseTensor*>(wqkv->fitq_dense);
+                        const auto& fd_g   = *static_cast<const strata::kernels::FitqDenseTensor*>(wg->fitq_dense);
+                        strata::kernels::fitq_dense_rot_f32(fd_qkv, xm, n, cs);
+                        fq_rot_x = xm; fq_rot_sign = fd_qkv.isign; fq_rot_in = (int) N; fq_rot_perm = fd_qkv.perm_in;
+                        if (!branch(pfork_, cs, side2_, "fork")) return false;
+                        strata::kernels::fitq_dense_decode(fd_qkv, xm, qkv + (size_t) tb * C, n, true, 0, cs);
+                        const bool same_sig = (fd_g.isign == fd_qkv.isign && fd_g.perm_in == fd_qkv.perm_in);
+                        strata::kernels::fitq_dense_decode(fd_g, xm, z_ + (size_t) tb * ZV, n, same_sig, 1, side2_);
+                    } else
+#endif
+                    {
                     const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
                     if (g_il && !il_ready && n >= 2) {
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
@@ -2416,6 +2463,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
+                    }
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
 #ifdef STRATA_WITH_LOOP
@@ -2427,9 +2475,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
+#ifdef STRATA_HAVE_FITQ
+                    if (wg->fitq_dense != nullptr) {
+                        const auto& fd_g = *static_cast<const strata::kernels::FitqDenseTensor*>(wg->fitq_dense);
+                        strata::kernels::fitq_dense_rot_f32(fd_g, xm, n, cs);
+                        fq_rot_x = xm; fq_rot_sign = fd_g.isign; fq_rot_in = (int) N; fq_rot_perm = fd_g.perm_in;
+                        fork(1);
+                        strata::kernels::fitq_dense_decode(fd_g, xm, z_ + (size_t) tb * ZV, n, true, 1, df_side_[1]);
+                    } else
+#endif
+                    {
                     fork(1);
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
+                    }
                 }
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !tree_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
@@ -2496,6 +2555,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     join(0);
                     join(1);
+#ifdef STRATA_WITH_LOOP
+                    if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+#endif
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (has_ab_l) {
@@ -2516,7 +2578,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
                 if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
-                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+
 #else
                 if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
@@ -2529,6 +2591,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
+#ifdef STRATA_WITH_LOOP
+                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (gdn_sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
 #else
@@ -2637,8 +2702,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi (solo) or gdn_step_norm_groups_q8 (batch, tb==0);
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
+                mm_x = y_ + (size_t) tb * ZV;
+#ifdef STRATA_HAVE_FITQ
+                if (wout->fitq_dense == nullptr) {
+                    if (!g_qfuse() || (batch_rec_ && !gdn_q_done)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                    else il_ready = false;
+                }
+#else
                 if (!g_qfuse() || (batch_rec_ && !gdn_q_done)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
+#endif
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
@@ -2709,6 +2782,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (qbr) {
                     fork(0);
+#ifdef STRATA_HAVE_FITQ
+                    if (wq->fitq_dense != nullptr) {
+                        const auto& fd_q = *static_cast<const strata::kernels::FitqDenseTensor*>(wq->fitq_dense);
+                        strata::kernels::fitq_dense_decode(fd_q, xm, qfull_ + tb * NH * 2 * HD, n, false, 1, df_side_[0]);
+                    } else
+#endif
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                 (int) (NH * 2 * HD), n, df_side_[0]);
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
@@ -2971,6 +3050,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
+#ifdef STRATA_HAVE_FITQ
+                    if (wq->fitq_dense != nullptr) {
+                        const auto& fd_q = *static_cast<const strata::kernels::FitqDenseTensor*>(wq->fitq_dense);
+                        strata::kernels::fitq_dense_decode(fd_q, xm, qfull_ + tb * NH * 2 * HD, n, false, (ns == cs) ? 0 : 1, ns);
+                    } else
+#endif
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
@@ -3358,7 +3443,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
+                mm_x = attn32_ + tb * NH * HD;
+#ifdef STRATA_HAVE_FITQ
+                if (wo->fitq_dense == nullptr) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+#else
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+#endif
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
@@ -3388,7 +3478,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ == nullptr && ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+#else
             if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+#endif
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
                 lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
@@ -3496,7 +3590,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+                    #ifdef STRATA_HAVE_FITQ
+                    if (fitq_moe_ == nullptr && ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+#else
                     if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+#endif
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
@@ -3549,12 +3647,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               strata::core::tail_skip_rank(), cs);
         }
         if (ar_on()) {
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ == nullptr) {
+#endif
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+#ifdef STRATA_HAVE_FITQ
+            }
+#endif
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -3673,6 +3777,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
         }
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe_ != nullptr) {
+            // FITQ fuses FWHT + int8 activation quantization inside FitqMoeStore::run_decode
+        } else
+#endif
         if (strata::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
@@ -3801,6 +3910,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                     return false;
                 }
+            } else
+#endif
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe_ != nullptr) {
+                fitq_moe_->run_decode((int) l, n, mixed_ + (size_t) tb * N, ids_ + (size_t) tb * K, parts_out, cs);
             } else
 #endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
@@ -5518,7 +5632,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
         if (judged) ++spec_windows;
-        else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        else if (active_tree_ != nullptr && sampled) {
+            // Exact tree sampling: each node t sits at sequence position pos0 + depth[t],
+            // so sampling with Philox(seed, pos0 + depth[t]) is mathematically bit-identical
+            // to non-speculative target sampling along whichever branch is accepted!
+            for (int t = 0; t < T; ++t) {
+                SamplerParams spt = sp;
+                spt.counter = (uint64_t) (pos0 + active_tree_->depth[t]);
+                sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                              hist_d_, hist_len_, spt, m_out_ + t, cs_);
+            }
+        } else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;

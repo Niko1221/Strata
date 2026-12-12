@@ -3852,7 +3852,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 static int dense_i8_tc_min_t() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 2;
     }();
     return v;
 }
