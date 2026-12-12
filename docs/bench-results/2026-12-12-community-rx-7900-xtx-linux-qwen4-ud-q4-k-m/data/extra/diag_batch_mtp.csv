@@ -1,0 +1,5 @@
+aggregate_tok_s,attempt,clients,iso,kind,ok,parallel,phase,started,test,total_tokens,ts,wall_s
+92.87,2,1,2026-12-12T01:30:50.783Z,diag_batch_mtp,1,2,P16,True,diag_bmtp_c1_0,256,1797039050.783,2.76
+114.34,2,2,2026-12-12T01:30:55.261Z,diag_batch_mtp,2,2,P16,True,diag_bmtp_c2_0,512,1797039055.261,4.48
+110.33,2,4,2026-12-12T01:31:03.963Z,diag_batch_mtp,4,2,P16,True,diag_bmtp_c4_0,960,1797039063.964,8.7
+112.36,2,8,2026-12-12T01:31:20.339Z,diag_batch_mtp,8,2,P16,True,diag_bmtp_c8_2,1840,1797039080.339,16.38

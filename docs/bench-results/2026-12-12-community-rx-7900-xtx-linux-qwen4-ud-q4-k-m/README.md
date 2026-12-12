@@ -246,3 +246,31 @@ line per request); `harness/` holds the code that produced it.
   - `tel_gpu_temp_junction_c_max`: GPU junction temperature, peak during the request, °C
   - `tel_gpu_power_w_mean`: GPU board power, mean during the request, W
   - `tel_gpu_sclk_mhz_mean`: GPU core clock, mean during the request, MHz
+
+## Additional files
+
+Added after the PR was opened; the measurements themselves are unchanged.
+
+- `charts/`: all 16 charts from the run. The 5 charts that were here before are re-rendered: their footer said
+  "300 W cap", and now says "stock voltage, 291 W default limit", which matches the test conditions. The plotted data is
+  unchanged. `charts/data/<chart>.csv` holds the numbers each chart plots.
+- `data/requests.csv`: one row per request, 2,086 rows; no prompts or answers. Units:
+  - `*_tokens`, `t_cache_n`, `t_prompt_n`, `t_predicted_n`, `t_draft_n`, `t_draft_n_accepted`: tokens.
+  - `t_*_ms`: milliseconds; `t_*_per_second`: tokens/s. These are the server's own `timings`.
+  - `ttfb_s`, `ttft_s`, `ttft_content_s`, `wall_s`: seconds, measured by the client.
+  - `e2e_tok_s`: completion tokens / wall time.
+  - `stream_gap_*_ms`: gaps between streamed chunks.
+  - `tel_*`: telemetry over the request window. Memory is in decimal GB (10^9 bytes, as recorded; the tables above use
+    GiB), power in W, `tel_gpu_energy_j` in joules, temperatures in °C, clocks in MHz, busy in %. `tel_nvme_read_gb_delta`
+    and `tel_swap_in_mb_delta` are increases during the request.
+  - `iso`: UTC time.
+- `data/extra/`: per-test results.
+  - `edge_case.csv`: 51 edge and failure cases (expected, observed, verdict).
+  - `determinism.csv`, `diag_determinism.csv`: greedy repeatability (P11, P16-B).
+  - `diag_batch_mtp.csv`: parallel 2 with `--batch-mtp` (P16-D).
+  - `diag_rss.csv`: host-RAM growth (P16-A).
+  - `diag_spill.csv`: SSD conversation tier (P16-C).
+  - `engine_restart_ram.csv`, `soak_engine_restart.csv`: the harness's restarts when free RAM was low.
+  - `needle_multi.csv`, `math_score.csv`, `tool_check.csv`, `stream_equality.csv`.
+- `configs/`: the 76 engine configurations exactly as they were started (baseline, every matrix variant, every
+  diagnostic). Install paths are replaced by `<strata>`, `<models>`, `<strata-src>` and `<run>`.
