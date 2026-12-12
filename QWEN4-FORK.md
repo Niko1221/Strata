@@ -65,7 +65,8 @@ Engine side (`qwen4-lora`): not compiled on the laptop — build on tk (or CI) p
 - **Serve branch (recommended first step):** tk keeps engine 0.1.77 and replaces the
   Terminal's serve files. `git diff v0.2.29..main -- terminal/` lists exactly what changed;
   copy those files over the install's `terminal/` (or reinstall the Terminal from this fork)
-  and restart. No engine rebuild, no GGUF change.
+  and restart. No engine rebuild, no GGUF change. If tk's Strata is older than 0.2.29,
+  `strata update` first so the diff is against what tk actually runs.
 - **Enable in the model config** (`strata-<model>.json` next to `allowed_hosts`):
 
   ```json
