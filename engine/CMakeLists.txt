@@ -239,6 +239,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
                  src/core/conversation_file.cpp)
   target_include_directories(conversation_delta_test PRIVATE include)
   add_test(NAME conversation_delta_test COMMAND conversation_delta_test)
+  # Gate B B2: v2-aware spill manager (v1/v2/foreign adopt, SPM3 sidecar, epoch, LRU/cap).
+  add_executable(conversation_spill_v2_test src/core/conversation_spill_v2_test.cpp src/core/conversation_delta.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(conversation_spill_v2_test PRIVATE include)
+  target_link_libraries(conversation_spill_v2_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_spill_v2_test COMMAND conversation_spill_v2_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)

@@ -1147,6 +1147,14 @@ int main() {
         check(!store_append(path, id, in, busy_opt, busy_ar, busy_err, &busy_status),
               "B-U23 second writer is refused while .wlock is held");
         check(busy_status.writer_busy, "B-U23 second writer reports WRITER_BUSY");
+        AppendOptions zero_opt;
+        zero_opt.wlock_timeout_ms = 0;
+        AppendResult zero_ar;
+        StoreStatus zero_status;
+        std::string zero_err;
+        check(!store_append(path, id, in, zero_opt, zero_ar, zero_err, &zero_status),
+              "B-U23 wlock_timeout_ms=0 is non-blocking");
+        check(zero_status.writer_busy, "B-U23 zero-timeout reports WRITER_BUSY");
 
         // GC waits for the writer-intent token (it must not finish while payload is paused).
         std::atomic<bool> gc_done{false};
@@ -2054,10 +2062,11 @@ int main() {
             std::string e;
             check(!store_restore(path, id, 8, true, {}, got, &plan, &io, e, &st), "missing head state refused (exact_only)");
             check(st.error == StoreError::invalid, "restore StoreStatus.error is invalid for missing state");
+            check(!st.corrupt, "missing head state is a per-target failure, not store corrupt");
             StoreStatus pst;
             e.clear();
-            check(store_plan_restore(path, id, 8, {}, plan, e, &pst), "plan cold anchor succeeds");
-            check_eq(plan.restore_tokens, 0, "plan cold anchor is 0");
+            check(store_plan_restore(path, id, 8, {}, plan, e, &pst), "plan falls back to a cold anchor");
+            check_eq(plan.restore_tokens, 0, "cold anchor is 0");
             check(plan.cold && !plan.exact_state, "plan reports cold anchor");
             fs::remove_all(dir);
         }

@@ -123,11 +123,23 @@ StoreError infer_store_error(const std::string& e) {
         return StoreError::io;
     return StoreError::invalid;
 }
+bool structural_error(const std::string& e) {
+    static const char* k[] = {"both head manifests", "manifest", "head slot", "head file", "invalid head",
+                              "branch log", "branch-log", "segment", "corrupt_segment", "state header", "state payload",
+                              "state size", "state fd", "page checksum", "page coverage", "base changed",
+                              "checksum mismatch", "store has no layer", "store head", "TRUNC view",
+                              "POVR", "sidecar checksum", "not a v2 manifest", "not an SPM3"};
+    for (const char* kk : k) if (e.find(kk) != std::string::npos) return true;
+    return false;
+}
 struct StatusOnError {
     StoreStatus* st;
     const std::string& err;
     ~StatusOnError() {
-        if (st && st->error == StoreError::none && !err.empty()) st->error = infer_store_error(err);
+        if (st && st->error == StoreError::none && !err.empty()) {
+            st->error = infer_store_error(err);
+            if (st->error == StoreError::invalid && structural_error(err)) st->corrupt = true;
+        }
     }
 };
 
@@ -332,19 +344,19 @@ class Lock {
 public:
     ~Lock() { release(); }
     bool acquire(const std::string& dir, bool exclusive, std::string& error, const char* name = ".lock",
-                 uint64_t timeout_ms = 0) {
+                 int64_t timeout_ms = -1) {
         release();
         fd_ = ::open((dir + "/" + name).c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (fd_ < 0) return fail_errno(error, "open lock", errno);
-        const int op = (exclusive ? LOCK_EX : LOCK_SH) | (timeout_ms ? LOCK_NB : 0);
+        const int op = (exclusive ? LOCK_EX : LOCK_SH) | (timeout_ms >= 0 ? LOCK_NB : 0);
         const auto start = std::chrono::steady_clock::now();
         for (;;) {
             if (::flock(fd_, op) == 0) return true;
             if (errno == EINTR) continue;
-            if (timeout_ms && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+            if (timeout_ms >= 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start).count();
-                if ((uint64_t) elapsed >= timeout_ms) {
+                if ((int64_t) elapsed >= timeout_ms) {
                     ::close(fd_); fd_ = -1;
                     return fail(error, StoreError::storage, "WRITER_BUSY: lock wait timed out");
                 }
@@ -2274,7 +2286,10 @@ bool load_store(const std::string& dir, const StoreIdentity& identity, bool writ
     for (const auto& e : out.entries) {
         if (e.segment.zero()) continue;
         SegmentMeta sm;
-        if (!read_segment_meta(dir + "/" + segment_name(e.segment), sm, nullptr, error)) return false;
+        if (!read_segment_meta(dir + "/" + segment_name(e.segment), sm, nullptr, error)) {
+            if (status) status->corrupt = true;
+            return false;
+        }
         if (!segment_identity_ok(sm, identity, error)) return false;
         if (!(sm.id == e.segment) || sm.file_bytes != e.segment_bytes || sm.token_end != e.token_end ||
             sm.kv_chain_id != e.kv_chain_id || sm.full_page_chain_hash != e.full_page_chain_hash)
@@ -2313,7 +2328,10 @@ bool load_entry_data(const std::string& dir, const std::vector<LogEntry>& entrie
     for (size_t i = 0; i < entries.size(); ++i) {
         out[i].e = entries[i];
         if (entries[i].kind == kV1Base || entries[i].kind == kTrunc || entries[i].kind == kNoop) continue;
-        if (!read_segment_meta(dir + "/" + segment_name(entries[i].segment), out[i].meta, io, error)) return false;
+        if (!read_segment_meta(dir + "/" + segment_name(entries[i].segment), out[i].meta, io, error)) {
+            error = "corrupt_segment: " + error;
+            return false;
+        }
         out[i].has_meta = true;
         if (!(out[i].meta.id == entries[i].segment) || out[i].meta.token_end != entries[i].token_end ||
             out[i].meta.kv_chain_id != entries[i].kv_chain_id ||
@@ -4193,6 +4211,8 @@ bool fill_open_result(const std::string& dir, const StoreIdentity& identity, con
     out.legacy_base = s.manifest.base.present;
     out.manifest_version = s.manifest.version;
     out.store_id = s.manifest.store_id;
+    out.cvec = s.manifest.cvec;
+    out.loop_key = s.manifest.loop_key;
     out.default_branch_index = s.manifest.default_branch;
     out.committed_tokens = s.manifest.default_rec().token_end;
     out.token_chain_hash = s.manifest.default_rec().token_chain_hash;
@@ -4341,26 +4361,29 @@ bool store_probe(const std::string& path, StoreProbe& out, std::string& error) {
         out.reason = error;
         return true;
     }
-    Manifest m;
-    if (!read_manifest_slot(dir, active, m, error)) {
-        out.exists = true;
-        out.corrupt = true;
-        out.reason = error;
-        return true;
-    }
-    out.exists = true;
-    out.store_id = m.store_id;
-    out.manifest_version = m.version;
-    out.branch_count = (uint32_t) m.branches.size();
-    for (const auto& b : m.branches) {
-        std::vector<LogEntry> entries;
-        uint64_t file_bytes = 0;
-        if (!read_log(dir, b, entries, file_bytes, error)) {
-            out.corrupt = true;
-            out.reason = error;
-            return true;
+    auto probe_slot = [&](const HeadSlot& slot, std::string& why) -> bool {
+        if (!slot.valid) { why = "slot invalid"; return false; }
+        Manifest m;
+        if (!read_manifest_slot(dir, slot, m, why)) return false;
+        for (const auto& b : m.branches) {
+            std::vector<LogEntry> entries;
+            uint64_t file_bytes = 0;
+            if (!read_log(dir, b, entries, file_bytes, why)) return false;
         }
-    }
+        out.exists = true;
+        out.corrupt = false;
+        out.store_id = m.store_id;
+        out.manifest_version = m.version;
+        out.branch_count = (uint32_t) m.branches.size();
+        out.reason.clear();
+        return true;
+    };
+    std::string active_why, previous_why;
+    if (probe_slot(active, active_why)) return true;
+    if (probe_slot(previous, previous_why)) return true;
+    out.exists = true;
+    out.corrupt = true;
+    out.reason = "active: " + active_why + "; previous: " + previous_why;
     return true;
 }
 bool store_quarantine(const std::string& path, const std::string& reason, std::string& moved_to,
@@ -4379,6 +4402,59 @@ bool store_quarantine(const std::string& path, const std::string& reason, std::s
         ::close(fd);
     }
     moved_to = dest;
+    return true;
+}
+bool store_remove_locked(const std::string& path, bool remove_sidecar, std::string& error, StoreStatus* status) {
+    const std::string dir = store_directory(path);
+    if (!path_dir(dir)) {
+        if (remove_sidecar) { std::error_code ec; std::filesystem::remove(std::string(path) + ".meta", ec); }
+        return true;
+    }
+    Lock wlock;
+    if (!wlock.acquire(dir, true, error, ".wlock")) {
+        if (status) { status->error = StoreError::storage; status->writer_busy = true; }
+        return false;
+    }
+    Lock lock;
+    if (!lock.acquire(dir, true, error, ".lock")) return false;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    if (remove_sidecar) std::filesystem::remove(std::string(path) + ".meta", ec);
+    const std::string parent = std::filesystem::path(dir).parent_path().string();
+    if (!parent.empty()) {
+        const int fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) { (void) ::fsync(fd); ::close(fd); }
+    }
+    return true;
+}
+bool store_quarantine_locked(const std::string& path, const std::string& quarantine_dir, const std::string& reason,
+                             std::string& moved_to, std::string& error, StoreStatus* status) {
+    const std::string dir = store_directory(path);
+    if (!path_dir(dir)) return fail(error, StoreError::invalid, "no store to quarantine");
+    Lock wlock;
+    if (!wlock.acquire(dir, true, error, ".wlock")) {
+        if (status) { status->error = StoreError::storage; status->writer_busy = true; }
+        return false;
+    }
+    Lock lock;
+    if (!lock.acquire(dir, true, error, ".lock")) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(quarantine_dir, ec);
+    if (ec) return fail(error, StoreError::io, "quarantine directory cannot be made: " + ec.message());
+    const std::filesystem::path qdir = std::filesystem::path(quarantine_dir);
+    const std::filesystem::path qstore = qdir / std::filesystem::path(dir).filename();
+    std::filesystem::rename(dir, qstore, ec);
+    if (ec) return fail(error, StoreError::io, "quarantine rename failed: " + ec.message());
+    const std::string sidecar = std::string(path) + ".meta";
+    if (path_exists(sidecar)) std::filesystem::rename(sidecar, qdir / (std::filesystem::path(sidecar).filename()), ec);
+    const std::string why = (qstore / "QUARANTINE-REASON").string();
+    const int fd = ::open(why.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        const std::string text = reason + "\n";
+        if (::write(fd, text.data(), text.size()) < 0) { /* best effort */ }
+        ::close(fd);
+    }
+    moved_to = qstore.string();
     return true;
 }
 
@@ -4413,6 +4489,8 @@ bool sidecar_write(const std::string& sidecar_path, const SidecarV2& in, std::st
     if (::fsync(fd) != 0) { const int e = errno; ::close(fd); return fail_errno(error, "fsync sidecar", e); }
     ::close(fd);
     if (::rename(tmp.c_str(), sidecar_path.c_str()) != 0) return fail_errno(error, "rename sidecar", errno);
+    std::string derr;
+    (void) fsync_dir(std::filesystem::path(sidecar_path).parent_path().string(), nullptr, derr);
     return true;
 }
 bool sidecar_read(const std::string& sidecar_path, SidecarV2& out, std::string& error) {
@@ -4755,7 +4833,7 @@ bool plan_open_fd(const std::string& dir, const std::string& name, uint32_t& ind
 }
 bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, uint64_t target_tokens,
                          const SessionReadLimits& limits, RestorePlan& plan, IoStats* io, std::string& error,
-                         StoreId branch, StoreStatus* status) {
+                         StoreId branch, StoreStatus* status, bool allow_cold) {
     plan = {};
     Loaded s;
     if (!load_store(dir, identity, false, s, error, status)) return false;
@@ -4767,9 +4845,10 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
     if (!branch_prefix(s, data, ids, imgs, error)) return false;
-    const uint64_t requested = target_tokens ? target_tokens : b.token_end;
+    const uint64_t requested = (target_tokens == 0 && !allow_cold) ? b.token_end : target_tokens;
     if (requested > b.token_end) return fail(error, StoreError::invalid, "target beyond branch head");
-    if (requested == 0 && target_tokens != 0) return fail(error, StoreError::invalid, "cannot restore token 0 exactly");
+    if (requested == 0 && !allow_cold && target_tokens != 0)
+        return fail(error, StoreError::invalid, "cannot restore token 0 exactly");
 
     struct Cand {
         const CkptRec* rec = nullptr;
@@ -4901,7 +4980,8 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
         plan.state_bytes = chosen->sh.file_bytes;
         plan.state_payload_hash = chosen->sh.payload_hash;
         if (!plan_open_fd(dir, plan.state_file, plan.state_fd, plan, error)) {
-            if (status) status->plan_stale = true;
+            if (status) { status->error = StoreError::invalid; status->plan_stale = true; }
+            error = "state_target_failed: state file cannot be opened";
             return false;
         }
     }
@@ -4977,7 +5057,7 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
 
 bool store_plan_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens,
                         const SessionReadLimits& limits, RestorePlan& plan, std::string& error,
-                        StoreStatus* status, StoreId branch) {
+                        StoreStatus* status, StoreId branch, bool allow_cold) {
     plan = {};
     error.clear();
     StatusOnError status_guard{status, error};
@@ -4986,7 +5066,7 @@ bool store_plan_restore(const std::string& path, const StoreIdentity& identity, 
     if (!path_dir(dir)) return fail(error, StoreError::invalid, "no store");
     Lock lock;
     if (!lock.acquire(dir, false, error)) return false;
-    return plan_restore_locked(dir, identity, target_tokens, limits, plan, nullptr, error, branch, status);
+    return plan_restore_locked(dir, identity, target_tokens, limits, plan, nullptr, error, branch, status, allow_cold);
 }
 
 ConversationBuffer* kv_buffer(ConversationKv& kv, uint32_t part) {
@@ -5040,6 +5120,7 @@ void zero_tail(ConversationKv& kv, const LayerInfo& l, uint64_t target) {
 bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits, SavedConversation& image,
                         IoStats* io, std::string& error, StoreStatus* status) {
     error.clear();
+    StatusOnError status_guard{status, error};
     if (plan.plan_stale) {
         if (status) status->plan_stale = true;
         return fail(error, StoreError::invalid, "plan_stale: planned fd set is incomplete");
@@ -5099,8 +5180,10 @@ bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits
         for (size_t k = i; k < j; ++k) {
             const auto& op = plan.pages[k];
             if (op.hash64 && session_hash64(buf.data() + at, (size_t) op.bytes,
-                                            kSeedSegment ^ (op.layer * 5 + op.part)) != op.hash64)
+                                            kSeedSegment ^ (op.layer * 5 + op.part)) != op.hash64) {
+                if (status) { status->error = StoreError::invalid; status->corrupt = true; }
                 return fail(error, StoreError::invalid, "restored page checksum mismatch");
+            }
             ConversationBuffer& b = *kv_buffer(tmp.kv[op.layer], op.part);
             if (!b.visit((size_t) op.target_offset, (size_t) op.bytes, [&](uint8_t* p, size_t c, size_t) {
                     std::memcpy(p, buf.data() + at, c); return true;
@@ -5120,16 +5203,28 @@ bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits
             return fail(error, StoreError::invalid, "plan_stale: state fd index is out of range");
         }
         StateHeader sh;
-        if (!read_state_header_by_fd(plan.fds[plan.state_fd].get(), sh, error)) return false;
+        if (!read_state_header_by_fd(plan.fds[plan.state_fd].get(), sh, error)) {
+            if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+            error = "state_target_failed: state header unreadable";
+            return false;
+        }
         if (limits.phase) limits.phase("restore-state", plan.state_bytes);
         std::vector<uint8_t> payload;
-        if (!read_state_payload_fd(plan.fds[plan.state_fd].get(), sh, payload, io, error)) return false;
+        if (!read_state_payload_fd(plan.fds[plan.state_fd].get(), sh, payload, io, error)) {
+            if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+            error = "state_target_failed: " + error;
+            return false;
+        }
         if (limits.progress) limits.progress(kv_total + plan.state_bytes, kv_total + plan.state_bytes);
         if (sh.token_count != plan.restore_tokens || sh.token_chain_hash != plan.token_chain_hash ||
-            sh.kv_chain_id != plan.kv_chain_id)
-            return fail(error, StoreError::invalid, "state does not match the restore plan");
-        if (!decode_state_payload(payload, sh, tmp.live))
-            return fail(error, StoreError::invalid, "state payload layout mismatch");
+            sh.kv_chain_id != plan.kv_chain_id) {
+            if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+            return fail(error, StoreError::invalid, "state_target_failed: state does not match the restore plan");
+        }
+        if (!decode_state_payload(payload, sh, tmp.live)) {
+            if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+            return fail(error, StoreError::invalid, "state_target_failed: state payload layout mismatch");
+        }
         tmp.live.ids = plan.ids;
         tmp.live.imgs = plan.images;
         tmp.live.used = sh.used;
@@ -5160,28 +5255,50 @@ bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits
 bool store_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens, bool exact_only,
                    const SessionReadLimits& limits, SavedConversation& image, RestorePlan* plan_out, IoStats* io,
                    std::string& error, StoreStatus* status, StoreId branch) {
-    (void) exact_only;
     error.clear();
-    RestorePlan plan;
-    if (!store_plan_restore(path, identity, target_tokens, limits, plan, error, status, branch)) {
-        if (status && status->plan_stale) {
-            // A planned name vanished during fd-open: one re-plan, but never drop a healthy store on the race.
-            plan.replans++;
-            if (!store_plan_restore(path, identity, target_tokens, limits, plan, error, status)) return false;
-        } else {
-            return false;
+    if (status) *status = StoreStatus{};
+    uint64_t request = target_tokens;
+    bool cold = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        RestorePlan plan;
+        bool ok = store_plan_restore(path, identity, cold ? 0 : request, limits, plan, error, status, branch, cold);
+        if (!ok && status && status->plan_stale) {
+            if (status) { status->error = StoreError::none; status->plan_stale = false; }
+            ok = store_plan_restore(path, identity, cold ? 0 : request, limits, plan, error, status, branch, cold);
+        }
+        if (!ok) return false;
+        if (plan.plan_stale) {
+            if (status) status->plan_stale = true;
+            return fail(error, StoreError::invalid, "plan_stale after re-plan");
+        }
+        if (exact_only && !plan.exact_state) {
+            if (status) status->error = StoreError::invalid;
+            return fail(error, StoreError::invalid, "target has no exact state (cold anchor only)");
+        }
+        if (store_restore_plan(plan, limits, image, io, error, status)) {
+            if (plan_out) *plan_out = plan;
+            return true;
+        }
+        if (status && status->corrupt) return false;
+        if (exact_only) return false;
+        // A missing/corrupt state blob is a per-target failure: try the next lower valid state anchor, then cold 0.
+        if (error.rfind("state_target_failed", 0) != 0) return false;
+        uint64_t lower = 0;
+        bool found = false;
+        for (const auto& c : plan.checkpoints) {
+            if (!c.has_state || c.tokens >= plan.restore_tokens) continue;
+            if (!found || c.tokens > lower) { lower = c.tokens; found = true; }
+        }
+        if (!found && plan.restore_tokens == 0) return false;
+        if (found) { request = lower; cold = false; }
+        else { request = 0; cold = true; }
+        if (status) {
+            status->error = StoreError::none;
+            status->corrupt = false;
+            status->plan_stale = false;
         }
     }
-    if (plan.plan_stale) {
-        if (status) status->plan_stale = true;
-        return fail(error, StoreError::invalid, "plan_stale after re-plan");
-    }
-    if (exact_only && !plan.exact_state) {
-        if (status) status->error = StoreError::invalid;
-        return fail(error, StoreError::invalid, "target has no exact state (cold anchor only)");
-    }
-    if (plan_out) *plan_out = plan;
-    return store_restore_plan(plan, limits, image, io, error, status);
+    return fail(error, StoreError::invalid, "state target fallback did not converge");
 }
 
 // ---- GC / usage ------------------------------------------------------------------------------------------

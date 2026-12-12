@@ -139,6 +139,8 @@ struct OpenResult {
     uint32_t manifest_version = 0;
     StoreId store_id;
     uint64_t committed_tokens = 0;
+    bool cvec = true;
+    uint64_t loop_key = 0;
     std::vector<int32_t> head_ids;
     std::vector<ConversationImageKey> head_images;
     uint64_t token_chain_hash = 0;
@@ -158,12 +160,12 @@ struct OpenResult {
 bool store_open(const std::string& path, const StoreIdentity& identity, bool write, const OpenOptions& options,
                 OpenResult& out, std::string& error, StoreStatus* status = nullptr);
 
-// Structural probe: reads the head/manifest without matching a StoreIdentity.  A structurally valid store owned by
-// another identity is foreign_identity=true (never deleted, never rewritten); a broken head/manifest is corrupt.
+// Structural probe: reads both head slots and the active/previous manifest without matching a StoreIdentity.  It never
+// decides foreign identity; B2 adopt calls store_open (identity match) after this probe.  A broken head/manifest/log
+// is corrupt only when no slot parses.
 struct StoreProbe {
     bool exists = false;
     bool corrupt = false;
-    bool foreign_identity = false;
     StoreId store_id;
     uint32_t manifest_version = 0;
     uint32_t branch_count = 0;
@@ -174,6 +176,14 @@ bool store_probe(const std::string& path, StoreProbe& out, std::string& error);
 // Rename (never delete) a recognized store directory out of the way.  Returns the quarantine path.
 bool store_quarantine(const std::string& path, const std::string& reason, std::string& moved_to,
                       std::string& error);
+
+// Store-locked lifecycle for the spill manager: take .wlock exclusive (wait for a writer) then .lock exclusive,
+// then delete/rename the whole store and sidecar.  A dropped/evicted/quarantined store cannot leave a writer in
+// flight or resurrect on restart.
+bool store_remove_locked(const std::string& path, bool remove_sidecar, std::string& error,
+                         StoreStatus* status = nullptr);
+bool store_quarantine_locked(const std::string& path, const std::string& quarantine_dir, const std::string& reason,
+                             std::string& moved_to, std::string& error, StoreStatus* status = nullptr);
 
 // SPM3 sidecar: an index hint, never the authority.  Its store_id must match the store's manifest; a mismatched
 // sidecar is quarantined separately and the store is untouched.
@@ -403,7 +413,7 @@ struct RestorePlan {
 // nearest state-backed anchor at or below the requested target and reports it in `restore_tokens`.
 bool store_plan_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens,
                         const SessionReadLimits& limits, RestorePlan& plan, std::string& error,
-                        StoreStatus* status = nullptr, StoreId branch = {});
+                        StoreStatus* status = nullptr, StoreId branch = {}, bool allow_cold = false);
 
 // Plan + materialize a full SavedConversation at the target.  K/V buffers are page-rounded at target_tokens with
 // cells >= target zeroed; an exact state supplies the boundary `dead` row.  On failure `image` is unchanged.
