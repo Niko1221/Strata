@@ -79,12 +79,14 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: (engine.reasons ?? []).join('\n') || undefined });
   const control_ = report.control ?? {};
   const app = report.app ?? {};
+  // The signed feed can publish a release for other platforms while keeping this app on its current version.
+  const noAppRelease = app.status === 'none-for-this-pc';
   let appNew = app.status === 'available' ? app.offered : null;
   let appNotes = app.notes ?? '';
   let appCheckFailed = null;   // the shell's own (Tauri) check threw: before this, the Settings check hid it and showed only Control's text
   let appCannot = null;   // browser mode: the app window's updater is not running, so the app itself cannot be updated from here
   let installPathWarning = null;
-  if (appUpdater) {
+  if (appUpdater && !noAppRelease) {
     try {
       const verdict = await appUpdater.check();
       appNew = verdict.available ? verdict.version : null;
@@ -100,6 +102,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   const appCheckLine = "Strata couldn't check for a new version of the app itself. Try again later.";
   if (appNew || controlNew) Object.assign(strata, { status: 'available', latestVersion: appNew ?? controlNew, message: `A new version of Strata is available.${appNotes ? ` ${appNotes}` : ''}${appNew && appCannot ? ` ${appCannot}` : ''}${appCheckFailed ? ` ${appCheckLine}` : ''}` });
   else if (appCheckFailed) Object.assign(strata, { status: 'error', message: appCheckLine });
+  else if (noAppRelease) Object.assign(strata, { status: 'no-releases', message: 'No Strata app update is listed for this platform.' });
   else Object.assign(strata, { status: 'current', message: 'Strata is up to date.' });
   if (appCheckFailed) strata.details = appCheckFailed;
   if (installPathWarning) strata.installPathWarning = installPathWarning;

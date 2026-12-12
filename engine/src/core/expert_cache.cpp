@@ -860,6 +860,45 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     ++fills_;
     return true;
 }
+#if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) experts only: a blob in pieces (expert_source.hpp BlobPart)
+
+bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err) {
+    if (sealed_) sealed_write("fill_slot_parts", slot);
+    uint8_t* dst = device_slot(slot);
+    const size_t cap = slot_capacity(slot);
+    if (dst == nullptr || parts == nullptr || n <= 0) {
+        err = "ExpertCache::fill_slot_parts: slot outside the arena or no pieces";
+        return false;
+    }
+    uint64_t total = 0, max_end = 0;
+    for (int i = 0; i < n; ++i) {
+        total += parts[i].n;
+        max_end = std::max<uint64_t>(max_end, parts[i].at + parts[i].n);
+    }
+    if (total > (uint64_t) cap || max_end > (uint64_t) cap) {
+        err = "ExpertCache::fill_slot_parts: the pieces are larger than the slot";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n,
+                                              cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache::fill_slot_parts: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    if (max_end < (uint64_t) cap) {
+        const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
+                                              (cudaStream_t) stream);
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache::fill_slot_parts: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    ++fills_;
+    return true;
+}
+#endif
 
 bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_blocking", slot);

@@ -209,6 +209,15 @@ public:
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
+    /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows
+    /// (supports BOTH Direct-IO NVMe and Mmap modes; for IQ4_NL tables, 72 B/row in q4_lite = 1.125 KiB/tok instead of 8 KiB FP32).
+    bool is_iq4nl() const;
+    uint32_t row_bytes() const;
+    bool issue_batch_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out_raw);
+    bool collect_batch_raw(std::string& err);
+#endif
+
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
 
