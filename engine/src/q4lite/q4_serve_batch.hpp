@@ -27,8 +27,9 @@ namespace strata::q4lite {
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str(),
+          cfg.slot_sig.empty() ? "" : " slot_files=1");
     proto("READY %d stop", max_ctx);
 
     bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
@@ -301,6 +302,41 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             return 0;
         }
         if (l.rfind("BYIELD ", 0) == 0) return 0;   // (a prompt being read does not give way: it finishes)
+        if (l.rfind("BSAVE ", 0) == 0 || l.rfind("BRESTORE ", 0) == 0) {   // slot files: an idle slot's conversation to / from a file, between two steps
+            const bool save = l[1] == 'S';
+            const size_t at = save ? 6 : 9;
+            const size_t sp = l.find(' ', at);
+            std::string path;
+            Q4Engine::SlotFile r;
+            if (sp == std::string::npos || !slot_file_path(l, sp + 1, path)) { slot_file_refused("invalid", "expected: BSAVE <slot> <path> / BRESTORE <slot> <path>"); return 0; }
+            const int k = std::atoi(l.substr(at, sp - at).c_str());
+            if (cfg.slot_sig.empty()) { slot_file_refused("invalid", "this engine was started without slot files"); return 0; }
+            if (k < 0 || k >= S || sl[k].st != St::Idle || !sl[k].held.empty()) { slot_file_refused("invalid", "no such idle slot"); return 0; }
+            Sl& s = sl[k];
+            std::string e2;
+            if (save) {
+                if (k == 0 && mm_dirty) { slot_file_refused("invalid", "a conversation with pictures is not written out"); return 0; }
+                const std::vector<int> held(s.tok.begin(), s.tok.begin() + std::min<size_t>(s.tok.size(), static_cast<size_t>(std::max(0, s.fed))));
+                if (held.empty() || E.slot_pos(k) != s.fed) { slot_file_refused("invalid", "the slot holds no conversation"); return 0; }
+                if (E.slot_save(k, held, cfg.slot_sig, path, r, e2)) slot_file_done(true, r);
+                else slot_file_refused(r.kind, e2);
+                return 0;
+            }
+            if (k == 0 && mm_dirty) {   // the identity M-RoPE table back first (slot 0 held a picture request)
+                bool mf = false;
+                const MmPrompt none;
+                mm_table_for(E, false, none, mm_dirty, e2, mf);
+                if (mf) { proto("ERR image: %s", e2.c_str()); return 2; }
+            }
+            std::vector<int> ids;
+            const bool ok = E.slot_restore(k, cfg.slot_sig, path, ids, r, e2);
+            if (k == 0 && spec) spec->reset();   // the drafter held slot 0's old conversation
+            s.colg_ok = false;
+            s.colg.clear();
+            if (ok) { s.tok = ids; s.fed = static_cast<int>(ids.size()); slot_file_done(false, r); }
+            else { s.tok.clear(); s.fed = 0; slot_file_refused(r.kind, e2); }
+            return 0;
+        }
         if (l.rfind("GEN ", 0) == 0) {
             if (any_busy()) { proto("ERR GEN: batch slots busy"); return 0; }
             return solo(l) ? 2 : 0;

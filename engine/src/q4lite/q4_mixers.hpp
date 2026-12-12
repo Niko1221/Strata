@@ -37,6 +37,14 @@ public:
     virtual int slots() const { return 1; }
     virtual void set_slot(int k) { (void)k; }
     virtual void reset_slot(int k) { (void)k; reset(); }
+    // ---- slot files (SAVE / RESTORE, BSAVE / BRESTORE): slot k's conversation written out and read back.  slot_flush commits a window an earlier forward left
+    // pending (the next forward would accept it in full the same way); slot_regions lists the device memory that holds the slot's first `pos` positions, always in the
+    // same order (a restore reads the regions back in that order: the caller has mapped the KV for `pos` positions first, ensure_ctx); slot_restored sets the slot's
+    // layers at `pos` after the regions were read back.  false with err: this state cannot be written out (a paged arena, the Loop, a KV format without a flat prefix).
+    struct Region { void* p = nullptr; size_t bytes = 0; };
+    virtual bool slot_flush(int k, cudaStream_t s, std::string& err) { (void)k; (void)s; err = "slot files: not supported"; return false; }
+    virtual bool slot_regions(int k, int pos, std::vector<Region>& out, std::string& err) { (void)k; (void)pos; (void)out; err = "slot files: not supported"; return false; }
+    virtual void slot_restored(int k, int pos) { (void)k; (void)pos; }
     virtual bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
         (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "gdn_batch: not supported"; return false;
     }

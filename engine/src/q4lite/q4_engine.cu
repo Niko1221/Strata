@@ -18,6 +18,7 @@
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
+#include "q4_slotfile.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
@@ -2947,5 +2948,171 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
 int env_int(const char* name, int dflt) {
     const char* e = std::getenv(name);
     return e && e[0] ? std::atoi(e) : dflt;
+}
+
+// ---- slot files (the file helpers: q4_slotfile.cpp).  Format (little-endian): "Q4SLOT01", u32 version, u32 n + the signature, i32 tokens + the ids, i32 ple_ctx[2], u64 PLE history bytes,
+// u32 regions + u64 size of each; then the PLE history and the regions' bytes in that order; "Q4SEND01" at the end.
+namespace {
+constexpr char kSlotMagic[8] = {'Q', '4', 'S', 'L', 'O', 'T', '0', '1'};
+constexpr char kSlotEnd[8] = {'Q', '4', 'S', 'E', 'N', 'D', '0', '1'};
+constexpr uint32_t kSlotVersion = 1;
+constexpr size_t kSlotStage = size_t(64) << 20;
+constexpr uint32_t kSlotMaxRegions = 4096;   // (40 layers have 140 at most: a larger count is a damaged header)
+using slotfile::open_utf8;
+using slotfile::rename_over;
+using slotfile::remove_utf8;
+
+// a pinned staging buffer (pageable when pinning fails)
+struct Stage {
+    void* p = nullptr;
+    bool pinned = false;
+    std::vector<uint8_t> v;
+    Stage() {
+        if (cudaMallocHost(&p, kSlotStage) == cudaSuccess) pinned = true;
+        else { (void)cudaGetLastError(); v.resize(kSlotStage); p = v.data(); }
+    }
+    ~Stage() { if (pinned) cudaFreeHost(p); }
+};
+}  // namespace
+
+bool Q4Engine::slot_save(int k, const std::vector<int>& ids, const std::string& sig, const std::string& path, SlotFile& out, std::string& err) {
+    Impl& I = *p_;
+    const auto t0 = std::chrono::steady_clock::now();
+    out = SlotFile{};
+    out.kind = "invalid";
+    if (!I.mix) { err = "the engine is not loaded"; return false; }
+    const int prev = I.cur;
+    if (!select_slot(k)) { err = "slot " + std::to_string(k) + " cannot be selected (no such slot, or a speculative window is open)"; return false; }
+    struct Back { Q4Engine* e; int k; ~Back() { e->select_slot(k); } } back{this, prev};
+    const int n = static_cast<int>(ids.size());
+    if (n < 1) { err = "the slot holds no conversation"; return false; }
+    out.kind = "io";
+    if (!I.mix->slot_flush(k, I.s, err)) { out.kind = "invalid"; return false; }
+    if (pos_ != n) { out.kind = "invalid"; err = "the slot holds " + std::to_string(pos_) + " positions, not the " + std::to_string(n) + " tokens given"; return false; }
+    std::vector<Mixers::Region> regs;
+    if (!I.mix->slot_regions(k, n, regs, err)) { out.kind = "invalid"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    const uint64_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<uint64_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    if (!cu_ok(cudaStreamSynchronize(I.s), "slot save: sync", err)) return false;
+    const std::string tmp = path + ".part";
+    FILE* f = open_utf8(tmp, "wb");
+    if (!f) { out.kind = "storage"; err = "cannot create " + tmp; return false; }
+    bool ok = true;
+    uint64_t written = 0;
+    auto put = [&](const void* p, size_t b) {
+        if (ok && b && std::fwrite(p, 1, b, f) != b) ok = false;
+        written += b;
+    };
+    const uint32_t ver = kSlotVersion, sl = static_cast<uint32_t>(sig.size()), nreg = static_cast<uint32_t>(regs.size());
+    const int32_t ctx[2] = {I.ple_ctx[0], I.ple_ctx[1]};
+    put(kSlotMagic, 8); put(&ver, 4); put(&sl, 4); put(sig.data(), sig.size());
+    put(&n, 4); put(ids.data(), static_cast<size_t>(n) * 4);
+    put(ctx, 8); put(&hist_bytes, 8); put(&nreg, 4);
+    for (const Mixers::Region& r : regs) { const uint64_t b = r.bytes; put(&b, 8); }
+    Stage st;
+    auto dev_out = [&](const void* dev, uint64_t bytes) {
+        const uint8_t* d = static_cast<const uint8_t*>(dev);
+        for (uint64_t off = 0; ok && off < bytes; off += kSlotStage) {
+            const size_t b = static_cast<size_t>(std::min<uint64_t>(kSlotStage, bytes - off));
+            if (cudaMemcpyAsync(st.p, d + off, b, cudaMemcpyDeviceToHost, I.s) != cudaSuccess || cudaStreamSynchronize(I.s) != cudaSuccess) {
+                ok = false; out.kind = "memory"; err = "slot save: device read failed"; return;
+            }
+            put(st.p, b);
+        }
+    };
+    if (hist_bytes) dev_out(I.ple_hist, hist_bytes);
+    for (const Mixers::Region& r : regs) dev_out(r.p, r.bytes);
+    put(kSlotEnd, 8);
+    ok = ok && std::fflush(f) == 0;
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) {
+        remove_utf8(tmp);
+        if (err.empty()) { out.kind = "storage"; err = "writing " + tmp + " failed (disk full?)"; }
+        return false;
+    }
+    if (!rename_over(tmp, path)) { remove_utf8(tmp); out.kind = "storage"; err = "cannot replace " + path; return false; }
+    out.tokens = n;
+    out.bytes = written;
+    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Q4Engine::slot_restore(int k, const std::string& sig, const std::string& path, std::vector<int>& ids, SlotFile& out, std::string& err) {
+    Impl& I = *p_;
+    const auto t0 = std::chrono::steady_clock::now();
+    out = SlotFile{};
+    out.kind = "invalid";
+    ids.clear();
+    if (!I.mix) { err = "the engine is not loaded"; return false; }
+    const int prev = I.cur;
+    if (!select_slot(k)) { err = "slot " + std::to_string(k) + " cannot be selected (no such slot, or a speculative window is open)"; return false; }
+    struct Back { Q4Engine* e; int k; ~Back() { e->select_slot(k); } } back{this, prev};
+    FILE* f = open_utf8(path, "rb");
+    if (!f) { err = "no session file " + path; return false; }
+    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+    uint64_t read = 0;
+    auto get = [&](void* p, size_t b) {
+        if (b && std::fread(p, 1, b, f) != b) return false;
+        read += b;
+        return true;
+    };
+    char magic[8];
+    uint32_t ver = 0, sl = 0, nreg = 0;
+    int32_t n = 0, ctx[2] = {0, 0};
+    uint64_t hist_bytes = 0;
+    if (!get(magic, 8) || std::memcmp(magic, kSlotMagic, 8) != 0 || !get(&ver, 4) || ver != kSlotVersion) { err = "not a strata-q4-lite slot file (or another version)"; return false; }
+    if (!get(&sl, 4) || sl > 4096) { err = "a damaged slot file"; return false; }
+    std::string fsig(sl, '\0');
+    if (!get(fsig.data(), sl)) { err = "a damaged slot file"; return false; }
+    if (fsig != sig) { err = "the file was written for another model or setting (" + fsig + ")"; return false; }
+    if (!get(&n, 4) || n < 1 || n >= opt.max_ctx) { err = "the file's conversation does not fit this context (" + std::to_string(n) + " tokens)"; return false; }
+    ids.resize(static_cast<size_t>(n));
+    if (!get(ids.data(), static_cast<size_t>(n) * 4) || !get(ctx, 8) || !get(&hist_bytes, 8) || !get(&nreg, 4)) { ids.clear(); err = "a damaged slot file"; return false; }
+    const Q4Cfg& c = m_->cfg;
+    for (const int t : ids) if (t < 0 || t >= c.V) { ids.clear(); err = "a damaged slot file (a token id outside the vocabulary)"; return false; }
+    if (nreg > kSlotMaxRegions) { ids.clear(); err = "a damaged slot file"; return false; }
+    const uint64_t my_hist = I.ple_hist ? sizeof(float) * static_cast<uint64_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram : 0;
+    if (hist_bytes != my_hist) { ids.clear(); err = "the file's PLE history does not match this model"; return false; }
+    std::vector<uint64_t> sizes(nreg);
+    for (uint32_t i = 0; i < nreg; ++i) if (!get(&sizes[i], 8)) { ids.clear(); err = "a damaged slot file"; return false; }
+    // from here the slot is changed: it is emptied first, and emptied again when anything fails
+    out.kind = "io";
+    reset();
+    auto fail = [&](const char* kind, const std::string& why) { reset(); ids.clear(); out.kind = kind; err = why; return false; };
+    if (opt.kv_elastic && !I.mix->ensure_ctx(std::min(opt.max_ctx, (n + 3) / 4 * 4 + 4), err)) return fail("memory", "slot restore: " + err);
+    std::vector<Mixers::Region> regs;
+    if (!I.mix->slot_regions(k, n, regs, err)) return fail("invalid", err);
+    if (regs.size() != nreg) return fail("invalid", "the file's state has another layout (" + std::to_string(nreg) + " parts, this engine " + std::to_string(regs.size()) + ")");
+    for (size_t i = 0; i < regs.size(); ++i)
+        if (regs[i].bytes != sizes[i]) return fail("invalid", "the file's state has another layout (part " + std::to_string(i) + ")");
+    Stage st;
+    bool ok = true;
+    auto dev_in = [&](void* dev, uint64_t bytes) {
+        uint8_t* d = static_cast<uint8_t*>(dev);
+        for (uint64_t off = 0; ok && off < bytes; off += kSlotStage) {
+            const size_t b = static_cast<size_t>(std::min<uint64_t>(kSlotStage, bytes - off));
+            if (!get(st.p, b)) { ok = false; err = "the file ends early"; return; }
+            if (cudaMemcpyAsync(d + off, st.p, b, cudaMemcpyHostToDevice, I.s) != cudaSuccess || cudaStreamSynchronize(I.s) != cudaSuccess) {
+                ok = false; err = "slot restore: device write failed"; return;
+            }
+        }
+    };
+    if (hist_bytes) dev_in(I.ple_hist, hist_bytes);
+    for (const Mixers::Region& r : regs) dev_in(r.p, r.bytes);
+    char end[8];
+    if (ok && (!get(end, 8) || std::memcmp(end, kSlotEnd, 8) != 0)) { ok = false; err = "a damaged slot file (no end mark)"; }
+    if (!ok) return fail("io", err);
+    pos_ = n;
+    I.ple_ctx[0] = ctx[0];
+    I.ple_ctx[1] = ctx[1];
+    I.ids_hist.assign(ids.begin(), ids.end());
+    I.mix->slot_restored(k, n);
+    I.gdn_pos_dirty = true;
+    I.pre_valid = false;
+    I.hint.clear();
+    out.tokens = n;
+    out.bytes = read;
+    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
 }
 }  // namespace strata::q4lite

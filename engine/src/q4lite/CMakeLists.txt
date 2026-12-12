@@ -74,7 +74,7 @@ add_library(q4lite_core STATIC
   q4_ple.cpp
   q4_moe_cpu.cpp
   q4_moe_cpu_rdna23.cpp
-  q4_tier.cpp q4_draft.cpp
+  q4_tier.cpp q4_draft.cpp q4_slotfile.cpp
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)

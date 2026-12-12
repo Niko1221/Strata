@@ -89,6 +89,12 @@ public:
     // the joint read of several prompts: segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position (ids = the segments one after the other, at most max_tokens in all);
     // the logits of the last token of each segment with want[j] != 0 come back in `logits` [n][V]
     bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err);
+    // ---- slot files (SAVE / RESTORE): slot k's conversation - the device state of its first `ids.size()` positions, its PLE context and conv history, and the ids
+    // themselves - written to `path` (a temporary file renamed over it at the end) / read back into slot k (which is emptied first: a failed restore leaves it empty).
+    // `sig` names the model (a file written for another model, KV format or context is refused).  kind on failure: invalid | storage | memory | io (the server's SERR).
+    struct SlotFile { int tokens = 0; uint64_t bytes = 0; double ms = 0; std::string kind = "io"; };
+    bool slot_save(int k, const std::vector<int>& ids, const std::string& sig, const std::string& path, SlotFile& out, std::string& err);
+    bool slot_restore(int k, const std::string& sig, const std::string& path, std::vector<int>& ids, SlotFile& out, std::string& err);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)

@@ -437,6 +437,80 @@ public:
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }
+
+    // ---- slot files: what the next forward does with a window left pending (accepted in full), then the slot's device state as plain regions
+    bool slot_flush(int k, cudaStream_t s, std::string& err) override {
+        if (!m_ || k < 0 || k >= S_) { err = "slot files: no such slot"; return false; }
+        if (k == 0 && verify_mode_) { err = "slot files: a speculative window is open"; return false; }
+        const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
+        for (int i = lo; i < hi; ++i) {
+            G& g = gdn_[i];
+            if (g.pending) {
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, g.vb.n, s, err)) return false;
+                pos_[i] += pending_n_[i];
+                g.pending = false;
+            }
+            A& a = attn_[i];
+            if (a.pending) { a.pending = false; pos_[i] += pending_n_[i]; }
+        }
+        return cudaStreamSynchronize(s) == cudaSuccess || (err = "slot files: flush sync", false);
+    }
+
+    bool slot_regions(int k, int pos, std::vector<Region>& out, std::string& err) override {
+        out.clear();
+        if (!m_ || k < 0 || k >= S_) { err = "slot files: no such slot"; return false; }
+        if (T_ > 1) { err = "slot files: not with the Loop"; return false; }
+        if (radix_arena_.active()) { err = "slot files: not with the paged KV arena"; return false; }
+        if (pos < 1 || pos >= max_ctx_) { err = "slot files: position out of range"; return false; }
+        const int cells = std::min(max_ctx_, (pos + 3) / 4 * 4);   // whole pages: [page][kv_head][4][hd], the first pages are the first cells
+        const size_t blocks = static_cast<size_t>(cells) / 4 + 1;  // the indexer's compressed keys: one per 4-token block, the partial block included
+        constexpr size_t kTailRows = 3;                            // ix_tail [3][ixd] (q4_attn.cu kTail)
+        KvPoolSpec sp[5];
+        const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        for (int il = 0; il < nl_; ++il) {
+            const int sl = il + k * nl_;
+            const G& g = gdn_[sl];
+            if (gdn_state_present(g.st)) {
+                if (g.st.S_bf16) out.push_back({g.st.S_bf16, gdn_state_bytes_bf16(gs_)});
+                else out.push_back({g.st.S, gdn_state_bytes(gs_)});
+                out.push_back({g.st.hist, gdn_hist_bytes(gs_)});
+                continue;
+            }
+            const AttnState& st = attn_[sl].st;
+            if (!attn_state_present(st)) { err = "slot files: layer " + std::to_string(il) + " has no state"; return false; }
+            if (st.paged || st.ix_i8 || st.ix_env || st.kv_fmt == kKvSeal4 || st.kv_fmt == kKvSeal2) { err = "slot files: this KV layout has no flat prefix"; return false; }
+            if (st.ward.centroids) { err = "slot files: not with --qsa-lsa (its clusters are not saved)"; return false; }
+            void* pools[4] = {nullptr, nullptr, nullptr, nullptr};
+            switch (st.kv_fmt) {
+                case kKvFp16: pools[0] = st.k_pool; pools[1] = st.v_pool; break;
+                case kKvInt8: case kKvFp8: pools[0] = st.k_q; pools[1] = st.v_q; pools[2] = st.k_scale; pools[3] = st.v_scale; break;
+                case kKvQ4: pools[0] = st.k_q4; pools[1] = st.v_q4; break;
+                case kKvK8V4: pools[0] = st.k_q; pools[1] = st.k_scale; pools[2] = st.v_q4; break;
+                default: err = "slot files: unknown KV format"; return false;
+            }
+            for (int j = 0; j < np; ++j) {
+                if (!pools[j]) { err = "slot files: a KV array is missing"; return false; }
+                out.push_back({pools[j], static_cast<size_t>(sp[j].per_cell) * static_cast<size_t>(cells)});
+            }
+            out.push_back({st.ix_tail, kTailRows * as_.ixd * 4});
+            out.push_back({st.ix_dead, static_cast<size_t>(as_.ixd) * 4});
+            out.push_back({st.ix_pooled, blocks * as_.ixd * 4});
+            out.push_back({st.ix_block_pos, 4});
+        }
+        return true;
+    }
+
+    void slot_restored(int k, int pos) override {
+        if (!m_ || k < 0 || k >= S_) return;
+        const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
+        for (int i = lo; i < hi; ++i) {
+            pos_[i] = pos;
+            pending_n_[i] = 0;
+            gdn_[i].pending = false; gdn_[i].vb.n = 0;
+            attn_[i].pending = false; attn_[i].vb.n = 0;
+        }
+        if (k == 0) verify_mode_ = false;
+    }
     // Blackwell Stage 3: single-stream graph-capturable batched serving (C1..C64, Defect B8 fix)
     bool batch_graph_ok() const override { return batch_dev_ok_ && m_ != nullptr; }
     bool batch_prepare_dev(const int* slots_of, const int* pos_of, int B, cudaStream_t s, std::string& err) override {
