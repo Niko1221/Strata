@@ -1367,6 +1367,21 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### Adaptive split top-k on Ada (sm_89, opt-in)
+
+On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT=49152` to try split top-k when a decode
+window ends at or beyond 49,152 context cells (`pos0 + T`). Linear windows of 1–16 rows can use a second graph.
+Shorter contexts, wider windows, tree verification, batch graphs and loop adapters keep their existing paths.
+The split kernels support capacities from 16,384 to 1,048,576 index blocks.
+
+Choose a positive threshold up to the context capacity. Unset it or use `0` to disable adaptation. An explicit
+`STRATA_TOPK_SPLIT` or `STRATA_TOPK_OLD`, `STRATA_Q4_OPT=0`, an emulated card or an active `STRATA_SELECT_LONG` disables it.
+`STRATA_SELECT_LONG_AT` controls the [separate long-context selector](OLDER_GPUS.md), which also changes the scorer.
+
+The second graph costs VRAM and capture time. If instantiation runs out of memory, the verifier disables adaptation
+and retries the original graph once. Use one verifier at a time per GPU because the split kernel shares scratch space.
+`STRATA_TOPK_SPLIT_TRACE=1` logs graph switches and split captures to stderr.
+
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 
 A PC whose CPU lacks the AVX-512 set that setup looks for gets the native Q2_0 pack. On a CUDA card of sm_80 or newer its
