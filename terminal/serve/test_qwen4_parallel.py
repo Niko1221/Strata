@@ -117,6 +117,53 @@ class Tables(unittest.TestCase):
             self.assertEqual(F.parallel_args("x", "Compact", "cuda"), [])
 
 
+class DraftingFlagsReachTheEngine(unittest.TestCase):
+    """strata_engine_args() drops every flag that is not in STRATA_SERVE_FLAGS, without a message. The engine's drafting and prompt-lookup options
+    were not in it, so `--lookup 1` typed by hand never reached the engine. They are in the table now, but reach the engine only when the person
+    set them (user_args) or STRATA_SERVE_DRAFT_FLAGS=1 is set: a default start passes exactly what it passed before."""
+
+    DRAFTING = ["--lookup", "1", "--lookup-max-t", "12"]
+
+    def _cfg(self, extra=None):
+        cfg = dict(CFG)
+        cfg["args"] = list(CFG["args"]) + list(extra or [])
+        return cfg
+
+    def test_the_drafting_flags_are_in_the_serve_table(self):
+        for flag in ("--lookup", "--lookup-max-t", "--lookup-cons", "--num-draft", "--mtp-tail", "--mtp-vocab", "--mtp-conf",
+                     "--spec-min-p", "--spec-eager", "--spec-host"):
+            self.assertIn(flag, F.STRATA_SERVE_FLAGS, f"{flag} would be dropped silently")
+
+    def test_lookup_survives_into_the_engine_argv_with_the_switch(self):
+        import os
+        from serve import qwen4_kind
+        with mock.patch.dict(os.environ, {"STRATA_SERVE_DRAFT_FLAGS": "1"}):
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
+        self.assertEqual(out[out.index("--lookup") + 1], "1")
+        self.assertEqual(out[out.index("--lookup-max-t") + 1], "12")
+
+    def test_default_start_leaves_the_drafting_flags_out(self):
+        # `--spec-min-p 0.5` is in the default drafter arguments and in STRATA_SERVE_IGNORED: without the switch it must not reach the engine
+        import os
+        from serve import qwen4_kind
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_SERVE_DRAFT_FLAGS", None)
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING + ["--spec-min-p", "0.5"]), announce=False)
+        for flag in ("--lookup", "--lookup-max-t", "--spec-min-p"):
+            self.assertNotIn(flag, out)
+
+    def test_flags_the_person_set_by_hand_reach_the_engine_without_the_switch(self):
+        import os
+        from serve import qwen4_kind
+        cfg = self._cfg()
+        cfg["user_args"] = list(self.DRAFTING)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("STRATA_SERVE_DRAFT_FLAGS", None)
+            out = qwen4_kind.strata_engine_args(cfg, announce=False)
+        self.assertEqual(out[out.index("--lookup") + 1], "1")
+        self.assertEqual(out[out.index("--lookup-max-t") + 1], "12")
+
+
 class Fit(unittest.TestCase):
     def test_a_slot_costs_the_state_and_its_own_kv(self):
         self.assertEqual(T.PARALLEL_SLOT_GDN_BYTES, 30 * 32 * 128 * 128 * 4)
