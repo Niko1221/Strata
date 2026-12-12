@@ -8978,7 +8978,9 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 #endif
     if (use_sg16) {
 #if STRATA_IQ_HAVE_XMX_SG16
-        if (tot / n < 96) {
+        // Xe2: the Small (64-row) tile below this mean rows per expert; Arc 140V is fastest with Small at every size (100000)
+        static const int small_below = [] { const char* e = std::getenv("STRATA_XMXG_SMALL_BELOW"); return e ? std::atoi(e) : 96; }();
+        if (tot / n < small_below) {
             const int nt = xmxg::fill<xmxg::Small16>(gp, cnt, n);
             xmxg::launch<xmxg::Small16, xmxg::k_xg_small_16>(q, ty, gu, Xh, Y, gp, nt, N, K);
         } else {
