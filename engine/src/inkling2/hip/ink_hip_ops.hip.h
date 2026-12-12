@@ -6,6 +6,7 @@
 #pragma once
 
 #include "ink_hip_codecs.hip.h"
+#include "ink_hip_port1.h"
 #include "../cuda/ink_tail_skip.cuh"
 
 namespace strata::inkling2::hip {
@@ -2053,6 +2054,165 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
 #pragma unroll
     for (int s = 0; s < KSPLITS; ++s) {
+        const float ls = base[s * 130 + 129];
+        if (ls > 0.0f) {
+            const float wt = __expf(base[s * 130 + 128] - gmax);
+            tot_s += wt * ls;
+            const float4 p = *reinterpret_cast<const float4*>(base + s * 130 + d0);
+            r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+            r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+        }
+    }
+    const float inv_s = 1.0f / fmaxf(tot_s, 1e-30f);
+    r0 *= inv_s; r1 *= inv_s; r2 *= inv_s; r3 *= inv_s;
+    if (gate_attn != nullptr) {
+        const float4 gv = *reinterpret_cast<const float4*>(gate_attn + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
+        r0 *= 1.0f / (1.0f + __expf(-gv.x));
+        r1 *= 1.0f / (1.0f + __expf(-gv.y));
+        r2 *= 1.0f / (1.0f + __expf(-gv.z));
+        r3 *= 1.0f / (1.0f + __expf(-gv.w));
+    }
+    *reinterpret_cast<float4*>(O_out + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0) = make_float4(r0, r1, r2, r3);
+}
+
+// STRATA_INK_DEC_SPLITS=N (ink-port1, default off, NOT bit-exact above the split threshold: reduction order): the one-token decode attention of the GLOBAL
+// visits with N KV splits instead of 4.  Same walk as k3_flash_splitkv_part (kp = sp_beg + wave, step 8; same online softmax; same in-block merge over the
+// 8 waves); only the split boundaries change, so the per-split partials merge in k3_flash_splitkv_reduce_dyn in a different order.  A row's split count is
+// port1::dec_splits_eff(n_cfg, swa_window, pos, min_ctx): a function of that row's own position (not of the batch), 4 below min_ctx and for every
+// sliding-window visit, in which case the arithmetic is the one of k3_flash_splitkv_part<.., 4> (same chunking, same order) and the result is bit-identical to it.
+// Grid = (n_q_heads, M, n_cfg): blocks with sp >= the row's split count return at once.  Partials [M, n_q_heads, n_cfg, 130].
+template <bool FP8_KV>
+__global__ void __launch_bounds__(256) k3_flash_splitkv_part_dyn(
+    const float* __restrict__ Q,
+    const float* __restrict__ rel_bias,
+    const float* __restrict__ sink_logit,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ page_table,
+    int max_pages_per_slot,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales,
+    float* __restrict__ partials,           // [M, n_q_heads, n_cfg, 130]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel,
+    int n_cfg, int min_ctx) {
+    const int wave = threadIdx.x >> 5;      // 0..7
+    const int lane = threadIdx.x & 31;
+    const int qh = blockIdx.x;
+    const int m = blockIdx.y;
+    const int sp = blockIdx.z;              // 0..n_cfg-1
+    if (qh >= n_q_heads || m >= M || sp >= n_cfg) return;
+
+    const int cur_pos = pos[m];
+    const int n_eff = port1::dec_splits_eff(n_cfg, swa_window, cur_pos, min_ctx);
+    if (sp >= n_eff) return;
+
+    const int d0 = lane * 4;
+    const int kvh = qh / (n_q_heads / n_kv_heads);
+    const int slot = slot_ids[m];
+    const port1::SplitRange rg = port1::dec_split_range(n_eff, sp, swa_window, cur_pos);
+    const int sp_beg = rg.beg;
+    const int sp_end = rg.end;
+
+    const float scale = rsqrtf(128.0f);
+    const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
+    const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
+
+    float max_l = (sp == 0 && wave == 0 && sink_logit) ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
+    float sum_exp = (sp == 0 && wave == 0 && sink_logit) ? 1.0f : 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    const int elems = n_kv_heads * 128;
+    const int kv_off = kvh * 128 + d0;
+    const float* rb_row = rel_bias ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
+    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
+
+    for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
+        const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
+        const int phys = pt_row[ring_p >> 6];
+        const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
+        const size_t base = tok_base * elems + kv_off;
+
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if constexpr (FP8_KV) {
+            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+            const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
+            const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
+            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
+            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
+        } else {
+            const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
+            const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
+            h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
+            h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
+        }
+
+        float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+        const int dist = cur_pos - kp;
+        if (rb_row && dist < max_rel) sc += rb_row[dist];
+
+        const float new_max = fmaxf(max_l, sc);
+        const float alpha = __expf(max_l - new_max);
+        const float beta = __expf(sc - new_max);
+        o0 = fmaf(o0, alpha, beta * v0);
+        o1 = fmaf(o1, alpha, beta * v1);
+        o2 = fmaf(o2, alpha, beta * v2);
+        o3 = fmaf(o3, alpha, beta * v3);
+        sum_exp = fmaf(sum_exp, alpha, beta);
+        max_l = new_max;
+    }
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ alignas(16) float4 s_o[8][32];
+    if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
+    s_o[wave][lane] = make_float4(o0, o1, o2, o3);
+    __syncthreads();
+
+    if (wave == 0) {
+        float gmax = -1e30f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_max[w]);
+        float tot_s = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.0f) {
+                const float wt = __expf(s_max[w] - gmax);
+                tot_s += wt * s_sum[w];
+                const float4 p = s_o[w][lane];
+                r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
+                r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
+            }
+        }
+        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * n_cfg + sp) * 130;
+        *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
+        if (lane == 0) { dst[128] = gmax; dst[129] = tot_s; }
+    }
+}
+
+// Stage 2 of the above: merges the row's n_eff partials in split order 0..n_eff-1 (fixed order, deterministic run to run) and applies sigmoid(gate_attn).
+__global__ void __launch_bounds__(32) k3_flash_splitkv_reduce_dyn(
+    const float* __restrict__ partials,
+    const float* __restrict__ gate_attn,
+    float* __restrict__ O_out,
+    const int32_t* __restrict__ pos,
+    int M, int n_q_heads, int swa_window, int n_cfg, int min_ctx) {
+    const int lane = threadIdx.x & 31;
+    const int qh = blockIdx.x;
+    const int m = blockIdx.y;
+    if (qh >= n_q_heads || m >= M) return;
+    const int d0 = lane * 4;
+    const int n_eff = port1::dec_splits_eff(n_cfg, swa_window, pos[m], min_ctx);
+    const float* base = partials + (static_cast<size_t>(m) * n_q_heads + qh) * n_cfg * 130;
+
+    float gmax = -1e30f;
+    for (int s = 0; s < n_eff; ++s) gmax = fmaxf(gmax, base[s * 130 + 128]);
+    float tot_s = 0.0f;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    for (int s = 0; s < n_eff; ++s) {
         const float ls = base[s * 130 + 129];
         if (ls > 0.0f) {
             const float wt = __expf(base[s * 130 + 128] - gmax);

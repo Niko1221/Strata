@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(128) k2_qrkv_norm_clip_halo(
     bool apply_tau,
     float qk_clip, float rel_clip, float rms_eps,
     int M, int n_head, int n_kv, int head_dim, int d_rel, int swa_ring) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && !defined(__gfx1103__)
     return;
 #endif
 
@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(256) k_transpose_rel_proj_f16_halo(
     const float* __restrict__ rel_proj,   // [d_rel, max_rel] FP32
     half_t* __restrict__ rel_proj_t,      // [max_rel, 16] FP16 (zero-padded if d_rel < 16)
     int d_rel, int max_rel) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && !defined(__gfx1103__)
     return;
 #endif
 
@@ -357,7 +357,7 @@ __global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_wmma_halo(
     const float* __restrict__ v_scales,
     float* __restrict__ O_out,
     int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int d_rel, int max_rel) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && !defined(__gfx1103__)
     return;
 #endif
 
@@ -707,7 +707,7 @@ __global__ void __launch_bounds__(256) k3_kv_paged_store_tail_halo(
     void* __restrict__ k_pool, void* __restrict__ v_pool,
     float* __restrict__ k_scales, float* __restrict__ v_scales,
     int n_kv, int head_dim, int swa_ring) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1100__) && !defined(__gfx1101__) && !defined(__gfx1102__) && !defined(__gfx1103__)
     return;
 #endif
 
