@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/ep2_policy.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -15,11 +16,13 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace strata::core {
@@ -36,6 +39,120 @@ struct ScopedDev {
     }
     ~ScopedDev() { if (switched) (void) cudaSetDevice(prev); }
 };
+
+#if defined(STRATA_HAS_EP2_KERNELS)
+// The EP2 P2P allreduce probe (Ep2Decode::probe_p2p) runs after the head is loaded, but EP2 wants the head split over
+// P2P.  A split over a link that moves bytes wrongly gave 64 '!' on two TITAN Xp (#9420), so with EP2 the split is
+// decided here by the same check: the same allreduce kernel on both cards over a mailbox on each (40 rounds, bit-exact),
+// plus the copy-engine path the split head uses (cudaMemcpyPeerAsync, both directions, byte-compared).  Any doubt is a
+// failure, and a failure leaves the head whole on the primary card.
+bool ep2_head_p2p_probe(int d0, int d1, int n_floats, std::string& why) {
+    if (n_floats <= 0 || (n_floats & 3) != 0) { why = "bad probe width"; return false; }
+    const size_t N = (size_t) n_floats;
+    const size_t buf_bytes = 2 * N * sizeof(float);
+    float *b0 = nullptr, *b1 = nullptr, *x0 = nullptr, *x1 = nullptr;
+    uint32_t *f0 = nullptr, *f1 = nullptr, *g0 = nullptr, *g1 = nullptr;
+    uint8_t *c0 = nullptr, *c1 = nullptr;
+    void* herr_h = nullptr;
+    uint32_t* herr_d = nullptr;
+    cudaStream_t s0 = nullptr, s1 = nullptr;
+    bool ok = false;
+    constexpr size_t kCopyBytes = 1u << 20;
+    constexpr int kReps = 40;
+    auto cleanup = [&]() {
+        { ScopedDev on(d0); if (s0) cudaStreamDestroy(s0); cudaFree(b0); cudaFree(x0); cudaFree(f0); cudaFree(g0); cudaFree(c0); }
+        { ScopedDev on(d1); if (s1) cudaStreamDestroy(s1); cudaFree(b1); cudaFree(x1); cudaFree(f1); cudaFree(g1); cudaFree(c1); }
+        if (herr_h) cudaFreeHost(herr_h);
+        (void) cudaGetLastError();
+    };
+    int khz0 = 0, khz1 = 0;
+    cudaDeviceGetAttribute(&khz0, cudaDevAttrClockRate, d0);
+    cudaDeviceGetAttribute(&khz1, cudaDevAttrClockRate, d1);
+    if (khz0 <= 0 || khz1 <= 0) { (void) cudaGetLastError(); why = "no clock rate"; return false; }
+    if (cudaHostAlloc(&herr_h, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &herr_d, herr_h, 0) != cudaSuccess) {
+        cleanup();
+        why = "no mapped error flag";
+        return false;
+    }
+    std::vector<float> a(N), b(N), got0(N), got1(N);
+    for (size_t i = 0; i < N; ++i) {
+        a[i] = 1.0f + 0.001f * (float) (i % 97);
+        b[i] = -0.5f + 0.002f * (float) ((i * 13) % 89);
+    }
+    std::vector<uint8_t> pat(kCopyBytes), back(kCopyBytes);
+    for (size_t i = 0; i < kCopyBytes; ++i) pat[i] = (uint8_t) ((i * 131u + 7u) ^ (i >> 8));
+    bool alloc_ok = true;
+    {
+        ScopedDev on(d0);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking) == cudaSuccess &&
+                   cudaMalloc((void**) &b0, buf_bytes) == cudaSuccess && cudaMalloc((void**) &x0, N * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &f0, 64) == cudaSuccess && cudaMalloc((void**) &g0, 64) == cudaSuccess &&
+                   cudaMalloc((void**) &c0, kCopyBytes) == cudaSuccess &&
+                   cudaMemset(f0, 0, 64) == cudaSuccess && cudaMemset(g0, 0, 64) == cudaSuccess &&
+                   cudaMemcpy(x0, a.data(), N * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemcpy(c0, pat.data(), kCopyBytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    {
+        ScopedDev on(d1);
+        alloc_ok = alloc_ok && cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) == cudaSuccess &&
+                   cudaMalloc((void**) &b1, buf_bytes) == cudaSuccess && cudaMalloc((void**) &x1, N * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &f1, 64) == cudaSuccess && cudaMalloc((void**) &g1, 64) == cudaSuccess &&
+                   cudaMalloc((void**) &c1, kCopyBytes) == cudaSuccess &&
+                   cudaMemset(f1, 0, 64) == cudaSuccess && cudaMemset(g1, 0, 64) == cudaSuccess &&
+                   cudaMemcpy(x1, b.data(), N * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                   cudaMemset(c1, 0, kCopyBytes) == cudaSuccess;
+    }
+    if (!alloc_ok) {
+        cleanup();
+        why = "probe allocation failed";
+        return false;
+    }
+    *(volatile uint32_t*) herr_h = 0u;
+    const unsigned long long to0 = (unsigned long long) khz0 * 1000ull * 3ull, to1 = (unsigned long long) khz1 * 1000ull * 3ull;
+    auto round = [&](uint32_t step) {
+        { ScopedDev on(d0); strata::kernels::ep2_allreduce_f32(x0, n_floats, b1, b0, n_floats, f1, f0, herr_d, g0, step, 0, to0, s0); }
+        { ScopedDev on(d1); strata::kernels::ep2_allreduce_f32(x1, n_floats, b0, b1, n_floats, f0, f1, herr_d, g1, step, 1, to1, s1); }
+    };
+    { ScopedDev on(d0); strata::kernels::ep2_window_prologue(g0, nullptr, nullptr, s0); }
+    { ScopedDev on(d1); strata::kernels::ep2_window_prologue(g1, nullptr, nullptr, s1); }
+    round(0);
+    cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+    { ScopedDev on(d0); e0 = cudaStreamSynchronize(s0); }
+    { ScopedDev on(d1); e1 = cudaStreamSynchronize(s1); }
+    bool exact = e0 == cudaSuccess && e1 == cudaSuccess && *(volatile uint32_t*) herr_h == 0u;
+    auto check_sum = [&](int scale_exp) {
+        { ScopedDev on(d0); if (cudaMemcpy(got0.data(), x0, N * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false; }
+        { ScopedDev on(d1); if (cudaMemcpy(got1.data(), x1, N * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false; }
+        for (size_t i = 0; i < N; ++i) {
+            const float want = std::ldexp(a[i] + b[i], scale_exp);
+            if (std::memcmp(&got0[i], &want, 4) != 0 || std::memcmp(&got1[i], &want, 4) != 0) return false;
+        }
+        return true;
+    };
+    if (exact) exact = check_sum(0);
+    if (exact) {
+        for (int s = 0; s < kReps; ++s) round((uint32_t) (s + 1));
+        { ScopedDev on(d0); e0 = cudaStreamSynchronize(s0); }
+        { ScopedDev on(d1); e1 = cudaStreamSynchronize(s1); }
+        exact = e0 == cudaSuccess && e1 == cudaSuccess && *(volatile uint32_t*) herr_h == 0u && check_sum(kReps);
+    }
+    if (exact) {
+        // copy engine, both directions: d0 -> d1 -> (host), then d1 -> d0 of the same bytes -> (host)
+        ok = true;
+        { ScopedDev on(d0); ok = cudaMemcpyPeerAsync(c1, d1, c0, d0, kCopyBytes, s0) == cudaSuccess && cudaStreamSynchronize(s0) == cudaSuccess; }
+        if (ok) { ScopedDev on(d1); ok = cudaMemcpy(back.data(), c1, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess && back == pat; }
+        if (ok) { ScopedDev on(d0); ok = cudaMemset(c0, 0, kCopyBytes) == cudaSuccess; }
+        if (ok) { ScopedDev on(d1); ok = cudaMemcpyPeerAsync(c0, d0, c1, d1, kCopyBytes, s1) == cudaSuccess && cudaStreamSynchronize(s1) == cudaSuccess; }
+        if (ok) { ScopedDev on(d0); ok = cudaMemcpy(back.data(), c0, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess && back == pat; }
+        if (!ok) why = "cudaMemcpyPeer moved the wrong bytes";
+    } else {
+        why = "allreduce probe was not bit-exact or timed out";
+    }
+    cleanup();
+    return ok;
+}
+#endif
 
 void ck_cuda(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -158,7 +275,28 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                     e1 = cudaDeviceEnablePeerAccess(dev0, 0);
                     if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
                 }
-                if (e0 == cudaSuccess && e1 == cudaSuccess) {
+                bool p2p_sound = true;
+#if defined(STRATA_HAS_EP2_KERNELS)
+                if (force_split && e0 == cudaSuccess && e1 == cudaSuccess) {
+                    // EP2: the split needs the same P2P the EP2 allreduce probe checks, and that probe runs later.
+                    const bool host_mbox = strata::core::ep2_env_on(std::getenv("STRATA_EP2_HOST_MBOX"));
+                    const bool probe_fail = strata::core::ep2_env_on(std::getenv("STRATA_EP2_PROBE_FAIL"));
+                    bool ran = false, passed = false;
+                    std::string why;
+                    if (!host_mbox && !probe_fail) {
+                        ran = true;
+                        passed = ep2_head_p2p_probe(dev0, peer_device, (int) n_in, why);
+                    } else {
+                        why = host_mbox ? "STRATA_EP2_HOST_MBOX=1 (host mailbox forced)" : "STRATA_EP2_PROBE_FAIL=1 (probe forced to fail)";
+                    }
+                    p2p_sound = strata::core::ep2_head_may_split_p2p(host_mbox, probe_fail, ran, passed);
+                    if (!p2p_sound)
+                        std::fprintf(stderr, "strata generate: STRATA_EP2=1: P2P check between GPU %d and GPU %d failed (%s): "
+                                             "the output head stays whole on GPU %d, not split over P2P\n",
+                                     dev0, peer_device, why.c_str(), dev0);
+                }
+#endif
+                if (p2p_sound && e0 == cudaSuccess && e1 == cudaSuccess) {
                     const int rows0 = (int) (n_out / 2), rows1 = (int) (n_out - rows0);
                     const uint64_t row_b = bytes / (uint64_t) n_out;
                     const uint64_t bytes0 = (uint64_t) rows0 * row_b, bytes1 = (uint64_t) rows1 * row_b;

@@ -1466,7 +1466,8 @@ bool Ep2Decode::probe_p2p(std::string& err) {
             r_[1].head_peer_idx = static_cast<int32_t*>(hi0);
             r_[1].head_peer_flag = static_cast<uint32_t*>(hf0);
 
-            if (run_probe(probe_us_)) {
+            const bool probe_forced_fail = ep2_env_on(std::getenv("STRATA_EP2_PROBE_FAIL"));   // debug: act as if the P2P probe failed
+            if (!probe_forced_fail && run_probe(probe_us_)) {
                 p2p_active_ = true;
                 std::fprintf(stderr, "strata ep2: P2P allreduce probe OK (CUDA%d <-> CUDA%d, 8192 B, %.1f us/AR, bit-exact)\n",
                              d0, d1, probe_us_);

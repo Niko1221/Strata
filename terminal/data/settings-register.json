@@ -9926,9 +9926,16 @@
   {
    "name": "STRATA_EP2_HOST_MBOX",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 282,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
     {
      "file": "engine/src/core/ep2_decode.cpp",
      "line": 1295,
@@ -9953,6 +9960,46 @@
    "status": "opt-in",
    "owner": "core",
    "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROBE_FAIL",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 283,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1469,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 debug: act as if the P2P allreduce probe failed (host mailbox, head not split over P2P); STRATA_EP2=1, PR #9420",
    "retire_after": "",
    "retired_in": ""
   },

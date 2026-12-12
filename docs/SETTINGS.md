@@ -89,6 +89,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_EP2_HOST_MBOX` | on / off | NVIDIA and AMD | - |
 | `STRATA_EP2_KEEP_NATIVE` | text | NVIDIA and AMD | - |
 | `STRATA_EP2_MTP_SPLIT_REDUCE` | text | NVIDIA and AMD | - |
+| `STRATA_EP2_PROBE_FAIL` | on / off | NVIDIA and AMD | - |
 | `STRATA_EP2_PROFILE` | text | NVIDIA and AMD | - |
 | `STRATA_EP2_PROFILE_EVERY` | text | NVIDIA and AMD | - |
 | `STRATA_EP2_STAMPS` | text | NVIDIA and AMD | - |
