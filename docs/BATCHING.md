@@ -211,7 +211,10 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
-  same chunks (at most twice per request).
+  same chunks. The HTTP server allows two give-ways per request by default. To allow more, set
+  `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
+  invalid or negative values use the default. A higher limit lets more short turns through but can
+  delay a long read when short requests keep arriving.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
