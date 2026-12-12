@@ -66205,7 +66205,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NVIDIA_V100.md:80"
+    "docs/NVIDIA_V100.md:80",
+    "docs/OLDER_GPUS.md:283"
    ],
    "first_commit": "53f59c0640",
    "first_date": "2026-11-22",
@@ -66214,7 +66215,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Volta (sm_70) only: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
+   "note": "Volta (sm_70) and Turing (sm_75): the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
    "retire_after": "",
    "retired_in": ""
   },
