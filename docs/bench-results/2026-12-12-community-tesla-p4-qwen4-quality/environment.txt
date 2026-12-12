@@ -1,0 +1,69 @@
+# Rig: "Tango" - Intel Core i5-4670K (4c/4t, Haswell, no AVX2), ~31 GiB RAM, Tesla P4 8 GB (sm_61, 75 W, PCIe 3.0 x16), Fedora on UEFI; single GPU, no NVLink.
+# Snapshot of GET /metrics from the live Strata server (engine self-reports "0.1.77", q4-lite path for Qwen4 GGUFs).
+# Captured: 
+2026-12-12T19:27:00+00:00
+# NOTE: uname / driver / lsblk / GGUF byte sizes require running the commands in PENDING-BLOCK below on the machine itself (no remote shell available); paste output over this placeholder.
+
+== GET /v1/models ==
+{"object": "list", "data": [{"id": "qwen4-35b-a3b-gsq-rco-iq3_s", "object": "model", "created": 1797085250, "owned_by": "strata", "status": {"value": "loaded"}, "max_model_len": 262144, "context_length": 262144, "max_context_length": 262144, "limit": {"context": 262144, "output": 262136}, "meta": {"n_ctx": 262144, "llamaswap": {"max_output_tokens": 262136}}, "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}]}
+== GET /metrics (engine+hardware_static blocks only) ==
+{
+ "engine": {
+  "model": "qwen4-35b-a3b-gsq-rco-iq3_s",
+  "max_context": 262144,
+  "images": false,
+  "gen": 1,
+  "version": "0.1.77",
+  "logit_bias": 1,
+  "context": 262144,
+  "kv": "int8",
+  "kv_resident": 16384,
+  "expert_slots": 2261,
+  "experts": 10240,
+  "expert_cache_mib": 2761,
+  "expert_slots_primary": 2261,
+  "expert_cache_primary_mib": 2761,
+  "spec": 12,
+  "mtp_max": 3,
+  "lookup": 3,
+  "vram_free_mib": 684,
+  "cvec": 0,
+  "arena_mib": 12512,
+  "pool_workers": 3,
+  "pcie_frac": "0.55",
+  "spec_min_p": "0.50",
+  "conversation_cache_mib": 5120,
+  "conversation_cache_slots": 2,
+  "conversation_cache_min_free_mib": 2560,
+  "conversation_cache_min_tokens": 2048,
+  "tail_role_token": -1,
+  "vram_elastic": 0,
+  "prefill_cap": 4096,
+  "prefill_stages": 1,
+  "stream_all_min": 3072,
+  "prefill_pipe": 0,
+  "engine": "0.1.77",
+  "drafting": "mtp",
+  "drafting_note": "Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)"
+ },
+ "hardware_static": {
+  "gpu_name": "Tesla P4",
+  "gpu_vram_total_mib": null,
+  "gpu_count": 1,
+  "gpu_note": null,
+  "cpu_name": "Intel(R) Core(TM) i5-4670K CPU @ 3.40GHz",
+  "cores": 4,
+  "threads": 4,
+  "sockets": 1,
+  "numa_nodes": 1,
+  "psutil": true
+ },
+ "hardware": {
+  "ram_total": 33291517952,
+  "ram_used": 25860505600,
+  "gpu_util": 0
+ }
+}
+
+== PENDING-BLOCK (run on the machine, then replace this section) ==
+uname -a; lscpu | head -12; free -b | head -3; lsblk; nvidia-smi; sha256sum <path>/*.gguf; du -b <path>/*.gguf
