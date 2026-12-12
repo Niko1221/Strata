@@ -74,6 +74,10 @@ class Verifier {
 public:
     Verifier() = default;
     ~Verifier();
+#if defined(STRATA_HAVE_Q4S)
+    // Called once before graph capture, after all required allocations.
+    void prepare_q4s_hc(size_t spare_bytes);
+#endif
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
@@ -560,6 +564,7 @@ private:
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
 #if defined(STRATA_HAVE_Q4S)
+    uint8_t* q4s_hc_ = nullptr; // Optional lossless verifier image. Prefill keeps using the BF16 projections.
     float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
     float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]
     float* q4s_act_ = nullptr;    // Q4S (.strata): SwiGLU/S_xd + FWHT-128 scratch [max_t * top_k, n_ff]

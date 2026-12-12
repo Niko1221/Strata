@@ -5046,6 +5046,10 @@ int main(int argc, char **argv) try {
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
+#ifdef STRATA_Q4S_BMG_AOT
+    // For an explicit cache size there is no automatic binding estimate.
+    int64_t q4s_late_bytes = std::max<int64_t>(1536, kDrafterMib) << 20;
+#endif
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -5072,6 +5076,11 @@ int main(int argc, char **argv) try {
             }
             mtp_bind += bytes + (48 << 20);
         }
+#if defined(STRATA_Q4S_BMG_AOT) && defined(__linux__)
+        // Weights and session KV are allocated. Leave the head binding and
+        // verifier/first-use workspace outside the configured VRAM reserve.
+        q4s_late_bytes = std::max<int64_t>(256 << 20, mtp_bind + (128 << 20));
+#endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -7114,6 +7123,7 @@ int main(int argc, char **argv) try {
     // The expert-cache slots (from the end of the cache) that hold the prompt path's buffers for a chunk, and the
     // bytes from the first of them to the end.
     // the share of expert bytes the arena could pin (sizes the prompt path's streamed ring and its lend cap)
+    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
     if (srcp != nullptr && o.prefill_chunk > 0) {
         uint64_t pinned = 0, total = 0;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -7128,6 +7138,31 @@ int main(int argc, char **argv) try {
         int64_t nonres = 0;
         for (const int32_t r : host_res) nonres += r < 0;
         strata::prefill::set_nonresident_share(host_res.empty() ? 1.0 : (double) nonres / (double) host_res.size());
+#ifdef STRATA_Q4S_BMG_AOT
+        // A loan from a full cache streams the displaced Q4S experts for every
+        // prompt, then reloads them for verification. Only avoid that loan if
+        // the entire requested workspace fits beside the actual resident set.
+        // Equal chunks need per-request relayout in the existing loan path.
+        if (pf_borrow && !o.no_prefill_borrow && !borrow_explicit && !equal_chunks && lay.sk &&
+            o.serve && !o.batch && !multi_gpu && !o.vram_elastic &&
+            d_res && nonres == 0 && host_res.size() == size_t(g.n_layers * g.n_expert)) {
+            const uint64_t owned = strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk);
+            const uint64_t free = strata::core::device_free_bytes();
+            const uint64_t keep = (uint64_t(std::max(0, o.vram_reserve_mib)) << 20) + q4s_late_bytes + pipe_first;
+            if (std::getenv("STRATA_TRACE"))
+                std::fprintf(stderr, "strata trace: Q4S owned %llu MiB, free %llu MiB, reserve %llu MiB\n",
+                             (unsigned long long)(owned >> 20), (unsigned long long)(free >> 20),
+                             (unsigned long long)(keep >> 20));
+            if (free >= keep && owned && owned <= free - keep) {
+                o.no_prefill_borrow = true;
+                o.prefill_auto = false;
+                ss.q4s_loan_cut = int32_t(xcache.slots());
+                std::fprintf(stderr, "strata generate: keeping all %zu Q4S experts resident, "
+                             "prefill owns %llu MiB for its %lld-token chunk\n", host_res.size(),
+                             (unsigned long long)(owned >> 20), (long long)o.prefill_chunk);
+            }
+        }
+#endif
     }
     // bytes -> slots for CUDA0's cache: exact when it knows its per-slot offsets (a native pack's blobs differ
     // per layer), otherwise max_blob each.
@@ -7169,7 +7204,6 @@ int main(int argc, char **argv) try {
     // stream_all_min_tokens() stays as it is (it moves only the experts its own tokens route to).  Used ONLY where a
     // segment's chunk is chosen (the serve lend, generate's prompt); `request_chunk` is unchanged because
     // STRATA_SPLIT_SMALL_OWN uses it too.  The chunk geometry changes the rounding, so it is off by default.
-    static const bool equal_chunks = [] { const char* e = std::getenv("STRATA_PREFILL_EQUAL"); return e != nullptr && e[0] == '1'; }();
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk) -> int64_t {
         const int64_t plain = request_chunk(tokens, max_chunk);
         if (!equal_chunks || tokens <= 0 || max_chunk <= 0) return plain;
@@ -7813,7 +7847,7 @@ int main(int argc, char **argv) try {
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
-        if (pf_borrow && d_res != nullptr) {
+        if (pf_borrow && !o.no_prefill_borrow && d_res != nullptr) {
             pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
             for (auto& st : stages)
                 pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
@@ -8042,7 +8076,7 @@ int main(int argc, char **argv) try {
                              (long long) pf_parts[i].cache->slots(),
                              (double) part_bytes(pf_parts[i], pf_parts[i].first) / 1073741824.0);
         } else {
-            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers\n");
         }
         rss_probe("the prompt path set up");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next.
@@ -10123,6 +10157,14 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata trace: %s %lld %lld\n", what, a, b);
             std::fflush(stderr);
         };
+#ifdef STRATA_Q4S_BMG_AOT
+        if (o.no_prefill_borrow && !o.batch && !multi_gpu && !o.vram_elastic &&
+            xcache.slots() >= g.n_layers * g.n_expert && strata::kernels::cpu::expert_layout().sk) {
+            const size_t free = strata::core::device_free_bytes();
+            const size_t keep = (size_t(std::max(0, o.vram_reserve_mib)) + 512) << 20;
+            if (free > keep) ver.prepare_q4s_hc(free - keep);
+        }
+#endif
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
@@ -12110,7 +12152,15 @@ int main(int argc, char **argv) try {
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             auto lend = [&](int64_t tokens, std::string& e) -> bool {
-                if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                if (pf_parts.empty()) {
+#ifdef STRATA_Q4S_BMG_AOT
+                    if (ss.q4s_loan_cut >= 0 && tokens > 0) {
+                        const int64_t want = request_chunk(tokens, o.prefill_chunk);
+                        ss.q4s_loan_cut = int32_t(std::max<int64_t>(0, xcache.slots() - lend_slots(want)));
+                    }
+#endif
+                    return true;
+                }
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing

@@ -44,7 +44,10 @@ constexpr uint32_t kProjectionQ = kProjectionK + kPackedMatrix;
 constexpr uint32_t kUpdateK = kProjectionQ + kPackedMatrix;
 constexpr uint32_t kPackedAttention = kUpdateK + kPackedMatrix;
 constexpr uint32_t kResult = kPackedAttention + kPackedTile;
-constexpr uint32_t kLocalBytes = kResult + kFloatMatrix;
+// Separate the 256-byte output slabs so the next gather does not read
+// the first channel of every worker from the same SLM bank.
+constexpr uint32_t kResultPad = 16;
+constexpr uint32_t kLocalBytes = kResult + kFloatMatrix + kValueWorkers * kResultPad;
 static_assert(kLocalBytes <= 64 * 1024);
 
 template<int N>
@@ -270,7 +273,7 @@ ESIMD_INLINE void update_state(StateTiles& state, int lane, Projected& block) {
     simd<uint16_t, kValueTile> hi, lo;
     split(d, hi, lo);
     output = product(output, hi, lo, kPackedAttention);
-    slm_block_store<float, kValueTile>(kResult + value * kFloatRow, output);
+    slm_block_store<float, kValueTile>(kResult + value * kFloatRow + lane * kResultPad, output);
     const float decay = block.decay;
 #pragma unroll
     for (int tile = 0; tile < kStateTiles; ++tile) {
@@ -400,7 +403,8 @@ void run(sycl::queue& queue, const Inputs& p) {
                     const auto z = block_load<float, 128>(p.z + offset);
                     const auto gamma = block_load<float, 128>(p.norm);
                     simd<uint32_t, 128> values(0, kFloatRow);
-                    const auto offsets = values + kResult + token * sizeof(float);
+                    const auto owner = values / uint32_t(kValueTile * sizeof(float));
+                    const auto offsets = values + owner * kResultPad + kResult + token * sizeof(float);
                     const auto raw = slm_gather<float, 128>(offsets);
                     constexpr float qscale = 0.08838834764831845f;
                     const auto o = raw * qscale;

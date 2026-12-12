@@ -14320,6 +14320,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_CACHED_NORM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 157,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:643"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Use =0 to turn off normalized-input reuse on supported BMG shapes. An explicit value selects the existing GR implementation instead of the native Q4S fused read.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_DOWN_DIRECT",
    "backends": [
     "sycl"
@@ -14630,6 +14660,36 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[reviewed] \"default on Alchemist\"; variable only tunes/turns off. [notes-145-pp-sycl.md:11]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_LO_REUSE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 157,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:637"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Use =0 to turn off low-rank SiLU reuse on supported BMG shapes. An explicit value selects the existing GR implementation instead of the native Q4S fused read.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -60282,7 +60342,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
-     "line": 335,
+     "line": 357,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70913,7 +70973,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4048,
+     "line": 4081,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70948,7 +71008,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4075,
+     "line": 4121,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77447,7 +77507,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3745,
+     "line": 3760,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77477,7 +77537,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3870,
+     "line": 3903,
      "backend": "sycl",
      "fn": "getenv"
     }

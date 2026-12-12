@@ -20,6 +20,33 @@ With packed INT8 attention, `STRATA_SELECT_GEMM=2` tries the packed FP16 indexer
 Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=3` to try paired GDN alpha/beta and HC down/inject projections on native Q4S.
 The paired reductions and packed scorer can change the output.
 
+On a BMG-only AOT build, native Q4S uses grouped XMX prompt tiles and pairs cached Q8_0 projections during
+single-request decode and verification. `STRATA_LFUSE_PAIR=0` disables the paired launches. When the native loader converts
+half-precision projections to Q8_0, it skips the redundant device copies.
+The prompt path expands cached Q8_0 projections in 16-row tiles using the existing GEMM scratch.
+For native Qwen4 it can skip indexer scoring when all cells are selected. At up to 8,704 indexer blocks,
+the native radix selector retains the original cell order. Prompt batches of at least 128 rows with
+8,193 to 32,768 cells can stream the existing scores and compact the blocks around the cutoff.
+Packed INT8 prompt attention gathers adjacent scale and value groups and normalizes eight query
+heads together. Single-slot verification with all experts
+resident can use vector loads for INT8 attention. `STRATA_TOPK_OLD=1` and `STRATA_SYCL_QSA_CHUNK_DOWN=0`
+keep the original selector and attention reader, respectively.
+For native BF16 HC projections with the standard oneMKL settings, prompt chunks of at least 256 rows can
+compute the up projection and the residual mix together. Use `STRATA_HC_UPMIX=0` for separate operations.
+For a fully resident single-slot session with automatic prompt buffers, a chunk of at least 256 rows
+can combine routed and shared outputs in the same kernel as the HC residual update and normalization.
+The all-resident single-request verifier also fuses the native HC read and Q8_1 input preparation.
+Explicit GR kernel overrides such as `STRATA_GR_MORE_GROUPS=0` keep the original verifier path.
+With a fixed memory budget and its own prompt buffers, the server can retain a second HC image with
+losslessly packed BF16 exponents. It requires about 491 MiB for Qwen4-35B and leaves the VRAM reserve
+plus 512 MiB free. If any matrix cannot be represented exactly, the verifier reads the BF16 weights.
+
+With one GPU and one request slot, a full Q4S expert cache can stay resident during prefill. The server checks
+that the requested chunk fits alongside the cache, draft head and VRAM reserve. This automatic choice requires
+a fixed VRAM budget and respects `STRATA_PREFILL_EQUAL=1`, `--prefill-borrow` and `--no-prefill-borrow`. Automatic residency
+preserves the loan's grouping and precision choices, including the exact reduction for CPU-assigned rows.
+An explicit change to the cache policy or chunk size can still change a greedy reply.
+
 ## Quick start
 
 On Ubuntu 24.04 or newer, with Intel's GPU driver installed (`ls /dev/dri` shows a `renderD128`; see

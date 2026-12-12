@@ -6356,16 +6356,24 @@ void b60_mtp_q8_soa_probe(const void*w,const void*x,float*y,int K,int N,void*str
 }
 
 namespace {
-template<int NT,int KB>class MtpQ8MultiSoAInt8;
-template<int NT,int KB>
-void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q,int T_actual=NT){
+template<int NT,int KB,bool Pair>class MtpQ8MultiSoAInt8;
+template<int NT,int KB,bool Pair=false>
+void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q,int T_actual=NT,
+                             const uint8_t* w2=nullptr,float* y2=nullptr,int N2=0){
 #pragma clang fp contract(off)
-    static_assert(NT==4||NT==8);constexpr int WG=8,RB=KB*34;
-    q->parallel_for<MtpQ8MultiSoAInt8<NT,KB>>(sycl::nd_range<1>(size_t((N+15)/16)*WG,WG),
+    static_assert(NT==1||NT==2||NT==4||NT==8);constexpr int WG=8,RB=KB*34;
+    constexpr int Tile=NT<4?NT:4;
+    q->parallel_for<MtpQ8MultiSoAInt8<NT,KB,Pair>>(sycl::nd_range<1>(size_t((N+(Pair?N2:0)+15)/16)*WG,WG),
         [=](sycl::nd_item<1> it)[[intel::sycl_explicit_simd]]{
             i4e::slm_init<16*NT*16*4>();
-            const int sid=it.get_local_linear_id(),base=it.get_group_linear_id()*16;
-            i4e::simd<uint32_t,16> row(base,1);auto valid=row<uint32_t(N);
+            const int sid=it.get_local_linear_id(),first=it.get_group_linear_id()*16;
+            // Split only on a complete 16-row group. The reduction order,
+            // activation packing and strides match the two individual calls.
+            const bool second=Pair && first>=N;
+            const int base=second?first-N:first,rows=second?N2:N;
+            const auto* matrix=second?w2:weights;
+            auto* dst=second?y2:y;
+            i4e::simd<uint32_t,16> row(base,1);auto valid=row<uint32_t(rows);
             i4e::simd<float,16> acc[2][2][NT];
 #pragma unroll
             for(int branch=0;branch<2;++branch){
@@ -6379,16 +6387,16 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
             for(int branch=0;branch<2;++branch){
                 const int sub=sid+branch*8;
                 for(int kb=sub;kb<KB;kb+=16){
-                    const uint8_t* block=weights+size_t(base)*RB+kb*544;
+                    const uint8_t* block=matrix+size_t(base)*RB+kb*544;
                     auto dh=i4e::block_load<uint16_t,16>(reinterpret_cast<const uint16_t*>(block));
                     i4e::simd<float,16> d=dh.template bit_cast_view<sycl::half>().read();
                     auto bytes=i4e::block_load<uint64_t,64>(reinterpret_cast<const uint64_t*>(block+32));
                     i4e::simd<int8_t,512> B=bytes.template bit_cast_view<int8_t>();
 #pragma unroll
-                    for(int e0=0;e0<NT;e0+=4){
-                        i4e::simd<int32_t,64> aw=0;i4e::simd<float,4> activation_scale=0.f;
+                    for(int e0=0;e0<NT;e0+=Tile){
+                        i4e::simd<int32_t,16*Tile> aw=0;i4e::simd<float,Tile> activation_scale=0.f;
 #pragma unroll
-                        for(int e=0;e<4;++e){
+                        for(int e=0;e<Tile;++e){
                             if(e0+e<T_actual){
                                 const uint8_t* raw=reinterpret_cast<const uint8_t*>(acts+(e0+e)*KB+kb);
                                 i4e::simd<uint32_t,8> offsets(4,4);
@@ -6399,11 +6407,11 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
                                 i4e::simd<float,1> dsvalue=dsbits.template bit_cast_view<sycl::half>().read();activation_scale[e]=dsvalue[0];
                             }
                         }
-                        i4e::simd<int8_t,256> A=aw.template bit_cast_view<int8_t>();
-                        i4e::simd<int32_t,128> zero=0;
-                        auto dots=i4e::xmx::dpas<8,8,int32_t>(zero,B,A);
+                        i4e::simd<int8_t,64*Tile> A=aw.template bit_cast_view<int8_t>();
+                        i4e::simd<int32_t,32*Tile> zero=0;
+                        auto dots=i4e::xmx::dpas<8,2*Tile,int32_t>(zero,B,A);
 #pragma unroll
-                        for(int e=0;e<4;++e){
+                        for(int e=0;e<Tile;++e){
                             const float ds=activation_scale[e];const i4e::simd<float,16> factor=d*ds;
 #pragma unroll
                             for(int half=0;half<2;++half){
@@ -6432,11 +6440,75 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
 #pragma unroll
                     for(int v=0;v<off;++v)partial[v]+=partial[v+off];
                 }
-                i4e::scatter<float,16>(y,(row+uint32_t(sid)*uint32_t(N))*4u,partial[0],valid);
+                i4e::scatter<float,16>(dst,(row+uint32_t(sid)*uint32_t(rows))*4u,partial[0],valid);
             }
         });
 }
 }
+
+#ifdef STRATA_Q4S_BMG_AOT
+bool q4s_prompt_q8(const void* weight, int rows, int cols, uint16_t* out, void* stream) {
+    if (rows <= 0 || rows % 16 || cols <= 0 || cols % 256 || !out ||
+        reinterpret_cast<uintptr_t>(out) % alignof(sycl::half4)) return false;
+    auto* q = strata::q_of(stream);
+    const auto* packed = static_cast<const uint8_t*>(
+        b60_cached_mtp_q8_weight(weight, rows, cols, 1, int(dpct::get_device_id(q->get_device()))));
+    if (!packed) return false;
+    // The verifier reads 16 rows of four codes each. Keep those reads
+    // contiguous, then transpose 16 x 8 blocks in SLM for contiguous FP16
+    // writes. One work-group covers 16 rows and 256 columns.
+    constexpr int width = 8, threads = 16 * width;
+    const int blocks = cols / 32;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half4, 1> tile(threads * 9, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows) * blocks, threads),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int tid = int(it.get_local_linear_id()), lane = tid & 15;
+            const int first = int(it.get_group_linear_id()) * width;
+            const auto* src = packed + size_t(first + tid / 16) * 544;
+            const auto* codes = reinterpret_cast<const sycl::vec<int8_t, 4>*>(src + 32);
+            const float d = float(reinterpret_cast<const sycl::half*>(src)[lane]);
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const auto v = codes[16 * p + lane].convert<float>() * d;
+                tile[(lane * width + tid / 16) * 9 + p] = v.convert<sycl::half, sycl::rounding_mode::rte>();
+            }
+            sycl::group_barrier(it.get_group());
+            const int r = tid / 64, c = tid % 64;
+            auto* dst = out + size_t(16 * (first / blocks) + r) * cols + (first % blocks) * 32;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                reinterpret_cast<sycl::half4*>(dst + size_t(i * 2) * cols)[c] =
+                    tile[((r + i * 2) * width + c / 8) * 9 + c % 8];
+        });
+    });
+    return true;
+}
+
+bool q4s_q8_pair(const void* w0, const void* w1, const void* x, float* y0, float* y1,
+                 int cols, int rows0, int rows1, int tokens, void* stream) {
+    if (cols != 2048 || rows0 <= 0 || rows1 <= 0 || (rows0 | rows1) % 16 ||
+        tokens < 1 || tokens > 8 || !b60_mtp_q8_cache_requested()) return false;
+    auto* q = strata::q_of(stream);
+    const int device = int(dpct::get_device_id(q->get_device()));
+    const auto* a = static_cast<const uint8_t*>(b60_cached_mtp_q8_weight(w0, rows0, cols, tokens, device));
+    const auto* b = static_cast<const uint8_t*>(b60_cached_mtp_q8_weight(w1, rows1, cols, tokens, device));
+    if (!a || !b) return false;
+    static const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "strata trace: Q4S paired Q8_0 projections %d + %d, %d tokens\n", rows0, rows1, tokens);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if (tokens == 1)
+        mtp_q8_multi_soa_launch<1,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else if (tokens == 2)
+        mtp_q8_multi_soa_launch<2,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else if (tokens <= 4)
+        mtp_q8_multi_soa_launch<4,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else
+        mtp_q8_multi_soa_launch<8,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    return true;
+}
+#endif
 
 void b60_mtp_q8_multi_soa_probe(const void*w,const void*x,float*y,int K,int N,int T,void*stream){
  if(T==1){b60_mtp_q8_soa_probe(w,x,y,K,N,stream);return;}

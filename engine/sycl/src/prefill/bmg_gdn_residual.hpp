@@ -9,16 +9,53 @@ inline uint16_t bf(float v) {
     auto u = sycl::bit_cast<uint32_t>(v);
     return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
 }
+struct Q4sCombine {
+    const float* rows;
+    const int32_t* slots;
+    const float* weights;
+    const float* shared;
+    const float* gate;
+};
+
+// Consume routed rows in rank order, once per token, before the four HC
+// streams read the result in local memory.
+inline sycl::float4 routed_mix4(const Q4sCombine& input, size_t token, int col) {
+    sycl::float4 mix(0.f);
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        const size_t i = token * 8 + rank;
+        const size_t row = input.slots[i];
+        const auto x = *reinterpret_cast<const sycl::float4*>(input.rows + row * N + col);
+        mix = sycl::fma(sycl::float4(input.weights[i]), x, mix);
+    }
+    const auto sh = *reinterpret_cast<const sycl::float4*>(input.shared + token * N + col);
+    return sycl::fma(sh, sycl::float4(1.f / (1.f + sycl::native::exp(-input.gate[token]))), mix);
+}
+
 // Each work-item handles two original channels. Fold the same eight warp sums
 // in the same FP32 order as gr_write_norm_rs_kernel.
+template <bool Combine = false>
 inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *inj, int stride, const float *weight,
-                       float eps, float *rs, uint16_t *hi, uint16_t *lo, int rows, int image_stride) {
+                       float eps, float *rs, uint16_t *hi, uint16_t *lo, int rows, int image_stride,
+                       Q4sCombine input = {}) {
+    static_assert(!Combine || (HC == 4 && N == 2048));
     constexpr int F = 2, SG = 16, threads = 256 / F;
-    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<float, 1> sums(8, cgh);
-        cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * HC * threads, threads},
+    constexpr int group_size = Combine ? threads * HC : threads;
+    strata::kprof::kp(q, __FILE__, Combine ? "q4s_combine_write_norm" : __func__, __LINE__)->submit([&](sycl::handler &cgh) {
+        sycl::local_accessor<float, 1> sums(Combine ? 8 * HC : 8, cgh);
+        sycl::local_accessor<sycl::float4, 1> mix;
+        if constexpr (Combine) mix = sycl::local_accessor<sycl::float4, 1>(N / 4, cgh);
+        cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * HC * threads, group_size},
                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                             const int row = it.get_group(0), t = row / HC, c = row % HC, id = it.get_local_id(0);
+                             const int tid = it.get_local_id(0);
+                             const int group = it.get_group(0);
+                             const int row = Combine ? group * HC + tid / threads : group;
+                             const int t = row / HC, c = row % HC, id = tid % threads;
+                             const int off_c = Combine ? c * 8 : 0;
+                             if constexpr (Combine) {
+                                 mix[tid] = routed_mix4(input, t, tid * 4);
+                                 it.barrier(sycl::access::fence_space::local_space);
+                             }
                              auto sg = it.get_sub_group();
                              float sc = 2.f * (1.f / (1.f + sycl::native::exp(-inj[t * stride + c] / float(HC))));
                              using Vec = sycl::vec<float, F>;
@@ -27,7 +64,13 @@ inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *i
 #pragma unroll
                              for (int k = 0; k < K_STEPS; ++k) {
                                  int d = 256 * k + id * F;
-                                 Vec b = *reinterpret_cast<const Vec *>(bo + t * N + d);
+                                 Vec b;
+                                 if constexpr (Combine) {
+                                     const auto tmp = mix[d / 4];
+                                     b = Vec(tmp[d % 4], tmp[d % 4 + 1]);
+                                 } else {
+                                     b = *reinterpret_cast<const Vec *>(bo + t * N + d);
+                                 }
                                  auto *dest = reinterpret_cast<Vec *>(r + row * N + d);
                                  Vec x = sycl::fma(b, Vec(sc), *dest);
                                  *dest = x;
@@ -47,10 +90,10 @@ inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *i
                                  for (int j = 0; j < off; ++j)
                                      ss[j] += ss[j + off];
                              if ((id * F) % 32 == 0)
-                                 sums[id * F / 32] = ss[0];
+                                 sums[off_c + id * F / 32] = ss[0];
                              it.barrier(sycl::access::fence_space::local_space);
                              int lane = sg.get_local_linear_id();
-                             float part = lane < 8 ? sums[lane] : 0.f;
+                             float part = lane < 8 ? sums[off_c + lane] : 0.f;
 #pragma unroll
                              for (int off = 4; off; off /= 2)
                                  part += sycl::permute_group_by_xor(sg, part, off);

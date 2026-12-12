@@ -65,6 +65,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -148,6 +149,16 @@ inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv(
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+#ifdef STRATA_Q4S_BMG_AOT
+inline bool default_gr() {
+    // Explicit GR kernel choices take precedence.
+    static const bool enabled = !std::getenv("STRATA_GR_MORE_GROUPS") && !std::getenv("STRATA_GR_V3") &&
+        !std::getenv("STRATA_GR_NORM_SPLIT") && !std::getenv("STRATA_GR_DOWN_SLICED") &&
+        !std::getenv("STRATA_GR_CACHED_NORM") && !std::getenv("STRATA_GR_LO_REUSE") &&
+        !std::getenv("STRATA_GR_FUSED") && !std::getenv("STRATA_GR_LARGE_GRF");
+    return enabled;
+}
+#endif
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
@@ -621,6 +632,9 @@ Verifier::~Verifier() try {
     routing_audits.erase(this);
 #endif
     if (expert_usage_counts_d_) sycl::free(expert_usage_counts_d_, *cs_);
+#ifdef STRATA_Q4S_BMG_AOT
+    if (q4s_hc_) sycl::free(q4s_hc_, *cs_);
+#endif
     for (auto& kv : exec_bm_)
         if (kv.second) delete (kv.second);
     for (auto& kv : commit_bm_)
@@ -649,6 +663,57 @@ Verifier::~Verifier() try {
 } catch (...) {
 }
 
+
+#ifdef STRATA_Q4S_BMG_AOT
+void Verifier::prepare_q4s_hc(size_t spare_bytes) {
+    using namespace strata::kernels::q4s_hc;
+    if (q4s_hc_ || !ar_on() || !default_gr() || prof_on_ || g_stepped || qcnt_ || !wt_ || !g_ ||
+        !strata::kernels::cpu::expert_layout().sk || g_->n_embd != 2048 || g_->hc != 4 || g_->hc_lr != 256)
+        return;
+    const size_t bytes = size_t(2 * g_->n_layers) * bank_bytes;
+    if (bytes > spare_bytes) return;
+    // The optional copy is all-or-nothing. A single incompatible block
+    // keeps every layer on the BF16 path, with no live partial allocation.
+    auto release = [&](uint8_t* ptr) { sycl::free(ptr, *cs_); };
+    std::unique_ptr<uint8_t, decltype(release)> slab(nullptr, release);
+    try {
+        std::vector<uint16_t> source(hc_up_elements);
+        std::vector<uint8_t> image(bank_bytes);
+        for (int64_t l = 0; l < g_->n_layers; ++l) {
+            const LayerView layer(*wt_, l);
+            for (int half = 0; half < 2; ++half) {
+                auto pack = [&]<bool Striped>(const char* suffix, int cols, int rows, size_t offset) {
+                    const auto* w = layer.get((std::string(half ? "hc_ffn_" : "hc_attn_") + suffix).c_str());
+                    if (!w || !w->data || w->kind != WeightKind::Bf16InF32 || w->ne0 != cols ||
+                        w->ne1 != rows || w->ne2 != 0 || w->hc_q8 || w->q8_scale) return false;
+                    const size_t count = size_t(cols) * rows;
+                    cs_->memcpy(source.data(), w->data, count * sizeof(uint16_t)).wait_and_throw();
+                    return pack_hc_weight<Striped>(source.data(), count, image.data() + offset);
+                };
+                if (!pack.template operator()<true>("down.weight", 8192, 256, 0) ||
+                    !pack.template operator()<true>("inject.weight", 8192, 4, hc_down_packed_bytes) ||
+                    !pack.template operator()<false>("up.weight", 256, 8192, hc_down_inject_packed_bytes)) {
+                    std::fprintf(stderr, "strata verify: Q4S HC keeps BF16, exponent range exceeds packed format\n");
+                    return;
+                }
+                if (!slab) {
+                    slab.reset(sycl::malloc_device<uint8_t>(bytes, *cs_));
+                    if (!slab) return;
+                }
+                cs_->memcpy(slab.get() + (2 * l + half) * bank_bytes, image.data(), bank_bytes).wait_and_throw();
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return;
+    } catch (const sycl::exception& e) {
+        if (e.code() != sycl::errc::memory_allocation) throw;
+        return;
+    }
+    q4s_hc_ = slab.release();
+    std::fprintf(stderr, "strata verify: Q4S HC lossless BF16 exponent packing, %.1f MiB\n",
+                 double(bytes) / (1024 * 1024));
+}
+#endif
 
 bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                     SessionState &ss, const VerifyHits &hits,
@@ -1283,6 +1348,19 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
+#ifdef STRATA_Q4S_BMG_AOT
+            if (default_gr() && ar_on() && !batch_rec_ && !ep_on() && !prof_on_ && !g_stepped && !qcnt_ &&
+                lb_ == 0 && le_ == g.n_layers && xq_ && nat_xq_ && strata::kernels::cpu::expert_layout().sk) {
+                auto first = fa[0];
+                first.q8_mixed = half == 0 ? xq_ : nat_xq_ + size_t(tb) * (N / 32) * 36;
+                const auto* packed = q4s_hc_ ? q4s_hc_ + (2 * l + half) * q4s_hc::bank_bytes : nullptr;
+                if (q4s_hc::read(first, n, xn_ + size_t(tb) * HC * N, cs, packed)) {
+                    static std::once_flag announced;
+                    std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S HC fused Q8_1 active\n"); });
+                    return true;
+                }
+            }
+#endif
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
@@ -1294,6 +1372,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
+#if defined(STRATA_Q4S_BMG_AOT)
+        auto pair_q8 = [&](const WeightRef* a, const WeightRef* b, float* ya, float* yb,
+                           int rows_a, int rows_b) {
+            return !batch_rec_ && g_lfuse_pair() && a->native_type == 8 && b->native_type == 8 &&
+                   strata::kernels::cpu::expert_layout().sk &&
+                   q4s_q8_pair(a->native_data, b->native_data, xq_, ya, yb, int(N), rows_a, rows_b, n, cs);
+        };
+#endif
         try {
             if (!is_qsa_layer(g, l)) {
                 // ======================= GDN =======================
@@ -1314,7 +1400,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 if (!q8_attn) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                bool paired = false;
+#if defined(STRATA_Q4S_BMG_AOT)
+                paired = pair_q8(wqkv, wg, qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, int(C), int(ZV));
+#endif
+                if (!paired)
+                    native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -1335,7 +1426,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                if (!paired)
+                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 static const bool gdn_groups_on = [] {   // STRATA_BATCH_GDN_GROUPS=1, all slots in one launch
@@ -1409,8 +1501,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
-                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+#if defined(STRATA_Q4S_BMG_AOT)
+                if (!pair_q8(wk, wv, kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, int(NKV * HD), int(NKV * HD)))
+#endif
+                {
+                    native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                    native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -1609,17 +1706,35 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                               attn_ + t * NH * HD, 1, cs);
                     }
                 } else {
-                qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                 s, scores_ + (size_t) tb * max_blocks_, cs);
-                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                               sel_ + (size_t) tb * cap_, cs);
-                stamp(l, 11, grp);
-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
-                stamp(l, 12, grp);
-                const QsaAttnPools pools = qsa_attn_pools(st);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                    auto* query = qidx_ + tb * IQ * ID;
+                    auto* steps = step_ + tb * kStepCount;
+                    auto* scores = scores_ + size_t(tb) * max_blocks_;
+                    auto* ids = sel_ + size_t(tb) * cap_;
+#ifdef STRATA_Q4S_BMG_AOT
+                    const bool native = ar_on() && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers &&
+                                        strata::kernels::cpu::expert_layout().sk;
+                    if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
+#endif
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
+#ifdef STRATA_Q4S_BMG_AOT
+                    if (!native || !q4s_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs, 0))
+#endif
+                        qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
+                    stamp(l, 11, grp);
+                    // Resolve selected keys inside the captured graph before either INT8 reader.
+                    qsa_kv_resolve(st, *g_, ids, steps, n, cap_, cs);
+                    stamp(l, 12, grp);
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    auto* scratch = attn_scratch_ + size_t(tb) * attn_scratch_floats_;
+                    auto* q = qcur_ + tb * NH * HD;
+                    auto* output = attn_ + tb * NH * HD;
+#ifdef STRATA_Q4S_BMG_AOT
+                    if (native && q4s_attention_int8(q, pools, ids, steps, cap_, s, scratch, output, n, cs)) {
+                        static std::once_flag announced;
+                        std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S vector INT8 attention active\n"); });
+                    } else
+#endif
+                        qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, output, n, cs);
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -1755,6 +1870,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+#ifdef STRATA_Q4S_BMG_AOT
+            if (is_q4s && q8_ffn && !sh_fork) qdedup = true; // shared expert only; Q4S uses the rotated FP32 rows below
+#endif
 #else
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
@@ -1764,10 +1882,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
+                int shared_mode = (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0);
+#ifdef STRATA_Q4S_BMG_AOT
+                if (is_q4s && !batch_rec_ && g_lfuse_pair()) shared_mode |= kQ4sCachedSharedPair;
+#endif
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    shared_mode);
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();

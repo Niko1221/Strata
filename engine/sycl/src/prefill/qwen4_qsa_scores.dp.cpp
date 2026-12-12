@@ -188,11 +188,18 @@ inline uint32_t rank_key(float value) {
     return bits & 0x80000000u ? ~bits : bits | 0x80000000u;
 }
 
-// Stream the row in order at each radix pass. A thread stores only its
-// final masks instead of a register array proportional to the row width.
+// Search for the cutoff by cell weight. Keep up to two masks per work-item
+// for the winners and refine the remaining bin in registers once it fits.
 template <int threads>
 void stream_topk(sycl::queue& q, const float* scores, const int32_t* st, int rows, int stride, int cap, int32_t* ids) {
     constexpr int radix = 256, pitch = radix + 1, banks = threads == 1024 ? 16 : 8;
+    // Resolve four mantissa bits on the first pass near the typical positive
+    // scores. The middle bin starts at 4.0f (ordered key 0xc0800000).
+    // An edge bin restarts with the full key, including signed values and NaNs.
+    constexpr int first_shift = 19;
+    constexpr uint32_t low_bin = (0xc0800000u >> first_shift) - radix / 2;
+    using Add = sycl::atomic_ref<
+        int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
     constexpr int scratch = banks * pitch;
     static_assert(scratch >= 4 * threads);
     strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
@@ -214,28 +221,72 @@ void stream_topk(sycl::queue& q, const float* scores, const int32_t* st, int row
                 auto weight = [&](int b) { return b < full ? 4 : cells - 4 * full; };
                 uint32_t prefix = 0, mask = 0;
                 int above = 0;
-                for (int shift = 24; shift >= 0; shift -= 8) {
+                bool unique = false;
+                const int chunks = (blocks + 31) / 32, units = (chunks + threads - 1) / threads;
+                const auto sg = it.get_sub_group();
+                // Each work-item owns at most two masks of consecutive blocks.
+                // The masks also retain the winners while a cutoff bin is refined.
+                bool compacted = false;
+                int candidates = 0, first_candidate = 0, last_cells = 0;
+                uint32_t candidate_key = 0;
+                uint32_t greater[2]{}, equal[2]{};
+                // Transpose the subgroup ballots to preserve original cell order.
+                auto collect_masks = [&]() {
+                    for (int b = t; b < chunks * 32; b += threads) {
+                        const uint32_t key = b < blocks ? rank_key(row[b]) & mask : 0;
+                        uint32_t gt, eq;
+                        sycl::ext::oneapi::group_ballot(sg, b < blocks && key > prefix).extract_bits(gt);
+                        sycl::ext::oneapi::group_ballot(sg, b < blocks && key == prefix).extract_bits(eq);
+                        if ((t & 31) == 0) {
+                            bins[2 * (b / 32)] = int(gt);
+                            bins[2 * (b / 32) + 1] = int(eq);
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
 #pragma unroll
-                    for (int i = t; i < banks * radix; i += threads)
+                    for (int j = 0; j < 2; ++j) {
+                        const int chunk = t * units + j;
+                        if (j >= units || chunk >= chunks) continue;
+                        greater[j] = uint32_t(bins[chunk * 2]);
+                        equal[j] = uint32_t(bins[chunk * 2 + 1]);
+                    }
+                };
+                for (int shift = first_shift;;) {
+                    const bool first = shift == first_shift;
+#pragma unroll
+                    for (int i = t; i < (compacted ? radix : banks * radix); i += threads)
                         bins[(i / radix) * pitch + i % radix] = 0;
                     it.barrier(sycl::access::fence_space::local_space);
-                    // Distribute equal digits across padded histograms.
+                    if (compacted) {
+                        if (t < candidates && (candidate_key & mask) == prefix) {
+                            const int digit = (candidate_key >> shift) & 255u;
+                            Add(bins[digit]).fetch_add(t == candidates - 1 ? last_cells : 4);
+                        }
+                    } else {
 #pragma unroll 4
-                    for (int b = t; b < blocks; b += threads) {
-                        const uint32_t key = rank_key(row[b]);
-                        if ((key & mask) != prefix) continue;
-                        const int digit = (key >> shift) & 255u;
-                        using Add = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                                     sycl::access::address_space::local_space>;
-                        Add(bins[(t % banks) * pitch + digit]).fetch_add(weight(b));
+                        for (int b = t; b < blocks; b += threads) {
+                            const uint32_t key = rank_key(row[b]);
+                            if ((key & mask) != prefix) continue;
+                            int digit;
+                            if (first) {
+                                const uint32_t bucket = key >> first_shift;
+                                if (bucket <= low_bin) continue;
+                                digit = sycl::min(255u, bucket - low_bin);
+                            } else {
+                                digit = (key >> shift) & 255u;
+                            }
+                            Add(bins[(t % banks) * pitch + digit]).fetch_add(weight(b));
+                        }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
                     const int digit = 255 - (t & 255);
                     int count = 0;
                     if (t < radix) {
 #pragma unroll
-                        for (int i = 0; i < banks; ++i)
-                            count += bins[i * pitch + digit];
+                        for (int i = 0; i < (compacted ? 1 : banks); ++i) count += bins[i * pitch + digit];
+                        // A sentinel covers all skipped low scores. If it wins,
+                        // the full-key pass below counts the actual values.
+                        if (first && digit == 0) count = width;
                     }
                     const int before = above + sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
                     if (before < width && before + count >= width) {
@@ -244,40 +295,75 @@ void stream_topk(sycl::queue& q, const float* scores, const int32_t* st, int row
                         bins[scratch + 2] = count;
                     }
                     it.barrier(sycl::access::fence_space::local_space);
-                    prefix |= uint32_t(bins[scratch]) << shift;
-                    mask |= 255u << shift;
-                    above = bins[scratch + 1];
+                    const uint32_t winner = bins[scratch];
+                    const int before_winner = bins[scratch + 1];
                     // All blocks have four cells except at most one tail.
                     // A bin of at most four cells can only contain one block.
-                    const bool done = bins[scratch + 2] <= 4;
+                    const int bucket = bins[scratch + 2];
+                    unique = bucket <= 4;
                     it.barrier(sycl::access::fence_space::local_space);
-                    if (done) break;
+                    if (first && (winner == 0 || winner == radix - 1)) {
+                        shift = 24;
+                        continue;
+                    }
+                    prefix |= first ? (winner + low_bin) << first_shift : (winner << shift);
+                    mask = ~0u << shift;
+                    above = before_winner;
+                    if (unique || shift == 0) break;
+                    // Compact the remaining blocks once they fit one per work-item.
+                    // Only the last block can have fewer than four cells, and
+                    // compaction keeps it last if it belongs to this bin.
+                    if (!compacted && bucket <= 4 * threads && shift >= 8) {
+                        collect_masks();
+                        const int matches = sycl::popcount(equal[0]) + sycl::popcount(equal[1]);
+                        first_candidate = sycl::exclusive_scan_over_group(group, matches, sycl::plus<int>());
+                        int index = first_candidate;
+                        it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            uint32_t eq = equal[j];
+                            while (eq) {
+                                const int b = (t * units + j) * 32 + sycl::ctz(eq);
+                                bins[index++] = b;
+                                eq &= eq - 1;
+                            }
+                        }
+                        it.barrier(sycl::access::fence_space::local_space);
+                        candidates = (bucket + 3) / 4;
+                        last_cells = bucket - 4 * (candidates - 1);
+                        if (t < candidates) candidate_key = rank_key(row[bins[t]]);
+                        it.barrier(sycl::access::fence_space::local_space);
+                        compacted = true;
+                    }
+                    // A final overlapping byte agrees with the prefix on every remaining block.
+                    shift = sycl::max(0, shift - 8);
                 }
 
-                // Reuse the histograms for two ballots per 32 consecutive keys.
-                // Transpose ownership so the scans preserve the original cell
-                // order, including ties and a partially emitted boundary block.
-                const int chunks = (blocks + 31) / 32, units = (chunks + threads - 1) / threads;
-                const auto sg = it.get_sub_group();
-                for (int b = t; b < chunks * 32; b += threads) {
-                    const uint32_t key = b < blocks ? rank_key(row[b]) & mask : 0;
-                    uint32_t gt, eq;
-                    sycl::ext::oneapi::group_ballot(sg, b < blocks && key > prefix).extract_bits(gt);
-                    sycl::ext::oneapi::group_ballot(sg, b < blocks && key == prefix).extract_bits(eq);
-                    if ((t & 31) == 0) {
-                        bins[2 * (b / 32)] = int(gt);
-                        bins[2 * (b / 32) + 1] = int(eq);
+                if (compacted) {
+                    // Replay the compacted decisions in the same ballot order.
+                    const uint32_t k = candidate_key & mask;
+                    if (t < candidates) bins[t] = k > prefix ? 2 : int(k == prefix);
+                    it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        uint32_t bits = equal[j];
+                        equal[j] = 0;
+                        while (bits) {
+                            const int flag = bins[first_candidate++];
+                            const uint32_t pick = bits & (0u - bits);
+                            if (flag == 2) greater[j] |= pick;
+                            if (flag == 1) equal[j] |= pick;
+                            bits &= bits - 1;
+                        }
                     }
+                } else {
+                    collect_masks();
                 }
-                it.barrier(sycl::access::fence_space::local_space);
-                uint32_t greater[2]{}, equal[2]{};
                 int gt_count = 0, eq_count = 0;
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int chunk = t * units + j;
                     if (j >= units || chunk >= chunks) continue;
-                    greater[j] = uint32_t(bins[chunk * 2]);
-                    equal[j] = uint32_t(bins[chunk * 2 + 1]);
                     gt_count += sycl::popcount(greater[j]) * 4;
                     eq_count += sycl::popcount(equal[j]) * 4;
                     if (chunk == chunks - 1) {
@@ -286,7 +372,7 @@ void stream_topk(sycl::queue& q, const float* scores, const int32_t* st, int row
                         if (equal[j] & last) eq_count -= blocks * 4 - cells;
                     }
                 }
-                const int earlier = sycl::exclusive_scan_over_group(group, eq_count, sycl::plus<int>());
+                const int earlier = unique ? 0 : sycl::exclusive_scan_over_group(group, eq_count, sycl::plus<int>());
                 int ties = sycl::clamp(width - above - earlier, 0, eq_count);
                 int pos = sycl::exclusive_scan_over_group(group, gt_count + ties, sycl::plus<int>());
 #pragma unroll
@@ -303,8 +389,17 @@ void stream_topk(sycl::queue& q, const float* scores, const int32_t* st, int row
                             count = sycl::min(ties, count);
                             ties -= count;
                         }
-                        for (int c = 0; c < count; ++c)
-                            out[pos++] = 4 * b + c;
+                        // Odd row strides and a partly selected block can leave
+                        // the destination aligned to a single int.
+                        const int first = 4 * b;
+                        if (count == 4) {
+                            const auto dst = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                      sycl::access::decorated::yes>(out + pos);
+                            sycl::int4(first, first + 1, first + 2, first + 3).store(0, dst);
+                            pos += 4;
+                        } else {
+                            for (int c = 0; c < count; ++c) out[pos++] = first + c;
+                        }
                     }
                 }
             });
@@ -319,7 +414,7 @@ bool select_blocks(sycl::queue& q, const float* scores, const int32_t* st, int64
         cells / 4 >= stride || stride > 65538 || !q.is_in_order() || (strata::intel_gpu_gen(q.get_device()) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(q.get_device())))
         return false;
     // Two 32-block ballots per thread cover the largest row.
-    if (cells <= 16384)
+    if (cells <= 32768)
         stream_topk<256>(q, scores, st, rows, stride, cap, ids);
     else if (cells <= 57344)
         stream_topk<512>(q, scores, st, rows, stride, cap, ids);

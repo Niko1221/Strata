@@ -1,8 +1,10 @@
-// Check the two optional projection pairs, including the last partial tile.
+// Check Qwen4 prompt projections, including the last partial tile.
 #include "qwen4_gdn_mixer.hpp"
 #include "qwen4_hc_read_panels.hpp"
+#include "strata/prefill/kernels.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -41,6 +43,40 @@ double reference(const uint16_t* x, const uint16_t* w, int n) {
     return sum;
 }
 
+bool routed_write(Buffers& b, bool low) {
+    constexpr int count = 259, n = 2048, hc = 4;
+    constexpr int elements = count * n, pitch = hc * n + 16;
+    const auto fill = [&](int size) {
+        auto* f = b.get<float>(size);
+        std::uniform_real_distribution<float> value(-1.f, 1.f);
+        for (int i = 0; i < size; ++i) f[i] = value(b.rng);
+        return f;
+    };
+    auto *dm = fill(8 * elements), *shared = fill(elements), *gate = fill(count);
+    auto *weights = fill(8 * count), *w = fill(hc * n), *inj = fill(count * hc);
+    auto *a = fill(elements * hc), *z = b.get<float>(elements * hc), *bo = b.get<float>(elements);
+    std::copy_n(a, elements * hc, z);
+    auto *ids = b.get<int32_t>(count * 8);
+    for (int i = 0; i < count * 8; ++i) ids[i] = count * 8 - 1 - i;
+    auto *sa = b.get<float>(count * hc), *sz = b.get<float>(count * hc);
+    const auto image = [&] {
+        auto* ptr = b.get<uint16_t>(count * pitch);
+        std::fill_n(ptr, count * pitch, uint16_t{0xbeef});
+        return ptr;
+    };
+    auto *ha = image(), *hz = image(), *la = low ? image() : nullptr, *lz = low ? image() : nullptr;
+    moe_combine(dm, ids, weights, shared, gate, bo, count, &b.q);
+    gr_write_norm_rs(a, bo, inj, hc, w, 1.e-6f, sa, ha, count, &b.q, la, pitch);
+    bmg_gdn_residual::write_norm<true>(b.q, z, nullptr, inj, hc, w, 1.e-6f, sz, hz, lz, count, pitch,
+                                        {dm, ids, weights, shared, gate});
+    b.q.wait_and_throw();
+    const bool ok = !std::memcmp(a, z, elements * hc * sizeof(float)) &&
+        !std::memcmp(sa, sz, count * hc * sizeof(float)) &&
+        std::equal(ha, ha + count * pitch, hz) && (!low || std::equal(la, la + count * pitch, lz));
+    std::printf("Q4S MoE combine and write-norm, low=%d %s\n", int(low), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool gates(Buffers& b) {
     constexpr int k = 2048, heads = 32;
     auto* x = b.sample(rows * k);
@@ -66,6 +102,46 @@ bool gates(Buffers& b) {
 }
 
 #ifndef STRATA_SYCL_NO_ONEMKL
+bool upmix(Buffers& b) {
+    constexpr int n = 2048, k = 256, d = 4 * n, count = rows * n;
+    Gemm gm;
+    std::string error;
+    if (!gm.init(&b.q, 0, error)) return false;
+    auto* low = b.sample(rows * k);
+    auto* up = b.sample(d * k);
+    std::uniform_real_distribution<float> draw(-1.f, 1.f);
+    auto samples = [&](int size) {
+        auto* a = b.get<float>(size);
+        std::generate_n(a, size, [&] { return draw(b.rng); });
+        return a;
+    };
+    auto* r = samples(rows * d);
+    auto* rs = samples(rows * 4);
+    auto* norm = samples(d);
+    auto* gates = b.get<float>(rows * d);
+    auto* ref = b.get<float>(count);
+    auto* ref_bf = b.get<uint16_t>(count);
+    auto* ref_h = b.get<uint16_t>(count);
+    auto* y = b.get<float>(count + n);
+    auto* bf = b.get<uint16_t>(count + n);
+    auto* h = b.get<uint16_t>(count + n);
+    std::fill_n(y + count, n, 55.f);
+    std::fill_n(bf + count, n, uint16_t{0xbeef});
+    std::fill_n(h + count, n, uint16_t{0xbeef});
+    gm.bf16(low, up, gates, rows, d, k);
+    gr_mix_r(r, rs, norm, gates, ref, ref_bf, rows, &b.q, ref_h);
+    if (hc_read_panels::upmix(b.q, low, up, r, rs, norm, y, bf, h, 255) ||
+        hc_read_panels::upmix(b.q, low + 1, up, r, rs, norm, y, bf, h, rows) ||
+        !hc_read_panels::upmix(b.q, low, up, r, rs, norm, y, bf, h, rows)) return false;
+    b.q.wait_and_throw();
+    bool ok = std::equal(ref, ref + count, y) && std::equal(ref_bf, ref_bf + count, bf) &&
+              std::equal(ref_h, ref_h + count, h);
+    for (int i = count; i < count + n; ++i)
+        ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
+    std::printf("HC upmix vs BF16 projection and residual mix, %d rows %s\n", rows, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool hc(Buffers& b) {
     constexpr int k = 8192, n = 256, c = 4;
     auto* x = b.sample(rows * k);
@@ -114,9 +190,9 @@ int main() {
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
     if (!qwen4_gdn_mixer::supports(q.get_device())) return 77;
     Buffers b{q, {}};
-    if (!gates(b)) return 1;
+    if (!gates(b) || !routed_write(b, false) || !routed_write(b, true)) return 1;
 #ifndef STRATA_SYCL_NO_ONEMKL
-    if (!hc(b)) return 1;
+    if (!hc(b) || !upmix(b)) return 1;
 #endif
     return 0;
 }

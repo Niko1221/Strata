@@ -157,8 +157,7 @@ template <int N> ESIMD_INLINE simd<float, N> selected_scales(const uint16_t* bas
 
 // V is stored row-major per cell. Interleave four adjacent selected
 // cells in each word of the right DPAS operand.
-ESIMD_INLINE I128 selected_values(const int8_t* base, simd<uint32_t, 32> rows, int lane, int j) {
-    auto v = gather<uint32_t, 128, 4>(reinterpret_cast<const uint32_t*>(base), rows * 256u + lane * 64u + j * 16u);
+ESIMD_INLINE I128 selected_values(simd<uint32_t, 128> v) {
     I128 b;
 #pragma unroll
     for (int c = 0; c < 16; ++c) {
@@ -171,15 +170,25 @@ ESIMD_INLINE I128 selected_values(const int8_t* base, simd<uint32_t, 32> rows, i
 template <class Pages> ESIMD_INLINE void qk16(Pages p, int head, int qi, int start, F8 scale, int dst) {
     constexpr bool sparse = std::is_same_v<Pages, SelectedPages>;
     const int valid = qi < kSelected ? qi + 1 : kSelected;
+    // An entire 16-cell packet may sit beyond the live part of the
+    // last tile. Publish the sentinel so the other workers can reduce it.
+    if (start > qi || (sparse && start >= kSelected)) {
+        slm_block_store<float, 128>(kScoreOffset + dst * 512, F128(-INFINITY));
+        return;
+    }
     simd<uint32_t, 16> rows;
     if constexpr (sparse) rows = selected_rows<16>(p, head, qi, start, valid);
+    // Gather all four scale groups of each selected key together.
+    simd<uint32_t, 32> packed;
+    if constexpr (sparse) packed = gather<uint32_t, 32, 2>(reinterpret_cast<const uint32_t*>(p.pools.k_scale), rows * 8u);
     F128 s = 0;
 #pragma unroll
     for (int g = 0; g < 4; g++) {
         F16 ks;
-        if constexpr (sparse)
-            ks = selected_scales<16>(p.pools.k_scale, rows, g);
-        else
+        if constexpr (sparse) {
+            simd<uint16_t, 16> bits = packed.bit_cast_view<uint16_t>().select<16, 2>(32 * (g / 2) + g % 2);
+            ks = convert<float>(simd<sycl::half, 16>(bits.bit_cast_view<sycl::half>()));
+        } else
             ks = block_load<float, 16>(p.ks + (head * 4 + g) * p.pitch + start);
         I128 acc[2] = {0, 0};
 #pragma unroll
@@ -220,6 +229,7 @@ template <class Pages>
 ESIMD_INLINE void pv32(Pages p, int head, int pos, int start, int lane, int st, F8 m, F8& ls, F128* O) {
     constexpr bool sparse = std::is_same_v<Pages, SelectedPages>;
     simd<uint32_t, 32> rows;
+    if (start > pos || (sparse && start >= kSelected)) return;
     simd<float, 32> vs;
     if constexpr (sparse) {
         const int valid = pos < kSelected ? pos + 1 : kSelected;
@@ -229,30 +239,42 @@ ESIMD_INLINE void pv32(Pages p, int head, int pos, int start, int lane, int st, 
     } else
         vs = block_load<float, 32>(p.vs + (head * 4 + lane) * p.pitch + start);
     auto scores = slm_block_load<float, 256>(kScoreOffset + st * 1024);
-    F8 scale;
-    simd<int8_t, 256> prob[2];
+    simd<float, 32> weighted[kGroup];
+    F8 peaks;
 #pragma unroll
-    for (int h = 0; h < 8; ++h) {
+    for (int h = 0; h < kGroup; ++h) {
         simd<float, 32> v;
         v.select<16, 1>(0) = scores.select<16, 1>(16 * h);
         v.select<16, 1>(16) = scores.select<16, 1>(128 + 16 * h);
         v = exp2(v - float(m[h]));
         ls[h] += reduce<float>(v, sycl::plus<>());
-        v *= vs;
-        const float peak = hmax<float>(v);
-        scale[h] = peak * (1.f / (127.f * 254.f));
-        simd<int8_t, 32> pb[2];
-        split_query<32>(v * (peak > 0 ? 127.f / peak : 0.f), pb);
-#pragma unroll
-        for (int l = 0; l < 2; l++)
-            prob[l].select<32, 1>(32 * h) = pb[l];
+        weighted[h] = v * vs;
+        peaks[h] = hmax<float>(weighted[h]);
     }
+    // Normalize the eight query heads together. Keep each 32-cell
+    // reduction in its original order and leave zero-mass groups at zero.
+    const F8 scale = peaks * (1.f / (127.f * 254.f));
+    const auto live = peaks > 0.f;
+    peaks.merge(1.f, !live);
+    F8 inv = 127.f / peaks;
+    inv.merge(0.f, !live);
+    simd<float, 256> values;
+#pragma unroll
+    for (int h = 0; h < kGroup; ++h)
+        values.select<32, 1>(h * 32) = weighted[h] * float(inv[h]);
+    simd<int8_t, 256> prob[2];
+    split_query<256>(values, prob);
+    // Eight dwords per selected cell feed two 16-column products.
+    simd<uint32_t, 256> raw;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         I128 b;
-        if constexpr (sparse)
-            b = selected_values(p.pools.v_q, rows, lane, j);
-        else
+        if constexpr (sparse) {
+            if (!(j & 1))
+                raw = gather<uint32_t, 256, 8>(reinterpret_cast<const uint32_t*>(p.pools.v_q),
+                                               rows * 256u + lane * 64u + j * 16u);
+            b = selected_values(simd<uint32_t, 128>(raw.select<128, 1>(128 * (j & 1))));
+        } else
             b = block_load<int, 128>(reinterpret_cast<const int*>(p.value) + (head * p.pitch + start) * 64 +
                                      (lane * 4 + j) * 128);
         F128 high = convert<float>(dpas8(0, b, I64(prob[0].bit_cast_view<int>())));
@@ -352,6 +374,7 @@ bool run(sycl::queue& q, const Inputs& p) {
         return false;
     const int cells = int(p.cells), first = int(p.cells - p.rows);
     if (cells > 4096) {
+        if (reinterpret_cast<uintptr_t>(p.pools.k_scale) & 3u) return false;
         attend(q, p, SelectedPages{p.pools, p.ids, int(p.capacity), first});
         return true;
     }
