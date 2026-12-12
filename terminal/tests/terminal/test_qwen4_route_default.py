@@ -62,10 +62,14 @@ class RouteRule(unittest.TestCase):
             self.assertTrue(F.vision_ready("Compact", "sycl", env=OFF))                             # q4-lite on Intel reads pictures itself
 
     def test_the_update_hint_reaches_intel_where_v3_spills_and_the_route_stays_q4_lite(self):
-        """The same line as AMD: v2 fit the card, v3 does not, the route stays strata-q4-lite (pictures on)."""
-        with declares("strata_on_main"):
-            self.assertEqual(F.tier_update_hint("Compact", "sycl", 16.0), F.TIER_AMD_SLOWER_NOTE)          # v2 fits 16 GB, v3 does not; pictures on: q4-lite
-            self.assertIsNone(F.tier_update_hint("Compact", "sycl", 16.0, pictures=False))                 # pictures off: the update goes to the main route, faster
+        """On Intel the warning applies when picture support or limited RAM requires strata-q4-lite."""
+        need = FIT.main_ram_need_gib("Compact", 16.0)
+        with declares("strata_on_main"), mock.patch.dict("os.environ", {F.QWEN4_ON_MAIN_ENV: ""}):
+            with mock.patch.object(F, "route_ram_gib", return_value=need + 0.5):
+                self.assertEqual(F.tier_update_hint("Compact", "sycl", 16.0), F.TIER_AMD_SLOWER_NOTE)
+                self.assertIsNone(F.tier_update_hint("Compact", "sycl", 16.0, pictures=False))
+            with mock.patch.object(F, "route_ram_gib", return_value=need - 0.5):
+                self.assertEqual(F.tier_update_hint("Compact", "sycl", 16.0, pictures=False), F.TIER_AMD_SLOWER_NOTE)
             self.assertIsNone(F.tier_update_hint("Compact", "sycl", 32.0))                                 # v3 fits
             self.assertIsNone(F.tier_update_hint("Compact", "cuda", 16.0))                                 # NVIDIA: the main route, no hint
             self.assertEqual(F.tier_update_hint("Compact", "hip", 16.0), F.TIER_AMD_SLOWER_NOTE)
