@@ -8055,6 +8055,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 default: break;
             }
         } else {
+        const int exp_gfx11 = [] { static const int v = [] { const char* e = std::getenv("STRATA_EXPERT_GFX11"); return e ? std::atoi(e) : 0; }(); return v; }();
         const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
@@ -8069,7 +8070,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 17: STRATA_DOWN_LDS_PDL(17); break;
             case 18: STRATA_DOWN_LDS_PDL(18); break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;
-            case 21: STRATA_DOWN_LDS_PDL(21); break;
+            case 21: if (exp_gfx11 >= 2) STRATA_DOWN_LDS_PDL_H(21); else STRATA_DOWN_LDS_PDL(21); break;
             case 22: STRATA_DOWN_LDS_PDL(22); break;
             case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
