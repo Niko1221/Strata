@@ -4251,6 +4251,12 @@ int main(int argc, char** argv) {
         if (const char* dv = std::getenv("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
         if (det) {
             g_deterministic = true;
+            // the flag form reaches the two-card EP2 decode (ep2_adapt_enabled) through the environment, as the variable form does
+#if defined(_WIN32)
+            _putenv_s("STRATA_DETERMINISTIC", "1");
+#else
+            setenv("STRATA_DETERMINISTIC", "1", 1);
+#endif
             const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
             std::string share_note;
             if (sh == nullptr) {

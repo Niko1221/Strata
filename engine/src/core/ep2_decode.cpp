@@ -916,6 +916,15 @@ bool Ep2Decode::init(const Config& cfg,
                          cost_env);
         }
     }
+    // --deterministic: the startup speed probe measures a few percent of noise, which moves experts between the cards (a different sum order per
+    // card) from one start to the next; equal costs give the same placement every start.  STRATA_EP2_CARD_COST still wins.
+    bool cost_deterministic = false;
+    if (!cost_from_env && ep2_deterministic_of(std::getenv("STRATA_DETERMINISTIC"))) {
+        card_cost_[0] = 1.0;
+        card_cost_[1] = 1.0;
+        cost_from_env = true;
+        cost_deterministic = true;
+    }
     adapt_decay_ = ep2_adapt_decay();
     adapt_every_env_ = std::getenv("STRATA_EP2_ADAPT_EVERY");
     adapt_swaps_env_ = std::getenv("STRATA_EP2_ADAPT_SWAPS");
@@ -1077,7 +1086,7 @@ bool Ep2Decode::init(const Config& cfg,
         return false;
     }
 
-    const char* cost_source = cost_from_env ? "env" : "default";
+    const char* cost_source = cost_deterministic ? "deterministic" : (cost_from_env ? "env" : "default");
     if (!cost_from_env) {
         double pms0 = 0.0, pms1 = 0.0;
         int64_t probe_layer = -1;

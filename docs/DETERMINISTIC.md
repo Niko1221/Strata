@@ -45,3 +45,17 @@ with a slower link or less of the model on it can be limited by the link.
 A small card (an RTX 3060 or a 12 GB RTX 5070 is not yet measured; an expert cache of 4,200 slots on the A6000 stands in for one and its numbers are still to come), AMD and Intel cards, Q2_0 and other packs. The switch changes only where an expert is computed and how the windows are
 sized; the answers it gives are the card's own, and they are not the same as the default's (the default's answers depend on the timing
 of that run).
+
+## Two cards with `STRATA_EP2=1`
+
+`--deterministic` also covers the opt-in two-card tensor and expert split (`STRATA_EP2=1`). Besides the three items above it then:
+
+- turns the adaptive expert swaps off (`STRATA_EP2_ADAPT=0`, unless you set it yourself): a swap lands when its copy finishes, and an expert
+  that moves between a card and the CPU changes its last digits;
+- skips the startup card-speed probe and places the experts with equal costs (`STRATA_EP2_CARD_COST=1,1`, unless you set it yourself): the
+  probe reads a few percent of noise, which moved experts from one card to the other from one start to the next, and the two cards add
+  their experts in separate sums, so a different split gives different last digits.
+
+One more thing is not a race but still moves the words: with the suffix drafter on (the default), the window sizes of a request depend on the
+requests before it in the same process. Two processes that see the same requests in the same order give the same answers; the first request
+of a fresh process can differ from the same request later. `--suffix-draft 0` removes that dependence.
