@@ -70,6 +70,7 @@
 #include "strata/prefill/kernels.hpp"
 #include "bmg_gdn_tiles.hpp"
 #include "bmg_gdn_residual.hpp"
+#include "qwen4_gdn_mixer.hpp"
 #ifndef STRATA_SYCL_NO_ONEMKL
 #include <oneapi/mkl.hpp>   // SYCL port: the QSA block scores as GEMM tiles
 #endif
@@ -3821,17 +3822,54 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     pfh("ab", m.ab, T, 2 * HV * 4);
-                    pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
-                    pfh("gate", m.gate, T, HV * 4);
-                    pfh("beta", m.beta, T, HV * 4);
-                    pfh("hbuf", m.hbuf, T, C * 4);
-                    pt.mark(kPfGdnRec, cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
-                                   ld_y);
-                    pfh("y", m.y, T, ZV * 4);
+                    bool mixer = false;
+#ifdef STRATA_HAVE_Q4S
+                    if (is_q4s_layout()) {
+                        static const bool c16_requested = [] {
+                            const char* value = std::getenv("STRATA_SYCL_QWEN4_GDN_C16");
+                            return value && value[0] == '1';
+                        }();
+                        const char* fallback = nullptr;
+                        if (!c16_requested) fallback = "STRATA_SYCL_QWEN4_GDN_C16 is off";
+#ifdef STRATA_HAS_QWEN4_GDN_C16
+                        // The mixer consumes QKV while it writes Y. The fallback supports aliased scratch.
+                        else if (m.y == m.qkv) fallback = "QKV and output share scratch";
+                        else if (pfh_on) fallback = "prefill hash diagnostics are active";
+                        else if (T < 2 || T > INT32_MAX) fallback = "chunk row count is outside the supported range";
+                        else if (!qwen4_gdn_mixer::supports(m.cs->get_device())) fallback = "device is not Xe2 Battlemage";
+                        else {
+                            static std::once_flag active;
+                            std::call_once(active, [] { std::fprintf(stderr, "strata prefill: Qwen4 GDN C16 active\n"); });
+                            pt.mark(kPfGdnRec, cs);
+                            qwen4_gdn_mixer::run(*m.cs, {state, conv, m.qkv, m.ab, m.z,
+                                (const float*) wc->data, (const float*) wdt->data, (const float*) wsa->data,
+                                (const float*) wnm->data, m.y_h, (int) T, (int) (ld_y ? ld_y : ZV), EPS});
+                            mixer = true;
+                        }
+#else
+                        else fallback = "this build does not include the mixer";
+#endif
+                        if (fallback) {
+                            static std::once_flag inactive;
+                            std::call_once(inactive, [fallback] {
+                                std::fprintf(stderr, "strata prefill: Qwen4 GDN C16 fallback (%s)\n", fallback);
+                            });
+                        }
+                    }
+#endif
+                    if (!mixer) {
+                        pt.mark(kPfGdnConv, cs);
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                        pfh("gate", m.gate, T, HV * 4);
+                        pfh("beta", m.beta, T, HV * 4);
+                        pfh("hbuf", m.hbuf, T, C * 4);
+                        pt.mark(kPfGdnRec, cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
+                                       ld_y);
+                        pfh("y", m.y, T, ZV * 4);
+                    }
                     pfh("state_rec", state, HV, (size_t) g.ssm_state_size * g.ssm_state_size * 4);
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;

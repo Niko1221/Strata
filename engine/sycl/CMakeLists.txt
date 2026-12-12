@@ -425,6 +425,15 @@ else()
 endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
+# The Qwen4 mixer uses Xe2 DPAS. Keep its device image out of portable and mixed-architecture builds.
+set(_q4s_gdn_c16 OFF)
+if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
+   _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
+  set(_q4s_gdn_c16 ON)
+  target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp)
+  target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
+endif()
+
 # AUTO checks the build target and the local headers on every configure.
 # STRATA_SYCL_TLA_DIR overrides the local sycl-tla directory when present.
 # At run time, TLA prompt attention remains strictly opt-in behind STRATA_SYCL_TLA_ATTN=1.
@@ -648,6 +657,13 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   endforeach()
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
+  if(_q4s_gdn_c16)
+    add_executable(qwen4_gdn_mixer_test src/prefill/qwen4_gdn_mixer_test.cpp)
+    target_compile_definitions(qwen4_gdn_mixer_test PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
+    target_link_libraries(qwen4_gdn_mixer_test PRIVATE strata_prefill)
+    add_test(NAME qwen4_gdn_mixer_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_SYCL_QWEN4_GDN_C16=1 $<TARGET_FILE:qwen4_gdn_mixer_test>)
+    set_tests_properties(qwen4_gdn_mixer_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # #1795: iq_parity and ple_parity are registered as the top-level CMakeLists.txt does, not by the loop above
   # (iq_parity takes a fixture directory, not --selftest; ple_parity reads real artifacts from the engine root).
   foreach(p IN ITEMS iq ple)
