@@ -613,10 +613,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     const auto p1 = now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
 #ifdef STRATA_WITH_LOOP
-    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
+    captured.cvec = view.cvec; captured.lora = view.lora; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
 #else
-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+    captured.cvec = view.cvec; captured.lora = view.lora;
+    captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
 #endif
     const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
     if (ptr)   // (E1: where each copied checkpoint's running state went: faults of the whole copy, address, heap or mapping)
@@ -738,10 +739,11 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
 #ifdef STRATA_WITH_LOOP
-    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
+    captured.cvec = view.cvec; captured.lora = view.lora; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #else
-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    captured.cvec = view.cvec; captured.lora = view.lora;
+    captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #endif
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
@@ -799,9 +801,9 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
 #ifdef STRATA_WITH_LOOP
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.lora, image.loop_key};
 #else
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.lora};
 #endif
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
@@ -877,6 +879,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
         captured.geometry = geometry_key(g);
         captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
         captured.cvec = active.cvec;
+        captured.lora = active.lora;
 #ifdef STRATA_WITH_LOOP
         captured.loop_key = active.loop_key;
 #endif
