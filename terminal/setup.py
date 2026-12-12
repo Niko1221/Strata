@@ -4659,13 +4659,14 @@ def budget_choice(model, ram, asked, uma=False) -> float:
     return int(asked) if asked == int(asked) else asked
 
 
-def check_shards(shards):
+def check_shards(shards) -> int | None:
     """Every shard present and whole, or setup stops naming the file and the numbers.  Whole means as long as
     its own tensor directory says (the header is read, the data is not): a truncated copy (--gguf-dir, a .part
     renamed by hand, a download finished by an older setup) otherwise passes as a model file and the engine
-    fails much later, at the first tensor that runs past the end."""
+    fails much later, at the first tensor that runs past the end. Return the expert count when the first router is present."""
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile
+    n_expert = None
     for s in shards:
         if not s.exists():
             fail(f"missing {s}")
@@ -4687,6 +4688,25 @@ def check_shards(shards):
             # damaged or wrong file that the engine would refuse at start ("PLE table size mismatch")
             fail(f"{s.name} is longer than its tensor: {have:,} bytes, {need:,} expected ({have - need:,} extra)",
                  f"delete {s.name} and its .done mark and run setup again")
+        # iq_pack.expert_layout uses the router's rows, including for a pruned model. The first shard may hold only metadata.
+        if n_expert is None:
+            n_expert = next((t.shape[1] for t in g.tensors if t.name == "blk.0.ffn_gate_inp.weight" and len(t.shape) == 2), None)
+    return n_expert
+
+
+def check_native_pack_experts(pack: Path, n_expert: int | None) -> None:
+    """A pack under the same tag may have been prepared from other shards. Leave unknown layouts to the engine."""
+    if not n_expert:
+        return
+    try:
+        with (pack / "native_experts.txt").open("rb") as f:
+            head = f.readline(1024)
+    except OSError:
+        return
+    match = re.match(rb"# strata native experts v[345]: .*?\(n_expert ([1-9][0-9]*), total ", head)
+    if match and (packed := int(match[1])) != n_expert:
+        fail(f"The pack in {pack} has {packed} experts per layer, but the selected GGUF has {n_expert} experts per layer.",
+             "Check the selected model files. If they are correct, move the pack folder aside to keep it and run setup again.")
 
 
 #: gguf-py and llama.cpp's HF converter, vendored at the llama.cpp pin (third_party/strata-gguf-py/UPSTREAM.md): the preparation tools import
@@ -16064,8 +16084,7 @@ def main() -> int:
         ready_fetch(model, models_dir)
     elif not a.gguf_dir:
         fetch_gguf_shards(a, family, fam, model, shards, models_dir)
-    if not ready:
-        check_shards(shards)
+    n_expert = None if ready else check_shards(shards)
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256
         if s.name in fam.get("sha256", {}):
             verify_sha256(s, *fam_pin(fam, s), own=bool(a.gguf_dir))
@@ -16123,6 +16142,8 @@ def main() -> int:
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
              *fam.get("pack_args", [])], env=env)
         prepared_files.stamp(pack, "iq_pack")
+    else:
+        check_native_pack_experts(pack, n_expert)
     if low_ram and not ready and not (pack / "experts.bin").exists():
         say(f"  Writing the experts into one file for the low-RAM mode (one time, {MODELS[model]['arena_gb']:.0f} GB) ...")
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
