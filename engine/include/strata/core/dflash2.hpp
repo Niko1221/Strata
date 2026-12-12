@@ -167,6 +167,8 @@ public:
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
+    /// Configure Gumbel-max coupled sampling for the selector walk (STRATA_DF2_COUPLED=1; zero graph recapture).
+    void set_sampling(uint64_t seed, float temperature, float top_p, float min_p, int top_k, bool coupled_on);
     /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
@@ -220,9 +222,16 @@ private:
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
+    uint64_t samp_seed_ = 0;
+    float samp_temp_ = 0.0f, samp_top_p_ = 1.0f, samp_min_p_ = 0.0f;
+    int samp_top_k_ = 0;
+    bool samp_coupled_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    static constexpr int kMetaInts = 32;           ///< upstream's meta size
+    static constexpr int kMetaIntsCoupled = 40;    ///< with STRATA_DF2_COUPLED=1: [32..38] the coupled sampling meta
+    int meta_ints_ = kMetaInts;                    ///< d_meta_ / h_meta_ size in ints (set in alloc)
+    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens, [32..38] coupled sampling meta (only with STRATA_DF2_COUPLED=1)
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
