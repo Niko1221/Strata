@@ -21,6 +21,14 @@ inline bool ep2_requested() {
     return ep2_env_on(std::getenv("STRATA_EP2"));
 }
 
+/// Whether EP2 may split the output head across the two cards over P2P.  The head is loaded before the EP2 allreduce
+/// probe can run, so it runs its own copy of that probe (same kernel, same mailbox) and the split needs all of: the
+/// host mailbox was not forced (STRATA_EP2_HOST_MBOX), the probe was not forced to fail (STRATA_EP2_PROBE_FAIL), the
+/// probe ran, and it was bit-exact.  Anything else leaves the head whole on the primary card.
+inline bool ep2_head_may_split_p2p(bool host_mbox_env, bool probe_fail_env, bool probe_ran, bool probe_ok) {
+    return !host_mbox_env && !probe_fail_env && probe_ran && probe_ok;
+}
+
 inline bool ep2_keep_native_requested() {
     return ep2_env_on(std::getenv("STRATA_EP2_KEEP_NATIVE"));
 }

@@ -895,6 +895,12 @@ int main() {
         check(!ep2_should_split_ss0_kv(false, 0, false), "split ss0 KV off when EP2 unset");
         check(!ep2_should_split_ss0_kv(true, 1, false), "split ss0 KV off in STRATA_EP2_CHECK mode");
         check(!ep2_should_split_ss0_kv(true, 0, true), "split ss0 KV off under multi-GPU layer split");
+
+        check(ep2_head_may_split_p2p(false, false, true, true), "head split allowed after a clean P2P probe");
+        check(!ep2_head_may_split_p2p(false, false, true, false), "head not split when the P2P probe failed");
+        check(!ep2_head_may_split_p2p(false, false, false, true), "head not split when the probe did not run");
+        check(!ep2_head_may_split_p2p(true, false, true, true), "head not split when the host mailbox is forced");
+        check(!ep2_head_may_split_p2p(false, true, true, true), "head not split when the probe is forced to fail");
     }
 
     std::printf("ep2_policy_test: ok\n");
