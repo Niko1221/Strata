@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (620)
+## Switches you can turn on (621)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -610,6 +610,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_NO_GRAPH` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_NO_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT` | number | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_QWEN4_GDN_C16` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_TLA_ATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
@@ -827,7 +828,7 @@ version made it the default.
 | `STRATA_PREFILL_LOAN_WALK` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_PREFILL_STREAM_MIN` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
 | `STRATA_PREFILL_TAIL_LOAN` | on / off | NVIDIA and AMD | v0.2.16 | - |
-| `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | - |
+| `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_PROMPT_ATTN_OLD` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_Q2_WARP` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_Q36_CHUNK` | number | NVIDIA and AMD | v0.2.16 | [QWEN36.md](QWEN36.md) |

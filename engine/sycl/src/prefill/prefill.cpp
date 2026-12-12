@@ -71,6 +71,9 @@
 #include "bmg_gdn_tiles.hpp"
 #include "bmg_gdn_residual.hpp"
 #include "qwen4_gdn_mixer.hpp"
+#include "qwen4_qsa_prompt.hpp"
+#include "qwen4_qsa_scores.hpp"
+#include "qwen4_hc_read_panels.hpp"
 #ifndef STRATA_SYCL_NO_ONEMKL
 #include <oneapi/mkl.hpp>   // SYCL port: the QSA block scores as GEMM tiles
 #endif
@@ -3734,8 +3737,30 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                     hcd = true;
                 }
-                if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                bool hc_paired = false;
+#ifdef STRATA_HAS_QWEN4_GDN_C16
+                bool paired_projections = false;
+                if constexpr (D == 8192 && N == 2048 && LR == 256 && HC == 4) {
+                    static const bool requested = [] {
+                        const char* value = std::getenv("STRATA_SYCL_QWEN4_DENSE_PROMPT");
+                        return value && std::strcmp(value, "3") == 0;
+                    }();
+                    paired_projections = requested && T >= 512 && T <= INT32_MAX && !m.pp &&
+                        is_q4s_layout() && !pf_hash_file() && qwen4_gdn_mixer::supports(m.cs->get_device());
+                    if (paired_projections && !hcd && !hdown && ldx == D && !gr_unfused() && !m.xn16_lo && !m.lo16_lo &&
+                        wd->kind == core::WeightKind::Bf16InF32 && wi->kind == core::WeightKind::Bf16InF32 &&
+                        wd->ne0 == D && wd->ne1 == LR && wi->ne0 == D && wi->ne1 == HC) {
+                        hc_paired = hc_read_panels::combined(m.gemm, m.xn16, static_cast<const uint16_t*>(wd->data),
+                            static_cast<const uint16_t*>(wi->data), m.gated, m.lo16, m.inj, int(T));
+                        if (hc_paired) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 HC down/inject pair active\n"); });
+                        }
+                    }
+                }
+#endif
+                if (!hc_paired && !hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
+                if (!hc_paired) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 bool upmixed = false;
                 if (hc_upmix() && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
@@ -3778,7 +3803,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
+                if (!hc_paired && !hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
                 if (upmixed) {
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
@@ -3819,8 +3844,23 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("qkv", m.qkv, T, C * 4);
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
                     pfh("z", m.z, T, ZV * 4);
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    bool gates_paired = false;
+#ifdef STRATA_HAS_QWEN4_GDN_C16
+                    if (paired_projections && N == 2048 && HV == 32 && !m.mixed_bf_lo &&
+                        wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 &&
+                        wa->ne0 == N && wb->ne0 == N && wa->ne1 == HV && wb->ne1 == HV) {
+                        gates_paired = qwen4_gdn_mixer::project_gates(*m.cs, m.mixed_bf,
+                            static_cast<const uint16_t*>(wa->data), static_cast<const uint16_t*>(wb->data), m.ab, int(T));
+                        if (gates_paired) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 GDN alpha/beta pair active\n"); });
+                        }
+                    }
+#endif
+                    if (!gates_paired) {
+                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    }
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool mixer = false;
@@ -3835,6 +3875,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #ifdef STRATA_HAS_QWEN4_GDN_C16
                         // The mixer consumes QKV while it writes Y. The fallback supports aliased scratch.
                         else if (m.y == m.qkv) fallback = "QKV and output share scratch";
+                        else if (reinterpret_cast<uintptr_t>(m.qkv) & 63) fallback = "QKV is not aligned for a block load";
                         else if (pfh_on) fallback = "prefill hash diagnostics are active";
                         else if (T < 2 || T > INT32_MAX) fallback = "chunk row count is outside the supported range";
                         else if (!qwen4_gdn_mixer::supports(m.cs->get_device())) fallback = "device is not Xe2 Battlemage";
@@ -3961,7 +4002,20 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         prepared_tla = strata::kernels::qsa_tla_prepare_q(m.Qf, (const float*) wqn->data, m.q, T, p0, EPS,
                                                                           strata::kernels::rope_scaling(), m.cs);
 #endif
-                    if (!prepared_tla) {
+                    bool packed_prompt = false;
+#ifdef STRATA_HAS_QWEN4_QSA_PACKED
+                    packed_prompt = N == 2048 && kNHead == 16 && kHeadDim == 256 && !old_attn && !prepared_tla &&
+                        !st.kv_rot && !st.kv_hybrid && st.kv_int8 && !st.kv_q4 && (staged || st.kv_mode == 0) &&
+                        s.page_size == 4 && s.n_head_kv == 2 && s.idx_block == 4 && s.idx_top_k == 2048 && is_q4s_layout();
+#endif
+                    const bool prepared_q = prepared_tla || (packed_prompt && !m.pp &&
+                        qwen4_qsa::prepare_queries(*m.cs, m.Qf, static_cast<const float*>(wqn->data),
+                                                   m.q, T, p0, EPS, strata::kernels::rope_scaling()));
+                    if (prepared_q && !prepared_tla) {
+                        static std::once_flag announced;
+                        std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 QSA query preparation fused\n"); });
+                    }
+                    if (!prepared_q) {
                         split_q(m.Qf, m.q, T, m.cs);
                         rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
                         rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
@@ -3990,6 +4044,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     pt.mark(kPfQsaSel, cs);
+                    static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                    static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
+                    const qwen4_qsa::ScorePlan score_plan{
+                        st.idx_pooled, m.q_idx, st.idx_dead, m.steps_dev, (p0 + T) / 4, T, m.max_blocks,
+                        m.gemm.scratch(), size_t(m.gemm.scratch_elems()) * sizeof(uint16_t),
+                        m.bo, size_t(T) * N * sizeof(float), m.sel_scores};
+                    const bool packed_scores = sel_gemm_mode == 2 && !old_sel && packed_prompt && !m.pp &&
+                        p0 + T > m.cap && s.idx_dim == 128 && s.idx_n_head == 4 && m.sel_batch <= 256 &&
+                        m.sel_batch % 2 == 0 && score_plan.blocks <= st.idx_pooled_rows &&
+                        qwen4_qsa::prepare_scores(*m.cs, score_plan);
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -3999,7 +4063,6 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                                          strata::kernels::kStepNBid)] +
                             1;
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise); STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         // SYCL port: the scores as oneMKL FP32 GEMM tiles (pooled keys x the batch's indexer queries)
                         // and a relu-sum (qsa_block_scores_reduce), FP32-level like the CUDA build's 3xTF32 path. The
                         // tile lives in the attention scratch, which is free until this layer's attention (same
@@ -4009,7 +4072,6 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // Unset: the default from 2,048 blocks is for a Battlemage card only. It changes the answers (first-token
                         // KL ~1e-9 on an Arc A750 up to 128K, 1e-5 to 1e-3 on 2x B65), and on the A750 it gained +0.2% to
                         // +0.6% (16K to 128K: its prompts are bound by expert streaming over PCIe), under the 5% bar.
-                        static const int sel_gemm_mode = [] { const char* v = std::getenv("STRATA_SELECT_GEMM"); return v ? std::atoi(v) : -1; }();
                         static const int64_t sel_gemm_min = [] { const char* v = std::getenv("STRATA_SELECT_GEMM_MIN"); return v ? (int64_t) std::atoll(v) : (int64_t) 2048; }();   // blocks (4 cells each)
 #ifdef STRATA_SYCL_NO_ONEMKL
                         const bool sel_gemm = false;   // no oneMKL in this build: the warp / tensor-core block scores below
@@ -4020,8 +4082,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #endif
                         const int64_t sel_tile = std::min<int64_t>(8192, (int64_t) ((uint64_t) m.attn_batch *
                             strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s) / (uint64_t) (nb * 4)));
-                        bool sel_done = false;
-                        if (sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 &&
+                        const bool packed_batch = packed_scores && qwen4_qsa::score_blocks(*m.cs, score_plan, t0, nb, active - 1);
+                        if (packed_batch) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 packed indexer scores active\n"); });
+                        }
+                        bool sel_done = packed_batch;
+                        if (!sel_done && sel_gemm && !old_sel && m.attn_scratch != nullptr && s.idx_dim == 128 && s.idx_n_head == 4 &&
                             sel_tile >= 256) {
                             try {
                                 for (int64_t b0 = 0; b0 < active; b0 += sel_tile) {
@@ -4049,8 +4116,15 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                                                              m.cs, active)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
-                        strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                        m.sel_ids + t0 * m.cap, m.cs, active);
+                        const int64_t cells = step_table[size_t(t0 + nb - 1) * strata::kernels::kStepCount + strata::kernels::kStepNKv];
+                        auto* selected = m.sel_ids + t0 * m.cap;
+                        if (packed_batch && qwen4_qsa::select_blocks(*m.cs, m.sel_scores, steps0, nb, m.max_blocks,
+                                                                    m.cap, selected, cells)) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 streaming Top-K active\n"); });
+                        } else {
+                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s, selected, m.cs, active);
+                        }
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
@@ -4204,7 +4278,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                     }
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    bool gated_tla = false;
+                    bool attention_gated = false;
 #ifdef STRATA_SYCL_TLA_ATTN
                     // Rotated INT8 requires the inverse Hadamard transform before gating.
                     if (prepared_tla && !st.kv_rot) {
@@ -4212,11 +4286,24 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const int64_t cells = staged || st.kv_mode == 0 ? p0 + T : 0;
                         const strata::kernels::QsaTlaKeyWorkspace keys{m.bo, size_t(T) * N * sizeof(float), cells, p0};
                         const strata::kernels::QsaTlaGate gate{m.Qf, m.attn_h, ld_a ? ld_a : ZV};
-                        gated_tla = strata::kernels::qsa_tla_sparse_prefill(
+                        attention_gated = strata::kernels::qsa_tla_sparse_prefill(
                             m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn, T, m.attn_batch, m.cs, keys, &gate);
                     }
 #endif
-                    if (!gated_tla && (old_attn || strata::kernels::qsa_prefill_batch(
+#ifdef STRATA_HAS_QWEN4_QSA_PACKED
+                    if constexpr (N == 2048 && kNHead == 16 && kHeadDim == 256) {
+                        if (!attention_gated && packed_prompt) {
+                            // The output projection is the next writer of bo on this queue.
+                            attention_gated = qwen4_qsa::run(*m.cs, {m.q, m.Qf, pools, m.sel_ids, m.attn_h, p0 + T, T,
+                                m.cap, ld_a ? ld_a : ZV, m.bo, size_t(T) * N * sizeof(float)});
+                            if (attention_gated) {
+                                static std::once_flag announced;
+                                std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 packed INT8 QSA active\n"); });
+                            }
+                        }
+                    }
+#endif
+                    if (!attention_gated && (old_attn || strata::kernels::qsa_prefill_batch(
                             m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
                             m.attn, T, m.attn_batch, m.cs) == strata::kernels::QsaPrefillBatch::declined))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
@@ -4236,7 +4323,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
-                    if (!gated_tla) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    if (!attention_gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;

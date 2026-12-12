@@ -60279,6 +60279,12 @@
      "line": 408,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
+     "line": 335,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -60289,7 +60295,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:17"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -70905,7 +70913,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3974,
+     "line": 4048,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70918,7 +70926,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:19"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -70926,7 +70936,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "sycl/prefill",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "Mode 2 tries packed FP16 indexer scores and long-context streaming Top-K on native Qwen4 Q4S in Battlemage AOT builds. Other modes retain their existing behavior.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70938,7 +70948,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3975,
+     "line": 4075,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77430,6 +77440,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_DENSE_PROMPT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 3745,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:20"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Mode 3 enables paired BF16 GDN and HC prompt projections on eligible native Qwen4 Q4S Battlemage AOT builds. This can change the output.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QWEN4_GDN_C16",
    "backends": [
     "sycl"
@@ -77437,7 +77477,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3830,
+     "line": 3870,
      "backend": "sycl",
      "fn": "getenv"
     }

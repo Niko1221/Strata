@@ -14,6 +14,11 @@ For Compact, Balanced and Ultra on the main SYCL engine, `STRATA_SYCL_QWEN4_GDN_
 prefill on a Battlemage AOT build. The mixer uses BF16 matrix products and can change floating-point results.
 See [Qwen4 DFlash2 configuration](QWEN4_35B.md#13-dflash2-through-the-server-opt-in-nvidia-drafting-config-chosen-packs-and-the-qwen4-tap)
 for the explicit pack option.
+Set `STRATA_PROMPT_ATTN_ESIMD=2` to try packed INT8 prompt attention on the same native tiers.
+It reads selected KV rows directly at longer contexts. This option can change outputs.
+With packed INT8 attention, `STRATA_SELECT_GEMM=2` tries the packed FP16 indexer scorer and the streaming Top-K on long prompts.
+Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=3` to try paired GDN alpha/beta and HC down/inject projections on native Q4S.
+The paired reductions and packed scorer can change the output.
 
 ## Quick start
 
