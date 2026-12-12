@@ -13877,6 +13877,9 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_SERVE_OWN_BUFFERS");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
+                if (pf_parts.size() == 1 && serve_own_1gpu)   // opt-in: say so once, so a log shows the switch was read
+                    std::fprintf(stderr, "strata serve: STRATA_SERVE_OWN_BUFFERS is set: one GPU keeps its own prompt buffers "
+                                         "when they fit with 1 GiB to spare (the borrowed cache slots are not used)\n");
                 if ((pf_parts.size() > 1 && own_ok) || (pf_parts.size() == 1 && serve_own_1gpu)) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
