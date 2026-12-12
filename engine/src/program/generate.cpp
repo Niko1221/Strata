@@ -5520,6 +5520,15 @@ int main(int argc, char** argv) {
             o.lookup_max_t = fix.lookup_max_t;
         }
     }
+    {
+        const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, strata::core::Dflash2Drafter::kRows);
+        if (capped != o.lookup_max_t) {
+            std::fprintf(stderr, "strata generate: DFlash2 takes %d rows per round: --lookup-max-t %d is clamped to %d
+",
+                         strata::core::Dflash2Drafter::kRows, o.lookup_max_t, capped);
+            o.lookup_max_t = capped;
+        }
+    }
 #ifdef STRATA_WITH_LOOP
     // --loop-adapter: the batched GDN commit is off (each extra pass replays its own states), so a window cannot be wider than
     // kVerifyMaxT rows: the 12-token lookup default is clamped instead of ending the engine on the first request.
