@@ -44,6 +44,57 @@ int main() {
     CHECK(!parsed.parse("--kv-unknown", "128"));
 
     KvExtPolicy raw{}, policy{};
+    using strata::core::KvExtOptions;
+    using strata::core::kv_ext_traits;
+    CHECK(parsed.resolve("kvarn4", 32768, raw));  // conflicting aliases
+    CHECK(parsed.parse("--kv-tail-tokens", "0") && !parsed.resolve("kvarn4", 32768, raw));
+    CHECK(raw.has_tail && !raw.tail_tokens && raw.has_iterations && raw.iterations == 16);
+    CHECK(!parsed.parse("--k", "") && !parsed.parse("--v", "--kv-tail"));
+    CHECK(!parsed.resolve("q4", 32768, raw) && raw.format == KvExtFormat::Q4_0);
+    CHECK(parsed.resolve("unknown", 32768, raw));
+
+    KvExtOptions sides;
+    CHECK(sides.parse("--v", "q4") && !sides.resolve("int8", 32768, raw));
+    CHECK(raw.format == KvExtFormat::K8V4 && kv_ext_traits(raw.format)->draft_format == KvExtFormat::Int8);
+    CHECK(sides.parse("--v", "int8") && !sides.resolve("k8v4", 32768, raw) && raw.format == KvExtFormat::Int8);
+    sides = {};
+    CHECK(sides.parse("--k", "q4_0") && !sides.resolve("k8v4", 32768, raw) && raw.format == KvExtFormat::Q4_0);
+    CHECK(sides.resolve("int8", 32768, raw));
+    CHECK(sides.parse("--k", "k8v4") && sides.resolve("int8", 32768, raw));
+    CHECK(sides.parse("--k", "kvarn6") && sides.resolve("int8", 32768, raw));
+    CHECK(!sides.resolve("kvarn4", 32768, raw) && raw.format == kv_ext_kvarn_format_for_pair(6, 4));
+    sides = {};
+    CHECK(sides.parse("--v", "kvarn5") && !sides.resolve("kvarn7", 32768, raw));
+    CHECK(raw.format == kv_ext_kvarn_format_for_pair(7, 5));
+    CHECK(sides.parse("--v", "kvarn9") && sides.resolve("kvarn7", 32768, raw));
+
+    unsigned pairs = 0;
+    for (unsigned k = 2; k <= 8; ++k) {
+        for (unsigned v = 2; v <= 8; ++v) {
+            CHECK(sides.parse("--k", "kvarn" + std::to_string(k)));
+            CHECK(sides.parse("--v", "kvarn" + std::to_string(v)));
+            const char* why = sides.resolve("fp16", 32768, raw);
+            CHECK((why == nullptr) == kv_ext_kvarn_pair_compiled(k, v));
+            if (why) continue;
+            ++pairs;
+            CHECK(raw.format == kv_ext_kvarn_format_for_pair(k, v));
+            const auto* traits = kv_ext_traits(raw.format);
+            CHECK(traits && traits->k_bits == k && traits->v_bits == v);
+            CHECK(traits->draft_format == (k <= 4 ? KvExtFormat::Q4_0 : KvExtFormat::Int8));
+            if (k == v) CHECK(raw.format == kv_ext_kvarn_format_for_bits(k));
+            raw.cuda_sm = 75;
+            CHECK(kv_ext_validate_policy(raw, policy) == KvExtPolicyError::None);
+            CHECK(policy.tail_tokens == 128 && policy.iterations == 16);
+        }
+    }
+#if defined(STRATA_KVARN_ALL_PAIRS)
+    CHECK(pairs == 49);
+#elif defined(STRATA_KVARN_K_GE_V)
+    CHECK(pairs == 28);
+#else
+    CHECK(pairs == 17);
+#endif
+    raw = {};
     raw.format = KvExtFormat::Kvarn4;
     raw.max_context = 32768;
     raw.cuda_sm = 75;

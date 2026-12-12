@@ -111,6 +111,8 @@ struct KvExtOptions {
     std::optional<uint32_t> tail, tail_alias, iterations;
     std::optional<std::string> k, v;
     bool parse(std::string_view option, std::string_view value);
+    // Resolve both sides and the requested policy before probing any device.
+    const char* resolve(std::string_view base, int64_t max_context, kernels::KvExtPolicy& raw) const;
 };
 
 const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int64_t max_context,

@@ -24,6 +24,10 @@ function(strata_add_kv_ext_sources target)
   set_source_files_properties(${_precise} PROPERTIES
     COMPILE_OPTIONS "--fmad=false;$<$<NOT:$<BOOL:${MSVC}>>:-Xcompiler=-ffp-contract=off>")
   target_compile_definitions(${target} PUBLIC STRATA_HAS_KV_EXT=1)
+  strata_kv_ext_pair_definitions(${target})
+endfunction()
+
+function(strata_kv_ext_pair_definitions target)
   if(STRATA_KVARN_ALL_PAIRS)
     target_compile_definitions(${target} PUBLIC STRATA_KVARN_ALL_PAIRS=1)
   elseif(STRATA_KVARN_K_GE_V)
@@ -36,6 +40,7 @@ function(strata_add_kv_ext_host_tests)
   add_executable(kv_ext_options_test "${_root}/tests/kv_ext_options_test.cpp" "${_root}/src/core/kv_ext_runtime.cpp")
   target_include_directories(kv_ext_options_test PRIVATE "${_root}/include")
   target_compile_definitions(kv_ext_options_test PRIVATE STRATA_KV_EXT_HOST_ONLY=1)
+  strata_kv_ext_pair_definitions(kv_ext_options_test)
   add_test(NAME kv_ext_options_test COMMAND kv_ext_options_test)
 endfunction()
 

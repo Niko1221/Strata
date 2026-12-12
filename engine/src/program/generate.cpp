@@ -3863,7 +3863,16 @@ int main(int argc, char** argv) {
                 std::printf("%s\"%.*s\"", first ? "" : ",", static_cast<int>(entry.name.size()), entry.name.data());
                 first = false;
             }
-            std::printf("],\"pairs\":[]}\n");
+            std::printf("],\"pairs\":[");
+            first = true;
+            for (unsigned k = 2; k <= 8; ++k) {
+                for (unsigned v = 2; v <= 8; ++v) {
+                    if (!strata::kernels::kv_ext_kvarn_pair_compiled(k, v)) continue;
+                    std::printf("%s\"%u/%u\"", first ? "" : ",", k, v);
+                    first = false;
+                }
+            }
+            std::printf("]}\n");
             return 0;
         }
 #endif
@@ -4163,7 +4172,10 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--k" || a == "--v") {
-            (a == "--k" ? o.kv_ext.k : o.kv_ext.v) = next(a.c_str());
+            if (!o.kv_ext.parse(a, next(a.c_str()))) {
+                std::fprintf(stderr, "strata generate: %s needs a cache type\n", a.c_str());
+                return 2;
+            }
             o.kv_given = true;
         }
         else if (a == "--kv-tail" || a == "--kv-tail-tokens" || a == "--kv-kvarn-iters") {

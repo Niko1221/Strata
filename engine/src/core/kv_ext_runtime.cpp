@@ -24,7 +24,6 @@ using namespace kernels;
 namespace {
 KvExtPolicy extended_policy;
 
-#if !defined(STRATA_KV_EXT_HOST_ONLY)
 const KvExtFormatTraits* base_kv_format(std::string_view name) {
     if (name == "q4") name = "q4_0";
     for (const auto& traits : kKvExtFormats) if (traits.name == name) return &traits;
@@ -51,7 +50,6 @@ const char* resolve_kv_sides(const KvExtOptions& options, const KvExtFormatTrait
     else return "unsupported --k/--v combination (use matching types, int8/q4_0, or two KVarN types)";
     return nullptr;
 }
-#endif
 }
 
 void qsa_set_kv_extended(const KvExtPolicy& policy) { extended_policy = policy; }
@@ -96,6 +94,11 @@ bool kv_ext_tree_requested() {
 
 bool KvExtOptions::parse(std::string_view option, std::string_view value) {
     if (value.empty()) return false;
+    if (option == "--k" || option == "--v") {
+        if (value.starts_with("--")) return false;
+        (option == "--k" ? k : v) = value;
+        return true;
+    }
     uint32_t n = 0;
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
     if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return false;
@@ -104,6 +107,38 @@ bool KvExtOptions::parse(std::string_view option, std::string_view value) {
     else if (option == "--kv-kvarn-iters") iterations = n;
     else return false;
     return true;
+}
+
+const char* KvExtOptions::resolve(std::string_view name, int64_t max_context, KvExtPolicy& raw) const {
+    const auto* found = base_kv_format(name);
+#if defined(STRATA_KV_FP8)
+    constexpr const char* invalid_format = "--kv must be fp16, int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8";
+#else
+    constexpr const char* invalid_format = "--kv must be fp16, int8, q4_0, k8v4 or kvarn2 through kvarn8";
+#endif
+    if (!found) return invalid_format;
+    if (const char* why = resolve_kv_sides(*this, found)) return why;
+#if !defined(STRATA_KV_FP8)
+    if (found->format == KvExtFormat::Fp8)
+        return k || v ? "fp8 cache requires a build with FP8 KV support" : invalid_format;
+#endif
+#if defined(STRATA_HAS_KV_EXT) || defined(STRATA_KV_EXT_HOST_ONLY)
+    if (found->is_kvarn && !kv_ext_kvarn_pair_compiled(found->k_bits, found->v_bits))
+        return found->k_bits < found->v_bits
+            ? "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_ALL_PAIRS=ON)"
+            : "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_K_GE_V=ON or -DSTRATA_KVARN_ALL_PAIRS=ON)";
+#endif
+    if (tail && tail_alias && tail != tail_alias)
+        return "--kv-tail and --kv-tail-tokens disagree";
+    const auto selected_tail = tail ? tail : tail_alias;
+    raw = {};
+    raw.format = found->format;
+    if (max_context > 0 && max_context <= INT32_MAX) raw.max_context = static_cast<uint32_t>(max_context);
+    raw.has_tail = selected_tail.has_value();
+    raw.tail_tokens = selected_tail.value_or(0);
+    raw.has_iterations = iterations.has_value();
+    raw.iterations = iterations.value_or(0);
+    return nullptr;
 }
 
 const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int64_t max_context,
@@ -116,28 +151,13 @@ const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int
 #else
     policy = {};
     qsa_set_kv_extended(policy);
-    if (name == "q4") name = "q4_0";
-    const auto* found = base_kv_format(name);
+    KvExtPolicy raw{};
+    if (const char* why = options.resolve(name, max_context, raw)) return why;
+    const auto* found = kv_ext_traits(raw.format);
+    name = found->name;
     constexpr auto fp8 = KvExtFormat::Fp8;
 #if defined(STRATA_KV_FP8)
-    constexpr const char* invalid_format = "--kv must be fp16, int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8";
-#else
-    constexpr const char* invalid_format = "--kv must be fp16, int8, q4_0, k8v4 or kvarn2 through kvarn8";
-#endif
-    if (!found) return invalid_format;
-    if (const char* why = resolve_kv_sides(options, found)) return why;
-    name = found->name;
-#if defined(STRATA_KV_FP8)
     kv_set_fp8(found->format == fp8);
-#else
-    if (found->format == fp8)
-        return options.k || options.v ? "fp8 cache requires a build with FP8 KV support" : invalid_format;
-#endif
-#if defined(STRATA_HAS_KV_EXT)
-    if (found->is_kvarn && !kv_ext_kvarn_pair_compiled(found->k_bits, found->v_bits))
-        return found->k_bits < found->v_bits
-            ? "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_ALL_PAIRS=ON)"
-            : "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_K_GE_V=ON or -DSTRATA_KVARN_ALL_PAIRS=ON)";
 #endif
     // KVarN has no legacy target pools. For an overlay preserve the target
     // format even when its draft uses a different representation (K8V4).
@@ -154,16 +174,6 @@ const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int
     qsa_set_kv_resident(resident);
     if (!(found->is_kvarn || options.tail || options.tail_alias || options.iterations)) return nullptr;
 
-    if (options.tail && options.tail_alias && options.tail != options.tail_alias)
-        return "--kv-tail and --kv-tail-tokens disagree";
-    const auto tail = options.tail ? options.tail : options.tail_alias;
-    KvExtPolicy raw{};
-    raw.format = found->format;
-    if (max_context > 0 && max_context <= INT32_MAX) raw.max_context = static_cast<uint32_t>(max_context);
-    raw.has_tail = tail.has_value();
-    raw.tail_tokens = tail.value_or(0);
-    raw.has_iterations = options.iterations.has_value();
-    raw.iterations = options.iterations.value_or(0);
     const auto& g = kCompiledGeometry;
 #if defined(STRATA_HAS_KV_EXT)
     raw.streaming = raw.max_context && qsa_kv_streams(g, raw.max_context);
