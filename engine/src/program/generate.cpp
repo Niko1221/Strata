@@ -254,6 +254,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include "strata/core/token_mask.hpp"
 #include <fstream>
 #include <sstream>
 #include <exception>
@@ -17643,7 +17644,11 @@ int main(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
+#if defined(STRATA_GPU_METAL)
                         "tail_role_token=%lld vram_elastic=%d "
+#else
+                        "tail_role_token=%lld vram_elastic=%d token_mask=2 "
+#endif
 #ifdef STRATA_WITH_LOOP
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
 #else
@@ -20732,6 +20737,8 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            bool req_mask = false;    // mask=1: serve/constrain.py answers MQ before every verify window (token_mask.hpp)
+            bool req_nospec = false;  // nospec=1: disable speculative drafting for this request only (T=1)
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -20803,6 +20810,8 @@ int main(int argc, char** argv) {
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
+                    else if (key == "mask") req_mask = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "nospec") req_nospec = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -23685,6 +23694,7 @@ int main(int argc, char** argv) {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
+                if (req_mask) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
                 if (host_res.empty() || !pending.empty() ||
@@ -23942,6 +23952,9 @@ int main(int argc, char** argv) {
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
+            static const bool mask_stats = std::getenv("STRATA_MASK_STATS") != nullptr;
+            int64_t mk_exch = 0, mk_asked = 0, mk_rows = 0, mk_take = 0;
+            double mk_ms = 0.0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
@@ -23962,7 +23975,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : req_mask ? "a JSON response format (token mask)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -24832,6 +24846,10 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+            bool gm_on = false;
+            std::vector<uint32_t> gm_words;
+            std::vector<int32_t> gm_cut;
+            int gm_rows = 0;
 #ifdef STRATA_WITH_LOOP
             if (req_la.loaded() && !pl_ran && !cancelled &&
                 !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
@@ -24988,15 +25006,70 @@ int main(int argc, char** argv) {
                 }
                 int T_mtp = T;
                 T += chain_n;
-                const bool timed_round = !first_window;
-                const Clock::time_point round0 = Clock::now();
-                if (p + T > o.max_context) break;
+                if (req_nospec && !merged) {
+                    T = 1;
+                    T_mtp = 1;
+                    chain_n = 0;
+                    from_sfx = false;
+                }
                 window[0] = x;
                 for (int i = 1; i < T_mtp; ++i)
                     window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
                                          : from_sfx ? sbuf[(size_t) i - 1]
                                                     : drafts[(size_t) i - 1];
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                if (!gm_cut.empty() && !merged) {
+                    for (int i = 1; i < T; ++i) {
+                        bool hit_cut = false;
+                        for (const int32_t c : gm_cut) hit_cut = hit_cut || window[(size_t) i] == c;
+                        if (!hit_cut) continue;
+                        if (i < T_mtp) chain_n = 0;
+                        else chain_n = i - T_mtp + 1;
+                        T = i + 1;
+                        T_mtp = std::min(T_mtp, T);
+                        break;
+                    }
+                }
+                gm_on = false;
+                gm_words.clear();
+                gm_cut.clear();
+                gm_rows = 0;
+                const Clock::time_point mq0 = Clock::now();
+                int mq_asked = 1;
+                if (req_mask) {
+                    std::printf("MQ");
+                    for (int i = 1; i < T; ++i) std::printf(" %d", (int) window[(size_t) i]);
+                    std::printf("\n");
+                    std::fflush(stdout);
+                    mq_asked = T;
+                    std::string gm_line, gm_err;
+                    if (!next_line(gm_line)) { finish = "cancel"; break; }
+                    if (gm_line == "MA") {
+                        finish = stop_req.load() ? "cancel" : "mask_error";
+                        if (!stop_req.load()) std::fprintf(stderr, "strata mask abort: generation ended before sampling\n");
+                        break;
+                    }
+                    if (!strata::core::mask_parse_reply_rows(gm_line, gm_on, gm_rows, gm_words, gm_cut, gm_err)) {
+                        std::fprintf(stderr, "strata serve: %s; the request ends\n", gm_err.c_str());
+                        finish = "mask_error";
+                        break;
+                    }
+                    if (stop_req.load()) { finish = "cancel"; break; }
+                    if (gm_on && T > gm_rows) {
+                        T = gm_rows;
+                        T_mtp = std::min(T_mtp, T);
+                        chain_n = std::max(0, T - T_mtp);
+                    }
+                }
+                if (req_mask && mask_stats) {
+                    ++mk_exch;
+                    mk_asked += mq_asked;
+                    mk_rows += gm_on ? gm_rows : 0;
+                    mk_ms += std::chrono::duration<double, std::milli>(Clock::now() - mq0).count();
+                }
+                const bool timed_round = !first_window;
+                const Clock::time_point round0 = Clock::now();
+                if (p + T > o.max_context) break;
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -25171,6 +25244,14 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 tr("window", p, T);
+                const int64_t gm_n_words = gm_on && gm_rows > 0 ? (int64_t) gm_words.size() / gm_rows : 0;
+                ver.set_token_mask(gm_on ? gm_words.data() : nullptr, gm_on ? gm_n_words : 0,
+                                   gm_on ? gm_rows : 1);
+                struct TokenMaskGuard {
+                    strata::core::Verifier* v;
+                    bool on;
+                    ~TokenMaskGuard() { if (on) v->set_token_mask(nullptr, 0); }
+                } tmask_guard{&ver, gm_on};
                 const Clock::time_point tw0 = Clock::now();
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
@@ -25244,6 +25325,7 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                a = strata::core::mask_cut_accepted(outv.data(), a, gm_cut);
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -25321,6 +25403,7 @@ int main(int argc, char** argv) {
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
+                    if (req_mask && mask_stats) mk_take += a + 1;
                     if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
@@ -25619,6 +25702,13 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+            if (mask_stats && mk_exch > 0) {
+                const double w = (double) mk_exch;
+                std::fprintf(stderr, "strata mask stats: %lld MQ exchanges, avg rows asked %.2f, avg rows back %.2f, "
+                                     "avg adopted %.2f, MQ round-trip %.2f ms\n",
+                             (long long) mk_exch, (double) mk_asked / w, (double) mk_rows / w, (double) mk_take / w,
+                             mk_ms / w);
+            }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

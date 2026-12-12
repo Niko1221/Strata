@@ -17,6 +17,7 @@
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/token_mask.hpp"
 #include "strata/core/tap_plan.hpp"
 #if defined(STRATA_VERIFY_HGL)
 #include "strata/core/host_graph_launch.hpp"
@@ -885,6 +886,7 @@ Verifier::~Verifier() {
     if (tap_ev_) cudaEventDestroy(tap_ev_);
     if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (d_tmask_) cudaFree(d_tmask_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -5481,8 +5483,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
+    // ---- Constrained decoding (token_mask.hpp): device-side bitmask applied to head_logits_ BEFORE sampling.
+    // 1. Fail closed immediately on an empty mask (CPU popcount over [0, n_vocab_) takes ~2 us).
+    // 2. Materialize full FP32 head logits (critical on v0.2.29 q4_lite greedy / bitplane / split-head paths).
+    // 3. Upload compact bitmask (31 KB/row) and mask disallowed logits to kMaskedLogit on GPU (zero D2H on normal path).
+    const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
+    const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;
+    if (tmask_on) {
+        if (tmask_words_ <= 0) {
+            err = "verify: the token mask allows no token (row 0)";
+            return false;
+        }
+        for (int t = 0; t < tmask_rows; ++t) {
+            if (strata::core::mask_count_allowed(tmask_ + (int64_t) t * tmask_words_, tmask_words_, n_vocab_) == 0) {
+                err = "verify: the token mask allows no token (row " + std::to_string(t) + ")";
+                return false;
+            }
+        }
+        ensure_full_logits(T, false);
+        ensure_head_logits(T);
+        const int64_t need_words = (int64_t) tmask_rows * tmask_words_;
+        if (d_tmask_cap_words_ < need_words) {
+            if (d_tmask_ != nullptr) {
+                cudaFree(d_tmask_);
+                d_tmask_ = nullptr;
+                d_tmask_cap_words_ = 0;
+            }
+            if (cudaMalloc((void**) &d_tmask_, (size_t) need_words * sizeof(uint32_t)) != cudaSuccess) {
+                err = "verify: allocating device token mask failed";
+                return false;
+            }
+            d_tmask_cap_words_ = need_words;
+        }
+        if (cudaMemcpyAsync(d_tmask_, tmask_, (size_t) need_words * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify: uploading device token mask failed";
+            return false;
+        }
+        apply_token_mask(head_logits_, tmask_rows, (int) n_vocab_, d_tmask_, tmask_words_,
+                         strata::core::kMaskedLogit, cs_);
+    }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    const bool did_head_sample = head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr);
+    if (did_head_sample) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
@@ -5522,6 +5565,41 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
+        }
+    }
+    if (tmask_on) {
+        if (!did_head_sample) {
+            SamplerParams msp = sampling_;
+            msp.counter = (uint64_t) pos0;
+            sample_tokens(head_logits_, tmask_rows, (int) n_vocab_, hist_d_, hist_len_, msp, m_out_, cs_);
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: the masked head sampling failed";
+                return false;
+            }
+        }
+        // Hard invariant guard: never emit a token outside the mask (e.g. inverse-CDF rounding or NaN logit).
+        volatile int32_t* o = (volatile int32_t*) h_out_;
+        for (int t = 0; t < tmask_rows; ++t) {
+            const uint32_t* row_mask = tmask_ + (int64_t) t * tmask_words_;
+            if (strata::core::mask_allows(row_mask, tmask_words_, o[t])) continue;
+            tmask_row_.resize((size_t) n_vocab_);
+            if (cudaMemcpy(tmask_row_.data(), head_logits_ + (size_t) t * (size_t) n_vocab_,
+                           (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "verify: reading head logits for masked argmax fallback failed";
+                return false;
+            }
+            const int32_t best = strata::core::mask_argmax(tmask_row_.data(), n_vocab_, row_mask, tmask_words_);
+            if (best < 0) {
+                err = "verify: the token mask allows no token (row " + std::to_string(t) + ")";
+                return false;
+            }
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "strata serve: token mask: row %d: sampler picked %d outside mask; took %d\n",
+                             t, (int) o[t], (int) best);
+            }
+            o[t] = best;
         }
     }
     if (measure) {

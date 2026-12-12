@@ -223,6 +223,22 @@ public:
     /// picks are discarded - a prompt read through windows commits every token - so they cost no sampler launch
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
+    /// Serve's constrained decoding (token_mask.hpp): the next run() masks every head logit of row t outside mask
+    /// row t (words + t * n_words) to kMaskedLogit on the device BEFORE the request's sampler runs, after ensuring
+    /// full FP32 head logits are materialized (for q4_lite bitplane/split heads). Fails closed if any row allows 0
+    /// tokens. Cleared to nullptr after the window. `words` must stay alive until run() returns.
+    void set_token_mask(const uint32_t* words, int64_t n_words, int rows = 1) {
+        tmask_ = words;
+        tmask_words_ = n_words;
+        tmask_rows_ = words != nullptr ? (rows > 0 ? rows : 1) : 0;
+        if (next_) next_->set_token_mask(words, n_words, rows);
+    }
+    const uint32_t* tmask_ = nullptr;
+    int64_t tmask_words_ = 0;
+    int tmask_rows_ = 0;
+    uint32_t* d_tmask_ = nullptr;
+    int64_t d_tmask_cap_words_ = 0;
+    std::vector<float> tmask_row_;    // rare fallback host copy of 1 row if inverse-CDF rounds outside mask
 
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
