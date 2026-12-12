@@ -113,6 +113,8 @@ strata launch --show-key
 | `--output human\|json` | Output format. |
 | `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). |
 
+**Qwen4 text chats with several slots (opt-in).** Set `STRATA_Q4_TEXT_BATCH=1` in the serving process's environment to keep text requests on the batch path even when they arrive one at a time. This gives alternating chats separate slots for their reusable prompt state. The setting is off by default, applies only to `strata-q4-lite` with more than one effective slot, and leaves picture routing unchanged. The batch path can have different single-chat decode performance from the solo path.
+
 Presets are small files in `launch-presets/` beside the profiles folder. A run uses the shared profile `launch-<name>` and the shared
 tuning presets (`strata presets`), so the app sees them too.
 

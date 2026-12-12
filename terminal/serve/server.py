@@ -2375,7 +2375,11 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
-                    solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                    # Opt-in prototype: seed the per-slot text caches even when requests arrive one at a time.
+                    q4_text_batch = (getattr(self, "q4s_engine", False) and self.batch > 1 and not embeddings
+                                     and not (sampling or {}).get("strata_hy4_images")
+                                     and os.environ.get("STRATA_Q4_TEXT_BATCH") == "1")
+                    solo = alone and not q4_text_batch and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
