@@ -2,6 +2,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
+#include "conversation_kv_layout.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
 #include <cuda_runtime.h>
@@ -22,13 +23,7 @@
 #include <vector>
 
 namespace strata::core {
-namespace {
-struct Layout {
-    int format;
-    int64_t cells, pooled_rows, page_size;
-    size_t data, scales, pooled, value_data, value_scales;
-};
-
+namespace conversation_detail {
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
     if (upto < 0 || upto > st.max_cells || upto > std::numeric_limits<int64_t>::max() - (page - 1)) {
@@ -90,7 +85,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     return true;
 }
 
-std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+std::array<void*, 5> pools(const QsaState& st, bool resident) {
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
@@ -127,6 +122,15 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     }
     return true;
 }
+
+} // namespace conversation_detail
+namespace {
+using conversation_detail::Layout;
+using conversation_detail::layout;
+using conversation_detail::pools;
+using conversation_detail::transfer;
+using conversation_detail::valid;
+using conversation_detail::valid_extent;
 
 // STRATA_PARK_VRAM_MIB=N (with STRATA_PARK_ASYNC): a park also keeps the whole K/V of its image in VRAM, in a slot
 // of its own, while the slots' total stays within N MiB; a restore of that image copies from the slot device to
@@ -268,7 +272,9 @@ bool park_trace_on() {
     return on;
 }
 
-bool transfer(void* dst, const void* src, size_t n, std::string& error) {
+} // namespace
+
+bool conversation_detail::transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
     // Default handles both device allocations and device-mapped host pool aliases.
@@ -278,6 +284,7 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
+namespace {
 // STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
 // in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
 // zero-filling resize() plus per-segment synchronous CUDA/WDDM copy calls.
@@ -401,6 +408,7 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
+    if (st.extended) return kv_ext_snapshot_bytes(image, st, g, upto, index, bytes, error);
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -425,6 +433,7 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
                           int64_t unchanged_tokens, size_t* reused_bytes) {
+    if (st.extended) return kv_ext_snapshot_capture(image, st, g, upto, index, error, unchanged_tokens, reused_bytes);
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -544,6 +553,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
 
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
+    if (st.extended) return kv_ext_snapshot_validate(image, st, g, upto, index, error);
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -631,6 +641,10 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error, bool queued) {
+    if (from.extended || to.extended) {
+        error = "conversation snapshot: direct copy is unsupported for extended KV";
+        return false;
+    }
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
@@ -671,6 +685,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
+    if (st.extended) return kv_ext_snapshot_restore(image, st, g, upto, upto, index, error);
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
@@ -714,6 +729,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         error = "conversation snapshot: prefix beyond the captured K/V";
         return false;
     }
+    if (st.extended) return kv_ext_snapshot_restore(image, st, g, captured, upto, index, error);
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
@@ -1003,6 +1019,7 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
 
 bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error) {
+    if (st.extended) return kv_ext_snapshot_source(out, st, g, upto, index, error);
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     SessionKvSource s;
@@ -1023,6 +1040,10 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+    if (st.extended || image.format == kExtendedConversationKv) {
+        error = "conversation snapshot: legacy verification is unsupported for extended KV";
+        return false;
+    }
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;

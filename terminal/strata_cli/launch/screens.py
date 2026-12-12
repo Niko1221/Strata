@@ -619,6 +619,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
+                s.kv_tail = s.kv_kvarn_iters = None
                 s.extra = {}
             r = next(x for x in self.rows if row_key(x) == cur.key)
             if r.verdict == "no":
@@ -682,6 +683,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
+                s.kv_tail = s.kv_kvarn_iters = None
                 s.extra = {}
             self.ctx.picked_in_list = False
             self._own_plan = (plan, sel)
@@ -1045,6 +1047,8 @@ class ContextScreen(Base):
         if s.family == "inkling-2-mini":
             from strata_control import inkling_fit
             return tokens * inkling_fit.KV_GB_PER_TOKEN
+        if s.family == S.QWEN4_FAMILY and S.extended_kv(s):
+            return cat.kv_gb(tokens, self.kv(), s.family, tail=s.kv_tail)
         return cat.kv_gb(tokens, self.kv())
 
     def on_mount(self) -> None:
@@ -1062,8 +1066,13 @@ class ContextScreen(Base):
         items = []
         sel = 0
         sizes = cat.contexts_for(s.family, s.model)
+
+        def memory(tokens):
+            if s.family == S.QWEN4_FAMILY and S.extended_kv(s) and (s.kv_tail or 0) > tokens:
+                return "tail too long"
+            return f"+{self._kv_gb(tokens):.1f} GB"
+
         for i, c in enumerate(sizes):
-            kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
@@ -1071,11 +1080,11 @@ class ContextScreen(Base):
                 note, style = "tight on this computer", WARN
             elif c > 262144:
                 note, style = "experimental: rope scaling", WARN
-            items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
+            items.append(Item([S.context_label(c), S.words_for(c), memory(c), Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
         if s.context and s.context not in sizes:
-            items.append(Item([S.context_label(s.context), S.words_for(s.context), f"+{self._kv_gb(s.context):.1f} GB",
+            items.append(Item([S.context_label(s.context), S.words_for(s.context), memory(s.context),
                                Cell("your own size", "")], key=s.context))
             sel = len(items) - 1
         items.append(Item(["Custom…"], key="custom"))
@@ -1144,6 +1153,7 @@ class ContextScreen(Base):
         order = ["int8", "q4_0"]
         cur = s.kv or "int8"
         s.kv = order[(order.index(cur) + 1) % len(order)] if cur in order else "int8"
+        s.kv_kvarn_iters = None
         self.build()
         self.paint()
 

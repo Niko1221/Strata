@@ -8,6 +8,18 @@
 #include <vector>
 
 int main() {
+    // A STOP racing a failed final wait must not hide the error, even though
+    // all input rows were submitted and the commit event is no longer pending.
+    using strata::core::serve_prompt_cancelled;
+    assert(!serve_prompt_cancelled(true, false, true));
+    assert(!serve_prompt_cancelled(true, false, false));
+    assert(serve_prompt_cancelled(true, true, true));
+    assert(serve_prompt_cancelled(true, true, false));
+    for (bool stopped : {false, true}) {
+        assert(serve_prompt_cancelled(false, stopped, true));
+        assert(!serve_prompt_cancelled(false, stopped, false));
+    }
+
     int cases = 0;
     // Independent reference: the existing emission loop, including its budget and EOS rules.
     for (int accepted = 1; accepted <= 16; ++accepted)
