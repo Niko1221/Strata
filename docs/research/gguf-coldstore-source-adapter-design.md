@@ -626,3 +626,16 @@ The existing `ink_cold_source_test` now also exercises the ring/scheduler bounda
 ### Explicitly not complete
 
 This is an isolated infrastructure prototype, not runner integration. It is not yet constructed by `GgufAdapter` or `ink_runner.cuh`; no expert is yet assigned to a cold tier, and no CPU M=1 or CUDA ping-pong consumer uses it. The tests still do not open a real GGUF fixture or validate the actual adapter's shard lifetime and source offsets. No compilation, CTest, MSI, CI, GPU, parity or performance run has been performed for this prototype. Keep it off the runtime path until those validations and the consumer error-propagation changes are complete.
+
+
+## 24. Adapter-owned store lifetime and stable expert keys
+
+The implementation branch now connects the prototype to `GgufAdapter` at the ownership/API layer:
+
+- `GgufAdapter` owns an `InkGgufColdStore` member declared after its `GgufModel`. C++ reverse member destruction therefore stops and joins the store's reader workers before destroying the model and its shards.
+- `open_into()` explicitly resets any previous store before replacing the model, preventing a queued callback from retaining a pointer to a destroyed `GgufModel`.
+- `open_cold_store()` gathers actual shard file sizes, builds descriptors using the adapter's own tensor metadata and expert scales, and installs a read callback against the stable `GgufModel` pointee.
+- Descriptor vector indices preserve the existing linear key `layer * n_experts + expert`. NVFP4-to-SF4 conversion-dependent experts retain empty descriptor entries and stay on the resident/repack path; requesting such a key is rejected by the store.
+- The adapter validates that layer expert counts agree and that the linear key range fits the store's `int` key contract.
+
+This is still not runner activation. The adapter's open method currently builds descriptors for raw GGUF expert bodies without deciding whether a particular CUDA consumer supports both tensor type IDs. The runner must apply `ink_gguf_has_gpu_kernel(gu_type)` and `ink_gguf_has_gpu_kernel(dn_type)` before selecting a key for cold service. The new API also has not yet been compiled or exercised against a real GGUF fixture.
