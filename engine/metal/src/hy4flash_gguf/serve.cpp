@@ -130,7 +130,12 @@ void say_err(const std::string& what) {
 }  // namespace
 
 int run(int argc, char** argv) {
-    // Before anything, and before a device exists: an environment that would change the arithmetic is refused
+    constexpr std::string_view value_options[] = {"--prefill-chunk"};
+    if (const char* flag = unsupported_kv_option(argc, argv, value_options)) {
+        std::fprintf(stderr, "strata hy4_flash: %s is unavailable for this model\n", flag);
+        return 2;
+    }
+    // Before a device exists: an environment that would change the arithmetic is refused
     // rather than honoured silently. The offline driver does the same; a second entry point that skipped it
     // would be a way in for exactly the switches this engine is frozen against.
     if (const std::string bad = strata::hy4_flash::rejected_env(); !bad.empty()) {

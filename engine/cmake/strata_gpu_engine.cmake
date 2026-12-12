@@ -7,6 +7,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/strata_kv_ext.cmake")
 
 # the GPU engine of the CUDA and HIP builds (strata_core, strata_kernels, strata_prefill, strata_engine, strata, the Qwen3.6 engine and their tests): shared by both backends
 macro(strata_gpu_engine)
+if(STRATA_BUILD_TESTS)
+  strata_add_kv_ext_host_tests()
+endif()
 if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
   target_sources(strata-plan PRIVATE src/core/kv_ext_runtime.cpp)
   target_compile_definitions(strata-plan PRIVATE STRATA_KV_EXT_HOST_ONLY=1)
