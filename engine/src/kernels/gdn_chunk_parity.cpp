@@ -18,6 +18,8 @@
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/kernels.hpp"
 
+#include "strata/core/geometry.hpp"
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
@@ -36,7 +38,43 @@
 
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+// the kernels take their shape from the COMPILED geometry (as gdn_chunk.cu does, via the same constants) -
+// the test allocates and indexes with those numbers too, so it runs on any -DSTRATA_GEOMETRY build
+// (flash_next: the V100 numbers this test was written with; q4_lite: 32 v-heads, C = 8192; ...).  The old
+// hardcoded S=128/HK=16/HV=48/C=10240 made every GPU path disagree with the host reference by the same
+// large margin on a differently-shaped build - the failure mode is "all GPU rows identical, ref rows off",
+// which is how a shape mismatch announces itself here.
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size,
+              HK = (int) strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = (int) strata::core::kCompiledGeometry.ssm_v_heads,
+              C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
+constexpr int CH = 64;   // the chunked path's chunk length, as gdn_chunk.cu
+
+// #8467: the kkt kernel's two tile layouts, as a host mirror of gdn_chunk.cu's arithmetic.  The padded
+// layout spreads shared banks with a +1-column row pad; the no-pad layout (HIP's, now also the
+// small-opt-in devices') spreads them by XOR-ing the low 5 column bits with the row instead.  What makes
+// the swizzle safe is that it is a PERMUTATION inside each row: the kkt dot loops walk i over a row's S
+// columns for a fixed (t, s) pair, so any per-row bijection re-pairs nothing - this check pins it.
+template <bool NOPAD>
+int kkt_index(int row, int col) {
+    const int sp = NOPAD ? S : (S + 1);
+    return row * sp + (NOPAD ? (col ^ (row & 31)) : col);
+}
+
+template <bool NOPAD>
+bool kkt_layout_is_row_bijection() {
+    const int sp = NOPAD ? S : (S + 1);
+    std::vector<char> seen((size_t) CH * sp, 0);
+    for (int row = 0; row < CH; ++row) {
+        for (int col = 0; col < S; ++col) {
+            const int idx = kkt_index<NOPAD>(row, col);
+            if (idx < row * sp || idx >= row * sp + S) return false;   // lands inside the row's S slots
+            if (seen[idx]) return false;                               // ...and hits each slot once
+            seen[idx] = 1;
+        }
+    }
+    return true;
+}
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -263,16 +301,27 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else { std::fprintf(stderr, "usage: gdn_chunk_parity [--selftest]\n"); return 2; }
     }
+    // #8467: the swizzle must be a per-row bijection for BOTH layouts, or the kkt dot products would
+    // silently pair the wrong columns (the no-pad layout's bank spread comes entirely from the XOR).
+    if (!kkt_layout_is_row_bijection<false>() || !kkt_layout_is_row_bijection<true>()) {
+        std::fprintf(stderr, "gdn_chunk_parity: kkt tile layout arithmetic is not a per-row bijection\n");
+        return 1;
+    }
+    std::printf("gdn_chunk_parity: kkt tile layouts are per-row bijections (padded + no-pad XOR)\n");
     {
-        // the kkt stage needs 2*64*129 floats (66 KB) of dynamic shared memory: a card whose opt-in limit is lower
-        // (Pascal: 48 KB) cannot launch it, and the engine dispatch never selects the chunked path there
+        // the padded kkt tile needs 2*64*129 floats (66,048 B); the no-pad XOR tile needs exactly
+        // 2*64*128 (65,536 B).  The engine dispatch now picks per device (gdn_chunk.cu), so the test only
+        // skips when even the no-pad tile does not opt in (Pascal: 48 KB - the engine never selects the
+        // chunked path there either).  Say which layout this card takes, so the numbers are attributable.
         int dev = 0, smem = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        if (smem < 2 * 64 * 129 * 4) {
-            std::printf("gdn_chunk_parity: the card's shared-memory opt-in (%d B) is below the kkt stage's need, skipped\n", smem);
+        if (smem < 2 * 64 * S * 4) {
+            std::printf("gdn_chunk_parity: the card's shared-memory opt-in (%d B) is below even the no-pad kkt tile's need, skipped\n", smem);
             return 77;
         }
+        std::printf("gdn_chunk_parity: opt-in %d B -> the FMA chunk runs the %s tile layout\n", smem,
+                    smem >= 2 * 64 * (S + 1) * 4 ? "padded" : "no-pad XOR");
     }
     if (!strata::prefill::gdn_chunk_available())
         std::printf("note: not a V100 (cc 7.0) - the parity still runs; the engine dispatch keeps the recurrence\n");
