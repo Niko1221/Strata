@@ -683,6 +683,16 @@ static void width_parity(const Stream& stream) {
         CHECK(device.state.get_one().committed_end == rows && device.state.get_one().status == 0);
         CHECK(expected_k == device.kr.get() && expected_v == device.vr.get());
 
+        Cache split(rows, 0, 128, 16, stream, format);
+        uint32_t pos = 0, epoch = 1;
+        for (uint32_t end : {127u, 257u, rows}) {
+            eager_append(split, {pos, end, epoch++}, {kc.ptr + pos * stride, vc.ptr + pos * stride}, stream);
+            pos = end;
+        }
+        stream.sync();
+        verify_exact(split, k, v, rows, epoch);
+        CHECK(expected_k == split.kr.get() && expected_v == split.vr.get());
+
         for (uint16_t invalid : {uint16_t{0x7c00}, uint16_t{0x7e00}}) {
             const auto source = invalid == 0x7c00 ? kc.ptr : vc.ptr;
             CUDA(cudaMemcpy(source + stride, &invalid, sizeof(invalid), cudaMemcpyHostToDevice));

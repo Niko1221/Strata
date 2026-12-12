@@ -675,7 +675,7 @@ void extended_kv_zero_qsa_stage() {
     qsa_set_kv_extended({});
 }
 
-void extended_kv_roundtrip(KvExtFormat format) {
+void extended_kv_roundtrip(KvExtFormat format, uint32_t tail_tokens = 128) {
     const auto id = static_cast<uint32_t>(format);
     const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
     const bool records = k_bits != 0;
@@ -687,14 +687,31 @@ void extended_kv_roundtrip(KvExtFormat format) {
     KvExtPolicy policy;
     policy.format = format;
     policy.max_context = capacity;
-    policy.tail_tokens = records ? 128 : 2048;
+    policy.tail_tokens = records ? tail_tokens : 2048;
     policy.rewind_horizon = 128;
     policy.iterations = records ? 16 : 0;
-    qsa_set_kv_q4(records || format == KvExtFormat::Q4_0);
-    qsa_set_kv_int8(format == KvExtFormat::Int8 || format == KvExtFormat::Fp8);
+    const auto storage = records ? kv_ext_traits(format)->draft_format : format;
+    qsa_set_kv_q4(storage == KvExtFormat::Q4_0);
+    qsa_set_kv_int8(storage == KvExtFormat::Int8 || storage == KvExtFormat::Fp8);
     qsa_set_kv_hybrid(format == KvExtFormat::K8V4);
     kv_set_fp8(format == KvExtFormat::Fp8);
     qsa_set_kv_extended(policy);
+    if (std::string_view(kGeometryName) == "q4_lite" && (records || format == KvExtFormat::K8V4)) {
+        int device = 0;
+        cuda_check(cudaGetDevice(&device));
+        KvExtOptions opts;
+        check(opts.parse("--k", records ? "kvarn" + std::to_string(k_bits) : "int8") &&
+              opts.parse("--v", records ? "kvarn" + std::to_string(v_bits) : "q4_0") &&
+              opts.parse("--kv-tail", std::to_string(policy.tail_tokens)), "parse both cache sides and tail");
+        std::string base = "fp16";
+        KvExtPolicy configured{};
+        check(!configure_kv_ext(base, opts, capacity, 0, device, {}, {}, configured) &&
+              base == kv_ext_traits(format)->name && configured.format == format &&
+              configured.tail_tokens == policy.tail_tokens && configured.iterations == policy.iterations &&
+              qsa_kv_extended() && qsa_kv_hybrid() == (format == KvExtFormat::K8V4) &&
+              qsa_kv_q4() == (storage == KvExtFormat::Q4_0) && qsa_kv_int8() == (storage == KvExtFormat::Int8),
+              "configured target and draft flags match the selected pair");
+    }
     QsaState st;
     void* arena = nullptr;
     const auto bytes = qsa_state_bytes(g, capacity, KvPoolRole::Target);
@@ -792,6 +809,23 @@ void extended_kv_roundtrip(KvExtFormat format) {
         return hash;
     };
     const auto original_hash = kv_hash();
+    if (k_bits != v_bits) {
+        auto reversed = saved;
+        auto meta = view.metadata;
+        meta.format = static_cast<uint32_t>(kv_ext_kvarn_format_for_pair(v_bits, k_bits));
+        std::swap(meta.k_body, meta.v_body);
+        std::swap(reversed.k, reversed.v);
+        check(reversed.k_scale.visit(0, sizeof(meta), [&](uint8_t* bytes, size_t n, size_t at) {
+            std::memcpy(bytes, reinterpret_cast<const uint8_t*>(&meta) + at, n);
+            return true;
+        }), "reverse the snapshot widths");
+        ExtendedKvView other;
+        check(other.bind(reversed, end) && !conversation_kv_restore(reversed, st, g, end, true, error) &&
+              error.find("image policy differs") != std::string::npos &&
+              !conversation_kv_restore_prefix(reversed, st, g, end, prefix_end, true, error) &&
+              error.find("image policy differs") != std::string::npos && kv_hash() == original_hash,
+              "a valid reversed pair cannot replace full or prefix state");
+    }
     // The next free slot and the first live slot lie on opposite sides of a
     // ring wrap in the grouped fixture. Only the live slot changes the hash.
     if (end - from < x.layout.ring_capacity) {
@@ -945,7 +979,10 @@ int main() {
     extended_kv_capability();
     extended_kv_zero_qsa_stage();
     for (uint32_t bits = 2; bits <= 8; ++bits) extended_kv_roundtrip(kv_ext_kvarn_format_for_bits(bits));
-    extended_kv_roundtrip(kv_ext_kvarn_format_for_pair(6, 4));
+    for (auto [k, v] : {std::pair{6u, 4u}, std::pair{7u, 5u}, std::pair{8u, 6u}, std::pair{4u, 6u}}) {
+        if (!kv_ext_kvarn_pair_compiled(k, v)) continue;
+        for (uint32_t tail : {0u, 128u}) extended_kv_roundtrip(kv_ext_kvarn_format_for_pair(k, v), tail);
+    }
     for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})
         extended_kv_roundtrip(format);
 #endif

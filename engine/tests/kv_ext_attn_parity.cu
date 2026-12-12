@@ -651,7 +651,7 @@ void parity(bool sanitizer, bool has_tc) {
         const auto name = format_name(fmt);
         Stats sm, mma;
         for (int t : {0, 128, 512, 2048}) {
-            if ((!original || sanitizer) && t != 128 && t != 2048) continue;
+            if (!kvarn && !t) continue;  // Zero-tail legacy caches use ordinary attention.
             const std::vector<int> boundary = sanitizer ? std::vector<int>{127, 128, 129, 255, 256, 257, 384, 385}
                 : std::vector<int>{0, 1, 3, 4, 15, 16, 127, 128, 129, 255, 256, 257, 383, 384, 385};
             for (int p : boundary) {

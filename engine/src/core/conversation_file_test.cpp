@@ -182,10 +182,7 @@ int main() {
         check(g.size() == kGoldenSize && h == kGoldenHash, "golden: the fixed sample's file bytes are unchanged");
     }
     using namespace strata::kernels;
-    for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4,
-                        KvExtFormat::Kvarn2, KvExtFormat::Kvarn3, KvExtFormat::Kvarn4, KvExtFormat::Kvarn5,
-                        KvExtFormat::Kvarn6, KvExtFormat::Kvarn7, KvExtFormat::Kvarn8,
-                        kv_ext_kvarn_format_for_pair(6, 4), kv_ext_kvarn_format_for_pair(4, 6)}) {
+    auto roundtrip = [&](KvExtFormat format, uint32_t tail) {
         const uint32_t k_bits = kv_ext_kvarn_k_bits((uint32_t) format), v_bits = kv_ext_kvarn_v_bits((uint32_t) format);
         const bool records = k_bits != 0;
         const uint32_t end = records ? 665 : 2713;
@@ -200,14 +197,15 @@ int main() {
         m.record_version = records ? kv_ext_kvarn_record_version : 0u;
         m.format = (uint32_t) format;
         m.basis = format == KvExtFormat::K8V4 ? 2 : 3; m.iterations = records ? 16 : 0;
-        m.tail = records ? 128 : 2048;
+        m.tail = tail;
         m.rewind = 128;
         m.group = records ? 128 : 0;
-        m.end = end; m.sealed = records ? 512 : 0;
+        m.end = end; m.sealed = kv_ext_sealed_until(end, m.tail, m.group);
+        const auto tiles = m.sealed / kKvExtGroupTokens * kKvExtRecordsPerGroup;
         m.valid_from = kv_ext_retained_lower_bound(end, m.tail, m.rewind, m.group);
-        m.k_body = records ? 16 * kv_ext_kvarn_record_bytes(k_bits) :
+        m.k_body = records ? tiles * kv_ext_kvarn_record_bytes(k_bits) :
             layer.cells * (format == KvExtFormat::Q4_0 ? 288 : 528);
-        m.v_body = records ? 16 * kv_ext_kvarn_record_bytes(v_bits) :
+        m.v_body = records ? tiles * kv_ext_kvarn_record_bytes(v_bits) :
             format == KvExtFormat::K8V4 ? layer.cells * 288 : m.k_body;
         const std::array<uint64_t, 4> sizes{m.k_body, m.v_body,
                                             (m.end - m.valid_from) * 1024, (m.end - m.valid_from) * 1024};
@@ -327,7 +325,14 @@ int main() {
                 }
             }
         }
-    }
+    };
+    for (auto format : {KvExtFormat::Q4_0, KvExtFormat::Int8, KvExtFormat::Fp8, KvExtFormat::K8V4})
+        roundtrip(format, 2048);
+    for (uint32_t bits = 2; bits <= 8; ++bits) roundtrip(kv_ext_kvarn_format_for_bits(bits), 128);
+    // The wire reader can inspect an image even when its kernels are absent.
+    for (auto format : {kv_ext_kvarn_format_for_pair(6, 4), kv_ext_kvarn_format_for_pair(4, 6),
+                        kv_ext_kvarn_format_for_pair(7, 5), kv_ext_kvarn_format_for_pair(8, 6)})
+        for (uint32_t tail : {0u, 128u}) roundtrip(format, tail);
     check(written == fs::file_size(good), "write reports the file size");
     check(no_temp(dir), "no temporary left behind");
     {
