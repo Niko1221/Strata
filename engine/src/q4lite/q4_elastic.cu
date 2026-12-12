@@ -2,6 +2,7 @@
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
 #include "q4_halo.hpp"
+#include "q4_specmoeoff.hpp"
 
 #include "strata/core/vmm.hpp"
 #include "strata/platform/direct_file.hpp"
@@ -137,6 +138,50 @@ struct ElasticExperts::Impl {
     uint64_t kv_reserve = 0;
     std::string usage_path;
     bool track_on = false;
+    // ---- SpecMoEOff++ (STRATA_Q4_ASYNC_ELASTIC): non-blocking async tick() state machine on promo_stream
+    static constexpr int kMaxAsyncSwaps = 8;
+    enum class AsyncState { Idle, UsageInFlight, DemoteCopy, PromoteCopy, FinalizeA };
+    struct AsyncSwapPair { uint32_t A = 0, B = 0; size_t sz = 0; uint64_t offA = 0, offB = 0; };
+    AsyncState async_st = AsyncState::Idle;
+    bool async_inited = false;
+    bool async_failed = false;
+    cudaStream_t promo_stream = nullptr;
+    cudaEvent_t ev_usage_ready = nullptr, ev_promo_done = nullptr, ev_s_rerouted = nullptr;
+    float* h_delta_pinned = nullptr;
+    uint8_t* async_stage = nullptr;
+    size_t async_stage_stride = 0;
+    const uint8_t** h_null_pinned = nullptr;   // pinned single nullptr for async d_vram_slab_ptrs clear
+    std::vector<AsyncSwapPair> active_swaps;
+    double async_tokens_pending = 0.0;
+
+    void drain_async() {
+        if (async_st == AsyncState::Idle) return;
+        if (promo_stream) cudaStreamSynchronize(promo_stream);
+        cudaDeviceSynchronize();
+        if (async_st == AsyncState::DemoteCopy || async_st == AsyncState::PromoteCopy) {
+            // Complete pending swaps safely on quiet GPU
+            for (size_t i = 0; i < active_swaps.size(); ++i) {
+                const auto& sw = active_swaps[i];
+                if (async_st == AsyncState::DemoteCopy) {
+                    cudaMemcpy(range.base() + sw.offA, ap(sw.offB), sw.sz, cudaMemcpyHostToDevice);
+                }
+                std::memcpy(ap(sw.offB), async_stage + i * async_stage_stride, sw.sz);
+                std::swap(off[sw.A], off[sw.B]);
+                std::swap(end[sw.A], end[sw.B]);
+            }
+            swaps += static_cast<uint64_t>(active_swaps.size());
+        } else if (async_st == AsyncState::FinalizeA) {
+            for (size_t i = 0; i < active_swaps.size(); ++i) {
+                const auto& sw = active_swaps[i];
+                std::memcpy(ap(sw.offB), async_stage + i * async_stage_stride, sw.sz);
+                std::swap(off[sw.A], off[sw.B]);
+                std::swap(end[sw.A], end[sw.B]);
+            }
+            swaps += static_cast<uint64_t>(active_swaps.size());
+        }
+        active_swaps.clear();
+        async_st = AsyncState::Idle;
+    }
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
@@ -190,6 +235,16 @@ void ElasticExperts::release() {
     if (p_->track_on && p_->tokens_seen >= 256 && !p_->usage_path.empty()) usage_save(p_->usage_path, p_->longterm, p_->total, p_->lt_tokens);
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
+    p_->drain_async();
+    if (p_->promo_stream) { cudaStreamDestroy(p_->promo_stream); p_->promo_stream = nullptr; }
+    if (p_->ev_usage_ready) { cudaEventDestroy(p_->ev_usage_ready); p_->ev_usage_ready = nullptr; }
+    if (p_->ev_promo_done) { cudaEventDestroy(p_->ev_promo_done); p_->ev_promo_done = nullptr; }
+    if (p_->ev_s_rerouted) { cudaEventDestroy(p_->ev_s_rerouted); p_->ev_s_rerouted = nullptr; }
+    if (p_->h_delta_pinned) { cudaFreeHost(p_->h_delta_pinned); p_->h_delta_pinned = nullptr; }
+    if (p_->async_stage) { cudaFreeHost(p_->async_stage); p_->async_stage = nullptr; }
+    if (p_->h_null_pinned) { cudaFreeHost(const_cast<uint8_t**>(p_->h_null_pinned)); p_->h_null_pinned = nullptr; }
+    p_->async_inited = p_->async_failed = false;
+    p_->async_stage_stride = 0;
     cudaDeviceSynchronize();
     p_->range.release();
     for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
@@ -523,6 +578,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     Impl& I = *p_;
     if (n <= 0) return true;
     if (n > mapped_) return false;
+    I.drain_async();
     {
         const cudaError_t se = cudaDeviceSynchronize();             // nothing may read the chunks that go
         if (se != cudaSuccess) { std::fprintf(stderr, "q4lite elastic: the card reports %s before the KV takes its chunks\n", cudaGetErrorString(se)); return false; }
@@ -608,6 +664,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
 // chunks come back (the context ended): the hottest experts of the host copy return to the card
 void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
     Impl& I = *p_;
+    I.drain_async();
     cudaDeviceSynchronize();
     size_t used = 0;
     while (used < chunks.size() && mapped_ < total_chunks_ && (I.arena || !I.evict_segs.empty())) {
@@ -667,6 +724,181 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     I.tokens_pending += I.prev_n;
     I.prev_n = n_tokens;
     ++I.calls_since;
+
+    // ---- SpecMoEOff++ (STRATA_Q4_ASYNC_ELASTIC=1): non-blocking 4-stage async promotion state machine on promo_stream ----
+    // Zero cudaStreamSynchronize on compute stream `s`; 100% race-free two-step demote/promote!
+    if (specmoeoff::async_elastic_on() && !I.async_failed) {
+        const size_t n = static_cast<size_t>(I.n_exp_total);
+        if (!I.async_inited) {
+            I.async_inited = true;
+            uint64_t max_b = 0;
+            for (size_t z = 0; z < n; ++z) max_b = std::max<uint64_t>(max_b, static_cast<uint64_t>(I.m->experts[z].body_bytes));
+            const size_t st_stride = static_cast<size_t>((max_b + 4095ull) & ~4095ull);
+            bool aok = cudaStreamCreateWithFlags(&I.promo_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                       cudaEventCreateWithFlags(&I.ev_usage_ready, cudaEventDisableTiming) == cudaSuccess &&
+                       cudaEventCreateWithFlags(&I.ev_promo_done, cudaEventDisableTiming) == cudaSuccess &&
+                       cudaEventCreateWithFlags(&I.ev_s_rerouted, cudaEventDisableTiming) == cudaSuccess &&
+                       cudaMallocHost(reinterpret_cast<void**>(&I.h_delta_pinned), n * sizeof(float)) == cudaSuccess &&
+                       cudaMallocHost(reinterpret_cast<void**>(&I.async_stage), static_cast<size_t>(Impl::kMaxAsyncSwaps) * st_stride) == cudaSuccess &&
+                       cudaMallocHost(reinterpret_cast<void**>(const_cast<uint8_t***>(&I.h_null_pinned)), sizeof(void*)) == cudaSuccess;
+            if (aok) {
+                I.async_stage_stride = st_stride;
+                *I.h_null_pinned = nullptr;
+            } else {
+                (void)cudaGetLastError();
+                if (I.promo_stream) { cudaStreamDestroy(I.promo_stream); I.promo_stream = nullptr; }
+                if (I.ev_usage_ready) { cudaEventDestroy(I.ev_usage_ready); I.ev_usage_ready = nullptr; }
+                if (I.ev_promo_done) { cudaEventDestroy(I.ev_promo_done); I.ev_promo_done = nullptr; }
+                if (I.ev_s_rerouted) { cudaEventDestroy(I.ev_s_rerouted); I.ev_s_rerouted = nullptr; }
+                if (I.h_delta_pinned) { cudaFreeHost(I.h_delta_pinned); I.h_delta_pinned = nullptr; }
+                if (I.async_stage) { cudaFreeHost(I.async_stage); I.async_stage = nullptr; }
+                if (I.h_null_pinned) { cudaFreeHost(const_cast<uint8_t**>(I.h_null_pinned)); I.h_null_pinned = nullptr; }
+                I.async_failed = true;
+            }
+        }
+        if (!I.async_failed) {
+            const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
+            const uint8_t** d_vram_tab = const_cast<const uint8_t**>(I.m->d_vram_slab_ptrs);
+
+            if (I.async_st == Impl::AsyncState::UsageInFlight) {
+                if (cudaEventQuery(I.ev_promo_done) == cudaErrorNotReady) return true;
+                const float tk = static_cast<float>(I.async_tokens_pending);
+                const float ds = std::pow(kDecayShort, tk), dl = std::pow(kDecayLong, tk);
+                double picks = 0, on_card = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    const float d = I.h_delta_pinned[k];
+                    I.score[k] = I.score[k] * ds + d;
+                    I.longterm[k] = I.longterm[k] * dl + d;
+                    picks += d;
+                    if (I.end[k] <= prefix) on_card += d;
+                }
+                I.lt_tokens = I.lt_tokens * dl + tk;
+                I.tokens_seen += I.async_tokens_pending;
+                I.picks += static_cast<uint64_t>(picks);
+                I.picks_card += static_cast<uint64_t>(on_card);
+                I.picks_last = static_cast<uint64_t>(picks);
+                I.picks_card_last = static_cast<uint64_t>(on_card);
+                if (I.rounds == 0) { I.picks_first = static_cast<uint64_t>(picks); I.picks_card_first = static_cast<uint64_t>(on_card); }
+                ++I.rounds;
+                I.async_tokens_pending = 0.0;
+
+                if (I.swaps_per_round <= 0 || I.tokens_seen < 16) {
+                    I.async_st = Impl::AsyncState::Idle;
+                    return true;
+                }
+                const uint64_t eff_kv_res = bw::elastic_on() ? std::min<uint64_t>(I.kv_reserve, prefix / 4) : I.kv_reserve;
+                const uint64_t cardlim = prefix > eff_kv_res ? prefix - eff_kv_res : 0;
+                std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> cls;
+                for (size_t k = 0; k < n; ++k) {
+                    if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
+                    const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
+                    if (I.end[k] <= cardlim) cls[sz].first.push_back(static_cast<uint32_t>(k));
+                    else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) cls[sz].second.push_back(static_cast<uint32_t>(k));
+                }
+                I.active_swaps.clear();
+                const int max_batch = I.swaps_per_round < Impl::kMaxAsyncSwaps ? I.swaps_per_round : Impl::kMaxAsyncSwaps;
+                for (auto& kv : cls) {
+                    auto& card = kv.second.first;
+                    auto& host = kv.second.second;
+                    std::sort(card.begin(), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });
+                    std::sort(host.begin(), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
+                    for (size_t i = 0; i < card.size() && i < host.size() && static_cast<int>(I.active_swaps.size()) < max_batch; ++i) {
+                        const uint32_t A = card[i], B = host[i];
+                        if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
+                        const size_t sz = static_cast<size_t>(kv.first);
+                        const size_t idx = I.active_swaps.size();
+                        cudaError_t e = cudaMemcpyAsync(I.async_stage + idx * I.async_stage_stride, I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost, I.promo_stream);
+                        if (e != cudaSuccess) { err = cu_msg(e, "async elastic demote D2H"); return false; }
+                        I.active_swaps.push_back(Impl::AsyncSwapPair{A, B, sz, I.off[A], I.off[B]});
+                    }
+                }
+                if (I.active_swaps.empty()) {
+                    I.async_st = Impl::AsyncState::Idle;
+                    return true;
+                }
+                cudaEventRecord(I.ev_promo_done, I.promo_stream);
+                I.async_st = Impl::AsyncState::DemoteCopy;
+                return true;
+            }
+
+            if (I.async_st == Impl::AsyncState::DemoteCopy) {
+                if (cudaEventQuery(I.ev_promo_done) == cudaErrorNotReady) return true;
+                // Reroute cold A -> pinned async_stage[i] on compute stream `s`, then copy hot B -> VRAM[offA] on promo_stream!
+                for (size_t i = 0; i < I.active_swaps.size(); ++i) {
+                    const auto& sw = I.active_swaps[i];
+                    uint8_t* stage_ptr = I.async_stage + i * I.async_stage_stride;
+                    I.h_tab[sw.A] = stage_ptr;
+                    I.m->expert_in_vram[sw.A] = 0;
+                    if (sw.A < I.m->rdna23_vram_slabs.size()) I.m->rdna23_vram_slabs[sw.A] = nullptr;
+                    if (sw.A < I.m->rdna23_host_slabs.size()) I.m->rdna23_host_slabs[sw.A] = stage_ptr;
+                    cudaMemcpyAsync(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice, s);
+                    if (d_vram_tab) cudaMemcpyAsync(d_vram_tab + sw.A, I.h_null_pinned, sizeof(void*), cudaMemcpyHostToDevice, s);
+                }
+                cudaEventRecord(I.ev_s_rerouted, s);
+                cudaStreamWaitEvent(I.promo_stream, I.ev_s_rerouted, 0);
+                for (size_t i = 0; i < I.active_swaps.size(); ++i) {
+                    const auto& sw = I.active_swaps[i];
+                    cudaError_t e = cudaMemcpyAsync(I.range.base() + sw.offA, I.ap(sw.offB), sw.sz, cudaMemcpyHostToDevice, I.promo_stream);
+                    if (e != cudaSuccess) { err = cu_msg(e, "async elastic promote H2D"); return false; }
+                }
+                cudaEventRecord(I.ev_promo_done, I.promo_stream);
+                I.async_st = Impl::AsyncState::PromoteCopy;
+                return true;
+            }
+
+            if (I.async_st == Impl::AsyncState::PromoteCopy) {
+                if (cudaEventQuery(I.ev_promo_done) == cudaErrorNotReady) return true;
+                // Point hot B -> VRAM[offA] on compute stream `s`
+                for (size_t i = 0; i < I.active_swaps.size(); ++i) {
+                    const auto& sw = I.active_swaps[i];
+                    const uint8_t* vptr = I.range.base() + sw.offA;
+                    I.h_tab[sw.B] = vptr;
+                    I.m->expert_in_vram[sw.B] = 1;
+                    if (sw.B < I.m->rdna23_vram_slabs.size()) I.m->rdna23_vram_slabs[sw.B] = vptr;
+                    if (sw.B < I.m->rdna23_host_slabs.size()) I.m->rdna23_host_slabs[sw.B] = nullptr;
+                    cudaMemcpyAsync(I.d_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice, s);
+                    if (d_vram_tab) cudaMemcpyAsync(d_vram_tab + sw.B, I.h_tab + sw.B, sizeof(void*), cudaMemcpyHostToDevice, s);
+                }
+                cudaEventRecord(I.ev_s_rerouted, s);
+                I.async_st = Impl::AsyncState::FinalizeA;
+                return true;
+            }
+
+            if (I.async_st == Impl::AsyncState::FinalizeA) {
+                if (cudaEventQuery(I.ev_s_rerouted) == cudaErrorNotReady) return true;
+                // Now `s` reads B from VRAM; safely copy A's bytes from async_stage into B's old RAM slot and finalize tables!
+                for (size_t i = 0; i < I.active_swaps.size(); ++i) {
+                    const auto& sw = I.active_swaps[i];
+                    std::memcpy(I.ap(sw.offB), I.async_stage + i * I.async_stage_stride, sw.sz);
+                    std::swap(I.off[sw.A], I.off[sw.B]);
+                    std::swap(I.end[sw.A], I.end[sw.B]);
+                    const uint8_t* hptr = I.ap_dev(I.off[sw.A]);
+                    I.h_tab[sw.A] = hptr;
+                    if (sw.A < I.m->rdna23_host_slabs.size()) I.m->rdna23_host_slabs[sw.A] = I.ap(I.off[sw.A]);
+                    cudaMemcpyAsync(I.d_tab + sw.A, I.h_tab + sw.A, sizeof(void*), cudaMemcpyHostToDevice, s);
+                }
+                I.swaps += static_cast<uint64_t>(I.active_swaps.size());
+                I.active_swaps.clear();
+                I.async_st = Impl::AsyncState::Idle;
+                return true;
+            }
+
+            // State == Idle: kick off async usage D2H + clear every 32 calls / 256 tokens without stalling `s`!
+            if (I.calls_since < 32 && I.tokens_pending < 256) return true;
+            cudaEventRecord(I.ev_usage_ready, s);
+            cudaStreamWaitEvent(I.promo_stream, I.ev_usage_ready, 0);
+            cudaError_t e = cudaMemcpyAsync(I.h_delta_pinned, I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToHost, I.promo_stream);
+            if (e == cudaSuccess) e = cudaMemsetAsync(I.m->d_usage, 0, n * sizeof(float), I.promo_stream);
+            if (e != cudaSuccess) { err = cu_msg(e, "async usage tracking"); return false; }
+            cudaEventRecord(I.ev_promo_done, I.promo_stream);
+            I.async_tokens_pending = I.tokens_pending;
+            I.tokens_pending = 0;
+            I.calls_since = 0;
+            I.async_st = Impl::AsyncState::UsageInFlight;
+            return true;
+        }
+    }
+
     if (I.calls_since < 32 && I.tokens_pending < 256) return true;
     const size_t n = static_cast<size_t>(I.n_exp_total);
     cudaError_t e = cudaStreamSynchronize(s);

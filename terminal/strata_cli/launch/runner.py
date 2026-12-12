@@ -535,6 +535,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
+        if str(backend or "").lower() == "sycl":
+            return 1                                         # Intel Arc (both .strata and GGUF): single-slot decode avoids multi-slot KV/GDN VRAM pressure on 8..32 GB cards
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
@@ -2236,7 +2238,7 @@ class Runner:
             from strata_control import intel_app
             s = self.s
             fd = self.catalog.tables()[1].get(s.family or "", {})
-            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4(), "qwen4": self.is_qwen4()} if self.is_native_strata_family() else fd)
             return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
         except Exception:                                    # noqa: BLE001
             return False
@@ -3070,6 +3072,20 @@ class Runner:
             out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
         return out
 
+    def engine_alive(self, row: dict) -> bool:
+        """Best effort, #7586: True unless the running server itself says its engine is not loaded. A crash can leave the
+        server process up with the engine gone (`/health` `loaded: false`); a launch that reuses that row would print
+        "Already serving" while no model can answer. Anything unreadable counts as alive: only a clear `loaded: false`
+        says otherwise."""
+        try:
+            import urllib.request
+            headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{row['port']}/health", headers=headers),
+                                        timeout=4) as resp:
+                return bool(json.loads(resp.read().decode("utf-8", "replace")).get("loaded", True))
+        except Exception:                                    # noqa: BLE001 - the reuse question stays as it was
+            return True
+
     def running_phrase(self, row: dict) -> str:
         """`Gyro-S is running on port 8080 with 32K` for the restart question."""
         c = row.get("choices") or {}
@@ -3104,7 +3120,9 @@ class Runner:
         own = next((r for r in running if r["profile"] == self.profile), None)
         same_port = [r for r in running if r["profile"] != self.profile and r["port"] == int(self.s.port)]
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
-        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port):
+        own_alive = self.engine_alive(own) if own else True        # #7586: a server whose engine crashed is not one to reuse
+        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port) \
+                and own_alive:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
@@ -3120,8 +3138,15 @@ class Runner:
         what = "; ".join(self.describe_running(r) for r in blocking)
         if not self.restart:
             if self.confirm_restart is not None:
-                if not self.confirm_restart(f"{self.running_phrase(blocking[0])}. Restart it with these settings?", "Answers in progress stop."):
+                if own and not own_alive and blocking[0] is own:
+                    asked = f"{self.running_phrase(own)}, but its engine is not running. Restart it with these settings?"
+                else:
+                    asked = f"{self.running_phrase(blocking[0])}. Restart it with these settings?"
+                if not self.confirm_restart(asked, "Answers in progress stop."):
                     raise LaunchError("Left as it is: the running model keeps serving.", "", 130)
+            elif own and not own_alive and blocking[0] is own:
+                raise LaunchError(f"{self.running_phrase(own)}, but its engine is not running (it may have crashed).",
+                                  "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
             else:
                 raise LaunchError(f"A model is already running: {what}. These choices are different.",
                                   "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
@@ -3880,10 +3905,27 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable file keeps the launch as it was
             return
 
+    def intel_qwen4_plan_line(self) -> str:
+        """Intel Arc only (Control 0.1.78): the line of a Qwen4 start whose drafter Intel's rules take away (Auto on an Unsloth build or a build that does not fit; Drafting MTP on a build that does not fit the card),
+        e.g. "Drafting: off (Auto: ...)" with the plain reason; "" for every other backend and when the draft layer stays (the caller's static MTP line)."""
+        try:
+            from strata_control import drafting
+            base, cfg = self.installed_state()
+            want = self.drafting_inputs(cfg or {})
+            if str(want.get("backend") or "").strip().lower() != "sycl":
+                return ""
+            sig = self.drafting_signals(cfg or {}, want)
+            decision = drafting.decide(**want, **sig)
+            return drafting.summary_line(decision) if decision.drafter == "off" else ""
+        except Exception:                                    # noqa: BLE001
+            return ""
+
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_ling32() or (self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2"):
+        if self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2":
+            return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

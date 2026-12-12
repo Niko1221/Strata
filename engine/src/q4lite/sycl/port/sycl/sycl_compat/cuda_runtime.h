@@ -26,12 +26,18 @@ inline bool ensure_env() {
         const char* v2 = std::getenv("STRATA_SY_L0_V2");
         if ((!v2 || v2[0] != '0') && !std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2"))
             _putenv_s("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+        if ((!v2 || v2[0] != '0') && !std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2"))
+            _putenv_s("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
         if (!std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"))
             _putenv_s("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
         if (!std::getenv("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"))
             _putenv_s("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
         if (!std::getenv("ZE_FLAT_DEVICE_HIERARCHY"))
             _putenv_s("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+        if (!std::getenv("ZES_ENABLE_SYSMAN"))
+            _putenv_s("ZES_ENABLE_SYSMAN", "1");
+        if (!std::getenv("SYCL_CACHE_PERSISTENT"))
+            _putenv_s("SYCL_CACHE_PERSISTENT", "0");
         if (!std::getenv("STRATA_L32_TRUNK_XMX_MIN"))
             _putenv_s("STRATA_L32_TRUNK_XMX_MIN", "16");
         if (!std::getenv("STRATA_L32_TRUNK_XMX_TILES"))
@@ -39,9 +45,16 @@ inline bool ensure_env() {
         if (!std::getenv("STRATA_L32_MOE_XMX_MIN"))
             _putenv_s("STRATA_L32_MOE_XMX_MIN", "4");
 #else
+        const char* v2 = std::getenv("STRATA_SY_L0_V2");
+        if (!v2 || v2[0] != '0') {
+            setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "1", 0);
+            setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "1", 0);
+        }
         setenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 0);
         setenv("SYCL_UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1", 0);
         setenv("ZE_FLAT_DEVICE_HIERARCHY", "FLAT", 0);
+        setenv("ZES_ENABLE_SYSMAN", "1", 0);
+        setenv("SYCL_CACHE_PERSISTENT", "0", 0);
         setenv("STRATA_L32_TRUNK_XMX_MIN", "16", 0);
         setenv("STRATA_L32_TRUNK_XMX_TILES", "16", 0);
         setenv("STRATA_L32_MOE_XMX_MIN", "4", 0);
@@ -249,12 +262,15 @@ inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
     return strata::sy::guard([&] {
         auto& ds = strata::sy::dev_state();
         const size_t total = ds.dev.get_info<sycl::info::device::global_mem_size>();
-        size_t fr = 0;
-        bool ok = false;
+        const size_t used = ds.allocated.load();
+        const size_t ledger_free = total > used ? total - used : 0;
+        size_t fr = ledger_free;
         if (ds.dev.has(sycl::aspect::ext_intel_free_memory)) {
-            try { fr = ds.dev.get_info<sycl::ext::intel::info::device::free_memory>(); ok = fr > 0; } catch (...) {}
+            try {
+                const size_t drv_fr = ds.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                if (drv_fr > 0) fr = std::min(drv_fr, ledger_free);
+            } catch (...) {}
         }
-        if (!ok) { const size_t used = ds.allocated.load(); fr = total > used ? total - used : 0; }
         if (free_b) *free_b = fr;
         if (total_b) *total_b = total;
     });

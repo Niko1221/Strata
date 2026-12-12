@@ -678,7 +678,8 @@ class LoopComing(unittest.TestCase):
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
-        self.assertFalse(F.loop_ready("Compact", "sycl"))
+        self.assertTrue(F.loop_ready("Compact", "sycl"))                    # Intel Arc: the .strata tiers take the Loop since 0.1.78 (STRATA_SYCL_READY["loop"])
+        self.assertFalse(F.loop_ready("UD-Q4_K_XL", "sycl"))
         self.assertIn("coming", F.LOOP_COMING_NOTE)
         self.assertIn("coming soon", F.LOOP_COMING_LABEL.lower())
 

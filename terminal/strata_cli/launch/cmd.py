@@ -927,7 +927,7 @@ def _cfg_context(cfg: dict) -> int | None:
 
 def launch_info(name: str | None = None) -> dict | None:
     """Address, key and model name of a launch that is running (or the named preset), for `connect` and the monitor's Connect view."""
-    from strata_cli.launch import store
+    from strata_cli.launch import access, store
     running = running_launches()
     pick = None
     if name:
@@ -945,7 +945,10 @@ def launch_info(name: str | None = None) -> dict | None:
     if pick is None and preset is None:
         return None
     port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
-    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+    url = (pick or {}).get("url") or f"http://127.0.0.1:{port}"
+    urls = access.urls_for(S.LaunchSettings(access="lan", port=port)) if (pick or {}).get("host") == "0.0.0.0" else [url]
+    return {"url": url, "urls": urls, "lan_url": urls[1] if len(urls) > 1 else None,
+            "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
             "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
 
@@ -1061,6 +1064,12 @@ def run_launch(a: argparse.Namespace) -> int:
                     _ec.save_backend(family)
                     backend_note = (f"The engine for {made} cards is used, now and next time. "
                                     "`strata launch --backend auto` goes back to the PC's own choice.")
+        try:
+            from strata_control import feed_models, intel_app
+            if intel_app.engine_is_intel():              # only an Intel PC needs it: the SYCL tier list is the one decision that waits for the feed's engine (the other backends use the release's own default)
+                feed_models.keep_feed()                   # read once, kept like the app's update check keeps it
+        except Exception:                                 # noqa: BLE001 - the list works without it
+            pass
         try:
             catalog = Catalog()
         except CatalogUnavailable as e:

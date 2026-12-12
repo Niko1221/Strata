@@ -1135,8 +1135,14 @@ public:
             if (peers && peers->active()) {
                 uint8_t only_non_peer[512];
                 peers->build_non_peer_mask(il - 1, only_non_peer);
-                gx->run(il - 1, T, z_f, h_idx, h_w, zout_f, only_non_peer);
-                peers->run_prefill_tile_and_add(il - 1, T, z_f, h_idx, h_w, zout_f);
+                if (peers->xmx_overlap_enabled()) {
+                    peers->launch_prefill_async(il - 1, T, z_f, h_idx, h_w);
+                    gx->run(il - 1, T, z_f, h_idx, h_w, zout_f, only_non_peer);
+                    peers->finish_prefill_async(T, zout_f);
+                } else {
+                    gx->run(il - 1, T, z_f, h_idx, h_w, zout_f, only_non_peer);
+                    peers->run_prefill_tile_and_add(il - 1, T, z_f, h_idx, h_w, zout_f);
+                }
             } else {
                 gx->run(il - 1, T, z_f, h_idx, h_w, zout_f, nullptr);
             }
@@ -1175,14 +1181,26 @@ public:
                 if (peers->has_expert(il - 1, e)) use_cpu_big[i] = 0;
                 else ++cpu_need_big;
             }
-            if (cpu_need_big > 0) {
-                ucx.submit(il - 1, T, h_z, h_idx, h_w, use_cpu_big.data(), h_zout, false);
-                ucx.wait();
-                h2d(zout_f, h_zout, nz * 4);
+            if (peers->xmx_overlap_enabled()) {
+                peers->launch_prefill_async(il - 1, T, z_f, h_idx, h_w);
+                if (cpu_need_big > 0) {
+                    ucx.submit(il - 1, T, h_z, h_idx, h_w, use_cpu_big.data(), h_zout, false);
+                    ucx.wait();
+                    h2d(zout_f, h_zout, nz * 4);
+                } else {
+                    dzero(zout_f, nz * 4);
+                }
+                peers->finish_prefill_async(T, zout_f);
             } else {
-                dzero(zout_f, nz * 4);
+                if (cpu_need_big > 0) {
+                    ucx.submit(il - 1, T, h_z, h_idx, h_w, use_cpu_big.data(), h_zout, false);
+                    ucx.wait();
+                    h2d(zout_f, h_zout, nz * 4);
+                } else {
+                    dzero(zout_f, nz * 4);
+                }
+                peers->run_prefill_tile_and_add(il - 1, T, z_f, h_idx, h_w, zout_f);
             }
-            peers->run_prefill_tile_and_add(il - 1, T, z_f, h_idx, h_w, zout_f);
             t_cpu_exp += now_s() - tc;
             return;
         } else {

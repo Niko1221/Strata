@@ -124,6 +124,47 @@ class StartArguments(unittest.TestCase):
         self.assertNotIn("--vision", got)
 
 
+class ComponentReference(unittest.TestCase):
+    """#8834: a run config names its engine as "component:strata-q4-lite/strata-q4-lite". _resolve_exe_path called engine_component.resolve_reference, which does not exist; the
+    AttributeError was swallowed, the reference came back None, `--features` was never asked and the start went without `--vision`."""
+
+    def setUp(self):
+        K._FEATURES.clear()
+        self.addCleanup(K._FEATURES.clear)
+        patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.exe = str(Path(self.dir.name) / "strata-q4-lite")
+        Path(self.exe).write_bytes(b"x")
+
+    def test_the_function_that_resolves_a_reference_exists(self):
+        from strata_control import engine_component as ec
+        self.assertTrue(hasattr(ec, "expand"))
+        self.assertFalse(hasattr(ec, "resolve_reference"))          # the name the code used to call
+        with mock.patch.object(ec, "expand", return_value=self.exe) as expand:
+            self.assertEqual(K._resolve_exe_path("component:strata-q4-lite/strata-q4-lite", CFG), self.exe)
+            self.assertEqual(K._resolve_exe_path(None, CFG), self.exe)                       # no exe given: the config's own
+        self.assertEqual(expand.call_args.kwargs, {"full": False})
+
+    def test_a_reference_that_resolves_to_nothing_is_none(self):
+        from strata_control import engine_component as ec
+        with mock.patch.object(ec, "expand", side_effect=ec.EngineMissing("no engine", Path(self.dir.name))):
+            self.assertIsNone(K._resolve_exe_path("component:strata-q4-lite/strata-q4-lite", CFG))
+
+    def test_a_referenced_engine_that_reads_pictures_gets_the_flag(self):
+        from strata_control import engine_component as ec
+        with mock.patch.object(ec, "expand", return_value=self.exe), \
+                mock.patch("subprocess.run", return_value=done(0, "features vision=1 mtp=1 dflash2=1\n")), mock.patch("builtins.print"):
+            self.assertTrue(K.engine_reads_pictures("component:strata-q4-lite/strata-q4-lite", CFG))
+            got = server.engine_args(CFG, "component:strata-q4-lite/strata-q4-lite", announce=False)       # (the server passes the resolved file; the unresolved name used to lose the flag)
+            self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
+            K._FEATURES.clear()
+            got = server.engine_args({**CFG, "exe": "component:strata-q4-lite/strata-q4-lite"}, None, announce=False)       # (no exe given: the config's reference)
+            self.assertIn("--vision", got)
+
+
 class RequestKeys(unittest.TestCase):
     def test_one_image_key_per_picture_in_order(self):
         keys = server.StrataEngine.sampling_keys({"temperature": 0.7, "strata_hy4_images": ["/tmp/a b.png", "/tmp/c%d.jpg"]}, q4s=True)
