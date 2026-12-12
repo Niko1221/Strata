@@ -129,12 +129,67 @@ inflated prefill speeds because a non-finite residual collapses MoE routing onto
 handful of experts. If PHOTON ever looks dramatically faster than the table above,
 check the engine log for `#879` first.
 
+## PHOTON-DSA v2 (query-relevance exact-tile selection)
+
+Ported from nefon v0.2.5. Plain PHOTON compresses the whole middle of the prompt, which
+loses verbatim detail and tool-call schema in the compressed region. PHOTON-DSA keeps the
+context the active query actually needs at full resolution, with zero adapter retraining.
+
+It runs on the cold prefill. Given the prompt and the active query (the exact tail), it:
+
+1. **Segments** the compressed range into structural turns (detected from the chat
+   delimiters) or fixed ~24-tile blocks for unstructured documents.
+2. **Scores** each segment against the query with IDF^2 unigram+bigram weights, boosting
+   the closing 128 query tokens (Tail-of-Query Recency Salience, 6x).
+3. **Selects** segments by submodular greedy weighted set cover until the exact-tile
+   budget is spent, then runs those 48-token tiles full-resolution (stock, all layers)
+   while the rest stay compressed. The coarse sweep already writes KV at exact positions,
+   so exact and coarse runs interleave with a consistent layout.
+
+It also grows the exact front anchor and tail (the "washout"): trailing tokens stay exact
+to wash out GDN recurrent drift, leading tokens stay exact to preserve the system prompt
+and tool schemas.
+
+### Flags
+
+| flag | default | meaning |
+|---|---|---|
+| `--photon-dsa` | off | enable the segment selection |
+| `--photon-dsa-min-tail <tok>` | 1024 | trailing tokens kept exact (GDN washout) |
+| `--photon-front-exact <tok>` | 512 | leading tokens kept exact (anchor) |
+| `--photon-dsa-budget <tiles>` | 42 | max middle tiles upgraded to exact |
+| `--photon-dsa-max-coh <n>` | 3 | coherent-segment stop (warm path) |
+
+### `--prefill-profile` levels
+
+Presets over the flags above (explicit flags override the preset). Only meaningful with
+`--photon` armed; `default` / `lossless` leave DSA off (plain PHOTON).
+
+| profile | min_tail | front_exact | budget | max_coh |
+|---|---|---|---|---|
+| `photon-dsa` (recommended) | 12288 | 8192 | 42 | 3 |
+| `photon-dsa-fast` | 12288 | 8192 | 72 | 2 |
+
+`/health` reports the active state under a `photon` field (enabled, adapter, profile, dsa,
+min_tail, front_exact, budget, max_coh).
+
+### Not ported (and why)
+
+- **Warm-turn refresh** (`is_warm_turn`): needs nefon's LazyPHOTON + session-resume ring,
+  which Strata's cold windowed PHOTON does not have. The selection algorithm keeps the warm
+  path; the engine only drives the cold path.
+- **QSA trust margin** (`--photon-comp-bias`): nefon discounts compressed-KV blocks in the
+  QSA softmax. Strata's coarse sweep writes KV at exact consecutive positions (Skip-KV
+  reconstruction), so there are no compressed-KV blocks to discount; it would need a
+  decode-time exact/reconstructed KV mask plumbed through the QSA kernels.
+
 ## Files
 
 - `engine/include/strata/kernels/q4_photon_post_l2.hpp` - format constants, gate threshold, weight structs.
 - `engine/src/kernels/cuda/q4_photon_post_l2.cu` - `.hfp` loader, chunker, coarse conv/gates, skip-KV kernels.
 - `engine/src/prefill/prefill.cpp` - `Prefill::photon_prefill` (the window layout) and the coarse substitutions in `run_impl`.
 - `engine/src/program/generate.cpp` - `--photon` parsing and arming.
+- `engine/include/strata/prefill/photon_dsa.hpp`, `engine/src/prefill/photon_dsa.cpp` - PHOTON-DSA v2 segment partitioner + set-cover selection (token-level, format-agnostic).
 
 ## References
 
