@@ -2337,7 +2337,9 @@ __device__ __forceinline__ void gw_lds_barrier() {
 // A block per (key head, chunk) - the grid's x the key head, so the blocks in flight read the same token rows (blocks
 // that walked the key heads' slices of far-apart rows took 14 ms against 2.2 ms for 16K tokens on gfx1151) - and a wave per value head of the key head.
 // T then P, FP16 row-major (1 KB), at tp[(chunk * HV + value head) * 512].
-__global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
+template <bool H16 = false>
+__global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float* __restrict__ h, const _Float16* __restrict__ hh,
+                                                                 const float* __restrict__ gate,
                                                                  const float* __restrict__ beta, _Float16* __restrict__ tp,
                                                                  int64_t T) {
     __shared__ float sa[GW_VPK][GW_CK * GW_CK], sg[GW_VPK][GW_CK], sb[GW_VPK][GW_CK];
@@ -2348,17 +2350,23 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float*
     {
         const bool ok = t0 + c < T;   // past the end: zero rows
         const float* ht = h + (ok ? t0 + c : 0) * C;
+        const _Float16* hth = hh + (ok ? t0 + c : 0) * C;
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) {
             gw_h16 ka, qa;
+            if constexpr (H16) {
+                ka = ok ? *reinterpret_cast<const gw_h16*>(hth + HK * S + qh * S + 16 * j) : gw_h16{};
+                qa = ok ? *reinterpret_cast<const gw_h16*>(hth + qh * S + 16 * j) : gw_h16{};
+            } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const gw_f4 k4 = *reinterpret_cast<const gw_f4*>(ht + HK * S + qh * S + 16 * j + 4 * i);
-                const gw_f4 q4 = *reinterpret_cast<const gw_f4*>(ht + qh * S + 16 * j + 4 * i);
+                for (int i = 0; i < 4; ++i) {
+                    const gw_f4 k4 = *reinterpret_cast<const gw_f4*>(ht + HK * S + qh * S + 16 * j + 4 * i);
+                    const gw_f4 q4 = *reinterpret_cast<const gw_f4*>(ht + qh * S + 16 * j + 4 * i);
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    ka[4 * i + e] = (_Float16) (ok ? k4[e] : 0.0f);
-                    qa[4 * i + e] = (_Float16) (ok ? q4[e] : 0.0f);
+                    for (int e = 0; e < 4; ++e) {
+                        ka[4 * i + e] = (_Float16) (ok ? k4[e] : 0.0f);
+                        qa[4 * i + e] = (_Float16) (ok ? q4[e] : 0.0f);
+                    }
                 }
             }
             kk = gw_mma(ka, ka, kk);   // B = K^T: lane i holds column i of K^T, row i of K - the A operand itself
@@ -2439,11 +2447,43 @@ __device__ __forceinline__ unsigned gw_touch(const float* __restrict__ h, const 
                                : z + (t0 + t) * HV * S + vh * S;
     return __float_as_uint(p[32 * (part & 3)]);
 }
+struct GwChunkH16 {
+    gw_h8 kh, qq, vh;
+    float g, b;
+    unsigned tp;
+};
+__device__ __forceinline__ void gw_load_h16(GwChunkH16& in, const _Float16* __restrict__ hh, const float* __restrict__ gate,
+                                            const float* __restrict__ beta, const unsigned* __restrict__ tp, int64_t t0,
+                                            int64_t T, int vh, int qh) {
+    const int t = threadIdx.x >> 4, r = (threadIdx.x & 15) * 8;
+    const _Float16* ht = hh + std::min<int64_t>(t0 + t, T - 1) * C;
+    in.tp = tp[((t0 / GW_CK) * HV + vh) * (GW_CK * GW_CK) + threadIdx.x];
+    in.kh = *reinterpret_cast<const gw_h8*>(ht + HK * S + qh * S + r);
+    in.qq = *reinterpret_cast<const gw_h8*>(ht + qh * S + r);
+    in.vh = *reinterpret_cast<const gw_h8*>(ht + 2 * HK * S + vh * S + r);
+    if (threadIdx.x < GW_CK) {
+        const int64_t tl = std::min<int64_t>(t0 + threadIdx.x, T - 1);
+        in.g = gate[tl * HV + vh];
+        in.b = beta[tl * HV + vh];
+    }
+}
+__device__ __forceinline__ unsigned gw_touch_h16(const _Float16* __restrict__ hh, const float* __restrict__ z, int64_t t0,
+                                                 int64_t T, int vh, int qh) {
+    const int t = threadIdx.x >> 4, part = threadIdx.x & 15, kind = part >> 2;
+    if (t0 + t >= T) return 0u;
+    if (kind == 3) return __float_as_uint((z + (t0 + t) * HV * S + vh * S)[32 * (part & 3)]);
+    const _Float16* p = kind == 0 ? hh + (t0 + t) * C + HK * S + qh * S
+                      : kind == 1 ? hh + (t0 + t) * C + qh * S
+                                  : hh + (t0 + t) * C + 2 * HK * S + vh * S;
+    return *reinterpret_cast<const unsigned*>(p + 64 * (part & 1));
+}
 // Per chunk: stage it (k / q FP16, k also transposed, v, the gate's running sum, beta, T and P); barrier (1); store
 // the previous chunk's output rows (the z gate on its normed output, 16 bytes a thread); X = K S0, QS = Q S0; Y, D,
 // o and the wave's sums of o^2; the state update; barrier (2); the norm.  LDS is single-buffered: an array written in
 // the staging of chunk c + 1 or after its barrier (2) was last read before that wave reached barrier (1) of c + 1.
+template <bool H16 = false>
 __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                                   const _Float16* __restrict__ hh,
                                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                                    const float* __restrict__ z, const float* __restrict__ gamma,
                                                                    const unsigned* __restrict__ tp, float eps,
@@ -2465,8 +2505,9 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
         for (int v = 0; v < 8; ++v) s[j][v] = state[(size_t) (16 * j + 2 * v + hi) * rs + (size_t) vh * S + col];
     if (threadIdx.x < S) sgam[threadIdx.x] = gamma[threadIdx.x];
     const float out_scale = rsqrtf((float) S);
-    GwChunk cur;
-    gw_load(cur, h, gate, beta, tp, 0, T, vh, qh);
+    typename std::conditional<H16, GwChunkH16, GwChunk>::type cur;
+    if constexpr (H16) gw_load_h16(cur, hh, gate, beta, tp, 0, T, vh, qh);
+    else gw_load(cur, h, gate, beta, tp, 0, T, vh, qh);
     unsigned touched = 0;
     gw_f4 z0 = {}, z1 = {};   // the z slice of the chunk whose output rows are stored next
     auto store_rows = [&](int64_t c0) {   // the output rows of the chunk at c0 (its norm in so): z gate, FP16
@@ -2479,17 +2520,26 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
     };
     for (int64_t t0 = 0; t0 < T; t0 += GW_CK) {
         {   // stage this chunk
-            gw_h8 kh, qq;
+            if constexpr (H16) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
-                qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
-                skt[(sr + i) * GW_CK + st] = kh[i];
+                for (int i = 0; i < 8; ++i) skt[(sr + i) * GW_CK + st] = cur.kh[i];
+                *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, cur.kh);
+                *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, cur.qq);
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = gw_f4{(float) cur.vh[0], (float) cur.vh[1], (float) cur.vh[2], (float) cur.vh[3]};
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = gw_f4{(float) cur.vh[4], (float) cur.vh[5], (float) cur.vh[6], (float) cur.vh[7]};
+            } else {
+                gw_h8 kh, qq;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kh[i] = (_Float16) (i < 4 ? cur.k0[i] : cur.k1[i - 4]);
+                    qq[i] = (_Float16) (i < 4 ? cur.q0[i] : cur.q1[i - 4]);
+                    skt[(sr + i) * GW_CK + st] = kh[i];
+                }
+                *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
+                *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = cur.v0;
+                *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = cur.v1;
             }
-            *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh);
-            *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq);
-            *reinterpret_cast<gw_f4*>(&sv[st * S + sr]) = cur.v0;
-            *reinterpret_cast<gw_f4*>(&sv[st * S + sr + 4]) = cur.v1;
             reinterpret_cast<unsigned*>(stp)[threadIdx.x] = cur.tp;
             if (threadIdx.x < GW_CK) {   // past the end: gate 0, beta 0
                 const bool ok = t0 + l < T;
@@ -2503,8 +2553,12 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
                 sb[l] = ok ? cur.b : 0.0f;
             }
         }
-        if (t0 + GW_CK < T) gw_load(cur, h, gate, beta, tp, t0 + GW_CK, T, vh, qh);   // lands during this chunk
-        const unsigned touch_now = gw_touch(h, z, t0 + GW_AHEAD * GW_CK, T, vh, qh);
+        if (t0 + GW_CK < T) {
+            if constexpr (H16) gw_load_h16(cur, hh, gate, beta, tp, t0 + GW_CK, T, vh, qh);
+            else gw_load(cur, h, gate, beta, tp, t0 + GW_CK, T, vh, qh);   // lands during this chunk
+        }
+        const unsigned touch_now = H16 ? gw_touch_h16(hh, z, t0 + GW_AHEAD * GW_CK, T, vh, qh)
+                                       : gw_touch(h, z, t0 + GW_AHEAD * GW_CK, T, vh, qh);
         gw_lds_barrier();   // (1) this chunk staged; the previous chunk's norm in so
         if (t0 > 0) store_rows(t0 - GW_CK);
         __asm__ volatile("" ::"v"(touched));   // the previous touch, consumed here
@@ -2603,50 +2657,59 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
                                                                         reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
         return true;
     }
-    gdn_wmma_prep_kernel<<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, gate, beta, tp, T);
-    gdn_wmma_scan_kernel<<<HV, GW_NW * 32, 0, s>>>(state, h, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp),
-                                                   eps, y16, T, ld16);
+    gdn_wmma_prep_kernel<false><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(h, nullptr, gate, beta, tp, T);
+    gdn_wmma_scan_kernel<false><<<HV, GW_NW * 32, 0, s>>>(state, h, nullptr, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp),
+                                                          eps, y16, T, ld16);
     return true;
 }
-// STRATA_GDN_CHUNKED=1 on gfx12 with the conv folded in (gdn_wmma12f.inc; STRATA_GDN_FUSE=0 keeps conv and recurrence apart):
-// the work of gdn_conv + gdn_recurrence in three launches, no h buffer.  False (nothing launched) when the chunked path or
-// the fusion is off, the device is not gfx12, or the call is short / unaligned: the caller then runs the two entry points.
+// STRATA_GDN_CHUNKED=1 on gfx12 (default) or gfx11 (opt-in STRATA_GDN_FUSE=1) with the conv folded in:
+// the work of gdn_conv + gdn_recurrence in four launches, FP16 h buffer (half traffic).
 bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
                     int64_t T, void* stream, int64_t ld16) {
-    static const bool on = [] {
+    static const int fuse_env = [] {
         const char* f = std::getenv("STRATA_GDN_FUSE");
-        return gdn_chunked_env() != 0 && (f == nullptr || std::atoi(f) != 0);   // (unset: the length gate below, gfx12 only)
+        return f == nullptr || f[0] == '\0' ? -1 : std::atoi(f);
     }();
+    static const bool on = gdn_chunked_env() != 0 && fuse_env != 0;
     if (!on || T < kGdnWmmaMin) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     if (ld16 % 8 != 0) return false;
     static thread_local int last_device = -1;
-    static thread_local bool gfx12 = false;
+    static thread_local bool gfx11 = false, gfx12 = false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (dev != last_device) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
         gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
         last_device = dev;
     }
-    if (!gfx12 || T < kGdnW12MinT) return false;
-    if (gdn_chunked_env() < 0 && !gdn_chunked_auto(T)) return false;   // unset: long chunks only
+    const bool gfx11_opt_in = gfx11 && fuse_env > 0 && gdn_chunked_env() > 0;
+    if (!gfx12 && !gfx11_opt_in) return false;
+    if (gfx12 && T < kGdnW12MinT) return false;
+    if (gfx12 && gdn_chunked_env() < 0 && !gdn_chunked_auto(T)) return false;   // unset: long chunks only
     cudaStream_t s = (cudaStream_t) stream;
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);   // the FP32 h buffer holds the FP16 one
     gdn_conv_l2_h16_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
     gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);   // the history after the chunk (the conv above read the old one)
-    gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
-    static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
-    if (lb)
-        gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
-                                                                  reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
-    else
-        gdn_w12_scan_kernel<false, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
-                                                                   reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    if (gfx12) {
+        gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
+        static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
+        if (lb)
+            gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
+                                                                      reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+        else
+            gdn_w12_scan_kernel<false, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
+                                                                       reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    } else {
+        gdn_wmma_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
+        gdn_wmma_scan_kernel<true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, h16, gate, beta, z, gamma,
+                                                             reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    }
     check("gdn_conv_recurrence_fused");
     return true;
 }
