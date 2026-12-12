@@ -9020,6 +9020,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DQ_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dequant_bf16.cu",
+     "line": 384,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "off unless STRATA_DQ_FAST=1: Q6_K / IQ4_XS prompt dequant to FP16 / BF16 with 16-byte stores (from android-imdad caa9b00115). Same bytes by source; not run on a GPU for this tree and no isolated speed result. [engine/src/kernels/cuda/dequant_bf16.cu]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DRAFT_COSTS_LEARN",
    "backends": [
     "cuda-hip"
