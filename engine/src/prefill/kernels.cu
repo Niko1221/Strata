@@ -2669,7 +2669,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
                     int64_t T, void* stream, int64_t ld16) {
     static const int fuse_env = [] {
         const char* f = std::getenv("STRATA_GDN_FUSE");
-        return f == nullptr || f[0] == '\0' ? -1 : std::atoi(f);
+        return f == nullptr ? -1 : std::atoi(f);   // (set but empty: 0, off, as upstream)
     }();
     static const bool on = gdn_chunked_env() != 0 && fuse_env != 0;
     if (!on || T < kGdnWmmaMin) return false;
