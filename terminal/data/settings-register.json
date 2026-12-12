@@ -80532,6 +80532,157 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_DEFER_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1266,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1294"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "diagnostic (needs STRATA_VERIFY_DEFER_CPU=1 or check): every late fold scans its routing weights, the CPU rows and the residual after the add for a non-finite value, and the engine says once per window where the first one was (layer, what, token, entry or stream, column, value). Off by default; changes no output.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1246,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1273",
+    "docs/DETAILS.md:1285"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY, default off. =1: a decode window's layer l combines without the CPU's expert rows and goes on; layer l+1 runs its mixer, then waits for layer l's rows and adds them to the residual before its FFN-side read. =check: the same steps, with the rows added back in layer l itself (no deferral; a check of the late addition). A window runs without it, with one log line saying why, for batch and split windows, --remote-expert-opt, a stage whose experts are all in VRAM, a device plan, STRATA_VERIFY_DEVICE_HITS, STRATA_PCIE_BALANCE, a peer card, DFlash 2 taps and a control vector. Original idea and code: lask3802 (closed PRs 2689 and 2690).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_BELOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1254,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1291"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY (needs STRATA_VERIFY_DEFER_CPU=1 or check; default 0.1 when unset): a deferred layer waits for its CPU rows of routing weight >= w (the pool computes them first and raises a partial flag) and combines them; only the lighter rows join late. w >= 1 defers every CPU row, no split. Not split (one log line, the layer waits for all its rows): more entries than the plan holds, a cold layer, a peer or helper cache GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_FOLD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/defer_rank.hpp",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1293"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY (needs STRATA_VERIFY_DEFER_CPU with a weight below 1): a layer with at least one heavy job and at most n light jobs runs them all in one pool pass and raises the partial flag after it; the same rows still join late, only the timing changes. Off unless n >= 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_DEFER_CPU_TOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/defer_rank.hpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1292"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY (needs STRATA_VERIFY_DEFER_CPU with a weight below 1): a CPU entry among its token's top N by routing weight also stays on time, beside the weight threshold (core/defer_rank.hpp; the host pool and the GPU copy use the same rule). Off unless 1..63.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_DEVICE_HITS",
    "backends": [
     "cuda-hip"
@@ -80835,6 +80986,68 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/release-notes-0.2.2.md:47)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_ECAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1273",
+    "docs/DETAILS.md:1278",
+    "docs/DETAILS.md:1283"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY, default off. =n (0..k-1) caps the CPU experts each draft row of a decode verify window may add (rows 1.. only, never row 0; core/verify_ecap.hpp): a draft row reads at most n missed experts that the committed row and the rows before it do not read anyway, and the other entries are skipped like a route-tail-skip entry (a zero row, no renormalisation). Not with --remote-expert-opt or STRATA_ROUTE_TAIL_RENORM; never in a prompt read, a merged first window, a batch or a pipelined window. Needs a lookup window long enough to have draft rows (see STRATA_VERIFY_ECAP_MIN_ROWS).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VERIFY_ECAP_MIN_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 5203,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1281"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "LOSSY (with STRATA_VERIFY_ECAP): the cap acts only in windows of N rows or more (default 2, values below 2 read as 2). A larger N keeps the short windows exact.",
    "retire_after": "",
    "retired_in": ""
   },
