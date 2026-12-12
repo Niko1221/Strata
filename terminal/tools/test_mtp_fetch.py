@@ -122,6 +122,17 @@ class Ranges(FetchCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(IOError, "not honoured"):
                 M.get(M.REPO + "model-1.safetensors", 8, 15)
 
+    def test_the_watchdog_ends_with_the_fetch(self):
+        # a fetch that is over leaves no watchdog behind: a leftover thread ends the whole process (os._exit, exit SLOW) after 5 minutes
+        # without data, which killed the pytest run of a slow Windows runner at 6m39s ("pytest wrote no result file (exit 6)")
+        import threading
+        before = {t for t in threading.enumerate() if t.name == "mtp-watchdog"}
+        self.fetch(Mirror())
+        for t in threading.enumerate():
+            if t.name == "mtp-watchdog" and t not in before:
+                t.join(10)
+                self.assertFalse(t.is_alive(), "the watchdog of a finished fetch is still running")
+
     def test_fetch_from_an_honest_mirror(self):
         self.fetch(Mirror())
         self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (A, B))
