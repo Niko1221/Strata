@@ -447,6 +447,20 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+// STRATA_MMVF_EXACT78=1 (opt-in): 7 and 8 rows get exact instantiations of the multi kernel (<N, 7, true>, <N, 8, true>)
+// instead of the default case's <N, 8, false>.  Each output's arithmetic does not depend on NT or EXACT_T (its own accumulator,
+// the same pairs, FMAs and reductions), so the values should be the same bits.  Only the multi kernel's path: under
+// STRATA_MMVF_ROWS=1 (a gfx11 default) 2..8 rows of an n_out >= 64 matrix take the rows kernels instead.
+bool mmvf_exact78() {
+    static const bool on = [] {
+        const char* c = std::getenv("STRATA_MMVF_EXACT78");
+        const bool yes = c != nullptr && c[0] == '1';
+        if (yes) std::fprintf(stderr, "[strata] STRATA_MMVF_EXACT78=1: bf16 multi-row GEMV, 7 and 8 rows on exact instantiations (same bits)\n");
+        return yes;
+    }();
+    return on;
+}
+
 }  // namespace
 
 #ifdef STRATA_Q4_OPT
@@ -662,7 +676,10 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t ldy_aux, void* stream) {
     static const int router_hip = [] {
         const char* v = std::getenv("STRATA_ROUTER_HIP");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        const int m = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+        if (m >= 1 && m <= 3)
+            std::fprintf(stderr, "[strata] STRATA_ROUTER_HIP=%d: vectorized router + aux GEMV (LOSSY: another summation order)\n", m);
+        return m;
     }();
     if (router_hip >= 1 && router_hip <= 3 && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in > 0 &&
         (n_in & 7) == 0 && (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr &&
@@ -1344,7 +1361,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         return;
     }
     // 9..16 rows (wide builds only): one exact instantiation per row count, each row's dot independent of the others.  7 and 8
-    // rows stay with the default case below, the instantiation they always had.
+    // rows stay with the default case below, the instantiation they always had (STRATA_MMVF_EXACT78=1: their own).
 #if STRATA_VERIFY_MAX_T > 8
 #define STRATA_MMVF_W(N, T) case T: launch_pdl(bf16_f32_mmvf_multi_kernel<N, T, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break;
 #if STRATA_VERIFY_MAX_T > 12
@@ -1367,6 +1384,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 7: if (mmvf_exact78()) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 7, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 8: if (mmvf_exact78()) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
         default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
     } break
     switch (mmvf_block_size(n_in)) {
