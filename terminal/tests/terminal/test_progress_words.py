@@ -68,9 +68,9 @@ class StepWords(unittest.TestCase):
         lines = HEAD + STEP5 + [MODEL_PROGRESS, CHECK, damaged, "  Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf:  12.00 / 58.49 GB (20%)   "]
         _p, label, phase = prog(lines)
         self.assertEqual(phase, "repair")
-        self.assertEqual(label, "Some parts of a model file were damaged; downloading only those parts again")
+        self.assertIn("whole file", label)
         done = lines + ["  2 of 1186 parts were different and have been written again; checking the whole file again ..."]
-        self.assertEqual(prog(done)[2], "download")
+        self.assertEqual(prog(done)[2], "verify")
 
     def test_the_picture_reader(self):
         lines = HEAD + STEP5 + ["  [ok] model files present", "  vision encoder:   0.30 / 0.91 GB (33%)   "]
@@ -159,6 +159,58 @@ class CombinedFigure(unittest.TestCase):
             out = strata_mcp.files_progress(prog_, {"total_gb": 1.0}, files)
             self.assertAlmostEqual(out["download"]["done_gb"], 0.5, places=2)
             self.assertEqual(out["download"]["percent"], 50)
+
+    def test_repair_shows_bytes_compared_in_one_file_not_the_previous_hash_or_the_model_total(self):
+        # #9490: setup has finished hashing the first shard. Its comparison has a counter of its own.
+        import tempfile
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(folder.rmdir)
+        lines = STEP5 + ["  checking first.gguf (SHA-256, 40.5 GB) ...", "  checking first.gguf:  40.53 / 40.53 GB (100%)",
+                         "  SHA-256 mismatch for first.gguf. Downloading the whole file again to compare it. Only differing blocks are rewritten."]
+        job = {"files": [{"path": str(folder / "first.gguf"), "bytes": 40_530_169_952},
+                         {"path": str(folder / "second.gguf"), "bytes": 21_760_487_616}]}
+
+        def current():
+            return strata_mcp.combined_progress(strata_mcp.install_progress(lines), job)
+
+        self.assertEqual(current()["phase"], "repair")
+        self.assertIn("whole file", current()["label"])
+        self.assertNotIn("download", current())
+        lines.append("  first.gguf:  12.00 / 40.53 GB (29%)")
+        out = current()
+        self.assertEqual(out["phase"], "repair")
+        self.assertEqual((out["download"]["done_gb"], out["download"]["total_gb"], out["download"]["percent"]), (12, 40.53, 29))
+        self.assertEqual(out["parts"][0]["files_total"], 2)
+        lines.append("  1 of 1208 parts were different and have been written again; checking the whole file again ...")
+        self.assertEqual(current()["phase"], "verify")
+        self.assertIn("1 of 1208", current()["label"])
+        self.assertNotIn("download", current())
+        lines.append("  checking first.gguf:  8.11 / 40.53 GB (20%)")
+        self.assertEqual(current()["download"]["percent"], 20)
+
+    def test_small_file_repair_does_not_reuse_the_download_counter_or_report_another_download_after_ok(self):
+        # Below HASH_PROGRESS_FROM setup prints no "checking ...: N / M GB" figures, even on the second check.
+        job = {"files": [{"path": __file__, "bytes": Path(__file__).stat().st_size}]}
+
+        def current():
+            return strata_mcp.combined_progress(strata_mcp.install_progress(lines), job)
+
+        for start in ("  Some parts of model.gguf were damaged; downloading only those parts again.",
+                      "  SHA-256 mismatch for model.gguf. Downloading the whole file again to compare it. Only differing blocks are rewritten."):
+            lines = STEP5 + ["  model.gguf:   0.28 / 0.28 GB (100%)", "  checking model.gguf (SHA-256, 0.3 GB) ...", start]
+            self.assertEqual(current()["phase"], "repair")
+            self.assertNotIn("download", strata_mcp.install_progress(lines))
+            self.assertNotIn("download", current())
+            lines.append("  model.gguf:   0.28 / 0.28 GB (100%)")
+            self.assertEqual(current()["download"]["file"], "model.gguf")
+            lines.append("  1 of 9 parts were different and have been written again; checking the whole file again ...")
+            self.assertNotIn("download", current())
+            lines.append("  [ok] model.gguf downloaded")
+            self.assertEqual(current()["phase"], "verify")
+            self.assertNotIn("download", current())
+            lines.append("  next.gguf:   0.03 / 0.28 GB (12%)")
+            self.assertEqual(current()["phase"], "download")
+            self.assertIn("download", current())
 
     def test_the_hash_check_has_its_own_figure(self):
         lines = HEAD + STEP5 + [CHECK, "  checking Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf:  12.00 / 58.49 GB (20%)   "]

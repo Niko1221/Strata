@@ -2642,11 +2642,16 @@ def combined_progress(prog: dict, job: dict) -> dict:
     dl = prog.get("download") or {}
     if step.startswith("6/") and str(dl.get("file", "")).startswith("MTP draft layer"):
         return draft_progress(prog, job, dl)
-    if step.startswith("5/") and str(dl.get("file", "")).startswith("checking "):
-        # setup is hashing files that are all on disk: the figure is the check's own (not a download at "99%")
+    checking = str(dl.get("file", "")).startswith("checking ")
+    awaiting = prog.pop("_awaiting_figure", False)
+    if step.startswith("5/") and (checking or awaiting or prog.get("phase") == "repair"):
+        # Hashing and repair both operate on one full-length file. Its length on disk says nothing about the bytes compared.
         if job.get("files"):
             prog = files_progress(prog, job, job["files"])
-        prog["download"] = {"file": "checking files", "done_gb": dl["done_gb"], "total_gb": dl["total_gb"],
+        if not dl:
+            prog.pop("download", None)       # files_progress counts bytes on disk, even before the repair's first figure
+            return prog
+        prog["download"] = {"file": "checking files" if checking else dl["file"], "done_gb": dl["done_gb"], "total_gb": dl["total_gb"],
                             "remaining_gb": round(max(0.0, dl["total_gb"] - dl["done_gb"]), 3), "percent": int(dl["percent"])}
         return prog
     if job.get("files") and step.startswith("5/"):      # the install knows its files: count each of them
@@ -2702,7 +2707,10 @@ def install_progress(lines: list[str]) -> dict:
         out["error"] = err
     words = progress_words_for(step, lines, dl)
     if words:
-        out["label"], out["phase"] = words
+        out["label"], out["phase"] = words.label, words.phase
+        if getattr(words, "awaiting_figure", False):  # an older Control has only label and phase
+            out.pop("download", None)
+            out["_awaiting_figure"] = True  # combined_progress must not substitute the model total either
     return out
 
 
@@ -2720,14 +2728,13 @@ def physical_cores() -> int | None:
 
 
 def progress_words_for(step, lines, download):
-    """(the plain sentence, its phase) for what setup is doing now (strata_control/progress_words.py, the words the Terminal uses too);
+    """The words for what setup is doing now (strata_control/progress_words.py, the words the Terminal uses too);
     None when this Strata folder does not carry the module."""
     try:
         from strata_control import progress_words
     except ImportError:
         return None
-    w = progress_words.describe(step, lines, download)
-    return w.label, w.phase
+    return progress_words.describe(step, lines, download)
 
 
 def own_ram_gb() -> float:
