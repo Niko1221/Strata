@@ -87,7 +87,7 @@ struct ElasticExperts::Impl {
     bool halo_uma = false;                     // STRATA_HALO_Q4: coherent GTT overflow slabs + swaps_per_round = 0
     uint64_t arena_lo = 0, arena_hi = 0;
     uint8_t* arena2 = nullptr;             // pinned block of the RAM tier above the hole (null: no split)
-    uint8_t* ap(uint64_t o) const { return (hole_hi > 0 && o >= hole_hi) ? arena2 + (o - hole_hi) : arena + (o - arena_lo); }   // E4b: off (hole_hi == 0) the flag-off mapping, byte-identical
+    uint8_t* ap(uint64_t o) const { if (hole_hi > 0) { if (o >= hole_hi) return arena2 + (o - hole_hi); if (o >= hole_lo) return nullptr; } return arena + (o - arena_lo); }   // E4b: off (hole_hi == 0) the flag-off mapping, byte-identical.  Tripwire: no staged byte lives in the host tier, so an offset INSIDE the hole is a logic bug, never a mapping (callers treat null as an error)
     // Blackwell B7 fix: incremental host-pinned complement slabs (avoids 23.3 GiB all-at-once cudaMallocHost on take())
     struct EvictSeg { uint64_t lo = 0, hi = 0; uint8_t* ptr = nullptr; };
     std::vector<EvictSeg> evict_segs;
@@ -95,7 +95,7 @@ struct ElasticExperts::Impl {
         for (const auto& sg : evict_segs) if (o >= sg.lo && e <= sg.hi) return sg.ptr + (o - sg.lo);
         return nullptr;
     }
-    const uint8_t* ap_dev(uint64_t o) const { if (hole_hi > 0 && o >= hole_hi) return arena2 + (o - hole_hi); return (arena_dev ? arena_dev : arena) + (o - arena_lo); }   // E4b: off (hole_hi == 0) the flag-off mapping, byte-identical
+    const uint8_t* ap_dev(uint64_t o) const { if (hole_hi > 0) { if (o >= hole_hi) return arena2 + (o - hole_hi); if (o >= hole_lo) return nullptr; } return (arena_dev ? arena_dev : arena) + (o - arena_lo); }   // E4b: off (hole_hi == 0) the flag-off mapping, byte-identical.  Same tripwire as ap(): a hole-range offset maps to no host home (the published table null-skips it, which is also the fail-safe reading)
     const uint8_t** d_tab = nullptr;           // device table [layer * n_exp + expert] -> slab address (model.d_slab_ptrs)
     const uint8_t** h_tab = nullptr;           // its pinned host mirror
     // ---- the SSD tier: experts beyond the RAM budget stay in the file; a pinned ring holds the ones the current layers selected
@@ -110,6 +110,7 @@ struct ElasticExperts::Impl {
     int slots = 0, hand = 0;
     std::vector<int32_t> slot_owner, slot_of;
     std::vector<uint64_t> slot_stamp;
+    std::vector<uint8_t> slot_verified;    // the bytes a slot holds are known-complete (a finished DirectFile read, or a helper-card copy a drain has confirmed): 0 right after a helper copy is queued, 1 once its delivery is proven — the provenance a failed drain uses to tell "verified hit row, keep" from "suspect row, refeed or drop"
     uint64_t tick = 0;
     int* ridx_host = nullptr;
     size_t ridx_cap = 0;
@@ -487,6 +488,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         std::sort(pool_order.begin(), pool_order.end(), [&](uint32_t a, uint32_t b) { return I.off[a] < I.off[b]; });
     }
     uint64_t R = I.total;
+    bool helper_card_broken = false;   // E4b (IMPORTANT 3 fix): once the helper card's dispatch setup has failed once, every later attempt pins the flag-off layout (no split) — the shrink loop below decides the tier, exactly as it would without the flag
     for (int attempt = 0;; ++attempt) {
         R = I.total;
         I.arena_lo = 0;
@@ -519,7 +521,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         // (or a STRATA_HALO_Q4 machine, whose arena is one coherent GTT block) keeps the E4a replica mode instead.
         uint64_t hs_start = 0, hs_end = 0;
         int hs_n = 0;
-        if (!pool_order.empty() && !I.halo_uma && mapped_ < total_chunks_) {
+        if (!pool_order.empty() && !I.halo_uma && mapped_ < total_chunks_ && !helper_card_broken) {
             uint64_t acc = 0;
             for (uint32_t z : pool_order) {
                 if (I.off[z] < P || I.off[z] >= I.arena_hi) continue;   // the RAM tier experts only (the pool tiles contiguously, so [P, arena_hi) holds whole slabs)
@@ -578,6 +580,46 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             }
             if ((opt.test_pin_limit_bytes && I.stride * static_cast<size_t>(I.slots) > opt.test_pin_limit_bytes) || cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); ok = false; what = I.n_ssd ? "the ring of the SSD tier" : "the pinned rows of the expert helper"; }
         }
+        if (ok && holed) {   // E4b (guarded): the helper card's block and its stream are built BEFORE the attempt is accepted — the staged slabs the load pass will
+            // stream straight onto the card are exactly the pinned copies the split releases, so nothing may load before the hold exists.
+            // IMPORTANT 3 fix: a failed card setup is not a hard error and not a single blind re-pin either — the split is undone while no weights have loaded,
+            // the card is remembered broken, and this attempt exits through the very same shrink-and-retry path a failed pin uses: the next attempts pin the
+            // flag-off layout (no hole, every expert with its full pinned home), with the driver's own fragmentation relief.
+            const int hd = opt.helper_device;
+            const uint64_t pool_bytes = hs_end - hs_start;
+            int prev = 0;
+            cudaGetDevice(&prev);
+            bool hok = cudaSetDevice(hd) == cudaSuccess;
+            if (hok) hok = cudaMalloc(reinterpret_cast<void**>(&I.helper_pool), static_cast<size_t>(pool_bytes)) == cudaSuccess;
+            if (hok) hok = cudaStreamCreateWithFlags(&I.s_helper, cudaStreamNonBlocking) == cudaSuccess;
+            const cudaError_t hwhy = hok ? cudaSuccess : cudaGetLastError();
+            cudaSetDevice(prev);
+            if (hok) {
+                I.helper_dev = hd;
+                I.helper_bytes = pool_bytes;
+                I.helper_n = 0;
+                I.helper_off.assign(n, Impl::kNotStaged);   // the fixed key map: staged keys -> their offset inside helper_pool (bytes immutable, so it never changes)
+                uint64_t acc = 0;
+                for (uint32_t z : pool_order) {
+                    if (I.off[z] < hs_start || I.off[z] >= hs_end) continue;
+                    I.helper_off[z] = acc;
+                    acc += model.experts[z].body_bytes;
+                    ++I.helper_n;
+                }
+            } else {
+                std::fprintf(stderr, "strata-q4-lite: expert helper card %d: the dispatch setup failed (%s): the split is abandoned, the tier retries the flag-off layout and every expert keeps its full pinned home\n",
+                             hd, cudaGetErrorString(hwhy));
+                (void) cudaGetLastError();
+                if (I.s_helper) { if (cudaSetDevice(hd) == cudaSuccess) { cudaStreamDestroy(I.s_helper); cudaSetDevice(prev); } I.s_helper = nullptr; }
+                if (I.helper_pool) { if (cudaSetDevice(hd) == cudaSuccess) { cudaFree(I.helper_pool); cudaSetDevice(prev); } I.helper_pool = nullptr; }
+                if (I.arena2) { cudaFreeHost(I.arena2); I.arena2 = nullptr; }
+                if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
+                if (I.ring) { cudaFreeHost(I.ring); I.ring = nullptr; }   // MINOR 7: the rows ring was allocated for this split; a retried flag-off attempt allocates its own ring only when the SSD tier needs one
+                helper_card_broken = true;
+                ok = false;
+                what = "the expert helper card";
+            }
+        }
         if (ok) break;
         if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
         if (I.arena2) { cudaFreeHost(I.arena2); I.arena2 = nullptr; }
@@ -594,51 +636,6 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
     I.kv_reserve = opt.kv_reserve_bytes;
-    // ---- E4b (guarded): the split is live — the helper card's block, its stream and the row-return event must exist before Section 4 is read,
-    // because the staged slabs go from the load staging windows straight onto the helper card (their pinned copy is what the split removes).
-    // Any failure here is fail-soft in the strongest sense: the split is undone (one full arena block re-pinned while nothing has been loaded
-    // yet), the staged experts keep their full pinned homes, and the tier continues exactly as the E4a replica mode (or, helper card gone, flag-off).
-    if (I.hole_hi > I.hole_lo) {
-        const int hd = opt.helper_device;
-        const uint64_t pool_bytes = I.hole_hi - I.hole_lo;
-        int prev = 0;
-        cudaGetDevice(&prev);
-        bool hok = cudaSetDevice(hd) == cudaSuccess;
-        if (hok) hok = cudaMalloc(reinterpret_cast<void**>(&I.helper_pool), static_cast<size_t>(pool_bytes)) == cudaSuccess;
-        if (hok) hok = cudaStreamCreateWithFlags(&I.s_helper, cudaStreamNonBlocking) == cudaSuccess;
-        cudaSetDevice(prev);
-        if (hok) {
-            I.helper_dev = hd;
-            I.helper_bytes = pool_bytes;
-            I.helper_n = 0;
-            I.helper_off.assign(n, Impl::kNotStaged);   // the fixed key map: staged keys -> their offset inside helper_pool (bytes immutable, so it never changes)
-            uint64_t acc = 0;
-            for (uint32_t z : pool_order) {
-                if (I.off[z] < I.hole_lo || I.off[z] >= I.hole_hi) continue;
-                I.helper_off[z] = acc;
-                acc += model.experts[z].body_bytes;
-                ++I.helper_n;
-            }
-        } else {
-            std::fprintf(stderr, "strata-q4-lite: expert helper card %d: the dispatch setup failed (%s): the arena split is undone, every expert keeps its full pinned home\n",
-                         hd, cudaGetErrorString(cudaGetLastError()));
-            (void) cudaGetLastError();
-            if (I.s_helper) {
-                if (cudaSetDevice(hd) == cudaSuccess) { cudaStreamDestroy(I.s_helper); cudaSetDevice(prev); }
-                I.s_helper = nullptr;
-            }
-            if (I.helper_pool) {
-                if (cudaSetDevice(hd) == cudaSuccess) { cudaFree(I.helper_pool); cudaSetDevice(prev); }
-                I.helper_pool = nullptr;
-            }
-            if (I.arena2) { cudaFreeHost(I.arena2); I.arena2 = nullptr; }
-            if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; }
-            e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.arena_hi - I.arena_lo));
-            if (e != cudaSuccess) { err = cu_msg(e, "the RAM tier after the helper dispatch failed"); return false; }
-            I.hole_lo = I.hole_hi = 0;
-            I.helper_dev = -1;
-        }
-    }
     if (!opt.quiet) {   // the slab size classes: the swaps pair slabs of the same size, so a class with nothing on the card cannot swap
         std::map<uint32_t, std::pair<int, int>> cls;
         for (size_t z = 0; z < n; ++z) { auto& c = cls[static_cast<uint32_t>(model.experts[z].body_bytes)]; ++c.first; if (I.end[z] <= P) ++c.second; }
@@ -653,6 +650,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         if (reinterpret_cast<uintptr_t>(I.ring) % I.align != 0) { err = "the pinned ring is not sector aligned"; return false; }
         I.slot_owner.assign(static_cast<size_t>(I.slots), -1);
         I.slot_stamp.assign(static_cast<size_t>(I.slots), 0);
+        I.slot_verified.assign(static_cast<size_t>(I.slots), 0);
     }
     void* stage = nullptr;
     e = cudaMallocHost(&stage, kStage);
@@ -682,24 +680,34 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
                 } else if (I.hole_hi > I.hole_lo && I.helper_off[k] != Impl::kNotStaged) {
                     hs_win.push_back(k);   // E4b: its authoritative copy is the helper card — queued on its stream below (the pinned window is a legal H2D source)
                 } else {
-                    std::memcpy(I.ap(I.off[k]), src, nb);
+                    uint8_t* dst = I.ap(I.off[k]);
+                    if (!dst) { err = "the RAM tier mapping refused an offset inside the staged range (a staged key reached the host copy path)"; cudaFreeHost(stage); return false; }   // ap()'s tripwire, made explicit here: a null source would crash the memcpy
+                    std::memcpy(dst, src, nb);
                 }
             }
             if (!hs_win.empty()) {
                 int prev = 0;
                 cudaGetDevice(&prev);
                 cudaSetDevice(I.helper_dev);
-                for (uint32_t k : hs_win)
-                    e = cudaMemcpyAsync(I.helper_pool + I.helper_off[k], st + (file_off[k] - w0), static_cast<size_t>(model.experts[k].body_bytes), cudaMemcpyHostToDevice, I.s_helper);
+                cudaError_t en = cudaSuccess;   // MINOR 8: every enqueue's status is collected, not just the last window entry's
+                for (uint32_t k : hs_win) {
+                    const cudaError_t ce = cudaMemcpyAsync(I.helper_pool + I.helper_off[k], st + (file_off[k] - w0), static_cast<size_t>(model.experts[k].body_bytes), cudaMemcpyHostToDevice, I.s_helper);
+                    if (ce != cudaSuccess && en == cudaSuccess) en = ce;
+                }
+                const cudaError_t de = cudaStreamSynchronize(I.s_helper);   // CRITICAL 1 (reviewer option A, per-window drain): `st` is the ONE shared pinned staging window, and the next
+                // iteration's read_at overwrites it.  s_helper runs on the helper card and is asynchronous with everything on this thread — the upload of THIS window must complete
+                // before the window buffer is reused, or the next window's file read lands while the previous window's up-to-64 MiB DMA still reads st and the staged bytes are silently wrong.
+                // (Double-buffering st would avoid the wait; a drained 64 MiB H2D costs a low-millisecond each window at load only, and one buffer keeps the load's memory exactly as the flag-off load's.)
                 cudaSetDevice(prev);
                 hs_win.clear();
-                if (e != cudaSuccess) { err = cu_msg(e, "expert helper staging"); cudaFreeHost(stage); return false; }
+                if (en != cudaSuccess) { err = cu_msg(en, "expert helper staging"); cudaFreeHost(stage); return false; }
+                if (de != cudaSuccess) { err = cu_msg(de, "expert helper staging"); cudaFreeHost(stage); return false; }
             }
             i = j;
         }
     }
     if (I.s_helper) {
-        cudaError_t hse = cudaStreamSynchronize(I.s_helper);   // the staged copies must be on the helper card before its table is published
+        cudaError_t hse = cudaStreamSynchronize(I.s_helper);   // redundant safety net after the per-window drains (reviewer minor 6 noted, kept): the staged copies must be on the helper card before its table is published
         if (hse != cudaSuccess) { err = cu_msg(hse, "expert helper staging"); cudaFreeHost(stage); return false; }
     }
     cudaFreeHost(stage);
@@ -737,7 +745,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
                         static_cast<double>(I.helper_bytes) / 1073741824.0, static_cast<long long>(I.hole_lo >> 20), static_cast<long long>(I.hole_hi >> 20),
                         I.slots, I.stride >> 20, static_cast<double>(I.ring ? I.stride * static_cast<size_t>(I.slots) : 0) / 1073741824.0,
                         I.helper_dev, static_cast<long long>(I.hole_lo >> 20));
-    } else if (opt.helper_device >= 0 && opt.helper_budget_bytes > 0) {
+    } else if (opt.helper_device >= 0 && opt.helper_budget_bytes > 0 && !helper_card_broken) {
         I.helper_dev = opt.helper_device;
         int prev = 0;
         cudaGetDevice(&prev);
@@ -1039,7 +1047,9 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
             const uint32_t A = card[i], B = host[i];
             if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
-            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
+            const uint8_t* hot_src = I.ap(I.off[B]);   // ap()'s tripwire guard: host swap candidates can never sit inside the staged range (staged keys are excluded from the candidate lists), so this only rejects a logic bug
+            if (!hot_src) { err = "expert helper: a swap candidate sits inside the staged range"; return false; }
+            std::memcpy(I.swap_stage, hot_src, sz);                                                    // the hot expert's bytes out of the RAM tier
             e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
             if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
@@ -1092,21 +1102,21 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
     }
     if (miss.empty() && I.hole_hi <= I.hole_lo) return true;
     std::vector<uint32_t> changed;
-    uint32_t n_ssd_miss = 0;
-    std::vector<uint32_t> row_keys;   // E4b: this call's staged keys whose row was queued on the helper card
+    uint32_t n_ssd_miss = 0, n_hs_file = 0;   // staged rows this call had to read through the drive (the broken-helper mode): they carry the helper name in errors
     for (uint32_t k : miss) {
         int slot = -1;
         for (int t = 0; t < I.slots; ++t) {
             const int c = (I.hand + t) % I.slots;
             if (I.slot_stamp[static_cast<size_t>(c)] != I.tick) { slot = c; break; }
         }
-        if (slot < 0) { err = "SSD tier: more experts selected by one layer than ring slots"; return false; }
+        if (slot < 0) { err = I.hole_hi > I.hole_lo ? "expert helper: more experts selected by one layer than ring slots" : "SSD tier: more experts selected by one layer than ring slots"; return false; }
         I.hand = (slot + 1) % I.slots;
         const int32_t old = I.slot_owner[static_cast<size_t>(slot)];
         if (old >= 0) { I.slot_of[static_cast<size_t>(old)] = -1; I.h_tab[static_cast<size_t>(old)] = nullptr; changed.push_back(static_cast<uint32_t>(old)); }
         I.slot_owner[static_cast<size_t>(slot)] = static_cast<int32_t>(k);
         I.slot_of[k] = slot;
         I.slot_stamp[static_cast<size_t>(slot)] = I.tick;
+        I.slot_verified[static_cast<size_t>(slot)] = 0;   // the row is claimed; its bytes are not proven yet (a completed drive read or a drained helper copy proves them)
         uint8_t* dst = I.ring + static_cast<size_t>(slot) * I.stride;
         I.h_tab[k] = dst;
         changed.push_back(k);
@@ -1117,7 +1127,7 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
             cudaSetDevice(I.helper_dev);
             const cudaError_t he = cudaMemcpyAsync(dst, I.helper_pool + I.helper_off[k], static_cast<size_t>(I.m->experts[k].body_bytes), cudaMemcpyDeviceToHost, I.s_helper);
             cudaSetDevice(prev);
-            if (he == cudaSuccess) { ++I.row_refills; row_keys.push_back(k); I.helper_pending = true; continue; }
+            if (he == cudaSuccess) { ++I.row_refills; I.helper_pending = true; continue; }   // provenance: the row keeps slot_verified == 0 until the finish drain below proves it
             std::fprintf(stderr, "q4lite tier: expert helper card %d: the row return could not be queued (%s): the staged rows fall back to reads through the model file\n",
                          I.helper_dev, cudaGetErrorString(he));
             (void) cudaGetLastError();
@@ -1125,22 +1135,25 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         }
         const uint64_t len = (static_cast<uint64_t>(I.m->experts[k].body_bytes) + I.align - 1) / I.align * I.align;
         std::string serr;
-        if (!I.df.submit(I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot), serr)) { err = "SSD tier: " + serr; return false; }
+        if (!I.df.submit(I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot), serr)) { err = (hs ? "expert helper: " : "SSD tier: ") + serr; return false; }   // MINOR 5: a staged row read through the drive is named by its tier, not by the SSD tier
         ++I.st_reads;
         I.st_bytes += len;
         ++n_ssd_miss;
+        if (hs) ++n_hs_file;
     }
     // every read of the layer in flight at once; wait for all of them
+    const char* wpre = (n_hs_file > 0 && n_hs_file == n_ssd_miss) ? "expert helper" : "SSD tier";   // MINOR 5: the wait's messages follow the batch they are waiting for
     size_t done = 0;
     std::vector<platform::Completion> comp(64);
     while (done < n_ssd_miss) {
         const int r = I.df.wait(comp.data(), static_cast<int>(comp.size()), 20000);
-        if (r <= 0) { err = "SSD tier: a read did not complete within 20 s"; return false; }
+        if (r <= 0) { err = std::string(wpre) + ": a read did not complete within 20 s"; return false; }
         for (int i = 0; i < r; ++i) {
             if (comp[static_cast<size_t>(i)].tag == platform::DirectFile::WAKE_TAG) continue;
             const int slot = static_cast<int>(comp[static_cast<size_t>(i)].tag);
             const int32_t owner = I.slot_owner[static_cast<size_t>(slot)];
-            if (!comp[static_cast<size_t>(i)].ok || owner < 0 || comp[static_cast<size_t>(i)].bytes < static_cast<uint32_t>(I.m->experts[static_cast<size_t>(owner)].body_bytes)) { err = "SSD tier: a read of an expert failed or was short"; return false; }
+            if (!comp[static_cast<size_t>(i)].ok || owner < 0 || comp[static_cast<size_t>(i)].bytes < static_cast<uint32_t>(I.m->experts[static_cast<size_t>(owner)].body_bytes)) { err = std::string(wpre) + ": a read of an expert failed or was short"; return false; }
+            I.slot_verified[static_cast<size_t>(slot)] = 1;   // a completed drive read is a proven row
             ++done;
         }
     }
@@ -1151,23 +1164,34 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         const cudaError_t hre = cudaStreamSynchronize(I.s_helper);
         cudaSetDevice(prev);
         I.helper_pending = false;   // the queue is drained either way
-        if (hre != cudaSuccess) {
+        if (hre == cudaSuccess) {
+            // IMPORTANT 2 (provenance, success side): every staged row whose helper copy this drain just confirmed becomes verified.  A later failed drain can then
+            // tell a verified hit row (data already on the host — keep it) from a row whose copy died in the suspect stream (refeed or drop).
+            for (size_t z = 0; z < static_cast<size_t>(I.n_exp_total); ++z)
+                if (I.helper_off[z] != Impl::kNotStaged && I.slot_of[z] >= 0) I.slot_verified[static_cast<size_t>(I.slot_of[z])] = 1;
+        } else {
             std::fprintf(stderr, "q4lite tier: expert helper card %d: a row return failed (%s): the staged rows fall back to reads through the model file\n",
                          I.helper_dev, cudaGetErrorString(hre));
             (void) cudaGetLastError();
             I.helper_dma_broken = true;
-            // the rows this layer takes from the suspect stream are re-read through the drive, in place; every other staged row is dropped (refilled on use)
-            for (size_t z = 0; z < static_cast<size_t>(I.n_exp_total); ++z)
-                if (I.helper_off[z] != Impl::kNotStaged && I.slot_of[z] >= 0 &&
-                    std::find(row_keys.begin(), row_keys.end(), static_cast<uint32_t>(z)) == row_keys.end()) {
-                    I.slot_owner[static_cast<size_t>(I.slot_of[z])] = -1;
-                    I.slot_of[z] = -1;
-                    I.h_tab[z] = nullptr;
-                }
+            // IMPORTANT 2 (provenance, failure side).  A row falls in exactly one class: VERIFIED (proven by an earlier completed read or drain) — its bytes are already
+            // on the host and stay published, this layer's verified hits keep their rows and are never null-skipped by the MoE kernels; SUSPECT AND TOUCHED THIS LAYER
+            // (stamp == tick: this call's helper refills, and hit rows whose pending warm died in the suspect stream) — re-read through the drive IN PLACE before the
+            // layer's kernels run, so every routed expert still gets its bytes; SUSPECT AND NOT TOUCHED (an unproven warm row no live layer consumes) — dropped, refilled
+            // on use.  Outputs are unchanged in every class.
+            std::vector<uint32_t> refeed;
+            for (size_t z = 0; z < static_cast<size_t>(I.n_exp_total); ++z) {
+                if (I.helper_off[z] == Impl::kNotStaged || I.slot_of[z] < 0) continue;
+                const int slot = static_cast<size_t>(I.slot_of[z]);
+                if (I.slot_verified[slot]) continue;   // verified data already on the host: no suspect copy can spoil it — a queued row return only ever writes its own key's slab into the slot its key owns, and those bytes are immutable
+                if (I.slot_stamp[slot] == I.tick) { refeed.push_back(static_cast<uint32_t>(z)); continue; }
+                I.slot_owner[slot] = -1;
+                I.slot_of[z] = -1;
+                I.h_tab[z] = nullptr;
+            }
             size_t rdone = 0, rsub = 0;
             std::vector<platform::Completion> rcomp(64);
-            for (uint32_t k : row_keys) {
-                if (I.slot_of[k] < 0) continue;
+            for (uint32_t k : refeed) {
                 uint8_t* dst = I.ring + static_cast<size_t>(I.slot_of[k]) * I.stride;
                 const uint64_t len = (static_cast<uint64_t>(I.m->experts[k].body_bytes) + I.align - 1) / I.align * I.align;
                 std::string rerr;
@@ -1182,10 +1206,11 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
                     const int slot = static_cast<int>(rcomp[static_cast<size_t>(i)].tag);
                     const int32_t owner = I.slot_owner[static_cast<size_t>(slot)];
                     if (!rcomp[static_cast<size_t>(i)].ok || owner < 0 || rcomp[static_cast<size_t>(i)].bytes < static_cast<uint32_t>(I.m->experts[static_cast<size_t>(owner)].body_bytes)) { err = "expert helper: a fallback read of a staged row failed or was short"; return false; }
+                    I.slot_verified[static_cast<size_t>(slot)] = 1;
                     ++rdone;
                 }
             }
-            e = cudaMemcpyAsync(const_cast<uint8_t**>(I.d_tab), I.h_tab, static_cast<size_t>(I.n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice, s);   // one refresh covers every dropped row
+            e = cudaMemcpyAsync(const_cast<uint8_t**>(I.d_tab), I.h_tab, static_cast<size_t>(I.n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice, s);   // one refresh publishes the refeeded rows, the kept rows and the dropped nulls together
             if (e != cudaSuccess) { err = cu_msg(e, "expert helper: table refresh after a broken row return"); return false; }
         }
     }
@@ -1209,20 +1234,28 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
                 if (I.slot_stamp[static_cast<size_t>(c)] != I.tick) { slot = c; break; }
             }
             if (slot < 0) break;
+            int prev = 0;
+            cudaGetDevice(&prev);
+            cudaSetDevice(I.helper_dev);
+            const cudaError_t he = cudaMemcpyAsync(I.ring + static_cast<size_t>(slot) * I.stride, I.helper_pool + I.helper_off[k], static_cast<size_t>(I.m->experts[k].body_bytes), cudaMemcpyDeviceToHost, I.s_helper);
+            cudaSetDevice(prev);
+            if (he != cudaSuccess) {   // the copy was not queued: the warm is abandoned.  The slot is poisoned (the failed call may have partially written it), so its old owner is dropped
+                (void) cudaGetLastError();   // (refilled on use) and the key gains no row — an unproven row is never handed to a key
+                const int32_t old = I.slot_owner[static_cast<size_t>(slot)];
+                if (old >= 0) { I.slot_of[static_cast<size_t>(old)] = -1; I.h_tab[static_cast<size_t>(old)] = nullptr; changed.push_back(static_cast<uint32_t>(old)); }
+                I.slot_owner[static_cast<size_t>(slot)] = -1;
+                I.slot_verified[static_cast<size_t>(slot)] = 0;
+                break;
+            }
             I.hand = (slot + 1) % I.slots;
             const int32_t old = I.slot_owner[static_cast<size_t>(slot)];
             if (old >= 0) { I.slot_of[static_cast<size_t>(old)] = -1; I.h_tab[static_cast<size_t>(old)] = nullptr; changed.push_back(static_cast<uint32_t>(old)); }
             I.slot_owner[static_cast<size_t>(slot)] = static_cast<int32_t>(k);
             I.slot_of[k] = slot;
             I.slot_stamp[static_cast<size_t>(slot)] = I.tick;
+            I.slot_verified[static_cast<size_t>(slot)] = 0;   // the warm's bytes are proven when the next drain confirms them
             I.h_tab[k] = I.ring + static_cast<size_t>(slot) * I.stride;
             changed.push_back(k);
-            int prev = 0;
-            cudaGetDevice(&prev);
-            cudaSetDevice(I.helper_dev);
-            const cudaError_t he = cudaMemcpyAsync(I.ring + static_cast<size_t>(slot) * I.stride, I.helper_pool + I.helper_off[k], static_cast<size_t>(I.m->experts[k].body_bytes), cudaMemcpyDeviceToHost, I.s_helper);
-            cudaSetDevice(prev);
-            if (he != cudaSuccess) { (void) cudaGetLastError(); break; }   // a refused warm just means that layer returns its own rows at use time
             ++I.row_warms;
             I.helper_pending = true;
             --warm;
