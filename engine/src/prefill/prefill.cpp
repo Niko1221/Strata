@@ -336,6 +336,7 @@ using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
 // the shape the engine is compiled for (include/strata/core/geometry.hpp; -DSTRATA_GEOMETRY picks it)
 constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, NE = strata::core::kCompiledGeometry.n_expert;
+constexpr int64_t KU = strata::core::kCompiledGeometry.n_expert_used;
 int64_t K = strata::core::kCompiledGeometry.n_expert_used;  // session runtime K; reset from SessionState before sizing/carving
 constexpr int64_t C = strata::core::kCompiledGeometry.ssm_conv_channels, ZV = strata::core::kCompiledGeometry.ssm_value_dim, HV = strata::core::kCompiledGeometry.ssm_v_heads;
 // widths the buffers and kernel arguments below are written in (int, as the literals they replace were)

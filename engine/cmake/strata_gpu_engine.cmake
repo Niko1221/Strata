@@ -1176,7 +1176,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # Host-only mathematical contract: default-off mode, identity K, Top-r mass and the 2^-14 floor.
   add_executable(watch_your_norms_test tests/core/watch_your_norms_test.cpp)
-  target_include_directories(watch_your_norms_test PRIVATE ${_strata_gpu_include_directories})
+  target_include_directories(watch_your_norms_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${_strata_gpu_include_directories}
+  )
   target_compile_features(watch_your_norms_test PRIVATE cxx_std_17)
   add_test(NAME watch_your_norms_test COMMAND watch_your_norms_test)
 
