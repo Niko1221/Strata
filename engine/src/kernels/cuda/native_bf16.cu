@@ -577,9 +577,107 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 }
 #endif   // STRATA_Q4_OPT
 
+// Opt-in STRATA_ROUTER_HIP=1|2|3 (1=128t/4w, 2=64t/2w, 3=32t/1w zero-LDS): 16-byte uint4 BF16 weight + float4 FP32
+// activation vectorized router+aux GEMV for n_tok=1..8 (2 iterations/thread for n_in=2048 at 128t, <=48 VGPRs).
+template <int BLOCK_SIZE, int NT>
+__global__ void __launch_bounds__(BLOCK_SIZE)
+bf16_f32_mmvf_hip_aux_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                             float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
+                             float* __restrict__ y_aux, int64_t ldy_aux, int n_in, int n_out) {
+    const int t = threadIdx.x;
+    const bool is_aux = (int) blockIdx.x >= n_out;
+    const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
+    const uint4* w8 = reinterpret_cast<const uint4*>(row);
+    constexpr int NWARPS = BLOCK_SIZE / 32;
+    __shared__ float partials[NWARPS > 1 ? NT : 1][NWARPS > 1 ? NWARPS : 1];
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    const int n8 = n_in >> 3;
+    for (int g = t; g < n8; g += BLOCK_SIZE) {
+        const uint4 wv = __ldg(w8 + g);
+        const float w0 = f32_from_bf16((uint16_t) wv.x), w1 = f32_from_bf16((uint16_t) (wv.x >> 16));
+        const float w2 = f32_from_bf16((uint16_t) wv.y), w3 = f32_from_bf16((uint16_t) (wv.y >> 16));
+        const float w4 = f32_from_bf16((uint16_t) wv.z), w5 = f32_from_bf16((uint16_t) (wv.z >> 16));
+        const float w6 = f32_from_bf16((uint16_t) wv.w), w7 = f32_from_bf16((uint16_t) (wv.w >> 16));
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float4* x4 = reinterpret_cast<const float4*>(x + (size_t) k * ldx) + (g << 1);
+            const float4 a = __ldg(x4);
+            const float4 b = __ldg(x4 + 1);
+            float s = acc[k];
+            s = __fmaf_rn(w0, a.x, s);
+            s = __fmaf_rn(w1, a.y, s);
+            s = __fmaf_rn(w2, a.z, s);
+            s = __fmaf_rn(w3, a.w, s);
+            s = __fmaf_rn(w4, b.x, s);
+            s = __fmaf_rn(w5, b.y, s);
+            s = __fmaf_rn(w6, b.z, s);
+            s = __fmaf_rn(w7, b.w, s);
+            acc[k] = s;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        acc[k] = mmvf_warp_sum(acc[k]);
+        if constexpr (NWARPS > 1) {
+            if ((t & 31) == 0) partials[k][t >> 5] = acc[k];
+        }
+    }
+    if constexpr (NWARPS > 1) {
+        __syncthreads();
+        if (t < 32) {
+#pragma unroll
+            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(t < NWARPS ? partials[k][t] : 0.0f);
+        }
+    }
+    if (t == 0) {
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            if (is_aux) y_aux[(size_t) k * ldy_aux] = acc[k];
+            else y[(size_t) k * ldy + blockIdx.x] = acc[k];
+        }
+    }
+}
+
+template <int BLOCK_SIZE>
+static void launch_router_hip_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                  const uint16_t* w_aux, float* y_aux, int64_t ldy_aux, int ni, int no, int n_tok,
+                                  cudaStream_t st) {
+    const unsigned blocks = (unsigned) (no + 1);
+    switch (n_tok) {
+        case 1: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 1><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 2: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 2><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 3: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 3><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 4: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 4><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 5: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 5><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 6: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 6><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        case 7: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 7><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        default: bf16_f32_mmvf_hip_aux_kernel<BLOCK_SIZE, 8><<<blocks, BLOCK_SIZE, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+    }
+}
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
+    static const int router_hip = [] {
+        const char* v = std::getenv("STRATA_ROUTER_HIP");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    if (router_hip >= 1 && router_hip <= 3 && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in > 0 &&
+        (n_in & 7) == 0 && (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr &&
+        y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w_aux) & 15u) == 0) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        const int ni = (int) n_in, no = (int) n_out;
+        if (router_hip == 3) launch_router_hip_aux<32>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, n_tok, st);
+        else if (router_hip == 2) launch_router_hip_aux<64>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, n_tok, st);
+        else launch_router_hip_aux<128>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, n_tok, st);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_hip_aux launch: ") + cudaGetErrorString(result));
+        return true;
+    }
 #ifdef STRATA_Q4_OPT
     if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
