@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/conversation_provenance.hpp"
 
 #include <algorithm>
 #include <array>
@@ -110,9 +111,10 @@ struct ConversationKvReuse {
     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
     uint64_t loop_key = 0;
 #endif
+    StoreProvenance store;   // v2 restore -> reuse -> append proof (empty for v1)
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
-                   ids.capacity() * sizeof(int32_t);
+                   ids.capacity() * sizeof(int32_t) + store.chain.capacity() * sizeof(ChainPoint);
         for (const auto& layer : kv) n += layer.bytes();
         for (const auto& s : stages) n += s.bytes();
         return n;
@@ -231,6 +233,8 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // Runtime-only v2 provenance; a v1 session writer/reader ignores it.
+    StoreProvenance store;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -240,7 +244,7 @@ struct SavedConversation {
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
-                   kv.capacity() * sizeof(ConversationKv);
+                   kv.capacity() * sizeof(ConversationKv) + store.chain.capacity() * sizeof(ChainPoint);
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -370,6 +374,7 @@ public:
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
+        reuse_.store.first_dirty = std::min<uint64_t>(reuse_.store.first_dirty, (uint64_t) std::max<int64_t>(first_dirty, 0));
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
     }

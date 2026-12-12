@@ -176,6 +176,10 @@ struct SpillCost {
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
     double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    // Gate B B3: the v2 park decision compares the delta write/state cost with re-reading only the delta.
+    bool worth_append(int64_t delta_tokens, uint64_t delta_bytes) const {
+        return delta_tokens > 0 && delta_bytes > 0 && reread_ms(delta_tokens) > kMargin * round_trip_ms(delta_bytes);
+    }
     double read_reread() const {
         return read_large_samples >= kReadLargeSamples ? read_reread_tokens_per_ms : 2.0;
     }

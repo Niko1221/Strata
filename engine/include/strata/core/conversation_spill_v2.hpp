@@ -32,6 +32,48 @@
 
 namespace strata::core {
 
+// The opt-in switch's meaning, shared with the engine and testable without a model: unset/empty/"0..." is off.
+inline bool spill_v2_env_enabled(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+// B3 placement guard: the v2 spill root must be an isolated directory, never the production v1 spill root (or
+// anything below it) and, unless a test explicitly shares it, never the v1 root itself.  Pure path arithmetic so
+// the engine's start-up decision is testable without a model.
+inline bool spill_v2_root_isolated(const std::filesystem::path& root, const std::filesystem::path& v1_root,
+                                   bool allow_shared, std::string& why) {
+    why.clear();
+    if (root.empty()) {
+        why = "no isolated v2 root (STRATA_SESSION_V2_SPILL_ROOT or --conversation-spill-dir)";
+        return false;
+    }
+    std::error_code e1, e2;
+    auto canon = [](const std::filesystem::path& p, std::error_code& ec) {
+        const auto c = std::filesystem::weakly_canonical(p, ec);
+        return ec ? p.lexically_normal() : c;
+    };
+    const auto r = canon(root, e1);
+    auto under = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        auto ai = a.begin();
+        for (auto bi = b.begin(); bi != b.end(); ++bi, ++ai)
+            if (ai == a.end() || *ai != *bi) return false;
+        return true;
+    };
+    if (!v1_root.empty()) {
+        const auto v1 = canon(v1_root, e2);
+        const bool equal = r == v1;
+        if (under(r, v1) && !equal) {
+            why = "the v2 spill root is inside the v1 spill root";
+            return false;
+        }
+        if (equal && !allow_shared) {
+            why = "the v2 spill root equals the v1 root (set STRATA_SESSION_V2_SPILL_SHARED_ROOT=1 only in tests)";
+            return false;
+        }
+    }
+    return true;
+}
+
 class ConversationSpillV2 {
 public:
     enum class Kind { v1, v2 };
@@ -91,6 +133,12 @@ public:
         delta::StoreId store_id;
         delta::StoreId branch;
         uint64_t commit_id = 0, kv_chain_id = 0;
+        std::vector<delta::ChainPoint> chain;
+        // What the call actually wrote (0 for equal/richer no-ops); the park gate and the write-cost
+        // measurement use the delta, never the physical store size.
+        delta::AppendKind kind = delta::AppendKind::noop;
+        uint64_t kv_bytes = 0, state_bytes = 0, metadata_bytes = 0, prefix_bytes_checked = 0;
+        bool wrote() const { return kv_bytes + state_bytes + metadata_bytes > 0; }
     };
     struct Budget {
         uint64_t cap = 0, used = 0, reserved = 0, foreign = 0;
@@ -136,6 +184,27 @@ public:
     uint64_t foreign_bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.foreign; }
     Budget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
+    // The engine's live_store may lag one background write behind the store head (the writer refreshed the
+    // store from the same live conversation while the serve thread kept the older bound).  When the live K/V
+    // is unchanged through the current head, the entry's own provenance replaces the older bound; otherwise
+    // the caller keeps the old proof and store_append refuses the branch/rewind (B4).  Pure, testable.
+    static bool upgrade_provenance(const delta::StoreProvenance& old, const Entry& e,
+                                   delta::StoreProvenance& out) {
+        if (e.kind != Kind::v2 || e.head_demoted) return false;
+        if (old.store_id.zero() || !(old.store_id == e.store_id)) return false;
+        if (e.head_tokens <= old.head_tokens) return false;
+        if (old.first_dirty < e.head_tokens || !e.provenance.proves_prefix()) return false;
+        if (e.provenance.head_tokens != e.head_tokens) return false;
+        out = e.provenance;
+        out.first_dirty = old.first_dirty;
+        return true;
+    }
+    // The v2 park gate's write estimate: the delta's K/V pages plus the one head state a normal append emits.
+    // (The append itself reports the exact kv/state/metadata bytes in PutResult.)
+    static uint64_t estimate_delta_bytes(const SavedConversation& img, uint64_t delta_tokens) {
+        const uint64_t M = img.live.ids.size();
+        return (delta_tokens * image_kv_bytes(img)) / (M ? M : 1) + state_bytes(img.live);
+    }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     std::optional<Entry> find(uint64_t serial) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -214,11 +283,14 @@ public:
     bool put(const SavedConversation& image, const delta::StoreIdentity& identity,
              const delta::StoreProvenance* provenance, std::string& error,
              const delta::AppendOptions& options = {}, delta::StatePolicy policy = delta::StatePolicy::exact,
-             PutResult* result_out = nullptr) {
+             PutResult* result_out = nullptr, bool allow_branch = true) {
         error.clear();
         if (image.live.ids.empty()) { error = "empty conversation"; return false; }
         std::vector<SessionKvSource> sources;
         if (!delta::store_image_sources(image, sources, error)) return false;
+        if (provenance == nullptr && !image.store.store_id.zero() && image.store.head_tokens > 0 &&
+            image.store.head_kv_chain_id != 0)
+            provenance = &image.store;
         const uint64_t M = image.live.ids.size();
         const uint64_t image_bytes = image_kv_bytes(image);
 
@@ -233,6 +305,7 @@ public:
         uint64_t candidate_log_bytes = 0;
         std::filesystem::path candidate_path;
         std::vector<int32_t> candidate_ids;
+        Entry candidate_entry;
         bool reservation_held = true;
         std::vector<Entry> evicted;
         uint64_t need = image_bytes + 2 * state_bytes(image.live) + (64u << 10);
@@ -256,6 +329,7 @@ public:
             }
             if (best != SIZE_MAX) {
                 Entry& e = entries_[best];
+                candidate_entry = e;
                 candidate_serial = e.serial;
                 candidate_epoch = e.epoch;
                 candidate_store = e.store_id;
@@ -304,6 +378,20 @@ public:
                 std::lock_guard<std::mutex> lk(mu_);
                 budget_.finish(need, 0);
                 reservation_held = false;
+                if (result_out) {
+                    const Entry& keep = candidate_entry;
+                    *result_out = PutResult{};
+                    result_out->serial = keep.serial;
+                    result_out->epoch = keep.epoch;
+                    result_out->head_tokens = keep.head_demoted ? keep.anchor_tokens : keep.head_tokens;
+                    result_out->bytes = keep.bytes;
+                    result_out->store_id = keep.store_id;
+                    result_out->branch = keep.default_branch;
+                    result_out->commit_id = keep.provenance.base_image_id;
+                    result_out->kv_chain_id = keep.provenance.head_kv_chain_id;
+                    result_out->chain = keep.provenance.chain;
+                    result_out->kind = delta::AppendKind::richer;
+                }
                 return true;   // richer store: keep the longer version
             }
             if (provenance && provenance->proves_prefix() && provenance->head_tokens < candidate_head) {
@@ -319,6 +407,12 @@ public:
             }
             if (candidate_v2) {
                 if (!store_prefix || (provenance && provenance->proves_prefix() && provenance->head_tokens < candidate_head)) {
+                    if (!allow_branch) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        budget_.finish(need, 0);
+                        error = "branch disabled (B3 is append/base only)";
+                        return false;
+                    }
                     in.allow_branch = true;
                     in.fork_at = D;
                     in.rewind = M <= D;
@@ -335,6 +429,13 @@ public:
                         in.unchanged_tokens = provenance->first_dirty;
                         in.kv_chain_id = provenance->head_kv_chain_id;
                         in.base_image_id = provenance->base_image_id;
+                        // A provenance that cannot prove the whole store head (first_dirty < N, or a
+                        // different head) still allows the append after an explicit page check.  An
+                        // append that cannot prove the prefix is refused below; it never falls back to
+                        // rewriting the prefix as a base.
+                        if (provenance->head_tokens != candidate_head ||
+                            provenance->first_dirty < candidate_head)
+                            in.exact_prefix_check = true;
                     } else {
                         in.exact_prefix_check = true;
                     }
@@ -496,6 +597,7 @@ public:
         // A v2 base can supersede a v1 pair only when it covers the v1 live ids.
         if (base) drop_covered_v1(e);
         if (result_out) {
+            *result_out = PutResult{};
             result_out->serial = e.serial;
             result_out->epoch = e.epoch;
             result_out->head_tokens = e.head_tokens;
@@ -504,8 +606,30 @@ public:
             result_out->branch = ar.branch;
             result_out->commit_id = ar.commit_id;
             result_out->kv_chain_id = ar.kv_chain_id;
+            result_out->chain = e.provenance.chain;
+            result_out->kind = ar.kind;
+            result_out->kv_bytes = ar.kv_bytes;
+            result_out->state_bytes = ar.state_bytes;
+            result_out->metadata_bytes = ar.metadata_bytes;
+            result_out->prefix_bytes_checked = ar.prefix_bytes_checked;
         }
         return true;
+    }
+
+    /// Plan a v2 serial without materializing it (the read-cost gate uses the planned prefix, not the whole store).
+    bool plan_serial(uint64_t serial, const delta::StoreIdentity& identity, uint64_t target_tokens,
+                     const SessionReadLimits& limits, delta::RestorePlan& plan, std::string& error,
+                     delta::StoreStatus* status = nullptr, delta::StoreId branch = {}) const {
+        error.clear();
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+            e = entries_[i];
+        }
+        if (e.kind == Kind::v1) return false;
+        return delta::store_plan_restore(e.file, identity, target_tokens, limits, plan, error, status, branch);
     }
 
     /// Restore a serial at `target_tokens` (0 = entry head/anchor).  A v2 plan is planned once and retried once on
@@ -516,6 +640,7 @@ public:
                      uint64_t target_tokens = 0, delta::StoreId branch = {}, uint64_t expect_epoch = 0,
                      delta::RestorePlan* plan_out = nullptr) {
         error.clear();
+        out.store = {};
         Entry e;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -553,6 +678,31 @@ public:
                 }
             }
         }
+        out.store = {};
+        out.store.store_id = plan.store_id;
+        out.store.base_image_id = plan.base_image_id;
+        out.store.head_tokens = plan.restore_tokens;
+        out.store.head_kv_chain_id = plan.kv_chain_id;
+        out.store.first_dirty = plan.restore_tokens;
+        out.store.chain = plan.chain;
+        // Materialize the state-backed checkpoint table at/below the restored prefix.  A corrupt member is a
+        // per-target miss, not a store failure; the image/plan remain valid.
+        for (const auto& cp : plan.checkpoints) {
+            if (!cp.has_state || cp.tokens >= plan.restore_tokens) continue;
+            SavedConversation cimg;
+            delta::StoreStatus cst;
+            std::string ce;
+            if (!delta::store_restore(e.file, identity, cp.tokens, true, limits, cimg, nullptr, nullptr, ce, &cst))
+                continue;
+            out.checkpoints.push_back(cimg.live);
+        }
+        if (plan.state_tokens && !out.live.ids.empty()) {
+            bool have = false;
+            for (const auto& c : out.checkpoints) if (c.ids.size() == out.live.ids.size()) { have = true; break; }
+            if (!have) out.checkpoints.push_back(out.live);
+        }
+        std::sort(out.checkpoints.begin(), out.checkpoints.end(),
+                  [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids.size() < b.ids.size(); });
         if (plan_out) *plan_out = plan;
         if (status) *status = st;
         return true;

@@ -148,8 +148,8 @@ namespace {
 bool put(ConversationSpillV2& s, const SavedConversation& img, const delta::StoreIdentity& id,
          const delta::StoreProvenance* prov, std::string& e, delta::AppendOptions opt = {},
          delta::StatePolicy policy = delta::StatePolicy::exact,
-         ConversationSpillV2::PutResult* result = nullptr) {
-    return s.put(img, id, prov, e, opt, policy, result);
+         ConversationSpillV2::PutResult* result = nullptr, bool allow_branch = true) {
+    return s.put(img, id, prov, e, opt, policy, result, allow_branch);
 }
 bool take(ConversationSpillV2& s, uint64_t serial, const delta::StoreIdentity& id, SavedConversation& out,
           std::string& e, delta::StoreStatus* st = nullptr, uint64_t target = 0, uint64_t epoch = 0) {
@@ -645,6 +645,256 @@ int main() {
         fs::remove_all(d);
     }
 
+
+    // B3 provenance flow: PutResult/chain -> SavedConversation.store -> append -> take out.store/checkpoints.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 120, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult base_pr;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &base_pr), e);
+        check(!base_pr.chain.empty(), "B3 PutResult carries the chain");
+        SavedConversation out;
+        delta::RestorePlan plan;
+        check(s.take_serial(1, id, {}, out, e, nullptr, 0, {}, 0, &plan), e);
+        check(!out.store.store_id.zero(), "B3 take sets image.store store_id");
+        check_eq(out.store.head_tokens, 8, "B3 take provenance head");
+        check(!out.checkpoints.empty(), "B3 take returns checkpoint table");
+
+        delta::StoreProvenance p;
+        p.store_id = base_pr.store_id;
+        p.base_image_id = base_pr.commit_id;
+        p.head_tokens = base_pr.head_tokens;
+        p.head_kv_chain_id = base_pr.kv_chain_id;
+        p.first_dirty = base_pr.head_tokens;
+        p.chain = base_pr.chain;
+        SavedConversation live = make_image(model, 10, 120, {4, 8});
+        live.store = p;
+        ConversationSpillV2::PutResult append_pr;
+        check(put(s, live, id, nullptr, e, {}, delta::StatePolicy::exact, &append_pr), e);
+        check_eq(append_pr.head_tokens, 10, "B3 SavedConversation.store appends");
+        check(append_pr.serial == 1, "B3 append keeps the serial");
+        ConversationKvReuse reuse;
+        reuse.store = p;
+        check(reuse.store.store_id == p.store_id && reuse.store.head_tokens == p.head_tokens,
+              "B3 ConversationKvReuse carries provenance");
+        ConversationCache cache(64ull << 20, 2);
+        std::vector<ConversationKv> kvcopy = live.kv;
+#ifdef STRATA_WITH_LOOP
+        cache.retain(std::move(kvcopy), 10, {}, live.live.ids, 0);
+        auto cached_reuse = cache.take_reuse_for(live.live.ids, 0);
+#else
+        cache.retain(std::move(kvcopy), 10, {}, live.live.ids);
+        auto cached_reuse = cache.take_reuse_for(live.live.ids);
+#endif
+        cached_reuse.store = p;
+        check(cached_reuse.store.store_id == p.store_id && !cached_reuse.kv.empty(),
+              "B3 cache reuse carries K/V and provenance");
+        SpillCost cost;
+        check(cost.worth_append(8192, 105644032), "B3 worth_append: an 8k delta pays");
+        check(!cost.worth_append(0, 0), "B3 worth_append: no delta is not worth");
+
+        // A shorter image against the same store is richer/equal: true, a richer result, and no write.
+        SavedConversation shorter = make_image(model, 8, 120, {4});
+        shorter.store = p;
+        ConversationSpillV2::PutResult richer;
+        check(put(s, shorter, id, nullptr, e, {}, delta::StatePolicy::exact, &richer), e);
+        check(richer.kind == delta::AppendKind::richer, "B3 richer no-op kind");
+        check(!richer.wrote(), "B3 richer no-op writes nothing");
+        check_eq(richer.serial, 1, "B3 richer keeps the serial");
+        check_eq(richer.head_tokens, 10, "B3 richer reports the store head");
+        check_eq(s.find(1)->head_tokens, 10, "B3 richer leaves the store head");
+
+        // Restore -> reuse -> append again: take returns the new bound, and the next park extends it.
+        SavedConversation live2 = make_image(model, 12, 120, {4, 8});
+        live2.store = out.store;
+        ConversationSpillV2::PutResult append2;
+        check(put(s, live2, id, nullptr, e, {}, delta::StatePolicy::exact, &append2), e);
+        check(append2.serial == 1, "B3 restore-bound append keeps the serial");
+        check_eq(append2.head_tokens, 12, "B3 restore-bound append head");
+        SavedConversation out2;
+        delta::RestorePlan plan2;
+        check(s.take_serial(1, id, {}, out2, e, nullptr, 0, {}, 0, &plan2), e);
+        check(out2.live.ids == live2.live.ids, "B3 restore-bound append take");
+        check_eq(out2.store.head_tokens, 12, "B3 take returns the appended bound");
+        check(!out2.store.chain.empty(), "B3 take returns the chain");
+        fs::remove_all(d);
+    }
+
+    // B3 no prefix rewrite: a branch/rewind image is refused with allow_branch=false and the store is kept.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 10, 130, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult base_pr;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &base_pr), e);
+        SavedConversation fork = make_image(model, 12, 130, {4});
+        mutate_after(fork, 4, 9000);   // diverges at 4
+        delta::StoreProvenance fp;
+        fp.store_id = base_pr.store_id;
+        fp.base_image_id = base_pr.commit_id;
+        fp.head_tokens = base_pr.head_tokens;
+        fp.head_kv_chain_id = base_pr.kv_chain_id;
+        fp.first_dirty = base_pr.head_tokens;
+        fp.chain = base_pr.chain;
+        std::string fe;
+        check(!put(s, fork, id, &fp, fe, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 branch/rewrite refused in append-only mode");
+        check(!fe.empty(), "B3 branch refusal has a reason");
+        check_eq(s.size(), 1, "B3 branch refusal adds no base");
+        check_eq(s.find(1)->head_tokens, 10, "B3 branch refusal keeps the store head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == base.live.ids, "B3 branch refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 exact-prefix append: weak provenance appends only after checking the store's pages; a bad
+    // prefix is refused and the old head stays.  No full prefix is rewritten in either case.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 140, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        SavedConversation first = make_image(model, 10, 140, {4, 8});
+        check(put(s, first, id, nullptr, e), e);
+        SavedConversation restored;
+        delta::RestorePlan rplan;
+        check(s.take_serial(1, id, {}, restored, e, nullptr, 0, {}, 0, &rplan), e);
+        delta::StoreProvenance weak = restored.store;
+        weak.first_dirty = 0;   // the engine lost the reuse proof: store_append must check the pages
+        SavedConversation next = make_image(model, 12, 140, {4, 8});
+        ConversationSpillV2::PutResult exact_pr;
+        check(put(s, next, id, &weak, e, {}, delta::StatePolicy::exact, &exact_pr, false), e);
+        check(exact_pr.kind == delta::AppendKind::appended, "B3 exact-check append kind");
+        check_eq(exact_pr.head_tokens, 12, "B3 exact-check append head");
+        check(exact_pr.prefix_bytes_checked > 0, "B3 exact-check append verified the prefix");
+        check_eq(s.size(), 1, "B3 exact-check append adds no base");
+
+        // The same weak proof with a corrupted prefix K/V is refused: the store head and entry remain.
+        SavedConversation bad = make_image(model, 14, 140, {4, 8});
+        bad.kv[0].k.visit(0, 1, [](uint8_t* p, size_t, size_t) { p[0] ^= 0xff; return true; });
+        weak.first_dirty = 0;
+        std::string be;
+        check(!put(s, bad, id, &weak, be, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 exact-check refuses a corrupt prefix");
+        check_eq(s.size(), 1, "B3 exact-check refusal adds no base");
+        check_eq(s.find(1)->head_tokens, 12, "B3 exact-check refusal keeps the head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == next.live.ids, "B3 exact-check refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 direct spill: the first park is a base, later parks append to the same serial.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 150, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult first;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &first), e);
+        check(first.kind == delta::AppendKind::base, "B3 direct spill first is a base");
+        check(first.wrote() && first.kv_bytes > 0 && first.state_bytes > 0, "B3 base reports written bytes");
+        SavedConversation live = make_image(model, 12, 150, {4, 8});
+        delta::StoreProvenance p;
+        p.store_id = first.store_id;
+        p.base_image_id = first.commit_id;
+        p.head_tokens = first.head_tokens;
+        p.head_kv_chain_id = first.kv_chain_id;
+        p.first_dirty = first.head_tokens;
+        p.chain = first.chain;
+        ConversationSpillV2::PutResult second;
+        check(put(s, live, id, &p, e, {}, delta::StatePolicy::exact, &second), e);
+        check(second.kind == delta::AppendKind::appended, "B3 direct spill second is an append");
+        check(second.serial == first.serial, "B3 direct spill keeps the serial");
+        check(second.kv_bytes > 0 && second.state_bytes > 0 && second.metadata_bytes > 0,
+              "B3 append reports its delta bytes");
+        check_eq(s.size(), 1, "B3 direct spill did not create a second base");
+        check_eq(s.find(first.serial)->head_tokens, 12, "B3 direct spill head advanced");
+
+        // live_store may lag one background write: the entry's current head replaces the old bound only when
+        // the retained K/V is unchanged through it.
+        delta::StoreProvenance lag = p;
+        lag.first_dirty = 12;
+        delta::StoreProvenance up;
+        auto e12 = s.find(first.serial);
+        check(e12.has_value(), "B3 lag entry present");
+        check(ConversationSpillV2::upgrade_provenance(lag, *e12, up), "B3 lagging bound upgrades through the new head");
+        check_eq(up.head_tokens, 12, "B3 upgraded bound head");
+        lag.first_dirty = 8;
+        check(!ConversationSpillV2::upgrade_provenance(lag, *e12, up),
+              "B3 lagging bound is not upgraded without unchanged K/V");
+        SavedConversation next = make_image(model, 14, 150, {4, 8, 12});
+        up.first_dirty = 12;
+        ConversationSpillV2::PutResult third;
+        check(put(s, next, id, &up, e, {}, delta::StatePolicy::exact, &third, false), e);
+        check_eq(third.head_tokens, 14, "B3 upgraded bound appends");
+        fs::remove_all(d);
+    }
+
+    // B3 restore at an older state-backed checkpoint: B3 has no branch policy, so the park is
+    // refused, but a healthy store is never dropped (B4 can branch later).
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 10, 160, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        SavedConversation at4;
+        delta::RestorePlan at4_plan;
+        check(s.take_serial(1, id, {}, at4, e, nullptr, 4, {}, 0, &at4_plan), e);
+        check_eq(at4_plan.restore_tokens, 4, "B3 older checkpoint restores");
+        check(at4.store.proves_prefix(), "B3 older checkpoint provenance");
+        SavedConversation live = make_image(model, 12, 160, {4, 8});
+        std::string re;
+        check(!put(s, live, id, &at4.store, re, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 append from an older checkpoint is refused in append-only mode");
+        check(s.find(1).has_value(), "B3 older-checkpoint refusal keeps the store");
+        check_eq(s.find(1)->head_tokens, 10, "B3 older-checkpoint refusal keeps the head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == base.live.ids, "B3 older-checkpoint refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 placement guard: the v2 root never falls inside the v1 spill root.
+    {
+        std::string why;
+        const fs::path v1 = fs::temp_directory_path() / "strata-v2-guard-v1";
+        check(!spill_v2_root_isolated(v1, v1, false, why), "B3 guard rejects the v1 root");
+        check(!spill_v2_root_isolated(v1 / "v2", v1, false, why), "B3 guard rejects below the v1 root");
+        check(spill_v2_root_isolated("/tmp/strata-v2-spill", "/tmp/strata-v1-spill", false, why),
+              "B3 guard accepts an isolated root");
+        check(!spill_v2_root_isolated("/tmp/strata-v1-spill", "/tmp/strata-v1-spill", false, why),
+              "B3 guard rejects the v1 root");
+        check(spill_v2_root_isolated("/tmp/strata-v1-spill", "/tmp/strata-v1-spill", true, why),
+              "B3 guard allows an explicit test share");
+        check(!spill_v2_root_isolated("", "/tmp/x", false, why), "B3 guard rejects an empty root");
+        check(!spill_v2_env_enabled(nullptr), "B3 flag unset is off (v1 default)");
+        check(!spill_v2_env_enabled(""), "B3 empty flag is off");
+        check(!spill_v2_env_enabled("0"), "B3 flag 0 is off");
+        check(spill_v2_env_enabled("1"), "B3 flag 1 is on");
+        SavedConversation est = make_image(model, 100, 170);
+        const uint64_t d10 = ConversationSpillV2::estimate_delta_bytes(est, 10);
+        const uint64_t d50 = ConversationSpillV2::estimate_delta_bytes(est, 50);
+        check(d10 > 0 && d10 < d50, "B3 delta estimate scales with the delta");
+        check(d50 < (uint64_t) est.bytes() * 2, "B3 delta estimate stays near the image size");
+        check(!SpillCost{}.worth_append(0, d10), "B3 delta estimate: a zero delta is not worth");
+    }
     // Clear during a base put: the allocated store/entry cannot survive clear.
     {
         std::string d = mkdtemp_dir();
