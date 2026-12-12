@@ -639,3 +639,16 @@ The implementation branch now connects the prototype to `GgufAdapter` at the own
 - The adapter validates that layer expert counts agree and that the linear key range fits the store's `int` key contract.
 
 This is still not runner activation. The adapter's open method currently builds descriptors for raw GGUF expert bodies without deciding whether a particular CUDA consumer supports both tensor type IDs. The runner must apply `ink_gguf_has_gpu_kernel(gu_type)` and `ink_gguf_has_gpu_kernel(dn_type)` before selecting a key for cold service. The new API also has not yet been compiled or exercised against a real GGUF fixture.
+
+
+## 25. Real GGUF fixture coverage
+
+The host-only test has progressed beyond synthetic metadata. It now writes a minimal GGUF v3 file with three Q4_K expert projection tensors, opens it through the real `GgufModel` parser, resolves each tensor's owning shard, and derives source slices through the model-aware overload. It then builds the canonical three-projection GGUF_RAW descriptor and streams the body through the real shard `pread_at()` implementation into `InkGgufColdStore`.
+
+The fixture assertions cover:
+- parser-derived `data_start` and absolute tensor offsets;
+- 144-byte Q4_K per-expert slices and owning-model pointer identity;
+- gate/up/down destination placement and 32-byte GGUF_RAW alignment;
+- exact payload reconstruction, header preservation and zero-filled tail padding.
+
+This is a single-shard fixture. It does not yet test the `GgufAdapter::make_cold_source_desc()` layer metadata/scales path or a real split-shard GGUF model. Those remain required before runner activation. No compiler, CTest, MSI or CI result is claimed.
