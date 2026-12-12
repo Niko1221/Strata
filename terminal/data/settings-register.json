@@ -79775,6 +79775,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_UMA_LATE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/uma_cache.hpp",
+     "line": 84,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/STRIX_HALO.md:172"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "core",
+   "note": "[reviewed] RAM an integrated GPU's auto expert cache leaves for what the load allocates after it (#8724); 0 = only kLateAllocMib. [docs/STRIX_HALO.md:172]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_UMA_PIN_CAP",
    "backends": [
     "hip"
