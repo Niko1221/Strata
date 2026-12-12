@@ -1,8 +1,7 @@
 // src/kernels/ple_iq4nl_dequant_test.cpp - STRATA_PLE_COMPACT: ple_iq4nl_dequant (raw IQ4_NL PLE rows to floats on the
 // device) against iq4nl_dequant_row (the host decode the prompt path used before), bit for bit.  Synthetic bytes, no model.
 //
-//   - every one of the 65,536 fp16 scale patterns (infinities and NaNs included: those are compared as "both NaN") in
-//     every block position, with random codes;
+//   - all 65,536 fp16 scale patterns in every block position, with random codes (two NaN outputs compare equal);
 //   - rows of random bytes;
 //   - the row the table gives for an index past its end (scale 0, code 8 in every nibble: +0.0f, what PleTable::read_row
 //     writes for such a row);
@@ -59,17 +58,17 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) { std::printf("no CUDA device (skipped)\n"); return 77; }
     int bad = 0;
     std::mt19937 rng(20261026u);
-    {   // all fp16 patterns: 65,536 scales over 5 blocks a row = 13,108 rows (the last row pads with 0)
-        const int64_t rows = (65536 + 4) / 5;
+    {   // Each block position visits every scale once. Shift the columns so adjacent blocks have different scales.
+        constexpr int64_t rows = 1LL << 16;
+        constexpr int blocks_per_row = PLE_HEAD_DIM / 32;
         std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES);
         for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
-        uint32_t d = 0;
         for (int64_t r = 0; r < rows; ++r)
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b, ++d) {
-                const uint16_t h = (uint16_t) (d & 0xffff);
+            for (int b = 0; b < blocks_per_row; ++b) {
+                const uint16_t h = (uint16_t) (r + b * (rows / blocks_per_row));
                 std::memcpy(&raw[(size_t) r * PLE_ROW_BYTES + (size_t) b * 18], &h, 2);
             }
-        bad += check(raw, rows, "every fp16 scale pattern, random codes");
+        bad += check(raw, rows, "every fp16 scale in each block, random codes");
     }
     {   // random rows
         const int64_t rows = 4096 + 37;
