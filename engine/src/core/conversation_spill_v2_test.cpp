@@ -701,7 +701,7 @@ int main() {
         SavedConversation shorter = make_image(model, 8, 120, {4});
         shorter.store = p;
         ConversationSpillV2::PutResult richer;
-        check(put(s, shorter, id, nullptr, e, {}, delta::StatePolicy::exact, &richer), e);
+        check(put(s, shorter, id, nullptr, e, {}, delta::StatePolicy::exact, &richer, false), e);
         check(richer.kind == delta::AppendKind::richer, "B3 richer no-op kind");
         check(!richer.wrote(), "B3 richer no-op writes nothing");
         check_eq(richer.serial, 1, "B3 richer keeps the serial");
@@ -894,6 +894,168 @@ int main() {
         check(d10 > 0 && d10 < d50, "B3 delta estimate scales with the delta");
         check(d50 < (uint64_t) est.bytes() * 2, "B3 delta estimate stays near the image size");
         check(!SpillCost{}.worth_append(0, d10), "B3 delta estimate: a zero delta is not worth");
+    }
+    // B4 branch/rewind/TRUNC/POVR, drop branch, per-store cap, cvec/loop identity.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 200, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, nullptr, false), e);
+        auto f = s.find(1);
+        check(f.has_value(), "B4 branch base");
+        delta::StoreProvenance p = prov_from(*f);
+        SavedConversation fork = make_image(model, 10, 200, {4});
+        mutate_after(fork, 4, 4000);
+        fork.store = p;
+        auto bd = ConversationSpillV2::branch_decision(fork, *f, true);
+        check(bd.branch && bd.fork_at == 4, "B4 gate: divergence branches at D");
+        check(!bd.exact_check, "B4 gate: chain[4] proof needs no page check");
+        check(!ConversationSpillV2::branch_decision(fork, *f, false).branch,
+              "B4 gate: a stale/background image never branches");
+        SavedConversation gap = make_image(model, 10, 200, {4});
+        mutate_after(gap, 5, 5000);
+        auto gap_bd = ConversationSpillV2::branch_decision(gap, *f, true);
+        check(gap_bd.blocked, "B4 gate: missing exact state blocks the fork");
+        SavedConversation rewind = make_image(model, 5, 200, {5});
+        mutate_after(rewind, 4, 4000);
+        for (auto& c : rewind.checkpoints) for (auto& t : c.ids) if (t >= 1004) t += 4000;
+        delta::StoreProvenance rwp = prov_from(*f);
+        rwp.head_tokens = 5;
+        rwp.first_dirty = 5;
+        rewind.store = rwp;
+        auto rbd = ConversationSpillV2::branch_decision(rewind, *f, true);
+        check(rbd.branch && rbd.rewind && rbd.fork_at == 5, "B4 gate: rewind at the restored prefix");
+        ConversationSpillV2::PutResult br;
+        check(put(s, fork, id, &p, e, {}, delta::StatePolicy::exact, &br, true), e);
+        check(br.kind == delta::AppendKind::branched, "B4 spill branch kind");
+        check_eq(br.head_tokens, 10, "B4 spill branch head");
+        auto fb = s.find(1);
+        check(fb && fb->branches.size() == 2, "B4 spill branch list grows");
+        check(fb->default_branch == br.branch, "B4 child is default");
+        delta::StoreId parent{};
+        for (const auto& b : fb->branches) if (!(b.id == br.branch)) parent = b.id;
+        check(!parent.zero(), "B4 parent branch id");
+        auto mb_parent = s.best(base.live.ids, base.live.imgs, true);
+        check(mb_parent.serial == 1 && mb_parent.branch == parent && mb_parent.tokens == 8,
+              "B4 best indexes the non-default parent branch");
+        auto mb_child = s.best(fork.live.ids, fork.live.imgs, true);
+        check(mb_child.serial == 1 && mb_child.branch == br.branch && mb_child.tokens == 10,
+              "B4 best indexes the default child branch");
+        SavedConversation child_out;
+        check(s.take_serial(1, id, {}, child_out, e), e);
+        check(child_out.live.ids == fork.live.ids, "B4 child branch restores");
+        SavedConversation parent_out;
+        check(s.take_serial(1, id, {}, parent_out, e, nullptr, 8, parent), e);
+        check_eq(parent_out.live.ids.size(), 8, "B4 parent branch restores");
+        // Default branch drop needs a new default; parent (non-default) drops metadata-only.
+        check(!s.drop_branch(1, br.branch, {}, e), "B4 default branch drop refused");
+        check(s.drop_branch(1, parent, {}, e), e);
+        auto fd = s.find(1);
+        check(fd && fd->branches.size() == 1, "B4 parent branch dropped");
+        check(fd->default_branch == br.branch, "B4 child remains default");
+        std::string ce;
+        bool dropped_take = s.take_serial(1, id, {}, parent_out, e, nullptr, 8, parent);
+        check(!dropped_take, "B4 dropped parent is not addressable");
+        // A metadata-only rewind at an unaligned D writes TRUNC + POVR, no K/V.
+        SavedConversation rew = make_image(model, 5, 200, {5});
+        mutate_after(rew, 4, 4000);
+        for (auto& c : rew.checkpoints)
+            for (auto& t : c.ids) if (t >= 1004) t += 4000;
+        delta::StoreProvenance rp = fd->provenance;
+        rp.head_tokens = 5;
+        rp.first_dirty = 5;
+        ConversationSpillV2::PutResult rr;
+        check(put(s, rew, id, &rp, e, {}, delta::StatePolicy::exact, &rr, true), e);
+        check(rr.kind == delta::AppendKind::truncated, "B4 spill rewind kind");
+        check(rr.povr_written, "B4 unaligned rewind writes POVR");
+        check_eq(rr.head_tokens, 5, "B4 rewind head");
+        SavedConversation rw_out;
+        check(s.take_serial(1, id, {}, rw_out, e), e);
+        check_eq(rw_out.live.ids.size(), 5, "B4 rewind restores");
+        // The previous head slot now also drops the parent: store GC sweeps only unreachable files; the
+        // child/rewind pages and shared segments remain restorable.
+        delta::GcResult gr;
+        check(s.gc_serial(1, {}, gr, e), e);
+        check(gr.files_deleted > 0, "B4 spill GC sweeps retired files");
+        SavedConversation after_gc;
+        check(s.take_serial(1, id, {}, after_gc, e), e);
+        check_eq(after_gc.live.ids.size(), 5, "B4 spill GC keeps reachable child/rewind");
+        // Plan-owned fds: a plan made before a second GC still reads afterwards; the store stays healthy.
+        delta::RestorePlan preplan;
+        check(s.plan_serial(1, id, 0, {}, preplan, e), e);
+        delta::GcResult pg;
+        check(s.gc_serial(1, {}, pg, e), e);
+        SavedConversation plan_img;
+        check(delta::store_restore_plan(preplan, {}, plan_img, nullptr, e), e);
+        check_eq(plan_img.live.ids.size(), preplan.restore_tokens, "B4 plan fds survive GC");
+        // Per-store capacity is checked before the branch payload.
+        delta::AppendOptions tight;
+        tight.capacity_bytes = 1;   // far below any store
+        SavedConversation fork2 = make_image(model, 12, 200, {4});
+        mutate_after(fork2, 5, 9000);
+        delta::StoreProvenance cp = prov_from(*s.find(1));
+        std::string te;
+        check(!put(s, fork2, id, &cp, te, tight, delta::StatePolicy::exact, nullptr, true),
+              "B4 per-store capacity refuses a branch");
+        check(te.find("capacity") != std::string::npos, "B4 capacity reason");
+        check(s.find(1).has_value(), "B4 capacity refusal keeps the store");
+        fs::remove_all(d);
+    }
+    {
+        // cvec/loop: a different mode gets a new base, never an append into the other mode.
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a = make_image(model, 6, 210);
+        delta::StoreIdentity ida = identity_for(a);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, ida, e), e);
+        check(put(s, a, ida, nullptr, e), e);
+        SavedConversation b = make_image(model, 6, 211);
+        b.cvec = false;
+        delta::StoreIdentity idb = identity_for(b);
+        check(put(s, b, idb, nullptr, e), e);
+        check_eq(s.size(), 2, "B4 cvec mode gets a new base");
+        check_eq(s.best(b.live.ids, b.live.imgs, false).serial, 2, "B4 cvec mode best");
+        check_eq(s.best(a.live.ids, a.live.imgs, true).serial, 1, "B4 first mode best");
+        std::string me;
+        check(!put(s, b, ida, nullptr, me), "B4 cvec mismatch never merges");
+        check(me.find("identity") != std::string::npos, "B4 cvec mismatch reason");
+        fs::remove_all(d);
+    }
+    // B4 branch LRU/cap: the oldest non-default branch is pruned; the default survives and restores.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 220, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, nullptr, false), e);
+        auto f = s.find(1);
+        delta::StoreProvenance p = prov_from(*f);
+        SavedConversation b1 = make_image(model, 10, 220, {4});
+        mutate_after(b1, 4, 500);
+        ConversationSpillV2::PutResult r1;
+        check(put(s, b1, id, &p, e, {}, delta::StatePolicy::exact, &r1, true), e);
+        auto f1 = s.find(1);
+        delta::StoreProvenance p1 = prov_from(*f1);
+        SavedConversation b2 = make_image(model, 12, 220, {4, 6});
+        mutate_after(b2, 6, 900);
+        ConversationSpillV2::PutResult r2;
+        check(put(s, b2, id, &p1, e, {}, delta::StatePolicy::exact, &r2, true), e);
+        auto f2 = s.find(1);
+        check(f2 && f2->branches.size() == 3, "B4 three branches before prune");
+        check(s.prune_branches(1, 2, e), e);
+        auto f3 = s.find(1);
+        check(f3 && f3->branches.size() == 2, "B4 prune keeps the branch cap");
+        check(f3->default_branch == r2.branch, "B4 prune keeps the default");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == b2.live.ids, "B4 pruned store default restores");
+        fs::remove_all(d);
     }
     // Clear during a base put: the allocated store/entry cannot survive clear.
     {

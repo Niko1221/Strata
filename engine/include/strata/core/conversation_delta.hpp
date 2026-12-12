@@ -83,6 +83,11 @@ struct OpenOptions {
     uint64_t min_free_bytes = 0;       // free-space reservation before a one-time v1 base copy
     uint64_t capacity_bytes = 0;       // 0 = unlimited; the base copy is refused if it would exceed this
 };
+// Public bit values for BranchInfo.flags (the store keeps the same values internally).
+inline constexpr uint32_t kBranchFlagDefault = 1;
+inline constexpr uint32_t kBranchFlagPinned = 2;
+inline constexpr uint32_t kBranchFlagRetired = 4;
+
 struct BranchInfo {
     StoreId id;
     StoreId parent_branch;
@@ -422,6 +427,23 @@ struct GcResult {
 // Union of both valid head-slot manifest generations is the GC root set.  Deletes whole unreachable files only.
 bool store_gc(const std::string& path, const StoreIdentity& identity, const GcOptions& options, GcResult& out,
               std::string& error);
+
+// B4: remove one branch record from the manifest (never its payload).  The default branch is refused unless
+// `new_default` names another non-pinned branch.  The previous head slot keeps the old branch/list as a GC root;
+// store_gc sweeps its log after both slots drop it.  This is a metadata-only commit: no K/V byte is rewritten.
+struct DropBranchOptions {
+    StoreId new_default;          // required when dropping the default branch
+    bool dry_run = false;
+};
+struct DropBranchResult {
+    bool dropped = false;
+    uint32_t branch_count = 0;
+    StoreId default_branch;
+    uint64_t inherited_log_bytes = 0;   // bytes that remain as GC roots in the previous head slot
+};
+bool store_drop_branch(const std::string& path, const StoreIdentity& identity, StoreId branch,
+                       const DropBranchOptions& options, DropBranchResult& out, std::string& error,
+                       StoreStatus* status = nullptr);
 
 struct Usage {
     uint64_t physical_bytes = 0, reachable_bytes = 0, orphan_bytes = 0;

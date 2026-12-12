@@ -86,6 +86,8 @@ public:
         bool head_demoted = false;
         uint64_t anchor_tokens = 0;
         std::vector<delta::CheckpointInfo> checkpoints;
+        std::vector<int32_t> live_ids;                  // cached branch head prefix for best
+        std::vector<ConversationImageKey> live_imgs;
     };
     struct Entry {
         uint64_t serial = 0;
@@ -112,6 +114,7 @@ public:
         std::vector<std::vector<ConversationImageKey>> v1_checkpoint_imgs;
         std::vector<BranchView> branches;
         delta::StoreProvenance provenance;
+        delta::StoreIdentity identity;   // runtime-only owner identity for drop/GC
         bool v1_identity = false;
     };
     struct ForeignStore {
@@ -138,6 +141,9 @@ public:
         // measurement use the delta, never the physical store size.
         delta::AppendKind kind = delta::AppendKind::noop;
         uint64_t kv_bytes = 0, state_bytes = 0, metadata_bytes = 0, prefix_bytes_checked = 0;
+        delta::StoreId povr_id;
+        bool povr_written = false;
+        uint32_t branch_count = 0;
         bool wrote() const { return kv_bytes + state_bytes + metadata_bytes > 0; }
     };
     struct Budget {
@@ -204,6 +210,90 @@ public:
     static uint64_t estimate_delta_bytes(const SavedConversation& img, uint64_t delta_tokens) {
         const uint64_t M = img.live.ids.size();
         return (delta_tokens * image_kv_bytes(img)) / (M ? M : 1) + state_bytes(img.live);
+    }
+    // B4 engine gate (pure, testable without a model): decide whether an image may branch/rewind against an
+    // entry.  A branch needs `live_source` (the main session, not a stale evicted copy), an exact state at the
+    // fork, and a prefix proof (chain[D] or the explicit page check).  D=0 is a base, never a branch.
+    struct BranchDecision {
+        bool branch = false;
+        bool blocked = false;   // exact state missing: refuse and keep the store
+        bool base = false;      // no shared prefix: a new base is allowed if the image is not shorter
+        uint64_t fork_at = 0;
+        bool rewind = false;
+        bool exact_check = false;
+    };
+    static BranchDecision branch_decision(const SavedConversation& img, const Entry& e, bool live_source) {
+        BranchDecision out;
+        if (!live_source || e.kind != Kind::v2) return out;
+        const uint64_t M = img.live.ids.size();
+        const uint64_t N = e.head_tokens;
+        if (M == 0 || N == 0) return out;
+        const bool provenance_matches = !img.store.store_id.zero() && img.store.store_id == e.store_id;
+        const uint64_t restored_at = provenance_matches ? img.store.head_tokens : 0;
+        uint64_t token_d = 0;
+        const uint64_t n = std::min<uint64_t>(M, N);
+        while (token_d < n && e.live_ids.size() > token_d && img.live.ids[token_d] == e.live_ids[token_d])
+            ++token_d;
+        uint64_t image_d = token_d;
+        const size_t mi = std::min<size_t>(e.live_imgs.size(), img.live.imgs.size());
+        for (size_t i = 0; i < mi; ++i) {
+            if (!(e.live_imgs[i] == img.live.imgs[i])) {
+                image_d = std::min<uint64_t>(image_d, (uint64_t) std::max<int64_t>(0, e.live_imgs[i].start));
+                break;
+            }
+        }
+        if (e.live_imgs.size() > img.live.imgs.size()) {
+            for (size_t i = img.live.imgs.size(); i < e.live_imgs.size(); ++i)
+                if ((uint64_t) std::max<int64_t>(0, e.live_imgs[i].start) < image_d)
+                    image_d = (uint64_t) std::max<int64_t>(0, e.live_imgs[i].start);
+        }
+        const bool token_prefix = N <= M && e.live_ids.size() >= N;
+        const bool store_prefix = token_prefix && token_d == N && image_d == N;
+        const bool image_prefix = M < N && e.live_ids.size() >= M && token_d == M && image_d == M;
+        uint64_t D = 0;
+        if (restored_at > 0 && restored_at < N && M >= restored_at) {
+            // A live restored at an older checkpoint ends its K/V there; branch at that target.
+            D = restored_at;
+        } else if (image_prefix) {
+            if (!provenance_matches || restored_at != M) return out;   // richer copy, not a rewind
+            D = M;
+        } else if (store_prefix) {
+            return out;   // normal append
+        } else {
+            D = image_d;
+        }
+        if (D == 0) {
+            out.base = true;
+            return out;
+        }
+        bool image_state = false;
+        for (const auto& c : img.checkpoints)
+            if (c.ids.size() == D && !c.gdn.empty()) { image_state = true; break; }
+        bool store_state = false;
+        for (const auto& c : e.checkpoints)
+            if (c.tokens == D && c.has_state) { store_state = true; break; }
+        if (!image_state && !store_state) {
+            out.blocked = true;
+            return out;
+        }
+        const bool chain = provenance_matches && img.store.proves_branch_at(D) &&
+                           img.store.first_dirty >= D;
+        out.branch = true;
+        out.fork_at = D;
+        out.rewind = M <= D;
+        out.exact_check = !chain;
+        return out;
+    }
+    // A branch/rewind writes the suffix pages, the copied parent log entries (upper bound: one 192 B entry
+    // per page in the prefix), the TRUNC entry and, for an unaligned metadata-only rewind, a POVR.
+    static uint64_t estimate_branch_bytes(const SavedConversation& img, uint64_t fork_at) {
+        const uint64_t M = img.live.ids.size();
+        const uint64_t page = img.kv.empty() ? 4 : (uint64_t) std::max<int64_t>(img.kv[0].page_size, 1);
+        const uint64_t pages_d = (fork_at + page - 1) / page;
+        const uint64_t delta = M > fork_at ? M - fork_at : 0;
+        const uint64_t suffix = delta ? estimate_delta_bytes(img, delta) : 0;
+        const uint64_t povr = (M == fork_at && fork_at % page != 0) ? state_bytes(img.live) : 0;
+        return suffix + pages_d * 192 + 192 + povr + (64u << 10);
     }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
     std::optional<Entry> find(uint64_t serial) const {
@@ -286,6 +376,15 @@ public:
              PutResult* result_out = nullptr, bool allow_branch = true) {
         error.clear();
         if (image.live.ids.empty()) { error = "empty conversation"; return false; }
+#ifdef STRATA_WITH_LOOP
+        const bool loop_mismatch = identity.loop_key != image.loop_key;
+#else
+        const bool loop_mismatch = false;
+#endif
+        if (identity.cvec != image.cvec || loop_mismatch) {
+            error = "identity cvec/loop mismatch (new store/base required, never a merge)";
+            return false;
+        }
         std::vector<SessionKvSource> sources;
         if (!delta::store_image_sources(image, sources, error)) return false;
         if (provenance == nullptr && !image.store.store_id.zero() && image.store.head_tokens > 0 &&
@@ -323,9 +422,15 @@ public:
             }
             if (best == SIZE_MAX) {
                 for (size_t i = 0; i < entries_.size(); ++i) {
+                    if (entries_[i].cvec != identity.cvec || entries_[i].loop_key != identity.loop_key) continue;
                     const uint64_t t = entry_prefix(entries_[i], image);
                     if (t > best_tokens) { best_tokens = t; best = i; }
                 }
+            }
+            if (best != SIZE_MAX &&
+                (entries_[best].cvec != identity.cvec || entries_[best].loop_key != identity.loop_key)) {
+                error = "identity cvec/loop mismatch (another mode's store; never a merge)";
+                return false;
             }
             if (best != SIZE_MAX) {
                 Entry& e = entries_[best];
@@ -341,9 +446,37 @@ public:
                 candidate_ids = e.live_ids;
             }
             if (candidate_v2) {
-                const uint64_t delta = M > candidate_head ? M - candidate_head : 0;
-                need = (delta * image_bytes) / (M ? M : 1) + 2 * state_bytes(image.live) +
-                       candidate_log_bytes + (64u << 10);
+                // Preview the classification only to size the reservation; store_append reclassifies from
+                // the authoritative head.  A branch/rewind reserves the suffix pages plus the copied
+                // parent log, TRUNC/POVR and states, not the full prefix.
+                const bool store_prefix = candidate_ids.size() <= M &&
+                                          std::equal(candidate_ids.begin(), candidate_ids.end(), image.live.ids.begin());
+                bool image_prefix = M < candidate_ids.size() &&
+                                    std::equal(image.live.ids.begin(), image.live.ids.end(), candidate_ids.begin());
+                uint64_t D = 0;
+                if (!store_prefix) {
+                    const size_t n = std::min<size_t>(M, candidate_ids.size());
+                    while (D < n && image.live.ids[D] == candidate_ids[D]) ++D;
+                }
+                if (image_prefix) D = M;
+                if (provenance && provenance->proves_prefix() && provenance->head_tokens < candidate_head)
+                    D = provenance->head_tokens;
+                const bool branch = allow_branch && candidate_v2 &&
+                                    (image_prefix || !store_prefix ||
+                                     (provenance && provenance->proves_prefix() && provenance->head_tokens < candidate_head));
+                if (branch && D > 0) {
+                    const uint64_t page = image.kv.empty() ? 4 : (uint64_t) std::max<int64_t>(image.kv[0].page_size, 1);
+                    const uint64_t pages_d = (D + page - 1) / page;
+                    const uint64_t delta = M > D ? M - D : 0;
+                    uint64_t branch_extra = pages_d * 192 + 192 + (64u << 10);
+                    if (M == D && D % page != 0) branch_extra += state_bytes(image.live);  // POVR
+                    need = (delta * image_bytes) / (M ? M : 1) + 2 * state_bytes(image.live) +
+                           candidate_log_bytes + branch_extra;
+                } else {
+                    const uint64_t delta = M > candidate_head ? M - candidate_head : 0;
+                    need = (delta * image_bytes) / (M ? M : 1) + 2 * state_bytes(image.live) +
+                           candidate_log_bytes + (64u << 10);
+                }
             }
             reserve_locked(need, candidate_serial, error, &evicted);
         }
@@ -370,11 +503,12 @@ public:
             bool image_prefix = false;
             if (M < candidate_ids.size() && std::equal(image.live.ids.begin(), image.live.ids.end(), candidate_ids.begin())) {
                 image_prefix = true;
+                if (allow_branch) D = M;
             } else if (!store_prefix) {
                 const size_t n = std::min<size_t>(M, candidate_ids.size());
                 while (D < n && image.live.ids[D] == candidate_ids[D]) ++D;
             }
-            if (image_prefix) {
+            if (image_prefix && !allow_branch) {
                 std::lock_guard<std::mutex> lk(mu_);
                 budget_.finish(need, 0);
                 reservation_held = false;
@@ -416,12 +550,19 @@ public:
                     in.allow_branch = true;
                     in.fork_at = D;
                     in.rewind = M <= D;
-                    if (provenance) {
+                    if (provenance && (provenance->store_id.zero() || provenance->store_id == candidate_store)) {
                         in.provenance = *provenance;
+                        in.unchanged_tokens = provenance->first_dirty;
+                        in.base_image_id = provenance->base_image_id;
+                        in.kv_chain_id = provenance->head_kv_chain_id;
                         for (const auto& p : provenance->chain)
                             if (p.tokens == D) in.fork_kv_chain_id = p.kv_chain_id;
                     }
-                    if (!in.fork_kv_chain_id) in.exact_prefix_check = true;
+                    // Exact state at D is enforced by store_append; a missing chain[D] falls back to the
+                    // explicit page check (the engine only enables this path after its own state/proof gate).
+                    if (!in.fork_kv_chain_id ||
+                        (provenance && provenance->proves_prefix() && provenance->first_dirty < D))
+                        in.exact_prefix_check = true;
                 } else {
                     in.allow_branch = false;
                     if (provenance) {
@@ -501,6 +642,7 @@ public:
         e.store = std::filesystem::path(delta::store_directory(e.file.string()));
         e.sidecar = std::filesystem::path(e.file.string() + ".meta");
         e.store_id = ar.store_id;
+        e.identity = identity;
         e.head_tokens = ar.head_tokens ? ar.head_tokens : M;
         e.default_branch = ar.branch;
         e.head_demoted = ar.head_demoted;
@@ -532,6 +674,14 @@ public:
                 v.head_commit_id = b.head_commit_id; v.flags = b.flags;
                 v.head_demoted = b.head_demoted; v.anchor_tokens = b.anchor_tokens;
                 v.checkpoints = b.checkpoints;
+                if (b.id == opened.branch) {
+                    v.live_ids = image.live.ids;
+                    v.live_imgs = image.live.imgs;
+                } else {
+                    for (const auto& old : candidate_entry.branches) {
+                        if (old.id == b.id) { v.live_ids = old.live_ids; v.live_imgs = old.live_imgs; break; }
+                    }
+                }
                 e.branches.push_back(std::move(v));
             }
             e.provenance.chain.clear();
@@ -612,6 +762,9 @@ public:
             result_out->state_bytes = ar.state_bytes;
             result_out->metadata_bytes = ar.metadata_bytes;
             result_out->prefix_bytes_checked = ar.prefix_bytes_checked;
+            result_out->povr_id = ar.povr_id;
+            result_out->povr_written = ar.povr_written;
+            result_out->branch_count = e.branches.empty() ? ar.branch_count : (uint32_t) e.branches.size();
         }
         return true;
     }
@@ -708,6 +861,130 @@ public:
         return true;
     }
 
+    /// B4: drop one branch record (metadata-only, whole-file GC later).  The default branch needs new_default.
+    bool drop_branch(uint64_t serial, const delta::StoreId& branch, const delta::StoreId& new_default,
+                     std::string& error, bool dry_run = false) {
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+            e = entries_[i];
+        }
+        if (e.kind != Kind::v2) { error = "drop_branch needs a v2 entry"; return false; }
+        delta::DropBranchOptions o;
+        o.new_default = new_default;
+        o.dry_run = dry_run;
+        delta::DropBranchResult dr;
+        if (!delta::store_drop_branch(e.file, e.identity, branch, o, dr, error, nullptr)) return false;
+        if (dry_run) return true;
+        delta::OpenResult opened;
+        delta::StoreStatus st;
+        std::string oe;
+        if (!delta::store_open(e.file, e.identity, false, {}, opened, oe, &st)) {
+            error = "drop_branch committed but reopen failed: " + oe;
+            return false;
+        }
+        Entry ne = e;
+        ne.branches.clear();
+        for (const auto& b : opened.branches) {
+            BranchView v;
+            v.id = b.id; v.head_tokens = b.head_tokens; v.kv_chain_id = b.kv_chain_id;
+            v.head_commit_id = b.head_commit_id; v.flags = b.flags;
+            v.head_demoted = b.head_demoted; v.anchor_tokens = b.anchor_tokens;
+            v.checkpoints = b.checkpoints;
+            if (b.id == opened.branch) {
+                v.live_ids = opened.head_ids;
+                v.live_imgs = opened.head_images;
+            } else {
+                for (const auto& old : e.branches)
+                    if (old.id == b.id) { v.live_ids = old.live_ids; v.live_imgs = old.live_imgs; break; }
+            }
+            ne.branches.push_back(std::move(v));
+        }
+        ne.head_tokens = opened.committed_tokens;
+        ne.default_branch = opened.branch;
+        ne.live_ids = opened.head_ids;
+        ne.live_imgs = opened.head_images;
+        ne.checkpoints = opened.checkpoints;
+        ne.provenance.store_id = opened.store_id;
+        ne.provenance.base_image_id = opened.head_commit_id;
+        ne.provenance.head_tokens = opened.committed_tokens;
+        ne.provenance.head_kv_chain_id = opened.kv_chain_id;
+        ne.provenance.first_dirty = opened.committed_tokens;
+        ne.provenance.chain.clear();
+        for (const auto& c : opened.checkpoints)
+            if (c.has_state && c.tokens <= ne.head_tokens)
+                ne.provenance.chain.push_back({c.tokens, c.kv_chain_id, c.token_chain_hash});
+        delta::Usage usage;
+        std::string ue;
+        if (delta::store_usage(e.file, e.identity, usage, ue)) ne.bytes = usage.physical_bytes;
+        else ne.bytes = recursive_bytes(e.file);
+        ne.bytes += file_size(ne.sidecar);
+        ne.used = ++tick_;
+        Entry after;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX || entries_[i].epoch != e.epoch || !(entries_[i].store_id == e.store_id)) {
+                error = "entry changed while the branch drop committed";
+                return false;
+            }
+            budget_.drop(entries_[i].bytes);
+            budget_.finish(0, ne.bytes);
+            entries_[i] = ne;
+            after = ne;
+        }
+        write_sidecar(after, error);
+        return true;
+    }
+    bool prune_branches(uint64_t serial, size_t max_branches, std::string& error) {
+        if (max_branches < 1) max_branches = 1;
+        for (int guard = 0; guard < 1024; ++guard) {
+            Entry e;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const size_t i = index_locked(serial);
+                if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+                e = entries_[i];
+            }
+            if (e.branches.size() <= max_branches) return true;
+            delta::StoreId victim;
+            for (const auto& b : e.branches) {
+                if (b.id == e.default_branch) continue;
+                if (b.flags & delta::kBranchFlagPinned) continue;
+                victim = b.id;
+                break;   // manifest order is creation order: the oldest non-default branch
+            }
+            if (victim.zero()) { error = "all non-default branches are pinned"; return false; }
+            if (!drop_branch(serial, victim, {}, error)) return false;
+        }
+        error = "branch prune did not converge";
+        return false;
+    }
+    bool gc_serial(uint64_t serial, const delta::GcOptions& options, delta::GcResult& out, std::string& error) {
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+            e = entries_[i];
+        }
+        if (e.kind != Kind::v2) { out = {}; return true; }
+        if (!delta::store_gc(e.file, e.identity, options, out, error)) return false;
+        delta::Usage usage;
+        std::string ue;
+        if (delta::store_usage(e.file, e.identity, usage, ue)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i != SIZE_MAX) {
+                budget_.drop(entries_[i].bytes);
+                entries_[i].bytes = usage.physical_bytes + file_size(entries_[i].sidecar);
+                budget_.finish(0, entries_[i].bytes);
+            }
+        }
+        return true;
+    }
     bool drop_serial(uint64_t serial) {
         Entry e;
         {
@@ -792,21 +1069,28 @@ public:
                 }
                 continue;
             }
-            const uint64_t head = e.head_demoted ? e.anchor_tokens : e.head_tokens;
-            if (head && prompt.size() >= head && prefix_of_n(e.live_ids, prompt, head) &&
-                images_match(e.live_imgs, images, head) && head > best.tokens) {
-                best.serial = e.serial; best.epoch = e.epoch; best.tokens = head; best.live = !e.head_demoted;
-                best.branch = e.default_branch;
-                for (const auto& p : e.provenance.chain)
-                    if (p.tokens == head) best.chain_point = p;
-            }
-            for (const auto& c : e.checkpoints) {
-                if (!c.has_state || c.tokens <= best.tokens) continue;
-                if (c.tokens && prompt.size() >= c.tokens && prefix_of_n(e.live_ids, prompt, c.tokens) &&
-                    images_match(e.live_imgs, images, c.tokens)) {
-                    best.serial = e.serial; best.epoch = e.epoch; best.tokens = c.tokens; best.live = false;
-                    best.branch = e.default_branch;
-                    best.chain_point = {c.tokens, c.kv_chain_id, c.token_chain_hash};
+            // Every branch whose head prefix is cached (default + branches created in this process).
+            for (const auto& bv : e.branches) {
+                const bool is_default = bv.id == e.default_branch;
+                const auto& ids = is_default ? e.live_ids : bv.live_ids;
+                const auto& imgs = is_default ? e.live_imgs : bv.live_imgs;
+                if (ids.empty() || bv.head_tokens == 0 || bv.head_demoted) continue;
+                const uint64_t head = bv.head_tokens;
+                if (prompt.size() >= head && prefix_of_n(ids, prompt, head) &&
+                    images_match(imgs, images, head) && head > best.tokens) {
+                    best.serial = e.serial; best.epoch = e.epoch; best.tokens = head; best.live = true;
+                    best.branch = bv.id;
+                    for (const auto& p : e.provenance.chain)
+                        if (p.tokens == head) best.chain_point = p;
+                }
+                for (const auto& c : bv.checkpoints) {
+                    if (!c.has_state || c.tokens <= best.tokens) continue;
+                    if (c.tokens && prompt.size() >= c.tokens && prefix_of_n(ids, prompt, c.tokens) &&
+                        images_match(imgs, images, c.tokens)) {
+                        best.serial = e.serial; best.epoch = e.epoch; best.tokens = c.tokens; best.live = false;
+                        best.branch = bv.id;
+                        best.chain_point = {c.tokens, c.kv_chain_id, c.token_chain_hash};
+                    }
                 }
             }
         }
@@ -1184,6 +1468,7 @@ private:
             e.store = p;
             e.sidecar = fs::path(u.string() + ".meta");
             e.store_id = o.store_id;
+            e.identity = identity;
             e.head_tokens = o.committed_tokens;
             e.cvec = o.cvec;
             e.loop_key = o.loop_key;
@@ -1205,6 +1490,7 @@ private:
                 v.head_commit_id = b.head_commit_id; v.flags = b.flags;
                 v.head_demoted = b.head_demoted; v.anchor_tokens = b.anchor_tokens;
                 v.checkpoints = b.checkpoints;
+                if (b.id == o.branch) { v.live_ids = o.head_ids; v.live_imgs = o.head_images; }
                 e.branches.push_back(std::move(v));
             }
             e.provenance.store_id = o.store_id;

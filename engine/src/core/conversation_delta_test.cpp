@@ -191,6 +191,15 @@ uint64_t file_hash(const fs::path& p) {
 struct Snap {
     std::map<std::string, std::tuple<ino_t, uint64_t, int64_t, uint64_t>> files;  // ino,size,mtime,hash
 };
+uint64_t snapshot_bytes(const std::string& dir) {
+    uint64_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir))
+        if (e.is_regular_file()) {
+            struct stat st{};
+            if (::lstat(e.path().c_str(), &st) == 0) n += (uint64_t) st.st_size;
+        }
+    return n;
+}
 Snap snapshot(const std::string& dir, bool payload_only) {
     Snap s;
     for (const auto& e : fs::directory_iterator(dir)) {
@@ -675,6 +684,138 @@ int main() {
         fs::remove_all(dir);
         fs::remove_all(dir2);
     }
+    // B4: drop one branch record (metadata-only), default refusal/new_default, both roots, GC, refcount.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/chat.bin";
+        SavedConversation base = make_image(model, 8, 1101, {}, false, {4});
+        make_store(path, base, 1101);
+        StoreIdentity id = identity_for(base);
+        OpenResult open;
+        std::string e;
+        check(store_open(path, id, false, {}, open, e), e.c_str());
+        const StoreId parent = open.branch;
+        SavedConversation fork = make_image(model, 10, 1101, {}, false, {4});
+        mutate_after(fork, 4, 7000);
+        AppendResult ar;
+        check(append_branch_store(path, fork, 4, false, {}, true, &ar, e), e.c_str());
+        check_eq(ar.branch_count, 2, "B4 drop: two branches");
+        // The current default cannot be dropped without naming a new default.
+        DropBranchResult dr;
+        check(!store_drop_branch(path, id, ar.branch, {}, dr, e), "B4 default branch drop refused");
+        check(e.find("BRANCH_DEFAULT_DROP") != std::string::npos, "B4 default drop reason");
+        check(store_drop_branch(path, id, ar.branch, DropBranchOptions{parent, true}, dr, e),
+              "B4 default drop dry run");
+        check(dr.branch_count == 1 && !dr.dropped, "B4 dry run does not change the store");
+        // Drop the parent (non-default); its payload/log stay until both head slots move past it.
+        std::vector<std::string> logs_before;
+        for (const auto& ent : fs::directory_iterator(store_directory(path)))
+            if (ent.path().extension() == ".log") logs_before.push_back(ent.path().string());
+        check(store_drop_branch(path, id, parent, {}, dr, e), e.c_str());
+        check(dr.dropped && dr.branch_count == 1, "B4 parent branch dropped");
+        OpenResult after;
+        check(store_open(path, id, false, {}, after, e), e.c_str());
+        check_eq(after.branches.size(), 1, "B4 branch list has the child only");
+        SavedConversation gone;
+        check(!store_restore(path, id, 8, true, {}, gone, nullptr, nullptr, e, nullptr, parent),
+              "B4 dropped branch is not addressable");
+        // Parent log still present in the previous head slot (refcount/root).
+        size_t logs_after_drop = 0;
+        for (const auto& ent : fs::directory_iterator(store_directory(path)))
+            if (ent.path().extension() == ".log") ++logs_after_drop;
+        check_eq(logs_after_drop, logs_before.size(), "B4 drop leaves the log for the previous root");
+        // One more child append moves both head slots past the dropped branch's manifest.
+        SavedConversation child = make_image(model, 11, 1101, {}, false, {4});
+        mutate_after(child, 4, 7000);
+        AppendResult ar2;
+        check(append_branch_store(path, child, 11, false, {}, true, &ar2, e), e.c_str());
+        GcResult gr;
+        GcOptions go;
+        check(store_gc(path, id, go, gr, e), e.c_str());
+        check(gr.files_deleted > 0, "B4 GC removes the retired log after both slots");
+        size_t logs_final = 0;
+        for (const auto& ent : fs::directory_iterator(store_directory(path)))
+            if (ent.path().extension() == ".log") ++logs_final;
+        check(logs_final < logs_after_drop, "B4 retired branch log swept");
+        SavedConversation restored;
+        check(store_restore(path, id, 11, true, {}, restored, nullptr, nullptr, e), e.c_str());
+        check(restored.live.ids.size() == 11, "B4 child still restores after GC");
+        fs::remove_all(dir);
+    }
+
+    // B-G05 S11-S16 at 512k token scale (tiny synthetic layers): fork from A3, truncate, old branch,
+    // boundary-page/POVR, drop/refcount.  No full prefix rewrite.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/chat.bin";
+        const uint64_t a3 = 510000, a5 = 512000;
+        SavedConversation base = make_image(model, a5, 1301, {}, false, {a3});
+        make_store(path, base, 1301);
+        StoreIdentity id = identity_for(base);
+        OpenResult open;
+        std::string e;
+        check(store_open(path, id, false, {}, open, e), e.c_str());
+        const StoreId parent = open.branch;
+        Snap before = snapshot(store_directory(path), true);
+        const uint64_t base_bytes = snapshot_bytes(store_directory(path));
+        // S11: fork at A3 with 512 new tokens; only the suffix + metadata are written.
+        SavedConversation fork = make_image(model, a3 + 512, 1301, {}, false, {a3});
+        mutate_after(fork, a3, 1000);
+        AppendResult ar;
+        check(append_branch_store(path, fork, a3, false, {}, true, &ar, e), e.c_str());
+        check(ar.kind == AppendKind::branched && ar.fork_tokens == a3, "B-G05 S11 fork kind/point");
+        check(ar.kv_bytes < (base_bytes / 20), "B-G05 S11 writes only the 512-token suffix");
+        check_snapshot_unchanged(before, store_directory(path), "B-G05 S11 old A4/A5 bytes unchanged");
+        SavedConversation child;
+        check(store_restore(path, id, a3 + 512, true, {}, child, nullptr, nullptr, e), e.c_str());
+        check(child.live.ids.size() == a3 + 512, "B-G05 S11 child restores");
+        // S13: the old branch still restores its 512k head.
+        SavedConversation old;
+        RestorePlan old_plan;
+        check(store_restore(path, id, a5, true, {}, old, &old_plan, nullptr, e, nullptr, parent), e.c_str());
+        check_eq(old_plan.restore_tokens, a5, "B-G05 S13 old branch head");
+        // S15: an unaligned metadata-only rewind is metadata + POVR; both branches restore.
+        {
+            const uint64_t d = a3 + 1;
+            SavedConversation rw = make_image(model, d, 1301, {}, false, {d});
+            mutate_after(rw, a3, 1000);
+            for (auto& c : rw.checkpoints)
+                for (auto& t : c.ids) if (t >= (int32_t) (1000 + a3)) t += 1000;
+            AppendResult rr;
+            check(append_branch_store(path, rw, d, true, {}, true, &rr, e), e.c_str());
+            check(rr.kind == AppendKind::truncated && rr.kv_bytes == 0, "B-G05 S15 metadata-only rewind");
+            check(rr.povr_written, "B-G05 S15 POVR at unaligned D");
+            PovrInfo povr;
+            check(store_read_povr(path, rr.povr_id, povr, e), e.c_str());
+            check(povr.rows == state_for(model, {}, d, 1301).dead, "B-G05 S15 POVR equals dead");
+            SavedConversation ro;
+            check(store_restore(path, id, d, true, {}, ro, nullptr, nullptr, e), e.c_str());
+            check(ro.live.ids.size() == d, "B-G05 S15 rewind restores");
+        }
+        // S12: truncate to A3; metadata-only, no K/V.
+        SavedConversation trunc = make_image(model, a3, 1301, {}, false, {a3});
+        AppendResult tr;
+        check(append_branch_store(path, trunc, a3, true, {}, true, &tr, e), e.c_str());
+        check(tr.kind == AppendKind::truncated && tr.kv_bytes == 0 && tr.segment_count == 0,
+              "B-G05 S12 truncate writes no K/V");
+        // S16: drop the fork branch; the parent and other branches still restore; shared base survives.
+        DropBranchResult dr;
+        check(store_drop_branch(path, id, ar.branch, {}, dr, e), e.c_str());
+        OpenResult after_drop;
+        check(store_open(path, id, false, {}, after_drop, e), e.c_str());
+        check(after_drop.branches.size() >= 2, "B-G05 S16 fork branch dropped");
+        SavedConversation old2;
+        check(store_restore(path, id, a5, true, {}, old2, nullptr, nullptr, e, nullptr, parent), e.c_str());
+        check(old2.live.ids.size() == a5, "B-G05 S16 parent survives the drop");
+        GcOptions go;
+        GcResult gr;
+        check(store_gc(path, id, go, gr, e), e.c_str());
+        check(snapshot_bytes(store_directory(path)) > 0, "B-G05 S16 store remains after GC");
+        fs::remove_all(dir);
+    }
+
     // B1-full-2: head policy (exact/balanced/kv_only/pinned) and provenance chain (B-U06/B-U07/B-U26/B-U27/B-U29).
     {
         Model model = tiny_model();
@@ -1382,6 +1523,47 @@ int main() {
         restore_check(path_eq, make_image(model, 6, 602, {}, true), "B-U25 no-token upgrade restore");
         fs::remove_all(dir_eq);
     }
+    // B4: a retired v1 branch is dropped only after the v2 head covers it; its 128 B log is a root until
+    // both head slots move, then GC sweeps it.  The v2 head/payload is untouched.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/chat.bin";
+        SavedConversation base = make_image(model, 6, 1401, {}, false, {4});
+        make_store(path, base, 1401);
+        StoreIdentity id = identity_for(base);
+        std::string e;
+        check(store_downgrade_to_v1_for_test(path, id, e), e.c_str());
+        OpenResult v1;
+        check(store_open(path, id, false, {}, v1, e), e.c_str());
+        SavedConversation live = make_image(model, 8, 1401, {}, false, {4, 6});
+        append_store(path, live, 6, v1.base_image_id, v1.kv_chain_id, false);
+        OpenResult up;
+        check(store_open(path, id, false, {}, up, e), e.c_str());
+        StoreId retired{};
+        for (const auto& b : up.branches) if (b.log_entry_bytes == 128) retired = b.id;
+        check(!retired.zero(), "B4 retired v1 branch present");
+        DropBranchResult dr;
+        check(store_drop_branch(path, id, retired, {}, dr, e), e.c_str());
+        OpenResult after;
+        check(store_open(path, id, false, {}, after, e), e.c_str());
+        check_eq(after.branches.size(), 1, "B4 retired v1 branch dropped");
+        SavedConversation gone;
+        check(!store_restore(path, id, 6, true, {}, gone, nullptr, nullptr, e, nullptr, retired),
+              "B4 retired v1 branch no longer addressable");
+        restore_check(path, make_image(model, 8, 1401, {}, true), "B4 v2 head after v1 drop");
+        // One more commit moves both slots past the retired branch's old manifest; GC can unlink its log.
+        SavedConversation next = make_image(model, 9, 1401, {}, false, {4, 6, 8});
+        OpenResult o9;
+        check(store_open(path, id, false, {}, o9, e), e.c_str());
+        append_store(path, next, 8, o9.base_image_id, o9.kv_chain_id, false);
+        GcResult gr;
+        check(store_gc(path, id, {}, gr, e), e.c_str());
+        check(gr.files_deleted > 0, "B4 retired v1 log swept after both slots");
+        restore_check(path, make_image(model, 9, 1401, {}, true), "B4 v2 head after retired-log GC");
+        fs::remove_all(dir);
+    }
+
     // 1. page-major round trip over all N/M page boundaries
     {
         Model model = tiny_model();

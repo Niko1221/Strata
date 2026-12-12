@@ -245,6 +245,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(conversation_spill_v2_test PRIVATE include)
   target_link_libraries(conversation_spill_v2_test PRIVATE Threads::Threads)
   add_test(NAME conversation_spill_v2_test COMMAND conversation_spill_v2_test)
+  # Gate B B4: dm-log-writes power-loss helper (create/verify); the shell harness owns the loop/dm devices.
+  add_executable(conversation_powerloss_test src/core/conversation_powerloss_test.cpp src/core/conversation_delta.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(conversation_powerloss_test PRIVATE include)
+  target_link_libraries(conversation_powerloss_test PRIVATE Threads::Threads)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)

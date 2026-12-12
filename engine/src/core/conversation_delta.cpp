@@ -2347,6 +2347,7 @@ bool branch_prefix(const Loaded& s, const std::vector<EntryData>& data, std::vec
     uint64_t last_end = 0;
     uint64_t view_cap = UINT64_MAX;
     bool after_trunc = false;
+    std::vector<uint8_t> covered((size_t) head, 0);
     for (const auto& d : data) {
         const auto& e = d.e;
         if (e.kind == kV1Base) {
@@ -2355,39 +2356,54 @@ bool branch_prefix(const Loaded& s, const std::vector<EntryData>& data, std::vec
                 return fail(error, StoreError::invalid, "invalid v1 base entry");
             ids = s.base_v1.meta.live.ids;
             imgs = s.base_v1.meta.live.imgs;
-            if (ids.size() > head) { ids.resize((size_t) head); }
+            if (ids.size() > head) ids.resize((size_t) head);
             while (!imgs.empty() && (uint64_t) imgs.back().start >= head) imgs.pop_back();
+            for (uint64_t i = 0; i < (uint64_t) ids.size(); ++i) covered[(size_t) i] = 1;
             last_end = std::min<uint64_t>(e.token_end, head);
         } else if (e.kind == kBase || e.kind == kAppend) {
             if (!d.has_meta) return fail(error, StoreError::invalid, "segment metadata missing");
-            if (last_end > e.token_end) return fail(error, StoreError::invalid, "branch moves backwards");
-            if (last_end >= head) continue;
             uint64_t cap = after_trunc ? head : (view_cap == UINT64_MAX ? head : std::min(view_cap, head));
+            if (e.token_start > cap) continue;
+            const uint64_t from = std::max<uint64_t>(e.token_start, 0);
             const uint64_t end = std::min<uint64_t>(e.token_end, cap);
-            const uint64_t from = std::max(last_end, e.token_start);
-            if (from > end) continue;
-            const size_t off = (size_t) (from - d.meta.token_start);
-            if (off > d.meta.ids.size() || end - from > d.meta.ids.size() - off)
+            if (from >= end) continue;
+            if (from < d.meta.token_start || end - d.meta.token_start > d.meta.ids.size())
                 return fail(error, StoreError::invalid, "segment token ids do not cover the entry");
-            ids.insert(ids.end(), d.meta.ids.begin() + (ptrdiff_t) off,
-                       d.meta.ids.begin() + (ptrdiff_t) off + (ptrdiff_t) (end - from));
-            if (ids.size() > cap) ids.resize((size_t) cap);
+            const size_t off = (size_t) (from - d.meta.token_start);
+            if (end > ids.size()) ids.resize((size_t) end);
+            // Later entries win over the copied parent entries (a branch log may re-emit an overlapping
+            // append after a base/older append); this is the token-id side of the page later-wins rule.
+            for (uint64_t t = from; t < end; ++t) {
+                ids[(size_t) t] = d.meta.ids[off + (size_t) (t - from)];
+                covered[(size_t) t] = 1;
+            }
+            // Image keys in the overwritten range are replaced by this entry's keys (later wins).
+            imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const ConversationImageKey& k) {
+                return k.start >= (int64_t) from && (int64_t) k.start < (int64_t) end;
+            }), imgs.end());
             for (const auto& k : d.meta.images)
                 if (k.start >= (int64_t) from && (int64_t) k.start < (int64_t) end) imgs.push_back(k);
-            while (!imgs.empty() && (uint64_t) imgs.back().start >= cap) imgs.pop_back();
-            last_end = end;
+            std::sort(imgs.begin(), imgs.end(), [](const ConversationImageKey& a, const ConversationImageKey& b) {
+                return a.start < b.start;
+            });
+            last_end = std::max(last_end, end);
         } else if (e.kind == kTrunc) {
             if (e.token_end > head) return fail(error, StoreError::invalid, "TRUNC view beyond the branch head");
             view_cap = e.token_end;
             after_trunc = true;
             if (last_end > view_cap) last_end = view_cap;
             if (ids.size() > view_cap) ids.resize((size_t) view_cap);
-            while (!imgs.empty() && (uint64_t) imgs.back().start >= view_cap) imgs.pop_back();
+            for (uint64_t i = (uint64_t) ids.size(); i < head && i < covered.size(); ++i) covered[(size_t) i] = 0;
+            imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const ConversationImageKey& k) {
+                return (uint64_t) k.start >= view_cap;
+            }), imgs.end());
             last_end = view_cap;
         }
     }
-    if (last_end != head || ids.size() != head)
+    if (ids.size() != head || last_end < head)
         return fail(error, StoreError::invalid, "branch prefix does not reach its head");
+    for (uint64_t i = 0; i < head; ++i)
+        if (!covered[(size_t) i]) return fail(error, StoreError::invalid, "branch prefix has a token gap");
     return true;
 }
 
@@ -5390,6 +5406,57 @@ bool store_gc(const std::string& path, const StoreIdentity& identity, const GcOp
     if (!lock.acquire(dir, true, error, ".lock")) return false;
     (void) identity;
     return gc_locked(dir, options, out, error);
+}
+
+bool store_drop_branch(const std::string& path, const StoreIdentity& identity, StoreId branch,
+                       const DropBranchOptions& options, DropBranchResult& out, std::string& error,
+                       StoreStatus* status) {
+    out = {};
+    if (branch.zero()) return fail(error, StoreError::invalid, "BRANCH_DEFAULT_DROP: zero branch id");
+    { std::string guard; if (store_root_forbidden(path, guard)) return fail(error, StoreError::invalid, guard); }
+    const std::string dir = store_directory(path);
+    if (!path_dir(dir)) return fail(error, StoreError::invalid, "store does not exist");
+    Lock wlock;
+    if (!wlock.acquire(dir, true, error, ".wlock")) return false;
+    Lock lock;
+    if (!lock.acquire(dir, true, error, ".lock")) return false;
+    Loaded s;
+    if (!load_store(dir, identity, true, s, error, status)) return false;
+    if (!s.exists) return fail(error, StoreError::invalid, "store has no head");
+    Manifest m = s.manifest;
+    size_t idx = SIZE_MAX;
+    for (size_t i = 0; i < m.branches.size(); ++i) if (m.branches[i].id == branch) { idx = i; break; }
+    if (idx == SIZE_MAX) return fail(error, StoreError::invalid, "branch not found");
+    if (m.branches[idx].flags & kPinnedBranch)
+        return fail(error, StoreError::invalid, "pinned branch cannot be dropped");
+    size_t new_default = m.default_branch;
+    if (idx == m.default_branch) {
+        if (options.new_default.zero())
+            return fail(error, StoreError::invalid, "BRANCH_DEFAULT_DROP: the default branch needs new_default");
+        size_t nd = SIZE_MAX;
+        for (size_t i = 0; i < m.branches.size(); ++i)
+            if (i != idx && m.branches[i].id == options.new_default) { nd = i; break; }
+        if (nd == SIZE_MAX) return fail(error, StoreError::invalid, "new_default is not another branch");
+        if (m.branches[nd].flags & kPinnedBranch)
+            return fail(error, StoreError::invalid, "new_default is pinned");
+        new_default = nd;
+    }
+    out.inherited_log_bytes = m.branches[idx].log_bytes;
+    out.branch_count = (uint32_t) m.branches.size() - 1;
+    out.default_branch = m.branches[new_default].id;
+    if (options.dry_run) return true;
+    // Remove the branch record only.  Its log/segments/state files stay as GC roots in the previous head slot
+    // until both slots drop this generation; GC then unlinks only the unreachable files.
+    if (new_default > idx) --new_default;
+    m.branches.erase(m.branches.begin() + (std::ptrdiff_t) idx);
+    if (m.branches.empty()) return fail(error, StoreError::invalid, "cannot drop the last branch");
+    m.default_branch = (uint32_t) new_default;
+    bool published = false;
+    if (!commit_manifest(dir, m, nullptr, published, status, error)) return false;
+    out.dropped = true;
+    out.branch_count = (uint32_t) m.branches.size();
+    out.default_branch = m.default_rec().id;
+    return true;
 }
 
 bool store_usage(const std::string& path, const StoreIdentity& identity, Usage& out, std::string& error) {
