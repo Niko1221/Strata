@@ -266,7 +266,7 @@ if(NOT Q4LITE_HIP)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
 endif()
 
-# the phrase a start logs when the resident conversation is not reused (#9193; header only, no GPU)
+# the phrases a start logs for a discarded resident conversation and the speculative guards that keep it reusable (#9193; headers only, no GPU)
 add_executable(q4_reuse_reason_test ${engine_root}/tests/q4lite/q4_reuse_reason_test.cpp)
 target_include_directories(q4_reuse_reason_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_reuse_reason_test COMMAND q4_reuse_reason_test)

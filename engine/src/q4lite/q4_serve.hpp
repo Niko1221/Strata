@@ -23,6 +23,7 @@
 
 #include "q4_dflash2_bw.hpp"
 #include "q4_reuse_reason.hpp"
+#include "q4_spec_guard.hpp"
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -632,6 +633,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
         }   // drop the cached state: the next request reads its prompt from the start
+        // #9193: a speculative window's device commit cannot be rewound.  When the state holds more positions than
+        // this request's tokens (q4_resident_run_ahead: a window that overran max_new, or tree drafts accepted after
+        // the stop token), the resident can never be reused -- every later request would reset with a misleading
+        // "ids differ" line.  Drop it here instead: the next request reads from the start, exactly as that failed
+        // reuse check would have, and this line says why.
+        if (q4_resident_run_ahead(fed, static_cast<int>(tok.size()))) {
+            std::fprintf(stderr, "q4-lite: dropping the resident state: the speculative decode committed %d position(s) past this request's %d token(s) (fed %d, text %d); the next request reads from the start\n",
+                         fed - static_cast<int>(tok.size()), static_cast<int>(tok.size()), fed, static_cast<int>(tok.size()));
+            tok.clear();
+            fed = 0;
+            E.reset();
+            if (spec) spec->reset();
+            if (df2_dev) df2_dev->reset(E.stream());
+            if (df2_run) df2_run->reset_suffix(E.stream());
+        }
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],

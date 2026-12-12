@@ -3,6 +3,7 @@
 // Clean-room Strata-MIT implementation reusing Strata's sm_120 DFlash2 kernels (strata/kernels/dflash2.hpp)
 // and Ultra.strata's resident embed_tokens + q4_vhead_bw bit-plane S8_K head (0 MiB extra draft head VRAM!).
 #include "q4_dflash2_bw.hpp"
+#include "q4_spec_guard.hpp"
 #include "q4_bw.hpp"
 #include "q4_spec_sample_gpu.cuh"
 #include "ling32_kernels.hpp"
@@ -1580,10 +1581,14 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     while (static_cast<int>(out.size()) < max_new) {
         if (should_stop && should_stop()) break;
         const int rem = max_new - static_cast<int>(out.size());
+        const int wide_N = (wide_cap >= 64 && suf_len >= 40 && rem >= 32 && eng.pos() + 64 <= eng.opt.max_ctx) ? 64 : 32;
+        // #9193: a window's device commit cannot be rewound, so a window that could commit tokens past max_new
+        // (q4_spec_window_overruns) is not launched; the tree path below caps itself the same way and serve
+        // finishes the last tokens the plain way.
         const bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
-                              (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
+                              (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx) &&
+                              !q4_spec_window_overruns(wide_N, rem);
         if (use_wide) {
-            const int wide_N = (wide_cap >= 64 && suf_len >= 40 && rem >= 32 && eng.pos() + 64 <= eng.opt.max_ctx) ? 64 : 32;
             if (!h_suf_valid) {
                 if (cudaMemcpyAsync(h_suf, suffix_.d_out_toks, static_cast<size_t>(wide_N - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                     cudaStreamSynchronize(st) != cudaSuccess) {
@@ -1654,6 +1659,14 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             tree_ready = true;
         }
         if (eng.pos() + cur_N > eng.opt.max_ctx) {
+            if (out_need_plain) *out_need_plain = true;
+            break;
+        }
+        // #9193: same refusal as the wide path above: a tree window of cur_N rows could commit tokens past max_new
+        // (q4_spec_window_overruns), leaving the state ahead of the reply's tokens -- no re-sent prompt could ever
+        // reuse it.  Finish the last few tokens the plain way instead (serve's need_plain path feeds the pending
+        // token and decodes one at a time, lossless: greedy is greedy whatever produced it).
+        if (q4_spec_window_overruns(cur_N, rem)) {
             if (out_need_plain) *out_need_plain = true;
             break;
         }

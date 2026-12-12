@@ -1,6 +1,8 @@
 // q4_reuse_reason_test: the phrase a stateless-start log gives for a discarded resident conversation
-// (src/q4lite/q4_reuse_reason.hpp), and the check that each cause is reachable and distinct.  No GPU.
+// (src/q4lite/q4_reuse_reason.hpp), the check that each cause is reachable and distinct, and the two speculative
+// guards that keep a finished request's resident state reusable at all (src/q4lite/q4_spec_guard.hpp).  No GPU.
 #include "q4_reuse_reason.hpp"
+#include "q4_spec_guard.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -40,6 +42,27 @@ int main() {
         CHECK(all[i] && all[i][0]);
         for (int j = i + 1; j < 5; ++j) CHECK(std::strcmp(all[i], all[j]) != 0);
     }
+
+    // #9193's other half -- the speculative guards.  A window commits its pending anchor plus up to n - 1 new
+    // tokens, so it can push the state past the reply's tokens exactly when n > rem + 1; the DFlash2 paths refuse
+    // such a window (the MTP path always did).
+    CHECK(!q4_spec_window_overruns(5, 4));        // a 5-row window with 4 tokens left: commits at most 4 new -- exact fit
+    CHECK(q4_spec_window_overruns(5, 3));         // a 5-row window with 3 tokens left: could commit 4 new -- overruns
+    CHECK(!q4_spec_window_overruns(2, 1));        // the smallest window always fits the smallest budget
+    CHECK(!q4_spec_window_overruns(32, 31));      // the wide 32 with 31 tokens left: exact fit
+    CHECK(q4_spec_window_overruns(32, 30));       // the wide 32 with 30 tokens left: overruns (the wide path's cap)
+    CHECK(q4_spec_window_overruns(64, 62));       // the wide 64 needs 63 tokens left
+    CHECK(!q4_spec_window_overruns(64, 63));
+
+    // and a finished request whose state holds more positions than its tokens can never be reused: it is dropped.
+    // 440 of 438 is the signature the reuse probe logged on 2026-12-12 (a length-ending request whose last window
+    // committed two positions past max_new); 437 of 438 is the design's normal case (the trailing token was never
+    // fed) and 438 of 438 is "everything committed is reported" -- neither is dropped.
+    CHECK(q4_resident_run_ahead(440, 438));
+    CHECK(q4_resident_run_ahead(441, 438));
+    CHECK(!q4_resident_run_ahead(438, 438));
+    CHECK(!q4_resident_run_ahead(437, 438));
+    CHECK(!q4_resident_run_ahead(0, 0));          // no resident: nothing to drop
 
     if (g_bad) { std::printf("%d check(s) failed\n", g_bad); return 1; }
     std::printf("q4_reuse_reason_test: ok\n");
