@@ -601,3 +601,28 @@ The loader's `lm.gu_type` and `lm.dn_type` are sourced from the actual GGUF tens
 The current host-only `ink_cold_source_test` uses synthetic `TensorInfo` metadata. It tests arithmetic, bounds, separate/fused spans and canonical layout, but it does not open a real single-shard or split-shard GGUF fixture and call `GgufAdapter::make_cold_source_desc()`. Before connecting the descriptor to ColdStore, add at least one real fixture test that verifies the builder's model ownership, shard index, tensor lookup, exact source offsets and synthesized header against the resident loader's output.
 
 No compilation, test execution, MSI validation, CI run or runtime/performance measurement was performed as part of this source review. The implementation branch remains unvalidated until those steps are actually run.
+
+
+## 23. Isolated GGUF demand-store prototype
+
+The implementation branch now adds `InkGgufColdStore` in `engine/src/inkling2/ink_gguf_cold_store.hpp` rather than modifying the native `InkColdStore::open()` path. This is an intentional isolation boundary: native `.strata` keeps its single-file, sector-aligned/O_DIRECT behavior; GGUF gets a separate source-ID-aware ring using the existing scheduler's three-projection demand request.
+
+### Prototype contract
+
+- `open()` accepts immutable `InkColdSourceDesc` values, per-source file sizes, the maximum expert body size, a hard ring budget, a reader count, and a `ReadChunkFn` callback.
+- Every descriptor is validated against the source-size vector before the worker threads start. The callback still validates its own shard/range at read time.
+- Slot stride is rounded to 64 bytes only. GGUF uses the adapter's buffered `pread_at()` path, so this class does not claim O_DIRECT alignment or page-cache exclusion.
+- The slot count is derived from the caller's budget and is never raised above it. Opening fails if the budget cannot hold at least eight expert slots (Top-8 coexistence).
+- On a miss, the canonical 32-byte GGUF expert header is copied into the slot before a `make_three_proj()` demand request is enqueued. The three spans retain their individual shard IDs and absolute offsets.
+- Duplicate demand calls are coalesced by the wrapper's key-to-slot map before reaching `enqueue_demand()`; the scheduler's generic enqueue API is not exposed directly.
+- Slot eviction skips pinned slots and slots with active I/O. Completion releases the I/O hold; failed reads remove the failed key from the cache. Readiness errors remain visible through `wait_gate_up()`, `wait_down()` and `wait_all()`.
+- `close()` stops and joins the scheduler before releasing the ring or reader callback. The caller must keep the `GgufAdapter`/model alive until close has completed.
+- The prototype intentionally exposes no prefetch API. This avoids the scheduler's current demand-span cancellation limitation in the initial GGUF path.
+
+### Host-only coverage added
+
+The existing `ink_cold_source_test` now also exercises the ring/scheduler boundary with synthetic two-shard byte arrays: three-span assembly, exact header copy, duplicate-demand coalescing, byte parity, injected read failure propagation and rejection of a budget below eight slots. Its CMake target explicitly links `Threads::Threads`.
+
+### Explicitly not complete
+
+This is an isolated infrastructure prototype, not runner integration. It is not yet constructed by `GgufAdapter` or `ink_runner.cuh`; no expert is yet assigned to a cold tier, and no CPU M=1 or CUDA ping-pong consumer uses it. The tests still do not open a real GGUF fixture or validate the actual adapter's shard lifetime and source offsets. No compilation, CTest, MSI, CI, GPU, parity or performance run has been performed for this prototype. Keep it off the runtime path until those validations and the consumer error-propagation changes are complete.
