@@ -647,6 +647,297 @@ __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
 #endif
 }
 
+// ---- R35: BM=64 BN=16 cp.async.cg Q6_K Decode Kernel (T=9..16, large N >= 16384, 256 threads) ----
+// MW=4 row warps x TW=2 token warps == 8 warps, NTILES=1 -> ZERO KW reduction, ZERO epilogue sync, 4x fewer CTAs
+// & 4x less L2 s_xq traffic than bm16<8,1,2>, plus 4x qh/ql register reuse per superblock half!
+//   - DB=false: 14336 + 4096 + 256 = 18,688 B SMEM (4-5 CTAs/SM on sm_86)
+//   - DB=true:  28672 + 4096 + 256 = 33,024 B SMEM (2 CTAs/SM on sm_86, overlapped cp.async.cg)
+template <bool DB>
+__global__ void __launch_bounds__(256, DB ? 3 : 4) dense_i8_tc_q6k_bm64_t16_cpasync_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+    int n_in, int n_out, int T) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int BM = 64;
+    constexpr int BN = 16;
+    constexpr int NBUF = DB ? 2 : 1;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int mw = warp >> 1;      // 0..3 (row tile: 0, 16, 32, 48)
+    const int tw = warp & 1;       // 0..1 (tok tile: 0, 8)
+    const int tok_base = tw * 8;
+
+    const int m0 = (int) blockIdx.x * BM;
+    const int lr0 = mw * 16 + g;
+    const int lr1 = lr0 + 8;
+    const int r0 = m0 + lr0;
+    const int r1 = m0 + lr1;
+    const bool v0 = r0 < n_out;
+    const bool v1 = r1 < n_out;
+
+    const int chunks = n_in >> 8;
+    const int nb32 = n_in >> 5;
+    const size_t rbytes = (size_t) chunks * 210u;
+    const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+    const uintptr_t w_hi = w_lo + (size_t) n_out * rbytes;
+    const uintptr_t safe16 = (w_lo + 15u) & ~uintptr_t(15);
+
+    __shared__ alignas(16) uint8_t sw[NBUF][BM][224];
+    __shared__ alignas(16) int8_t s_xq[BN * 256];
+    __shared__ __half s_dx[BN * 8];
+
+    const int w_row0 = tid >> 4;   // 0..15
+    const int w_seg = tid & 15;    // 0..13 active
+    const bool tile_has_edge = ((m0 == 0) && ((w_lo & 15u) != 0u)) || (m0 + BM >= n_out);
+
+    auto stage_w = [&](int chunk, int slot) {
+        if (w_seg < 14) {
+            const size_t coff = (size_t) chunk * 210u;
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int lr = p * 16 + w_row0;
+                const int row = m0 + lr;
+                const bool row_ok = row < n_out;
+                const uintptr_t raw = w_lo + (size_t) (row_ok ? row : 0) * rbytes + coff;
+                const uintptr_t base16 = raw & ~uintptr_t(15);
+                const uintptr_t addr = base16 + (size_t) w_seg * 16u;
+                const bool full16 = row_ok && (addr >= w_lo) && (addr + 16u <= w_hi);
+                const uintptr_t src = full16 ? addr : safe16;
+                const int z = full16 ? 16 : 0;
+                const unsigned smem = (unsigned) __cvta_generic_to_shared(&sw[slot][lr][w_seg * 16]);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                             :: "r"(smem), "l"(src), "r"(z) : "memory");
+            }
+        }
+    };
+
+    const int off0_base = (int) ((w_lo + (size_t) (v0 ? r0 : 0) * rbytes) & 15u);
+    const int off1_base = (int) ((w_lo + (size_t) (v1 ? r1 : 0) * rbytes) & 15u);
+
+    float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    if constexpr (DB) {
+        stage_w(0, 0);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int cur = DB ? (chunk & 1) : 0;
+        if constexpr (!DB) {
+            stage_w(chunk, 0);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        load_q81_chunk_to_smem<BN>(xq, s_xq, s_dx, 0, T, nb32, chunk << 3, tid);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (__builtin_expect(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1), 0)) {
+            const size_t coff = (size_t) chunk * 210u;
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int lr = p * 16 + w_row0;
+                const int row = m0 + lr;
+                if (row < n_out) {
+                    const uintptr_t raw = w_lo + (size_t) row * rbytes + coff;
+                    const uintptr_t base16 = raw & ~uintptr_t(15);
+                    const uintptr_t addr = base16 + (size_t) w_seg * 16u;
+                    if ((addr < w_lo) || (addr + 16u > w_hi)) {
+                        const uintptr_t lo = addr > raw ? addr : raw;
+                        const uintptr_t hi = (addr + 16u) < (raw + 210u) ? (addr + 16u) : (raw + 210u);
+                        for (uintptr_t ptr = lo; ptr < hi; ++ptr) {
+                            sw[cur][lr][(int) (ptr - base16)] = *reinterpret_cast<const uint8_t*>(ptr);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if constexpr (DB) {
+            if (chunk + 1 < chunks) {
+                stage_w(chunk + 1, cur ^ 1);
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        }
+
+        if ((m0 + mw * 16 < n_out) && (tok_base < T)) {
+            const int c2 = chunk << 1;
+            eval_q6k_smem_nrange<1>(
+                &sw[cur][lr0][(off0_base + c2) & 15],
+                &sw[cur][lr1][(off1_base + c2) & 15],
+                v0, v1, s_xq, s_dx, tok_base, 0, 2, g, tig, acc);
+        }
+        __syncthreads();
+    }
+
+    const int t0 = tok_base + 2 * tig;
+    const int t1 = t0 + 1;
+    if (v0) {
+        if (t0 < T) y[(size_t) t0 * (size_t) n_out + (size_t) r0] = acc[0][0];
+        if (t1 < T) y[(size_t) t1 * (size_t) n_out + (size_t) r0] = acc[0][1];
+    }
+    if (v1) {
+        if (t0 < T) y[(size_t) t0 * (size_t) n_out + (size_t) r1] = acc[0][2];
+        if (t1 < T) y[(size_t) t1 * (size_t) n_out + (size_t) r1] = acc[0][3];
+    }
+#else
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
+// ---- R35: BM=64 BN=8 cp.async.cg Q6_K Decode Kernel (T=1..8, large N >= 16384, 256 threads) ----
+// MW=4 row warps x KW=2 K-split warps == 8 warps, NTILES=1 -> 4x fewer CTAs, 4x less L2 s_xq traffic,
+// 4x qh/ql register reuse, and minimal 2-warp epilogue reduction via 2 KiB u.red[64][8]!
+//   - DB=false: 14336 + 2176 = 16,512 B SMEM (5-6 CTAs/SM on sm_86)
+//   - DB=true:  28672 + 2176 = 30,848 B SMEM (<= 32 KiB incl. runtime -> 3 CTAs/SM on sm_86, overlapped cp.async.cg!)
+template <bool DB>
+__global__ void __launch_bounds__(256, DB ? 3 : 4) dense_i8_tc_q6k_bm64_t8_cpasync_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+    int n_in, int n_out, int T) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int BM = 64;
+    constexpr int BN = 8;
+    constexpr int NBUF = DB ? 2 : 1;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int mw = warp >> 1;      // 0..3 (row tile: 0, 16, 32, 48)
+    const int kw = warp & 1;       // 0..1 (n=0 or n=1: 4 sub-blocks each!)
+
+    const int m0 = (int) blockIdx.x * BM;
+    const int lr0 = mw * 16 + g;
+    const int lr1 = lr0 + 8;
+    const int r0 = m0 + lr0;
+    const int r1 = m0 + lr1;
+    const bool v0 = r0 < n_out;
+    const bool v1 = r1 < n_out;
+
+    const int chunks = n_in >> 8;
+    const int nb32 = n_in >> 5;
+    const size_t rbytes = (size_t) chunks * 210u;
+    const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+    const uintptr_t w_hi = w_lo + (size_t) n_out * rbytes;
+    const uintptr_t safe16 = (w_lo + 15u) & ~uintptr_t(15);
+
+    __shared__ alignas(16) uint8_t sw[NBUF][BM][224];
+    __shared__ union {
+        struct {
+            alignas(16) int8_t xq[BN * 256];
+            __half dx[BN * 8];
+        } x;
+        float red[BM][BN];   // 2048 B: kw=1 writes here, kw=0 reduces directly to y!
+    } u;
+
+    const int w_row0 = tid >> 4;   // 0..15
+    const int w_seg = tid & 15;    // 0..13 active
+    const bool tile_has_edge = ((m0 == 0) && ((w_lo & 15u) != 0u)) || (m0 + BM >= n_out);
+
+    auto stage_w = [&](int chunk, int slot) {
+        if (w_seg < 14) {
+            const size_t coff = (size_t) chunk * 210u;
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int lr = p * 16 + w_row0;
+                const int row = m0 + lr;
+                const bool row_ok = row < n_out;
+                const uintptr_t raw = w_lo + (size_t) (row_ok ? row : 0) * rbytes + coff;
+                const uintptr_t base16 = raw & ~uintptr_t(15);
+                const uintptr_t addr = base16 + (size_t) w_seg * 16u;
+                const bool full16 = row_ok && (addr >= w_lo) && (addr + 16u <= w_hi);
+                const uintptr_t src = full16 ? addr : safe16;
+                const int z = full16 ? 16 : 0;
+                const unsigned smem = (unsigned) __cvta_generic_to_shared(&sw[slot][lr][w_seg * 16]);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                             :: "r"(smem), "l"(src), "r"(z) : "memory");
+            }
+        }
+    };
+
+    const int off0_base = (int) ((w_lo + (size_t) (v0 ? r0 : 0) * rbytes) & 15u);
+    const int off1_base = (int) ((w_lo + (size_t) (v1 ? r1 : 0) * rbytes) & 15u);
+
+    float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    if constexpr (DB) {
+        stage_w(0, 0);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int cur = DB ? (chunk & 1) : 0;
+        if constexpr (!DB) {
+            stage_w(chunk, 0);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+        load_q81_chunk_to_smem<BN>(xq, u.x.xq, u.x.dx, 0, T, nb32, chunk << 3, tid);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (__builtin_expect(tile_has_edge && (w_seg < 14) && (chunk == 0 || chunk == chunks - 1), 0)) {
+            const size_t coff = (size_t) chunk * 210u;
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int lr = p * 16 + w_row0;
+                const int row = m0 + lr;
+                if (row < n_out) {
+                    const uintptr_t raw = w_lo + (size_t) row * rbytes + coff;
+                    const uintptr_t base16 = raw & ~uintptr_t(15);
+                    const uintptr_t addr = base16 + (size_t) w_seg * 16u;
+                    if ((addr < w_lo) || (addr + 16u > w_hi)) {
+                        const uintptr_t lo = addr > raw ? addr : raw;
+                        const uintptr_t hi = (addr + 16u) < (raw + 210u) ? (addr + 16u) : (raw + 210u);
+                        for (uintptr_t ptr = lo; ptr < hi; ++ptr) {
+                            sw[cur][lr][(int) (ptr - base16)] = *reinterpret_cast<const uint8_t*>(ptr);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if constexpr (DB) {
+            if (chunk + 1 < chunks) {
+                stage_w(chunk + 1, cur ^ 1);
+                asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        }
+
+        if (m0 + mw * 16 < n_out) {
+            const int c2 = chunk << 1;
+            eval_q6k_smem_nrange<1>(
+                &sw[cur][lr0][(off0_base + c2) & 15],
+                &sw[cur][lr1][(off1_base + c2) & 15],
+                v0, v1, u.x.xq, u.x.dx, 0, kw, kw + 1, g, tig, acc);
+        }
+        __syncthreads();
+    }
+
+    const int t0 = 2 * tig;
+    const int t1 = t0 + 1;
+    if (kw == 1) {
+        u.red[lr0][t0] = acc[0][0];
+        u.red[lr0][t1] = acc[0][1];
+        u.red[lr1][t0] = acc[0][2];
+        u.red[lr1][t1] = acc[0][3];
+    }
+    __syncthreads();
+    if (kw == 0) {
+        if (v0) {
+            if (t0 < T) y[(size_t) t0 * (size_t) n_out + (size_t) r0] = acc[0][0] + u.red[lr0][t0];
+            if (t1 < T) y[(size_t) t1 * (size_t) n_out + (size_t) r0] = acc[0][1] + u.red[lr0][t1];
+        }
+        if (v1) {
+            if (t0 < T) y[(size_t) t0 * (size_t) n_out + (size_t) r1] = acc[0][2] + u.red[lr1][t0];
+            if (t1 < T) y[(size_t) t1 * (size_t) n_out + (size_t) r1] = acc[0][3] + u.red[lr1][t1];
+        }
+    }
+#else
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
 static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
 #if !defined(__HIPCC__)
     static const int mode = [] {

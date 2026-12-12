@@ -65579,6 +65579,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q6K_BM64_DEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2564,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f0f6cd1e23",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "f0f6cd1e23",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Use double-buffered BM=64 cp.async.cg Q6_K decode head kernels (T=1..8 and T=9..16) in dense_i8_tc (CUDA sm_80+, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q6K_CPASYNC",
    "backends": [
     "cuda-hip"
