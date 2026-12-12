@@ -1,10 +1,13 @@
 // src/core/gguf_expert_source.cpp - see the header. Plain C++, no device code.
 #include "strata/core/gguf_expert_source.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/sycl_queue.hpp"
 #include "b60_layout_state.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include "strata/platform/posix_io_compat.hpp"
@@ -15,11 +18,26 @@
 #include <algorithm>
 #include <utility>
 #include <stdexcept>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#endif
 
 namespace strata::core {
 
 namespace {
 constexpr size_t kRing = 512;   // blobs alive at once: the prompt path holds a layer's worth of streamed experts
+#if !defined(_WIN32)
+double mem_free_gib() {   // MemFree, not MemAvailable: the page cache is what the mirror's chunks would be carved from
+    unsigned long long kb = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char key[64]; unsigned long long v = 0;
+        while (std::fscanf(f, "%63s %llu kB", key, &v) == 2)
+            if (std::strcmp(key, "MemFree:") == 0) { kb = v; break; }
+        std::fclose(f);
+    }
+    return (double) kb / (1024.0 * 1024.0);
+}
+#endif
 }
 
 GgufExpertSource::~GgufExpertSource() { close(); }
@@ -133,10 +151,43 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
         total += b;
     }
     if (take.empty()) return 0;
-    // Alchemist (Arc A-series) refuses a single USM host allocation past ~3 GiB (docs/INTEL.md, A750), so the mirror
-    // is built from chunks under that. Battlemage and the CUDA/HIP builds never hit the limit, but chunking is neutral
-    // for them. One chunk per (up to) 2 GiB of experts.
-    constexpr uint64_t kChunk = 2ull << 30;
+    // Bounded USM host slabs: Alchemist (Arc A-series, i915 / WDDM) limits GTT-pinned host memory and fragments
+    // large multi-GiB single allocations, so we use 128 MiB slabs on Alchemist (512 MiB on Battlemage; overridable
+    // via STRATA_USM_HOST_CHUNK_MIB) and an optional STRATA_USM_HOST_CAP_MIB cap.  If the driver reaches its pinned
+    // host ceiling after at least one slab is allocated, we keep the pinned prefix and leave cold tail experts to the
+    // unpinned pread ring instead of failing startup.
+    const bool is_alch = strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Alchemist;
+    uint64_t chunk_bytes = is_alch ? (128ull << 20) : (512ull << 20);
+    if (const char* cm = std::getenv("STRATA_USM_HOST_CHUNK_MIB"); cm && std::atoll(cm) > 0)
+        chunk_bytes = static_cast<uint64_t>(std::atoll(cm)) << 20;
+    if (const char* cap_m = std::getenv("STRATA_USM_HOST_CAP_MIB"); cap_m && std::atoll(cap_m) > 0) {
+        const uint64_t env_cap = static_cast<uint64_t>(std::atoll(cap_m)) << 20;
+        if (total > env_cap) {
+            uint64_t trimmed = 0;
+            size_t keep_n = 0;
+            for (; keep_n < take.size(); ++keep_n) {
+                const uint64_t b = (lay.bytes[(size_t) take[keep_n].first] + 255) / 256 * 256;
+                if (trimmed + b > env_cap) break;
+                trimmed += b;
+            }
+            take.resize(keep_n);
+            total = trimmed;
+            if (take.empty()) return 0;
+        }
+    }
+#if !defined(_WIN32)
+    // STRATA_MIRROR_DROP_CACHE=before (#3681): drop the GGUF files' page cache before the pinned chunks are allocated,
+    // so they come out of free memory rather than reclaim. The start-up reads before this point leave the files cached;
+    // chunks the xe driver hands out while the kernel reclaims that cache were read by an Arc Pro B70 at 55-85% of the
+    // bandwidth of chunks from free memory (CPU reads of the same chunks were unaffected). The mirror's own reads below
+    // then come from the disk (+1.4 s for 25.7 GiB on NVMe).
+    if (const char* v = std::getenv("STRATA_MIRROR_DROP_CACHE"); v != nullptr && std::strcmp(v, "before") == 0) {
+        const double free0 = mem_free_gib();
+        for (int fd : fds_) if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        std::fprintf(stderr, "strata generate: mirror: STRATA_MIRROR_DROP_CACHE=before: MemFree %.1f -> %.1f GiB "
+                             "(the mirror needs %.1f GiB)\n", free0, mem_free_gib(), (double) total / 1073741824.0);
+    }
+#endif
     std::vector<uint8_t*> chunks;
     // Free every chunk unless the mirror is handed over to the object: covers an allocation failure, a failed read and
     // any exception (a container allocation, a std::thread that cannot be created) on the way out.
@@ -152,17 +203,29 @@ int64_t GgufExpertSource::mirror(const std::vector<std::pair<int64_t, int64_t>>&
     for (size_t j = 0; j < take.size(); ++j) {
         const uint64_t b = (lay.bytes[(size_t) take[j].first] + 255) / 256 * 256;
         if (cur == nullptr || cur_off + b > cur_size) {
-            // never smaller than one blob, so a single blob past kChunk still fits its chunk
-            const uint64_t want = std::max(b, std::min<uint64_t>(kChunk, total - placed));
+            // never smaller than one blob, so a single blob past chunk_bytes still fits its chunk
+            const uint64_t want = std::max(b, std::min<uint64_t>(chunk_bytes, total - placed));
             uint8_t* nc = nullptr;
+            std::string alloc_err;
             try {
                 nc = (uint8_t*) sycl::malloc_host((size_t) want, dpct::get_in_order_queue());
             } catch (const sycl::exception& ex) {
-                err = std::string("mirror: ") + ex.what();
+                alloc_err = std::string("mirror: ") + ex.what();
             }
             if (nc == nullptr) {
-                if (err.empty())
-                    err = "mirror: no pinned host memory for " + std::to_string(want >> 20) + " MiB";
+                if (!chunks.empty() && j > 0) {
+                    std::fprintf(stderr, "strata: USM host mirror reached driver pinned ceiling at %llu MiB (%zu experts); "
+                                         "remaining cold experts stay on disk/ring\n",
+                                 (unsigned long long) (placed >> 20), j);
+                    take.resize(j);
+                    ptrs.resize(j);
+                    total = placed;
+                    err.clear();
+                    break;
+                }
+                err = alloc_err.empty()
+                          ? ("mirror: no pinned host memory for " + std::to_string(want >> 20) + " MiB")
+                          : alloc_err;
                 return -1;
             }
             chunks.push_back(nc);

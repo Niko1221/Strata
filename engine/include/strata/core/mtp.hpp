@@ -49,8 +49,9 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
-    /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: returns `base_mib` (1000 MiB)
-    /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
+    /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: `base_mib` (1000 MiB) assumes
+    /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
+    /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
@@ -299,6 +300,8 @@ private:
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
+    int select_j_ = -1;
+    bool fused_select_done_ = false;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
     int32_t *h_q_ = nullptr, *m_q_ = nullptr;   ///< STRATA_SPEC_PROB: the drafts' q lists (mapped, max_t_ rows)
@@ -357,6 +360,9 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
+#if defined(STRATA_HAVE_Q4S)
+    bool q4s_experts_ = false;
+#endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
@@ -411,6 +417,9 @@ private:
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    float* q4s_xr_ = nullptr;
+#endif
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;

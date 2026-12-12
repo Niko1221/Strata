@@ -103,7 +103,9 @@ bool check(Case c) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--bench") bench = true;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::puts("SKIP: no CUDA device");
@@ -116,5 +118,45 @@ int main() {
     };
     for (const auto c : cases) if (!check(c)) return 1;
     std::puts("PASS: block scores of the thread kernel bitwise identical to block_scores_kernel");
+    if (bench) {
+        std::puts("\n=== Wide-64 Decode QSA Block Scores Microbench (10L, ctx=1024, max_ctx=131072, active=0) ===");
+        const auto s = k::qsa_real_shapes();
+        const int64_t D = s.idx_dim, H = s.idx_n_head, R = s.idx_block;
+        const int64_t ctx = 1024, max_blocks = 131072 / R;
+        for (int64_t nq : {16, 32, 64}) {
+            std::vector<int32_t> steps((size_t) (nq * k::kStepCount), 0);
+            for (int64_t q = 0; q < nq; ++q) {
+                const int64_t pos = ctx - nq + q;
+                const int64_t n_kv = pos + 1;
+                steps[(size_t) (q * k::kStepCount + k::kStepPos)] = (int32_t) pos;
+                steps[(size_t) (q * k::kStepCount + k::kStepNKv)] = (int32_t) n_kv;
+                steps[(size_t) (q * k::kStepCount + k::kStepNBid)] = (int32_t) (n_kv / R);
+                steps[(size_t) (q * k::kStepCount + k::kStepWidth)] = (int32_t) k::qsa_selection_width(n_kv, s);
+            }
+            float *dp = nullptr, *dd = nullptr, *dq = nullptr, *da = nullptr;
+            int32_t* dt = nullptr;
+            ck(cudaMalloc(&dp, (size_t) max_blocks * D * 4));
+            ck(cudaMalloc(&dd, (size_t) D * 4));
+            ck(cudaMalloc(&dq, (size_t) nq * H * D * 4));
+            ck(cudaMalloc(&dt, steps.size() * 4));
+            ck(cudaMalloc(&da, (size_t) nq * max_blocks * 4));
+            ck(cudaMemset(dp, 0, (size_t) max_blocks * D * 4));
+            ck(cudaMemset(dd, 0, (size_t) D * 4));
+            ck(cudaMemset(dq, 0, (size_t) nq * H * D * 4));
+            ck(cudaMemcpy(dt, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice));
+            cudaEvent_t e0, e1;
+            ck(cudaEventCreate(&e0)); ck(cudaEventCreate(&e1));
+            for (int w = 0; w < 3; ++w) k::qsa_block_scores(dp, dd, dq, dt, nq, max_blocks, s, da, nullptr, 0);
+            ck(cudaDeviceSynchronize());
+            ck(cudaEventRecord(e0));
+            for (int it = 0; it < 10 * 10; ++it) k::qsa_block_scores(dp, dd, dq, dt, nq, max_blocks, s, da, nullptr, 0);
+            ck(cudaEventRecord(e1));
+            ck(cudaEventSynchronize(e1));
+            float ms = 0.f; ck(cudaEventElapsedTime(&ms, e0, e1));
+            std::printf("  nq=%2lld: 10L %.3f ms\n", (long long) nq, ms / 10.f);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaFree(dp); cudaFree(dd); cudaFree(dq); cudaFree(dt); cudaFree(da);
+        }
+    }
     return 0;
 }

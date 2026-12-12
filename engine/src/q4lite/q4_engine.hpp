@@ -22,6 +22,7 @@ namespace strata::kernels { class PleTable; }
 namespace strata::q4lite {
 
 class KvElastic;   // q4_kv_elastic.hpp
+namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
 
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call
@@ -46,6 +47,8 @@ struct EngineOptions {
     int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
     int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
+    bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
+    bool warm_df2_windows = false; // warm N=8..16 verify window kernels when DFlash2 is explicitly selected (off when DFlash2 is not selected)
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -94,6 +97,8 @@ public:
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
+    // SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH=1): issue async batch NVMe prefetch of all 16*N PLE rows right after drafting, before Layer 0 launches. No-op when switch is OFF.
+    void ple_spec_prefetch(const int* ids, int N);
 
     // ---- speculative decoding (MTP): a verify window.  forward_spec runs ids[0..N) (N >= 2, <= 16; the last committed token's successor + the drafts) as ONE window at the
     // next positions with the mixers' checkpoint armed, and returns the greedy token of EVERY row in argmax_out[0..N).  The state is then provisional: spec_commit(n_keep) keeps
@@ -101,23 +106,55 @@ public:
     // (the last two tokens) are restored from the snapshot taken before the window and replayed for the kept tokens, pos() = start + n_keep.  A window not followed by
     // spec_commit must not be followed by anything else.
     bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
+    bool forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
     bool spec_commit(int n_keep, std::string& err);
+    bool eager_spec_ok(int N) const;
+    int host_experts() const { return m_ ? m_->experts_host : 0; }
     // ---- graph-based speculative window (the mixers' window-graph interface, q4_mixers.hpp).  spec_launch enqueues, WITHOUT a host sync: the ids / PLE rows H2D, the verify
     // graph of size N (embed -> 40 layers -> head -> device argmax -> device accept) and the commit graph (mixer state, PLE conv history of the first `keep` rows).  The
     // results stay on the device (spec_dev()): argmax of every row, `keep` = 1 + the accepted drafts, the streams of the window rows.  After the host has read `keep`
     // (one sync per round, done by the caller) it must call spec_finish(keep): positions, the PLE context, the mixers' host trackers.
     bool window_ok(int N) const;
+    int  wide_window_max() const;
     // sample = true: the verify graph WITHOUT the device accept and without the commit (the window logits are left in the device buffer for spec_logits; the host decides the accepted
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
+    bool spec_commit_dev(std::string& err);                                // commit graph when d_keep and d_argmax[keep - 1] were already written on device
+    const float* logits_dev() const;                                       // device [N][V] logits of the open window
+    int* keep_dev();
+    int* argmax_dev();
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
     SpecDev spec_dev() const;
+    // Blackwell Stage 9: DFlash2 block-input tap capture, m<=16 Tree16 single-graph verify+commit, and Zero-Doorbell Conditional WHILE Graph.
+    bool enable_taps(const std::vector<int>& layers, std::string& err);
+    const float* taps_dev() const;
+    float* taps_win_dev() const;
+    int taps_width() const;
+    bool has_ple() const;
+    bool spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
+                          const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0);
+    void spec_tree_finish(int keep, const int* accepted_toks);
+    struct CondLoopResult {
+        int n_emitted = 0;
+        int n_rounds = 0;
+        int total_accepted = 0;
+        int next_anchor = 0;
+        bool hit_eos = false;
+    };
+    bool spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_new, int max_iters,
+                            const int* stop_ids, int n_stop,
+                            const std::function<bool(cudaStream_t, std::string&)>& post_commit,
+                            std::vector<int>& out_tokens, CondLoopResult& res, std::string& err);
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;
+    // STRATA_HALO_Q4 (Strix Halo, q4_halo.hpp): 0 = off (the stock paths), 1 = exact form, 2 = fast form; decided by init() for opt.device (card-guarded)
+    int halo_mode() const;
+    // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)
+    bool last_argmax_finite() const;
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }

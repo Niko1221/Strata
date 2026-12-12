@@ -1,0 +1,366 @@
+"""Tests for Qwen4-35B-A3B `.strata` builds on the main `strata` engine (STRATA_QWEN4_ON_MAIN / capability strata_on_main).
+
+Verifies:
+1. Default behavior (`STRATA_QWEN4_ON_MAIN` unset/0, released engine manifests without `strata_on_main`) is 100% unchanged.
+2. Opt-in switch (`STRATA_QWEN4_ON_MAIN=1`) and capability flag (`strata_on_main`) route single-request `.strata` tiers
+   on CUDA / HIP / SYCL to `strata` (`main_paths`, `main_engine_args`, `MAIN_ENV`, calibrated hot-expert profile).
+3. Parallel > 1 rule (§8 Q1) keeps multi-request `.strata` runs on `strata-q4-lite`.
+4. Disk-space check (`need + 5 GB` headroom) refuses with one plain sentence and stays cleanly on `strata-q4-lite`.
+5. `setup.qwen4_main_prepare` and lazy `qwen4_main_prepare_if_needed` invoke the exact conversion chain (`Q4S_ROT=0`,
+   `iq_pack --compat-bf16`, `qwen4_strata_pack_fix --q4s --strata`, `write_main_profile`, `qwen4_mtp_strata_rt`,
+   `qwen4_vision_strata_to_gguf`) and skip fresh outputs.
+6. `serve/qwen4_kind.py` routes converted `.strata` tiers via the `strata` main dialect: `/health` reports `images: true`
+   when `vision` (`mmproj`) is present, MTP points at `<D>/mtp/rt` (and degrades if `MTP.strata` is deleted), and Loop
+   passes `--loop-adapter ... --loop-passes 2 --loop-coda compact|universal` + `loop_direct_default`.
+7. `qwen4_fit.py` `on_main=True` RAM page-cache spill mode and `STRATA_QWEN4_SPILL_GGUF=1` stopgap rule.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+TERMINAL = Path(__file__).resolve().parents[2]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+
+import setup  # noqa: E402
+from serve import qwen4_kind as K  # noqa: E402
+from serve import server  # noqa: E402
+from strata_control import qwen4_family as F  # noqa: E402
+from strata_control import qwen4_fit as FIT  # noqa: E402
+
+
+def _fake_component(version: str = "0.1.79", features=None):
+    return [SimpleNamespace(version=version, exe=Path("/eng/strata.exe"), raw={"features": features or []})]
+
+
+class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
+    def test_default_behavior_is_100_percent_unchanged(self):
+        env = {}
+        with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.78", [])):
+            self.assertFalse(F.qwen4_on_main_enabled(env=env))
+            for b in F.BUILDS:
+                for be in ("cuda", "hip", "sycl"):
+                    self.assertFalse(F.uses_main_converter(b, be, env=env))
+                    self.assertEqual(F.program_for(b, be, env=env), F.STRATA_PROGRAM)
+                    self.assertTrue(F.uses_standalone_host(b, be, env=env))
+                    self.assertEqual(F.exe_reference(b, be, env=env), "component:strata-q4-lite/strata-q4-lite")
+                # Mac Metal unchanged
+                self.assertTrue(F.uses_metal_converter(b, "metal"))
+                self.assertEqual(F.program_for(b, "metal", env=env), F.GGUF_PROGRAM)
+        self.assertEqual(FIT.recommend(16, 32), {"build": "Compact", "ple": "Q8"})
+        self.assertEqual(FIT.recommend_build(16, 32, env={}), {"build": "Compact", "ple": "Q8"})
+
+    def test_env_switch_and_engine_capability_flag(self):
+        with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.78", [])):
+            for truthy in ("1", "true", "ON", "yes"):
+                self.assertTrue(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: truthy}), truthy)
+            for falsy in ("0", "false", "off", "no", ""):
+                self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), repr(falsy))
+
+        # Engine declaring capability flag "strata_on_main" flips it automatically when env unset
+        with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.79", ["strata_on_main"])):
+            self.assertTrue(F.qwen4_on_main_enabled(env={}))
+            self.assertEqual(F.program_for("Compact", "cuda", env={}), F.GGUF_PROGRAM)
+            # Explicit STRATA_QWEN4_ON_MAIN=0/false/off still forces fallback to strata-q4-lite
+            for falsy in ("0", "false", "off", "no"):
+                self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), falsy)
+                self.assertEqual(F.program_for("Compact", "cuda", env={F.QWEN4_ON_MAIN_ENV: falsy}), F.STRATA_PROGRAM)
+
+    def test_parallel_greater_than_1_stays_on_strata_q4_lite(self):
+        on = {F.QWEN4_ON_MAIN_ENV: "1"}
+        for b in F.BUILDS:
+            for be in ("cuda", "hip", "sycl"):
+                self.assertTrue(F.uses_main_converter(b, be, env=on, parallel=1))
+                self.assertEqual(F.program_for(b, be, env=on, parallel=1), F.GGUF_PROGRAM)
+                self.assertFalse(F.uses_main_converter(b, be, env=on, parallel=4))
+                self.assertEqual(F.program_for(b, be, env=on, parallel=4), F.STRATA_PROGRAM)
+                self.assertTrue(F.uses_standalone_host(b, be, env=on, parallel=4))
+        # GGUF builds and Metal are never routed through main_converter
+        self.assertFalse(F.uses_main_converter(F.GGUF_BUILD, "cuda", env=on))
+        self.assertFalse(F.uses_main_converter("Compact", "metal", env=on))
+
+    def test_main_paths_args_profile_and_disk_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mp = F.main_paths(root / "models", "Compact")
+            self.assertEqual(mp["dir"], root / "models" / "main" / "compact")
+            self.assertEqual(mp["gguf"], root / "models" / "main" / "compact" / "Compact.gguf")
+            self.assertEqual(mp["pack"], root / "models" / "main" / "compact" / "pack")
+            self.assertEqual(mp["profile"], root / "models" / "main" / "compact" / "profile.bin")
+            self.assertEqual(mp["mtp_rt"], root / "models" / "main" / "compact" / "mtp" / "rt")
+            self.assertEqual(mp["mmproj"], root / "models" / "main" / "compact" / "vision" / F.METAL_VISION_GGUF)
+            self.assertEqual(F.MAIN_ENV, {"STRATA_PREFILL_CPU_SHARE": "auto"})
+
+            # Disk check: need + 5 GB headroom
+            need = F.main_disk_need_bytes("Compact", mtp=True, vision=True)
+            ok_low, msg_low = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 4_999_999_999)
+            self.assertFalse(ok_low)
+            self.assertIn("strata-q4-lite", msg_low)
+            self.assertIn("5 GB headroom", msg_low)
+            ok_hi, msg_hi = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 5_000_000_000)
+            self.assertTrue(ok_hi)
+            self.assertIsNone(msg_hi)
+
+            # main_engine_args
+            args = F.main_engine_args(mp, "/m/PLE.gguf", ctx=131072, kv="int8", vision=True, build="Compact", backend="cuda")
+            for pair in (
+                ("--pack", str(mp["pack"])),
+                ("--native", str(mp["gguf"])),
+                ("--native-dense-gguf", str(mp["gguf"])),
+                ("--ple-gguf", "/m/PLE.gguf"),
+                ("--ple-io", "direct"),
+                ("--expert-profile", str(mp["profile"])),
+                ("--expert-cache", "auto"),
+                ("--prefill", "4096"),
+                ("--kv", "int8"),
+                ("--spec", "2"),
+                ("--max-context", "131072"),
+            ):
+                i = args.index(pair[0])
+                self.assertEqual(args[i + 1], pair[1], pair)
+            self.assertIn("--kv-grow", args)
+            self.assertIn("--vision", args)
+
+            # With Loop on Compact -> compact coda; on Balanced -> universal coda
+            args_loop = F.main_engine_args(mp, "/m/PLE.gguf", loop="/m/Loop.safetensors", build="Compact", backend="cuda")
+            i = args_loop.index("--loop-adapter")
+            self.assertEqual(args_loop[i:i + 6], ["--loop-adapter", "/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "compact"])
+            args_loop_b = F.main_engine_args(mp, "/m/PLE.gguf", loop="/m/Loop.safetensors", build="Balanced", backend="cuda")
+            j = args_loop_b.index("--loop-adapter")
+            self.assertEqual(args_loop_b[j:j + 6], ["--loop-adapter", "/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal"])
+
+            # write_main_profile prefers calibrated profile (81,944 B) and falls back to uniform when absent
+            prof_cal = root / "prof_cal.bin"
+            src_kind = F.write_main_profile(prof_cal)
+            self.assertEqual(src_kind, "calibrated")
+            self.assertEqual(prof_cal.read_bytes(), F.CALIBRATED_PROFILE_FILE.read_bytes())
+
+            prof_uni = root / "prof_uni.bin"
+            src_kind_u = F.write_main_profile(prof_uni, calibrated_path=root / "missing.bin")
+            self.assertEqual(src_kind_u, "uniform")
+            self.assertEqual(prof_uni.stat().st_size, 81944)
+
+
+class TestSetupMainPrepare(unittest.TestCase):
+    def _tok_files(self, root: Path) -> dict:
+        td = root / "tok"
+        td.mkdir(parents=True, exist_ok=True)
+        out = {}
+        for name in F.TOKENIZER_FILES:
+            p = td / name
+            p.write_text("{}", encoding="utf-8")
+            out[name] = p
+        return out
+
+    def test_disk_refusal_falls_back_cleanly_without_running_converters(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata = root / "Qwen4-35B-A3B-Compact.strata"
+            ple = root / "Qwen4-35B-A3B-PLE-Q4.gguf"
+            mtp = root / "Qwen4-35B-A3B-MTP.strata"
+            vis = root / "Qwen4-35B-A3B-Vision.strata"
+            for p in (strata, ple, mtp, vis):
+                p.write_bytes(b"x")
+            mp = F.main_paths(root, "Compact")
+            with mock.patch.object(setup, "run") as m_run, mock.patch.object(setup, "warn") as m_warn:
+                res = setup.qwen4_main_prepare(mp, strata, ple, self._tok_files(root), mtp, vis, free_bytes=1_000_000_000)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "disk")
+            self.assertIn("strata-q4-lite", res["message"])
+            m_run.assert_not_called()
+            m_warn.assert_called_once()
+
+    def test_main_prepare_chain_and_lazy_first_start(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata = root / "Qwen4-35B-A3B-Compact.strata"
+            ple = root / "Qwen4-35B-A3B-PLE-Q4.gguf"
+            mtp = root / "Qwen4-35B-A3B-MTP.strata"
+            vis = root / "Qwen4-35B-A3B-Vision.strata"
+            reader = root / "strata-vision.exe"
+            for p in (strata, ple, mtp, vis, reader):
+                p.write_bytes(b"x")
+            tok = self._tok_files(root)
+
+            ran = []
+            envs = []
+
+            def fake_run(cmd, cwd=None, env=None, check=True, quiet=False):
+                tool = Path(cmd[1]).name
+                ran.append((tool, list(cmd)))
+                envs.append(env)
+                if tool == "qwen4_strata_to_gguf.py":
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"GGUF")
+                elif tool == "iq_pack.py":
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")
+                elif tool == "qwen4_strata_pack_fix.py":
+                    pack = Path(cmd[2])
+                    (pack / "native_experts.txt").write_text("# strata native experts v6 (n_expert 256)\n", encoding="utf-8")
+                elif tool == "qwen4_mtp_strata_rt.py":
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "dense.bin").write_bytes(b"d")
+                    (out / "dense.txt").write_text("t f32 1 1 0 4\n", encoding="utf-8")
+                    (out / "experts.txt").write_text(f"format q4s\nstrata_file {mtp}\n", encoding="utf-8")
+                elif tool == "qwen4_vision_strata_to_gguf.py":
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"MMPROJ")
+
+            old_cfg = {
+                "exe": "component:strata-q4-lite/strata-q4-lite",
+                "arch": F.ARCH,
+                "model_name": "qwen4-35b-a3b-compact",
+                "backend": "cuda",
+                "args": ["--model", str(strata), "--ple-gguf", str(ple), "--max-ctx", "131072", "--kv", "int8", "--vision", str(vis)],
+                F.MTP_CONFIG_KEY: str(mtp),
+                F.MTP_MODE_KEY: "auto",
+            }
+
+            with mock.patch.object(setup, "run", side_effect=fake_run), mock.patch.object(setup, "qwen4_ensure_zstd"):
+                # With switch OFF: returns original strata-q4-lite config unchanged
+                unchanged = setup.qwen4_main_prepare_if_needed(old_cfg, tok=tok, reader=reader, free_bytes=50_000_000_000, env={})
+                self.assertEqual(unchanged, old_cfg)
+                self.assertEqual(ran, [])
+
+                # With switch ON + low disk: returns original config unchanged
+                low_disk = setup.qwen4_main_prepare_if_needed(old_cfg, tok=tok, reader=reader, free_bytes=1_000_000_000, env={F.QWEN4_ON_MAIN_ENV: "1"})
+                self.assertEqual(low_disk, old_cfg)
+                self.assertEqual(ran, [])
+
+                # With switch ON + ample disk: converts and returns main `strata` config
+                converted = setup.qwen4_main_prepare_if_needed(old_cfg, tok=tok, reader=reader, free_bytes=50_000_000_000, env={F.QWEN4_ON_MAIN_ENV: "1"})
+
+            self.assertEqual(
+                [t for t, _ in ran],
+                ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_rt.py", "qwen4_vision_strata_to_gguf.py"],
+            )
+            # Q4S_ROT=0 explicitly set for dense GGUF conversion
+            self.assertEqual(envs[0]["Q4S_ROT"], "0")
+            # pack_fix invoked with --q4s --strata <strata>
+            pf_cmd = ran[2][1]
+            self.assertIn("--q4s", pf_cmd)
+            self.assertEqual(pf_cmd[pf_cmd.index("--strata") + 1], str(strata))
+
+            self.assertEqual(converted["exe"], "component:strata-q4-lite")
+            self.assertEqual(converted["env"]["STRATA_PREFILL_CPU_SHARE"], "auto")
+            self.assertTrue(F.is_main_converted_config(converted))
+            self.assertEqual(converted["vision"]["mmproj"], str(F.main_paths(root, "Compact")["mmproj"]))
+            self.assertEqual(converted[F.MTP_CONFIG_KEY], str(F.main_paths(root, "Compact")["mtp_rt"]))
+
+
+class TestServeMainDialectAndHealth(unittest.TestCase):
+    def test_converted_strata_tier_uses_main_dialect_vision_mtp_and_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mp = F.main_paths(root, "Compact")
+            mp["pack"].mkdir(parents=True)
+            mp["mtp_rt"].mkdir(parents=True)
+            mp["vision_dir"].mkdir(parents=True)
+            mp["gguf"].write_bytes(b"g")
+            mp["profile"].write_bytes(b"p")
+            mp["mmproj"].write_bytes(b"m")
+            ple = root / "PLE.gguf"
+            ple.write_bytes(b"p")
+            mtp_strata = root / "Qwen4-35B-A3B-MTP.strata"
+            mtp_strata.write_bytes(b"s")
+            (mp["mtp_rt"] / "dense.bin").write_bytes(b"d")
+            (mp["mtp_rt"] / "dense.txt").write_text("x\n", encoding="utf-8")
+            (mp["mtp_rt"] / "experts.txt").write_text(f"format q4s\nstrata_file {mtp_strata}\n", encoding="utf-8")
+            loop_file = root / F.LOOP_FILE
+            loop_file.write_bytes(b"l")
+
+            cfg = {
+                "exe": "component:strata-q4-lite",
+                "arch": F.ARCH,
+                "model_name": "qwen4-35b-a3b-compact",
+                "backend": "cuda",
+                "drafting": "off",
+                "args": F.main_engine_args(mp, ple, ctx=131072, kv="int8", vision=True, build="Compact", backend="cuda"),
+                F.MTP_CONFIG_KEY: str(mp["mtp_rt"]),
+                F.MTP_MODE_KEY: "auto",
+                "vision": F.main_vision_section(root / "strata-vision.exe", mp, 2048),
+            }
+            self.assertFalse(K.is_strata_build(cfg))
+            self.assertTrue(K.engine_serves(cfg))
+
+            with mock.patch.object(K, "probe", return_value=None):
+                args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
+            self.assertIn("--vision", args)
+            self.assertEqual(args[args.index("--mtp") + 1], str(mp["mtp_rt"]))
+            self.assertEqual(args.count("--spec"), 1)
+            self.assertEqual(args[args.index("--spec") + 1], "2")
+
+            # Verify /health images=True when vision section creates svc.vision
+            fake_svc = SimpleNamespace(vision=object(), hy4=False, inkling=False, ling32=False, engine=SimpleNamespace(info={}))
+            self.assertTrue(server.Service.has_vision(fake_svc))
+
+            # Loop on Compact main-route drops MTP cleanly and passes --loop-coda compact + loop_direct_default
+            cfg_loop = {**cfg, F.LOOP_CONFIG_KEY: str(loop_file)}
+            with mock.patch.object(K, "probe", return_value=None):
+                args_loop = server.engine_args(cfg_loop, "C:/eng/strata.exe", announce=False)
+            self.assertNotIn("--mtp", args_loop)
+            i = args_loop.index("--loop-adapter")
+            self.assertEqual(args_loop[i:i + 6], ["--loop-adapter", str(loop_file), "--loop-passes", "2", "--loop-coda", "compact"])
+            self.assertTrue(K.loop_direct_default(cfg_loop))
+
+            # If MTP.strata referenced by experts.txt is deleted, MTP degrades cleanly without blocking start
+            mtp_strata.unlink()
+            with mock.patch.object(K, "probe", return_value=None):
+                args_no_mtp = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
+            self.assertNotIn("--mtp", args_no_mtp)
+            self.assertIn("--vision", args_no_mtp)
+
+
+class TestFitOnMainAndStopgap(unittest.TestCase):
+    def test_on_main_ram_page_cache_spill_mode(self):
+        # 12 GB card + 32 GB RAM: Compact spills ~3-4 GiB into RAM page cache -> hybrid
+        self.assertEqual(FIT.mode_of("Compact", 12.0, 32.0, "Q4", backend="cuda", on_main=True), "hybrid")
+        # 12 GB card + 8 GB RAM: not enough RAM for spill + OS_RESERVE_GIB -> drive
+        self.assertEqual(FIT.mode_of("Compact", 12.0, 8.0, "Q4", backend="cuda", on_main=True), "drive")
+        # 24 GB card: Compact fits resident
+        self.assertEqual(FIT.mode_of("Compact", 24.0, 32.0, "Q4", backend="cuda", on_main=True), "resident")
+
+        rec = FIT.recommend_build(16.0, 32.0, backend="cuda", on_main=True)
+        self.assertTrue(rec["on_main"])
+        self.assertEqual(rec["build"], "Compact")
+        self.assertIn(rec["mode"], ("resident", "hybrid"))
+
+        adv_main = FIT.advise(16.0, 32.0, backend="cuda", on_main=True)
+        adv_def = FIT.advise(16.0, 32.0, backend="cuda", on_main=False)
+        self.assertGreater(adv_main["download_gb"], adv_def["download_gb"])
+
+    def test_stopgap_spill_gguf_flag(self):
+        # Unset -> unchanged (.strata)
+        self.assertEqual(FIT.recommend_build(12.0, 32.0, backend="cuda", env={})["build"], "Compact")
+        # Enabled -> 12-16 GB cards spilling .strata recommend UD-Q4_K_XL (RAM >= 32) or GSQ-RCO-IQ3_S (tighter RAM)
+        stop_env = {FIT.STRATA_SPILL_GGUF_ENV: "1"}
+        r12_32 = FIT.recommend_build(12.0, 32.0, backend="cuda", env=stop_env)
+        self.assertEqual(r12_32["build"], "UD-Q4_K_XL")
+        self.assertTrue(r12_32.get("stopgap"))
+        r12_24 = FIT.recommend_build(12.0, 24.0, backend="cuda", env=stop_env)
+        self.assertEqual(r12_24["build"], "GSQ-RCO-IQ3_S")
+        self.assertTrue(r12_24.get("stopgap"))
+        # 16 GB card at 512K where Compact spills (~18.3 GiB > 16) triggers stopgap; 16 GB at 128K (~14.0 GiB <= 16) keeps Compact
+        r16_512k = FIT.recommend_build(16.0, 24.0, ctx=524288, backend="cuda", env=stop_env)
+        self.assertEqual(r16_512k["build"], "GSQ-RCO-IQ3_S")
+        self.assertTrue(r16_512k.get("stopgap"))
+        self.assertEqual(FIT.recommend_build(16.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "Compact")
+        # 24 GB / 32 GB cards where .strata fits keep .strata!
+        self.assertEqual(FIT.recommend_build(24.0, 32.0, backend="cuda", env=stop_env)["build"], "Balanced")
+        self.assertEqual(FIT.recommend_build(32.0, 64.0, backend="cuda", env=stop_env)["build"], "Ultra")
+
+
+if __name__ == "__main__":
+    unittest.main()

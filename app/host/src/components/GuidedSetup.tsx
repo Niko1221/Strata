@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { staleJobIds } from '../lib/onboarding-jobs';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Brand } from './Brand';
 import { Btn, ErrorNotice, Icon, Select } from './ui';
@@ -141,6 +142,15 @@ export function GuidedSetup() {
         return () => { if (saveTimer.current)
             clearTimeout(saveTimer.current); };
     }, [step, family, size, context, vision, directory, profile, calibrate, installJobId, tuneJobId]);
+    /* #8619: a job id saved by an earlier run that the host no longer knows is dropped once, when the host first answers, so step 3 / 4 never waits on a job that is gone. */
+    const jobsChecked = useRef(false);
+    useEffect(() => {
+        if (jobsChecked.current || !native?.available) return;
+        jobsChecked.current = true;
+        const stale = staleJobIds({ installJobId, tuneJobId }, native.jobs, true);
+        if (stale.installJobId !== undefined) setInstallJobId('');
+        if (stale.tuneJobId !== undefined) setTuneJobId('');
+    }, [native?.available]);
     useEffect(() => {
         if (step === 3 && installJob?.state === 'done' && installed?.ready)
             void advance(4).catch(e => setError(e.message));

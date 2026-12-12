@@ -35,6 +35,17 @@ inline constexpr int kVerifyLongT = kVerifyMaxT > kVerifyNarrowT ? kVerifyMaxT :
 /// `fused_gdn_conv_l2` per token.
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
+
+/// Independent slot histories and their contiguous rows in one convolution launch.
+struct GdnConvGroups {
+    float* conv[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnConvGroups) <= 2048, "sm_86 4KB kernel param limit");
+void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,
+                        int channels, int qk_heads, float eps, bool commit, void* stream);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
@@ -48,20 +59,51 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
-/// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
+/// Batch windows: up to kVerifyMaxT slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kVerifyMaxT] = {};
+    const int32_t* keep[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
     int n = 0;
 };
+static_assert(sizeof(GdnGroups) <= 2048, "sm_86 4KB kernel param limit");
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
-                          void* stream);
+                          void* stream, bool state_only = false);
+/// gdn_step_norm_groups with fused Q8_1 quantization (STRATA_QFUSE) when !commit and xq_out != nullptr.
+void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+                             void* stream, bool state_only, void* xq_out);
+
+/// Experimental deferred GDN state, one independently owned record per value head. Zero-initialize before use.
+/// Rank-one expansion changes FP32 rounding; validate error and performance against the ordinary recurrence.
+inline constexpr int kGdnDeferredR = 8;
+inline constexpr int kGdnDeferredS = 128;
+struct GdnDeferredHead {
+    int32_t count;
+    float g[kGdnDeferredR];
+    float k[kGdnDeferredR][kGdnDeferredS];
+    float delta[kGdnDeferredR][kGdnDeferredS];
+};
+struct GdnDeferredGroups {
+    float* state[kVerifyMaxT] = {};
+    GdnDeferredHead* deferred[kVerifyMaxT] = {};
+    int first[kVerifyMaxT] = {};
+    int ntok[kVerifyMaxT] = {};
+    int n = 0;
+};
+static_assert(sizeof(GdnDeferredGroups) < 3800, "CUDA kernel argument limit");
+/// Self-committing, exactly one row per group. Input, output, states and records must not overlap.
+/// Buffers and their device-side counts must remain alive through any captured graph replay.
+void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int conv_channels,
+                                   const float* gate, const float* beta, const float* z, const float* gamma,
+                                   float eps, float* y, int h_k, int h_v, void* stream);
+/// Materialize the pending updates for all heads. Must be ordered on the same stream as recurrence calls.
+void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* stream);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
@@ -141,13 +183,19 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
 #ifdef STRATA_Q4_OPT
-/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
+/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8, or 1..64 LPT-sorted when STRATA_VERIFY_MAX_T>=16); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
 /// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
 bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
+void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                            const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                            float* R_dst, int32_t* out_ids, float* out_probs,
+                            int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                            void* scratch, void* stream);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
