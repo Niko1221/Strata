@@ -233,13 +233,20 @@ inline uint32_t ep2_head_tag(uint32_t win_gen) {
     return win_gen * 1024u + 900u;
 }
 
-inline bool ep2_adapt_enabled_of(const char* env, int check_mode) {
+// `deterministic` is --deterministic / STRATA_DETERMINISTIC=1: the adaptive residency swaps land when the copies finish, so which experts run on
+// a card and which on the CPU (the two round differently) follows timing.  Repeatable answers need them off; STRATA_EP2_ADAPT=1 still wins.
+inline bool ep2_adapt_enabled_of(const char* env, int check_mode, bool deterministic = false) {
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return check_mode == 0;
+    return check_mode == 0 && !deterministic;
+}
+
+inline bool ep2_deterministic_of(const char* env) {
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 inline bool ep2_adapt_enabled(int check_mode) {
-    return ep2_adapt_enabled_of(std::getenv("STRATA_EP2_ADAPT"), check_mode);
+    return ep2_adapt_enabled_of(std::getenv("STRATA_EP2_ADAPT"), check_mode,
+                                ep2_deterministic_of(std::getenv("STRATA_DETERMINISTIC")));
 }
 
 inline int ep2_adapt_every_of(const char* env, int64_t window_idx) {

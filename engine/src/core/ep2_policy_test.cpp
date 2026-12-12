@@ -544,6 +544,11 @@ int main() {
         check(!ep2_adapt_enabled_of(nullptr, 1), "adapt default off in STRATA_EP2_CHECK=1");
         check(!ep2_adapt_enabled_of("0", 0), "STRATA_EP2_ADAPT=0 disables adapt");
         check(ep2_adapt_enabled_of("1", 1), "STRATA_EP2_ADAPT=1 overrides check mode");
+        check(!ep2_adapt_enabled_of(nullptr, 0, true), "adapt default off in --deterministic mode");
+        check(ep2_adapt_enabled_of("1", 0, true), "STRATA_EP2_ADAPT=1 overrides --deterministic");
+        check(ep2_adapt_enabled_of(nullptr, 0, false), "adapt stays on without --deterministic");
+        check(ep2_deterministic_of("1") && !ep2_deterministic_of("0") && !ep2_deterministic_of("") && !ep2_deterministic_of(nullptr),
+              "STRATA_DETERMINISTIC parsing");
         check(ep2_adapt_every_of(nullptr, 0) == 2 && ep2_adapt_every_of(nullptr, 24) == 4, "adapt warmup 2 -> steady 4");
         check(ep2_adapt_max_swaps_of(nullptr) == 5 && ep2_adapt_max_swaps_of("64") == 32, "adapt max_swaps default & clamp");
         {
