@@ -459,12 +459,19 @@ class ControlMode(unittest.TestCase):
         self.assertNotIn("mtp", cfg)
 
     def test_a_big_mac_keeps_the_pack_in_memory_and_adds_the_draft_layer(self):
+        shards = [self.models / setup.model_file(setup.FAMILIES["qwen"], "IQ3_XXS", i) for i in (1, 2)]
+        for shard in shards:
+            shard.write_bytes(b"x")
+            shard.with_name(shard.name + ".done").write_text("whole")
         rc, ran = self.run_setup(hw=M5, argv=("--yes", "--no-start", "--model", "IQ3_XXS"))
         self.assertEqual(rc, 0)
         cfg = self.config("iq3_xxs")
-        self.assertIn("--mtp", cfg["args"])
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--native") + 1], str(shards[0]))
+        self.assertEqual(args[args.index("--ple-gguf") + 1], str(shards[1]))
+        self.assertIn("--mtp", args)
         self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "0"})
-        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "65536")      # the default context by memory
+        self.assertEqual(args[args.index("--max-context") + 1], "65536")      # the default context by memory
 
     def test_no_command_line_tools_needed_and_ud_iq1_s_is_not_offered(self):
         rc, _ = self.run_setup(clt_rc=2)
