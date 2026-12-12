@@ -60956,6 +60956,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_ATT_GROUPED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1961,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "qwen35/q36_engine",
+   "note": "Qwen3.6 prompt attention: the query heads that share a KV head go through the attention GEMMs as one product instead of one narrow product each. Off unless 1. Lossy at FP16 level (a different GEMM shape, not the same bits); decode is not touched. STRATA_Q36_FA needs it. Ported from storm-ace's Qwen3.6 HIP work.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_BLAS_F32",
    "backends": [
     "cuda-hip"
@@ -61125,6 +61158,105 @@
    "status": "research",
    "owner": "qwen35",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2309,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "qwen35/q36_engine",
+   "note": "Qwen3.6 prompt attention on a fused WMMA flash-attention kernel (RDNA3 / RDNA3.5: gfx1100 to gfx1103, gfx1150, gfx1151; head size 256). Off unless 1 and STRATA_Q36_ATT_GROUPED=1. Lossy at FP16 level (FP16 operands, FP32 online softmax, probabilities rounded against the running max); on any other GPU it is ignored and the engine prints a line. Ported from storm-ace's Qwen3.6 HIP work.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1969,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "qwen35/q36_engine",
+   "note": "Qwen3.6 flash attention: a version of the kernel with a cheaper per-tile step (V written transposed two cells at a time; the output rescale is skipped when no row's max moved). Off unless 1; needs STRATA_Q36_FA=1 acting. Same output bits as the plain flash kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_HEAVY_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1967,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "qwen35/q36_engine",
+   "note": "Qwen3.6 flash attention: the grid is walked from its last block (the longest under the causal mask) to its first. Off unless 1; needs STRATA_Q36_FA=1 acting. Same output bits, only the start order of the blocks changes.",
    "retire_after": "",
    "retired_in": ""
   },
