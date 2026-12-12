@@ -55,6 +55,8 @@ Agent conversation-cache observations:
 - New project-file tokens read once per session: 14,145.
 - First-turn TTFT: 1.272 s median (1.145–1.369).
 
+Raw JSON field units: `*_s` values are seconds; `*_ms` values are milliseconds; `*_tps` values are tokens per second; `*_tokens` values are token counts; `hit_pct` is a percentage. Each request records `ok` and `err`; aggregate objects record `median`, `min`, `max`, and `n`. The `prompt_tps_source` and `decode_tps_source` fields identify the timing source.
+
 The full per-request measurements are in `results.json`. It preserves individual request values, including engine-reported `prompt_ms`, `decode_ms`, `prompt_tps`, and `decode_tps`, plus client-observed TTFT and total latency. No separate raw engine-log excerpt was retained; see `engine-log-status.md`.
 
 ## Correctness and limitations
