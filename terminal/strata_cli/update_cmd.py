@@ -4,7 +4,7 @@
     strata update --check         read the feed and say what would change; downloads nothing else
     strata update --app           also download and verify the desktop app's installer
     strata components update      the same as `strata update` (engine + Control)
-    strata components rollback    return to the previous engine version the last update kept
+    strata components rollback    return to the previous Qwen engine version the last update kept
     strata components engines     list the engines installed on this computer (sizes, which one is in use)
     strata components use X       switch to an installed engine (a version or folder name; `newest` follows updates again)
     strata components remove X    delete an installed engine (never the one in use)
@@ -79,17 +79,18 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
     comp_update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
-    rollback = components_sp.add_parser("rollback", help="return to the previous engine version the last update kept")
+    rollback = components_sp.add_parser("rollback", help="return to the previous Qwen engine version the last update kept")
     _common(rollback)
     engines = components_sp.add_parser("engines", help="list the engines installed on this computer and which one is in use")
     _common(engines)
     use = components_sp.add_parser("use", help="switch to an installed engine (nothing is downloaded); `newest` goes back to following updates")
     use.add_argument("engine", help="a version (0.1.54), a folder name, or newest")
-    use.add_argument("--family", choices=_ENGINE_FAMILIES, default=None, help="which engine family when both have that version (default: either)")
+    family_help = "qwen or a model shape listed by `strata components engines` (for example inkling2 or shape:inkling2)"
+    use.add_argument("--family", type=_engine_family, help=family_help)
     _common(use)
     remove = components_sp.add_parser("remove", help="delete an installed engine (never the one in use); models and settings are not touched")
     remove.add_argument("engine", help="a version (0.1.54) or a folder name")
-    remove.add_argument("--family", choices=_ENGINE_FAMILIES, default=None)
+    remove.add_argument("--family", type=_engine_family, help=family_help)
     _common(remove)
     install_file = components_sp.add_parser("install-file", help="install an engine package you downloaded yourself (no network; the package's signature is checked)")
     install_file.add_argument("file", help="the engine package (.tar.gz or .zip) from the release page")
@@ -101,19 +102,14 @@ def add_parsers(sp, components_sp) -> list:
     return [update, comp_update, rollback, install_file, engines, use, remove, add_build]
 
 
-class _EngineFamilies(tuple):
-    """The --family values of `strata components use | remove`: qwen, and the engine of a Qwen4 model shape as shape:<shape> (what the app
-    passes, strata_control/engine_library.py SHAPE_PREFIX). "deepseek" is accepted but not listed: engine_library answers it in plain words
-    (strata_control/retired.py)."""
-
-    def __contains__(self, value) -> bool:
-        if tuple.__contains__(self, value):
-            return True
-        from strata_control import engine_library, retired
-        return engine_library.shape_of_family(value) is not None or retired.is_name(value)
-
-
-_ENGINE_FAMILIES = _EngineFamilies(("qwen",))
+def _engine_family(value: str) -> str:
+    """The Terminal lists a shape by name. The app passes its full family id. Both select the same installed family."""
+    from strata_control import engine_library, retired, shape_engine
+    if value in engine_library.FAMILIES or engine_library.shape_of_family(value) or retired.is_name(value):
+        return value
+    if shape_engine.valid(value):
+        return engine_library.SHAPE_PREFIX + value
+    raise argparse.ArgumentTypeError("choose qwen or a model shape from `strata components engines`")
 
 
 def _emit_factory(a, lines: list):
@@ -338,9 +334,16 @@ def run(a) -> int:
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, **out}))
             else:
+                from strata_control import shape_engine
+                try:
+                    shapes = shape_engine.installed_shapes(ctx.components)
+                except Exception:                        # noqa: BLE001 - optional advice cannot fail a completed rollback
+                    shapes = []
+                name = "Qwen engine" if shapes else "Engine"
                 forward = out["status"] == "rolled-forward"
-                print(f"Engine moved to the newer version: {out['from']} -> {out['to']}." if forward else
-                      f"Engine rolled back: {out['from']} -> {out['to']}.")
+                print(f"{name} moved to the newer version: {out['from']} -> {out['to']}." if forward else
+                      f"{name} rolled back: {out['from']} -> {out['to']}.")
+                _show_shape_switches(shapes)
                 print("Saved tuning presets are marked for the short re-check; none were deleted." if out["presets_marked"] else
                       "Saved tuning presets are unchanged.")
                 print("Run `strata update --force` to try the newer version again, or `strata components rollback` to return to it." if not forward else
@@ -399,6 +402,11 @@ def run(a) -> int:
         return fail("stopped; a partial download is kept and the next update resumes it", 130)
 
 
+def _show_shape_switches(shapes: list[str]) -> None:
+    for shape in shapes:
+        print(f"To switch {shape} separately, run `strata components use <version> --family shape:{shape}`.")
+
+
 def _show_results(out: dict) -> None:
     print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}")
     for result in out["results"]:
@@ -407,7 +415,11 @@ def _show_results(out: dict) -> None:
         print("Saved tuning presets: marked for the short re-check (nothing was deleted).")
     kept = next((r.get("previous") for r in out["results"] if r.get("status") == "updated" and r["component"] == "engine"), None)
     if kept:                                             # a first install has no earlier engine to keep
-        print("The previous engine version is kept; `strata components rollback` returns to it.")
+        from strata_control import shape_engine
+        shapes = [shape for r in out["results"] if (shape := shape_engine.shape_of_component(r["component"]))]
+        name = "Qwen engine" if shapes else "engine"
+        print(f"The previous {name} version is kept; `strata components rollback` returns to it.")
+        _show_shape_switches(shapes)
 
 
 def _ask_factory(a, machine: bool):
