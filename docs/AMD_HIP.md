@@ -731,6 +731,7 @@ Tables in `terminal/tools/hip`:
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
 | `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1100-hipblaslt-100500-rocm102.txt` | RX 7900 XT, ROCm 10.2 release (`/opt/rocm/core-10.2`, hipBLASLt 1.5.0) | 73 rows (36 bf16, 37 f16; T = 8192, 16384, 32768 and smaller). Opt-in: setup does not use it, point `STRATA_HIPBLASLT_TUNING` at it. For the release library only; the file above is for the nightly |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |
@@ -749,6 +750,11 @@ Tables in `terminal/tools/hip`:
 | `gfx1201-hipblaslt-100500.txt` | One R9700, 4,210-token prompts | 1,531 -> 1,590 tok/s (+3.9%) |
 | `gfx1151-hipblaslt-100400.txt` | Strix Halo | 3.1x to 14.1x faster per GEMM (median 6.2x); whole-model prompt speed not measured |
 | `gfx1103-hipblaslt-100401.txt` | Radeon 780M, Q2_0, 4K prompt, 32K context, MTP | 90 -> 187 tok/s; 277 with the WMMA opt-ins |
+
+Both gfx1100 `100500` files carry the same version number, but their solution ids come from two different hipBLASLt 1.5.0 builds
+(the 20261003 nightly and the ROCm 10.2 release), and the engine checks only the number. Use the file that was tuned on the library
+the engine loads, and look for `fallbacks=0` with `STRATA_HIPBLASLT_VERBOSE=1`; an id that does not exist in the loaded build falls back
+to plain hipBLAS, an id that exists but names another kernel is not detected.
 
 Tuning on the R9700 with hipBLASLt 1.2.0 or 1.4.1 gave 0 to 3% end to end (within noise), so no table ships for those and
 Linux `rx9070` uses plain hipBLAS. A 1.2.0 table is not bit-identical: first-token KL 0.0157 mean against plain over 24
