@@ -592,6 +592,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(fused_tile_rule_test PRIVATE include)
   add_test(NAME fused_tile_rule_test COMMAND fused_tile_rule_test)
 
+  # how STRATA_WMMA_GEMM picks the HIP WMMA dense GEMM (off / on for every T / "auto" for T <= 256): the text of the variable and the prompt lengths each mode takes (header-only, no GPU)
+  add_executable(wmma_gemm_mode_test tests/prefill/wmma_gemm_mode_test.cpp)
+  target_include_directories(wmma_gemm_mode_test PRIVATE include)
+  add_test(NAME wmma_gemm_mode_test COMMAND wmma_gemm_mode_test)
+
   # whether the staged walk (chunks below 1,024 tokens) takes the batched group entry: on by default in a CUDA build, opt-in in a HIP build, STRATA_PF_FUSED=1 / =0 both ways
   # (header-only, no GPU)
   add_executable(staged_group_rule_test tests/prefill/staged_group_rule_test.cpp)

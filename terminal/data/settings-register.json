@@ -82006,13 +82006,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1162,
-     "backend": "hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/prefill/gemm.cu",
-     "line": 1310,
+     "line": 1161,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -82045,7 +82039,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "prefill",
-   "note": "[auto] off unless set, not documented for users",
+   "note": "[auto] off unless set, not documented for users. HIP: unset, empty or 0 = off; \"auto\" = the WMMA dense GEMM for 16<=T<=256 only (LOSSY against hipBLASLt, prints one startup line); any other value = on for every T. The SYCL path still treats any non-empty value other than 0 as on.",
    "retire_after": "",
    "retired_in": ""
   },
