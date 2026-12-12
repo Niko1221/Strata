@@ -15,6 +15,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/router_top10.hpp"
 
 namespace strata::metal_engine {
 void missing(const char* name);
@@ -31,9 +32,20 @@ void native_qsa_indexer_append_steps_layers(const float*, int64_t, const int32_t
 }
 }  // namespace strata::kernels
 
+namespace strata::kernels {
+void router_top10_set_token_alpha(bool enabled, int) {
+    if (enabled) strata::metal_engine::missing("Watch Your Norms token_alpha is not implemented on Metal");
+}
+bool router_top10_token_alpha_active(int) { return false; }
+}  // namespace strata::kernels
+
 namespace strata::prefill {
-void moe_combine(const float*, const int32_t*, const float*, const float*, const float*, float*, int64_t, void*, const float*) {
+void moe_combine(const float*, const int32_t*, const float*, const float*, const float*, float*, int64_t, int64_t, void*, const float*) {
     strata::metal_engine::missing("strata::prefill::moe_combine(row_sd)");
+}
+void moe_combine16(const uint16_t*, const int32_t*, const float*, const float*, const float*, float*, int64_t T,
+                   int64_t, void*) {
+    if (T > 0) strata::metal_engine::missing("strata::prefill::moe_combine16");
 }
 }  // namespace strata::prefill
 

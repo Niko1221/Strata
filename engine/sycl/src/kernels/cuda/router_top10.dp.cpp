@@ -945,4 +945,14 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Watch Your Norms is currently implemented in the CUDA/HIP router only. Refuse the option
+// explicitly on SYCL rather than silently running the uncalibrated normalization.
+void router_top10_set_token_alpha(bool enabled, int) {
+    if (enabled) {
+        std::fprintf(stderr, "strata: --moe-topk-norm-calibration token_alpha is not implemented for SYCL yet\n");
+        std::exit(2);
+    }
+}
+bool router_top10_token_alpha_active(int) { return false; }
+
 }  // namespace strata::kernels

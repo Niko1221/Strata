@@ -2723,7 +2723,7 @@ static bool gdn_norm_warp_ok() {
 // ---------------------------------------------------------------- MoE
 template <int REG>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, int k, int k_train) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -2744,7 +2744,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     float selected = 0.0f, selected_sum = 0.0f;
     int sel_id = 0;
 #pragma unroll
-    for (int rank = 0; rank < KU; ++rank) {
+    for (int rank = 0; rank < (k > k_train ? k : k_train); ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -2760,14 +2760,14 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             const int idx = ex >> 5;
 #pragma unroll
             for (int i = 0; i < REG; ++i) if (i == idx) v[i] = -INFINITY;
-            selected_sum += best;
+            if (rank < k_train) selected_sum += best;
         }
-        if (rank == lane) { selected = best; sel_id = ex; }
+        if (rank == lane && rank < k) { selected = best; sel_id = ex; }
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < KU) {
-        ids[t * KU + lane] = sel_id;
-        wout[t * KU + lane] = selected / selected_sum;
+    if (lane < k) {
+        ids[t * k + lane] = sel_id;
+        wout[t * k + lane] = selected / selected_sum;
     }
 }
 // Strata blob: gate/up codes [2 F][E / 4 B], down codes [E][F / 4 B], gate/up scales [2 F][E / 64] f16, down scales [E][F / 64] f16
@@ -2862,6 +2862,36 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
 
 // W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
 // (bitwise equal to moe_combine_kernel). Needs 16-byte aligned Dm / shared / bo (N * 4 bytes per row is a multiple of 16).
+__global__ void moe_combine_dynamic_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                            const float* __restrict__ w, const float* __restrict__ shared,
+                                            const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
+                                            int k, const float* __restrict__ row_sd) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+    for (int e = 0; e < k; ++e) {
+        const int64_t r = slot[t * k + e];
+        const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];
+        s = fmaf(w[t * k + e], v, s);
+    }
+    bo[i] = s + shared[i] * sigm(sg[t]);
+}
+__global__ void moe_combine16_dynamic_kernel(const uint16_t* __restrict__ Dm16, const int32_t* __restrict__ slot,
+                                             const float* __restrict__ w, const float* __restrict__ shared,
+                                             const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
+                                             int k) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+    for (int e = 0; e < k; ++e) {
+        const int64_t r = slot[t * k + e];
+        const float v = __half2float(__ushort_as_half(Dm16[r * N + d]));
+        s = fmaf(w[t * k + e], v, s);
+    }
+    bo[i] = s + shared[i] * sigm(sg[t]);
+}
 __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                     const float* __restrict__ w, const float4* __restrict__ shared,
                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T,
@@ -4045,13 +4075,19 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert,
+           int64_t k, int64_t k_train, void* stream) {
+    if (k < 1 || k > 32 || k > n_expert || k_train < 1 || k_train > 32 || k_train > n_expert) {
+        std::fprintf(stderr, "prefill route: invalid runtime/training K (%lld/%lld) for %lld experts\n",
+                     (long long) k, (long long) k_train, (long long) n_expert);
+        std::exit(1);
+    }
     if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, (int) k_train);
     else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k, (int) k_train);
     else
-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
+        strata::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
@@ -4249,7 +4285,13 @@ void peer_scatter_add(float* sum, const float* rows, const float* wk, const int3
     check("peer_scatter_add");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, const float* row_sd) {
+                 int64_t T, int64_t k, void* stream, const float* row_sd) {
+    if (T <= 0) return;
+    if (k != KU) {
+        moe_combine_dynamic_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k, row_sd);
+        check("moe_combine_dynamic");
+        return;
+    }
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
         moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
@@ -4261,9 +4303,14 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
 }
-void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
-                   void* stream) {
+void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+                   int64_t T, int64_t k, void* stream) {
     if (T <= 0) return;
+    if (k != KU) {
+        moe_combine16_dynamic_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm16, slot, w, shared, sg, bo, T, (int) k);
+        check("moe_combine16_dynamic");
+        return;
+    }
     moe_combine16_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine16");

@@ -335,7 +335,8 @@ inline bool fp8_mxf_prefill_wanted(int gu, int down) {
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
 // the shape the engine is compiled for (include/strata/core/geometry.hpp; -DSTRATA_GEOMETRY picks it)
-constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, K = strata::core::kCompiledGeometry.n_expert_used, NE = strata::core::kCompiledGeometry.n_expert;
+constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, NE = strata::core::kCompiledGeometry.n_expert;
+int64_t K = strata::core::kCompiledGeometry.n_expert_used;  // session runtime K; reset from SessionState before sizing/carving
 constexpr int64_t C = strata::core::kCompiledGeometry.ssm_conv_channels, ZV = strata::core::kCompiledGeometry.ssm_value_dim, HV = strata::core::kCompiledGeometry.ssm_v_heads;
 // widths the buffers and kernel arguments below are written in (int, as the literals they replace were)
 constexpr int kEmbd = (int) strata::core::kCompiledGeometry.n_embd, kFF = (int) strata::core::kCompiledGeometry.n_ff, kFF2 = 2 * kFF;
@@ -2633,9 +2634,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T = chunk > 0 ? chunk : 1;
     return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
 #endif
+    K = ss.k;
+    if (K < 1 || K > 32 || K > g.n_expert || ss.k_train < 1 || ss.k_train > 32 || ss.k_train > g.n_expert) {
+        err = "prefill: runtime/training MoE K must be in 1..32 and no greater than expert_count";
+        return false;
+    }
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
+    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || (ss.k_train < 1 || ss.k_train > g.n_expert)) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     {   // a native pack's experts: this path's expert buffers and products (and so their Hadamard rotations) are
@@ -3603,6 +3609,10 @@ bool peer_layer_i8_ok(int64_t l) {
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
+    if (peer != nullptr && peer->valid() && m.ss != nullptr && (m.ss->k != m.ss->k_train || m.ss->k != KU)) {
+        err = "prefill peer: runtime MoE K overrides are currently single-GPU only";
+        return false;
+    }
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
     // Without P2P the activations and the result rows take the mapped host route of the layer split's helper
     // (STRATA_PF_PEER_HOST=0: refuse as before, the prompt path then stays on the primary)
@@ -3976,6 +3986,7 @@ int64_t Prefill::chain_experts_streamed() const {
 }
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
+    K = ss.k;
     return bytes_needed_impl(g, ss, chunk, false, src, tail);
 }
 
@@ -3983,6 +3994,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 // page, and the ring is one allocation (carve).  `bytes_needed` stays the borrowed region's sum.
 uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool src) {
+    K = ss.k;
     return bytes_needed_impl(g, ss, chunk, true, src);
 }
 
@@ -6169,7 +6181,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
-                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+                    route(m.logits, m.ids, m.w, T, m.g->n_expert, m.ss->k, m.ss->moe_token_alpha ? m.ss->k_train : m.ss->k, m.cs);
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // STRATA_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
@@ -6445,7 +6457,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                fused::want_dm_f16(K == KU && pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                                 if (wb) {
@@ -6457,7 +6469,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                                           m.Dm, m.cs);
                                 }
-                                dm16_used = fused::dm_f16_used();
+                                dm16_used = (K == KU) && fused::dm_f16_used();
                                 p1a_layer = p1a_layer || fused::p1a_used();
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -8557,7 +8569,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
                         combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on && !dm16_used &&
-                                           !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
+                                           !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m && K == KU;
                     }
 #endif
                     if (!combine_deferred) {
@@ -8566,9 +8578,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else if (peer_now && m.pp->sums)
                             moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
                         else if (dm16_used && rows_cpu == 0)
-                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.ss->k, m.cs);
                         else
-                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.ss->k, m.cs,
                                         row_sd_on ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
                     }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
@@ -8718,7 +8730,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
                         }
                         if (!wrote) {
-                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.ss->k, m.cs, nullptr);
                         }
                     } else if (win) {
                         wrote = gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data,
@@ -10589,7 +10601,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, m.ss->k, m.ss->moe_token_alpha ? m.ss->k_train : m.ss->k, cs);
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);

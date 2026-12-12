@@ -59,7 +59,9 @@ struct SessionState {
     void* block_arena = nullptr;
 
     float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
-    int64_t k = 10;                 ///< experts per token
+    int64_t k = 10;                 ///< runtime experts per token
+    int64_t k_train = 10;           ///< experts per token in the model's training configuration
+    bool moe_token_alpha = false;    ///< whether token-alpha calibration is active for this session
 
     // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session used to carve state for ALL 48 layers
     // (every QSA KV pool at max_cells, every GDN recurrence) while running only its slice - the same

@@ -2979,7 +2979,8 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     const int v = head && !serial ? 1 : (!serial && gdn_xe_on(stream)) ? 6 : 0;
     gdn_recurrence_variant(v, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, int64_t k_train, void* stream) {
+    if (k != KU || k_train != KU) { std::fprintf(stderr, "prefill route: runtime MoE K is not supported by SYCL yet\n"); std::exit(2); }
     if (n_expert == 512)
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3171,7 +3172,8 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     check("gather_rows16");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, const float* row_sd) {
+                 int64_t T, int64_t k, void* stream, const float* row_sd) {
+    if (k != KU) { std::fprintf(stderr, "prefill combine: runtime MoE K is not supported by SYCL yet\n"); std::exit(2); }
     if (T <= 0) return;
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
@@ -3211,6 +3213,10 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
                 });
     }
     check("moe_combine");
+}
+void moe_combine16(const uint16_t*, const int32_t*, const float*, const float*, const float*, float*, int64_t T,
+                   int64_t, void*) {
+    if (T > 0) { std::fprintf(stderr, "prefill: FP16 MoE combine is not implemented in the SYCL backend\n"); std::exit(2); }
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

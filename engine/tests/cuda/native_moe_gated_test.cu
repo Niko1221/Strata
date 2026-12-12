@@ -99,6 +99,8 @@ int main() {
         if (!run_case(2048, 8, t, 0, rng, s, total)) return 1;
     }
     if (!run_case(2048, 8, 5, 1, rng, s, total)) return 1;
+    if (!run_case(2048, 4, 5, 0, rng, s, total)) return 1;   // runtime-K scalar fallback used by WYN r=4
+    if (!run_case(2048, 16, 5, 0, rng, s, total)) return 1;  // runtime-K scalar fallback used by WYN r=16
 
     cudaStreamDestroy(s);
     std::printf("native_moe_gated_test: ok (%zu outputs bitwise equal)\n", total);
