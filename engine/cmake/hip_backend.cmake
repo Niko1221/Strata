@@ -111,6 +111,14 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
+# (opt-in) wave32 HIP variants of the IQ2/IQ3 expert decode kernels for RDNA (gfx11 / gfx12 / gfx103x): the sign math, the DPP
+# reductions, the LDS-only barriers and the smaller LDS staging of iq_kernels.cu (STRATA_IQ_W32 there).  OFF = the kernels of upstream.
+# The variants are written to give the same integers; they are NOT yet proven bitwise equal on every card.
+option(STRATA_HIP_WAVE32_KERNELS "HIP wave32: use the rewritten RDNA IQ2/IQ3 decode kernels (opt-in; OFF keeps upstream's kernels)" OFF)
+if(STRATA_HIP_WAVE32_KERNELS)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_KERNELS=1)
+  message(STATUS "Strata: HIP wave32 kernel variants ON (STRATA_HIP_WAVE32_KERNELS)")
+endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
