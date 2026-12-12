@@ -161,7 +161,13 @@ export function previewFile(root, rawPath, sessionId) {
   const buf = readBytes(file);
   if (buf.subarray(0, 2048).includes(0)) return { ...base, kind: 'other', note: 'This file is not text, so it has no preview.' };
   const text = buf.toString('utf8');
-  if (kind === 'csv') return { ...base, rows: parseCsv(text, file.toLowerCase().endsWith('.tsv') ? '\t' : ','), truncated: text.split('\n').length > 500 };
+  if (kind === 'csv') {
+    const limit = 500;
+    const rows = parseCsv(text, file.toLowerCase().endsWith('.tsv') ? '\t' : ',', limit + 1);
+    const truncated = rows.length > limit;
+    if (truncated) rows.pop();
+    return { ...base, rows, truncated };
+  }
   return { ...base, text };
 }
 
