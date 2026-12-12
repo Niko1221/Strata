@@ -148,8 +148,9 @@ namespace {
 bool put(ConversationSpillV2& s, const SavedConversation& img, const delta::StoreIdentity& id,
          const delta::StoreProvenance* prov, std::string& e, delta::AppendOptions opt = {},
          delta::StatePolicy policy = delta::StatePolicy::exact,
-         ConversationSpillV2::PutResult* result = nullptr, bool allow_branch = true) {
-    return s.put(img, id, prov, e, opt, policy, result, allow_branch);
+         ConversationSpillV2::PutResult* result = nullptr, bool allow_branch = true,
+         bool prefix_fallback = true, bool use_image_store = true) {
+    return s.put(img, id, prov, e, opt, policy, result, allow_branch, prefix_fallback, use_image_store);
 }
 bool take(ConversationSpillV2& s, uint64_t serial, const delta::StoreIdentity& id, SavedConversation& out,
           std::string& e, delta::StoreStatus* st = nullptr, uint64_t target = 0, uint64_t epoch = 0) {
@@ -1055,6 +1056,245 @@ int main() {
         SavedConversation out;
         check(s.take_serial(1, id, {}, out, e), e);
         check(out.live.ids == b2.live.ids, "B4 pruned store default restores");
+        fs::remove_all(d);
+    }
+    // B0.7 P1-1: automatic park must not adopt a store by token prefix.  No live_store provenance means a
+    // new base, even when the tokens (or image.store carried by mistake) match an existing store.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a = make_image(model, 8, 300);            // ids 1000..1007
+        delta::StoreIdentity ida = identity_for(a);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, ida, e), e);
+        check(put(s, a, ida, nullptr, e, {}, delta::StatePolicy::exact, nullptr, false, false, false), e);
+        check_eq(s.size(), 1, "B0.7 first conversation base");
+        auto fa = s.find(1);
+        check(fa.has_value(), "B0.7 first store present");
+        const uint64_t a_bytes = fa->bytes;
+        const uint64_t a_head = fa->head_tokens;
+        // A different conversation with identical first N tokens, no provenance: new base, no append.
+        SavedConversation b = make_image(model, 8, 301);            // same ids, different K/V
+        delta::StoreIdentity idb = identity_for(b);
+        ConversationSpillV2::PutResult bpr;
+        check(put(s, b, idb, nullptr, e, {}, delta::StatePolicy::exact, &bpr, false, false, false), e);
+        check_eq(s.size(), 2, "B0.7 prefix-only conversation gets a new base");
+        check_eq(bpr.serial, 2, "B0.7 new base serial");
+        check(bpr.kind == delta::AppendKind::base, "B0.7 new base kind");
+        check_eq(s.find(1)->head_tokens, a_head, "B0.7 first store head untouched");
+        check_eq(s.find(1)->bytes, a_bytes, "B0.7 first store bytes untouched");
+        // A stale image.store naming the first store must not adopt it when the engine says no.
+        SavedConversation b_stale = b;
+        b_stale.store = fa->provenance;
+        ConversationSpillV2::PutResult stale_pr;
+        check(put(s, b_stale, idb, nullptr, e, {}, delta::StatePolicy::exact, &stale_pr, false, false, false), e);
+        check(stale_pr.kind == delta::AppendKind::base, "B0.7 use_image_store=false still bases");
+        check_eq(s.size(), 3, "B0.7 stale image.store is not adopted");
+        // The same conversation with its provenance appends to its own store.
+        SavedConversation b2 = make_image(model, 10, 301);
+        delta::StoreProvenance bp;
+        bp.store_id = bpr.store_id;
+        bp.base_image_id = bpr.commit_id;
+        bp.head_tokens = bpr.head_tokens;
+        bp.head_kv_chain_id = bpr.kv_chain_id;
+        bp.first_dirty = bpr.head_tokens;
+        bp.chain = bpr.chain;
+        b2.store = bp;
+        ConversationSpillV2::PutResult b2pr;
+        check(put(s, b2, idb, &bp, e, {}, delta::StatePolicy::exact, &b2pr, false, false, false), e);
+        check_eq(b2pr.serial, bpr.serial, "B0.7 same conversation appends its own store");
+        check_eq(b2pr.head_tokens, 10, "B0.7 same conversation head");
+        check_eq(s.find(1)->head_tokens, a_head, "B0.7 first store still untouched after append");
+        // A different conversation whose ids share the first N and then diverge: still a base.
+        SavedConversation c = make_image(model, 10, 302);
+        mutate_after(c, 4, 7000);
+        delta::StoreIdentity idc = identity_for(c);
+        ConversationSpillV2::PutResult cpr;
+        check(put(s, c, idc, nullptr, e, {}, delta::StatePolicy::exact, &cpr, true, false, false), e);
+        check(cpr.kind == delta::AppendKind::base, "B0.7 divergent different conversation bases");
+        check_eq(cpr.serial, 4, "B0.7 divergent base serial");
+        // A provenance naming a store that no longer exists also bases; it never falls back to a prefix.
+        SavedConversation vanished = make_image(model, 9, 301);
+        delta::StoreProvenance stale = bp;
+        stale.store_id = {0xDEAD, 0xBEEF};
+        ConversationSpillV2::PutResult vpr;
+        check(put(s, vanished, idb, &stale, e, {}, delta::StatePolicy::exact, &vpr, false, false, false), e);
+        check(vpr.kind == delta::AppendKind::base, "B0.7 vanished store bases");
+        check_eq(vpr.serial, 5, "B0.7 vanished store new base serial");
+        fs::remove_all(d);
+    }
+    // B0.8: A/B/A switching trusts each incoming conversation's own full-head store; a checkpoint or
+    // fresh/no-store restore does not become an append authority.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a = make_image(model, 8, 400, {4});
+        SavedConversation b = make_image(model, 8, 401);       // same ids, different K/V
+        delta::StoreIdentity ida = identity_for(a);
+        delta::StoreIdentity idb = identity_for(b);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, ida, e), e);
+        check(put(s, a, ida, nullptr, e, {}, delta::StatePolicy::exact, nullptr, false, false, false), e);
+        check(put(s, b, idb, nullptr, e, {}, delta::StatePolicy::exact, nullptr, false, false, false), e);
+        auto ea = s.find(1);
+        auto eb = s.find(2);
+        check(ea && eb, "B0.8 A/B bases");
+        SavedConversation ra, rb;
+        delta::RestorePlan pa, pb;
+        check(s.take_serial(1, ida, {}, ra, e, nullptr, 0, {}, 0, &pa), e);
+        check(s.take_serial(2, idb, {}, rb, e, nullptr, 0, {}, 0, &pb), e);
+        check(ConversationSpillV2::incoming_trusts_store(ra, *ea), "B0.8 A full-head restore trusts A");
+        check(ConversationSpillV2::incoming_trusts_store(rb, *eb), "B0.8 B full-head restore trusts B");
+        SavedConversation ra4;
+        delta::RestorePlan pa4;
+        check(s.take_serial(1, ida, {}, ra4, e, nullptr, 4, {}, 0, &pa4), e);
+        check(!ConversationSpillV2::incoming_trusts_store(ra4, *ea),
+              "B0.8 checkpoint restore is not a full-head trust");
+        SavedConversation empty;
+        check(!ConversationSpillV2::incoming_trusts_store(empty, *ea), "B0.8 no-store is not trusted");
+        // A after B: take A's full head again, but the prompt read consumed the retained K/V (the 96k
+        // direct-spill case).  A trusted full-head live_store still attaches; park appends A's serial.
+        SavedConversation a2 = make_image(model, 10, 400, {4, 8});
+        delta::StoreProvenance aa;
+        bool auth = false;
+        check(ConversationSpillV2::attach_live_store(ra.store, true, a2.live.ids.size(), false, 0, aa, &auth),
+              "B5 empty-reuse live_store attaches");
+        check(auth, "B5 empty-reuse has append authority");
+        check_eq(aa.head_tokens, 8, "B5 attach keeps the full head");
+        delta::StoreProvenance partial;
+        check(ConversationSpillV2::attach_live_store(ra.store, true, a2.live.ids.size(), true, 4, partial, &auth),
+              "B5 partial reuse attaches for exact check");
+        check(auth && partial.first_dirty == 4, "B5 partial reuse lowers first_dirty");
+        delta::StoreProvenance no_attach;
+        check(ConversationSpillV2::attach_live_store(ra.store, false, a2.live.ids.size(), false, 0, no_attach, &auth),
+              "B5 untrusted live_store attaches as replay marker");
+        check(!auth && no_attach.first_dirty == 0, "B5 untrusted attach has no append authority");
+        check(!ConversationSpillV2::attach_live_store(ra.store, true, 4, false, 0, no_attach, &auth),
+              "B5 head beyond live tokens does not attach");
+        ConversationSpillV2::PutResult ar;
+        check(put(s, a2, ida, &aa, e, {}, delta::StatePolicy::exact, &ar, false, false, false), e);
+        check_eq(ar.serial, 1, "B0.8 A after B appends A's serial");
+        check_eq(ar.head_tokens, 10, "B0.8 A after B head");
+        // B after A: same for B; no store mixing.
+        SavedConversation b2 = make_image(model, 10, 401, {4, 8});
+        delta::StoreProvenance ba;
+        check(ConversationSpillV2::attach_live_store(rb.store, true, b2.live.ids.size(), false, 0, ba),
+              "B5 B empty-reuse live_store attaches");
+        ConversationSpillV2::PutResult br;
+        check(put(s, b2, idb, &ba, e, {}, delta::StatePolicy::exact, &br, false, false, false), e);
+        check_eq(br.serial, 2, "B0.8 B after A appends B's serial");
+        check_eq(br.head_tokens, 10, "B0.8 B after A head");
+        check_eq(s.find(1)->head_tokens, 10, "B0.8 A store head");
+        check_eq(s.find(2)->head_tokens, 10, "B0.8 B store head");
+        // Fresh C no restore store: base, no prefix candidate.
+        SavedConversation c = make_image(model, 8, 402);
+        ConversationSpillV2::PutResult cr;
+        check(put(s, c, identity_for(c), nullptr, e, {}, delta::StatePolicy::exact, &cr, false, false, false), e);
+        check(cr.kind == delta::AppendKind::base && cr.serial == 3, "B0.8 fresh C bases");
+        fs::remove_all(d);
+    }
+    // B5 96k direct-spill mock: A base -> B base -> A full-head restore (reuse consumed by the prompt) -> A
+    // append serial 1 -> B restore/append serial 2.  Same token ids, different K/V; no prefix fallback.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a = make_image(model, 96089, 500, {96062});
+        SavedConversation b = make_image(model, 98137, 501);
+        delta::StoreIdentity ida = identity_for(a);
+        delta::StoreIdentity idb = identity_for(b);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, ida, e), e);
+        ConversationSpillV2::PutResult ab, bb;
+        check(put(s, a, ida, nullptr, e, {}, delta::StatePolicy::exact, &ab, false, false, false), e);
+        check(put(s, b, idb, nullptr, e, {}, delta::StatePolicy::exact, &bb, false, false, false), e);
+        check_eq(ab.serial, 1, "B5 96k A base serial");
+        check_eq(bb.serial, 2, "B5 96k B base serial");
+        auto ea = s.find(1);
+        auto eb = s.find(2);
+        check(ea && eb, "B5 96k stores");
+        SavedConversation ra, rb;
+        check(s.take_serial(1, ida, {}, ra, e), e);
+        check(s.take_serial(2, idb, {}, rb, e), e);
+        // Mimic the engine's real order: move live.ids/imgs out first, then decide trust with the
+        // pre-move token count.  The old no-count call would see an empty image and refuse trust.
+        const uint64_t ta = ra.live.ids.size(), tb = rb.live.ids.size();
+        std::vector<int32_t> a_ids = std::move(ra.live.ids);
+        std::vector<ConversationImageKey> a_imgs = std::move(ra.live.imgs);
+        std::vector<int32_t> b_ids = std::move(rb.live.ids);
+        std::vector<ConversationImageKey> b_imgs = std::move(rb.live.imgs);
+        check(ra.live.ids.empty() && rb.live.ids.empty(), "B5 move-order images empty");
+        check_eq(a_ids.size(), ta, "B5 A moved live count");
+        check_eq(b_ids.size(), tb, "B5 B moved live count");
+        (void) a_imgs; (void) b_imgs;
+        check(!ConversationSpillV2::incoming_trusts_store(ra, *ea),
+              "B5 move-order: moved image alone cannot establish trust");
+        check(!ConversationSpillV2::incoming_trusts_store(rb, *eb),
+              "B5 move-order: moved B image alone cannot establish trust");
+        check(ConversationSpillV2::incoming_trusts_store(ra, *ea, {}, ta),
+              "B5 move-order: A pre-move token count trusts");
+        check(ConversationSpillV2::incoming_trusts_store(rb, *eb, {}, tb),
+              "B5 move-order: B pre-move token count trusts");
+        // The prompt read consumes the retained K/V; the live_store still attaches (empty reuse).
+        delta::StoreProvenance ap, bp, part;
+        check(ConversationSpillV2::attach_live_store(ra.store, true, ta, false, 0, ap),
+              "B5 96k A empty-reuse attach");
+        check(ConversationSpillV2::attach_live_store(rb.store, true, tb, false, 0, bp),
+              "B5 96k B empty-reuse attach");
+        check(ConversationSpillV2::attach_live_store(ra.store, true, ta, true, (int64_t) ta - 100, part),
+              "B5 96k A partial-reuse attach");
+        check_eq(part.first_dirty, ta - 100, "B5 96k A partial first_dirty");
+        SavedConversation a2 = make_image(model, 96135, 500, {96062});
+        SavedConversation b2 = make_image(model, 98183, 501);
+        ConversationSpillV2::PutResult ar, br;
+        check(put(s, a2, ida, &ap, e, {}, delta::StatePolicy::exact, &ar, false, false, false), e);
+        check_eq(ar.serial, 1, "B5 96k A after B appends serial 1");
+        check(put(s, b2, idb, &bp, e, {}, delta::StatePolicy::exact, &br, false, false, false), e);
+        check_eq(br.serial, 2, "B5 96k B after A appends serial 2");
+        check_eq(s.find(1)->head_tokens, 96135, "B5 96k A head");
+        check_eq(s.find(2)->head_tokens, 98183, "B5 96k B head");
+        // B5 replay below head: restore A at checkpoint 96062 (< head 96135).  Park must skip, not
+        // write a duplicate base.  The engine's image carries store_trusted=false; no put happens.
+        SavedConversation replay;
+        delta::RestorePlan rplan;
+        check(s.take_serial(1, ida, {}, replay, e, nullptr, 96062, {}, 0, &rplan), e);
+        check_eq(replay.live.ids.size(), 96062, "B5 replay checkpoint tokens");
+        auto er = s.find(1);
+        check(er.has_value(), "B5 replay store present");
+        check(!ConversationSpillV2::incoming_trusts_store(replay, *er),
+              "B5 replay below head has no full-head trust");
+        delta::StoreProvenance rmark;
+        bool rauth = true;
+        check(ConversationSpillV2::attach_live_store(replay.store, false, replay.live.ids.size(), false, 0,
+                                                     rmark, &rauth),
+              "B5 replay attaches as a skip marker");
+        check(!rauth && rmark.first_dirty == 0, "B5 replay has no append authority");
+        const size_t replay_entries = s.size();
+        const uint64_t replay_bytes = er->bytes;
+        const uint64_t replay_head = er->head_tokens;
+        // (the engine's spill_ready returns false here; no manager put, no base)
+        check_eq(s.size(), replay_entries, "B5 replay wrote no new base");
+        check_eq(s.find(1)->bytes, replay_bytes, "B5 replay old bytes unchanged");
+        check_eq(s.find(1)->head_tokens, replay_head, "B5 replay old head unchanged");
+        // Next full-head restore still appends serial 1.
+        SavedConversation ra2;
+        check(s.take_serial(1, ida, {}, ra2, e), e);
+        delta::StoreProvenance ap2;
+        bool auth2 = false;
+        check(ConversationSpillV2::attach_live_store(ra2.store, true, ra2.live.ids.size(), false, 0,
+                                                     ap2, &auth2),
+              "B5 full head after replay attaches");
+        check(auth2, "B5 full head after replay has authority");
+        SavedConversation a3 = make_image(model, 96138, 500, {96062, 96135});
+        ConversationSpillV2::PutResult ar3;
+        check(put(s, a3, ida, &ap2, e, {}, delta::StatePolicy::exact, &ar3, false, false, false), e);
+        check_eq(ar3.serial, 1, "B5 full head after replay appends serial 1");
+        check_eq(ar3.head_tokens, 96138, "B5 full head after replay head");
+        // Fresh C with no store still bases; no prefix adoption.
+        SavedConversation c = make_image(model, 96089, 502);
+        ConversationSpillV2::PutResult cr;
+        check(put(s, c, identity_for(c), nullptr, e, {}, delta::StatePolicy::exact, &cr, false, false, false), e);
+        check(cr.kind == delta::AppendKind::base, "B5 fresh C bases");
+        check_eq(cr.serial, 3, "B5 fresh C serial");
         fs::remove_all(d);
     }
     // Clear during a base put: the allocated store/entry cannot survive clear.

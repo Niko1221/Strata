@@ -15669,8 +15669,9 @@ int main(int argc, char** argv) {
             return spill.parked_prefix_tokens(ids, imgs, cvec);
 #endif
         };
-        // B4 branch/rewind gate.  The store head is authoritative; spill_best only selects the entry.  The
-        // pure decision (exact state + chain[D]/page check, D=0 base) is shared with the CPU tests.
+        // B4 branch/rewind gate.  The store head is authoritative; B0.7 requires a live_store/StoreProvenance
+        // for the store, never a prefix-only spill_best candidate.  The pure decision (exact state + chain[D]/
+        // page check, D=0 base) is shared with the CPU tests.
         auto spill_branch_plan = [&](const strata::core::SavedConversation& img,
                                      const strata::core::ConversationSpillV2::Entry& e,
                                      bool live_source) {
@@ -15678,6 +15679,7 @@ int main(int argc, char** argv) {
         };
         std::mutex live_store_mu;
         strata::core::StoreProvenance live_store;   // the main session's v2 restore/append bound
+        bool live_store_trusted = false;            // this bound belongs to the current live conversation (B0.7)
         std::mutex spill_cost_mu;   // (the background writer measures writes while the serve loop asks the rule)
         // On the serve thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, the cost rule says it pays -
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
@@ -15694,38 +15696,27 @@ int main(int argc, char** argv) {
                                  (long long) tokens, why, iw.c_str());
                     return false;
                 }
-                const SpillView m = spill_best(img.live.ids, img.live.imgs, img.cvec, image_loop_key(img));
-                const auto entry = m.serial ? spill_v2->find(m.serial) : std::nullopt;
-                if (entry && entry->kind == strata::core::ConversationSpillV2::Kind::v2 &&
-                    !(m.branch == entry->default_branch)) {
-                    // B4 appends only to the default branch.  A prompt served from an older branch is still
-                    // restorable (best/take use its branch), but the next park keeps the store and re-reads
-                    // instead of fast-forwarding the old suffix into the default branch.
-                    std::fprintf(stderr, "strata serve: conversation cache: v2 park skipped %lld tokens (%s): "
-                                         "the match is a non-default branch; the store is kept\n",
-                                 (long long) tokens, why);
-                    return false;
-                }
-                if (entry && entry->kind == strata::core::ConversationSpillV2::Kind::v1) {
-                    // A v1 pair this spill adopted: the first v2 write is a base beside it, never an append.
-                    if ((int64_t) entry->live_ids.size() >= tokens) {
-                        std::fprintf(stderr, "strata serve: conversation cache: v2 base skipped %lld tokens (%s): "
-                                             "the adopted v1 entry already holds %zu (richer/equal)\n",
-                                     (long long) tokens, why, entry->live_ids.size());
+                // B0.7: automatic park never adopts a store by token prefix.  The image must carry a
+                // StoreProvenance for the live conversation (same store_id), and for a live park live_store must
+                // be trusted.  A fresh conversation / restart / cleared live_store has no entry here and bases.
+                std::optional<strata::core::ConversationSpillV2::Entry> entry;
+                if (!img.store.store_id.zero()) {
+                    entry = spill_v2->find_store(img.store.store_id);
+                    if (entry && !img.store_trusted) {
+                        std::fprintf(stderr, "strata serve: conversation cache: park skipped %lld tokens (%s): "
+                                             "replay below head; no append authority\n",
+                                     (long long) tokens, why);
                         return false;
                     }
-                    const uint64_t bytes = (uint64_t) img.bytes();
-                    {
-                        std::lock_guard<std::mutex> lk(spill_cost_mu);
-                        if (!spill_cost.worth(tokens, bytes)) {
-                            std::fprintf(stderr, "strata serve: conversation cache: v2 base skipped %lld tokens (%s): "
-                                                 "not_worth reread=%.0f ms write=%.0f ms\n",
-                                         (long long) tokens, why, spill_cost.reread_ms(tokens),
-                                         spill_cost.round_trip_ms(bytes));
+                    if (entry && live_source) {
+                        std::lock_guard<std::mutex> lk(live_store_mu);
+                        if (!live_store_trusted || !(live_store.store_id == img.store.store_id)) {
+                            std::fprintf(stderr, "strata serve: conversation cache: park skipped %lld tokens (%s): "
+                                                 "live_store trust does not name this store\n",
+                                         (long long) tokens, why);
                             return false;
                         }
                     }
-                    return true;
                 }
                 if (!entry) {
                     const uint64_t bytes = (uint64_t) img.bytes();
@@ -15737,7 +15728,30 @@ int main(int argc, char** argv) {
                                      spill_cost.round_trip_ms(bytes));
                         return false;
                     }
+                    std::fprintf(stderr, "strata serve: conversation cache: v2 base %lld tokens (%s): no live_store "
+                                         "provenance for an existing store\n", (long long) tokens, why);
                     return true;
+                }
+                if (!(img.store.store_id == entry->store_id)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: v2 park skipped %lld tokens (%s): "
+                                         "the image provenance names another store\n", (long long) tokens, why);
+                    return false;
+                }
+                if (entry->kind == strata::core::ConversationSpillV2::Kind::v1) {
+                    std::fprintf(stderr, "strata serve: conversation cache: v2 park skipped %lld tokens (%s): "
+                                         "the bound entry is v1\n", (long long) tokens, why);
+                    return false;
+                }
+                // A live_store restored from a non-default branch may not be fast-forwarded into the default.
+                for (const auto& b : entry->branches) {
+                    if (b.id == entry->default_branch) continue;
+                    if (b.head_tokens == img.store.head_tokens &&
+                        b.kv_chain_id == img.store.head_kv_chain_id) {
+                        std::fprintf(stderr, "strata serve: conversation cache: v2 park skipped %lld tokens (%s): "
+                                             "the live_store bound is a non-default branch\n",
+                                     (long long) tokens, why);
+                        return false;
+                    }
                 }
                 const auto bp = spill_branch_plan(img, *entry, live_source);
                 if (bp.blocked) {
@@ -15873,19 +15887,45 @@ int main(int argc, char** argv) {
                                      img.live.ids.size(), why, iw.c_str());
                         return 0;
                     }
-                    const SpillView m = spill_best(img.live.ids, img.live.imgs, img.cvec, image_loop_key(img));
-                    const auto ent = m.serial ? spill_v2->find(m.serial) : std::nullopt;
-                    if (ent && ent->kind == strata::core::ConversationSpillV2::Kind::v2 &&
-                        !(m.branch == ent->default_branch)) {
-                        std::fprintf(stderr, "strata serve: conversation cache: could not v2 spill %zu tokens (%s): "
-                                             "the match is a non-default branch\n", img.live.ids.size(), why);
-                        return 0;
+                    // B0.7: only a StoreProvenance-bound store participates.  Never fall back to a
+                    // prefix-only candidate: a fresh/restarted/cleared live session writes a new base.
+                    std::optional<strata::core::ConversationSpillV2::Entry> ent;
+                    if (!img.store.store_id.zero()) {
+                        ent = spill_v2->find_store(img.store.store_id);
+                        if (ent && !img.store_trusted) {
+                            std::fprintf(stderr, "strata serve: conversation cache: could not v2 spill %zu tokens (%s): "
+                                                 "replay below head; no append authority\n",
+                                         img.live.ids.size(), why);
+                            return 0;
+                        }
+                        if (ent && live_source) {
+                            std::lock_guard<std::mutex> lk(live_store_mu);
+                            if (!live_store_trusted || !(live_store.store_id == img.store.store_id)) {
+                                std::fprintf(stderr, "strata serve: conversation cache: could not v2 spill %zu tokens (%s): "
+                                                     "live_store trust does not name this store\n",
+                                             img.live.ids.size(), why);
+                                return 0;
+                            }
+                        }
+                    }
+                    if (ent) {
+                        for (const auto& b : ent->branches) {
+                            if (b.id == ent->default_branch) continue;
+                            if (b.head_tokens == img.store.head_tokens &&
+                                b.kv_chain_id == img.store.head_kv_chain_id) {
+                                std::fprintf(stderr, "strata serve: conversation cache: could not v2 spill %zu tokens (%s): "
+                                                     "the live_store bound is a non-default branch\n",
+                                             img.live.ids.size(), why);
+                                return 0;
+                            }
+                        }
                     }
                     const auto bp = ent ? spill_branch_plan(img, *ent, live_source) : strata::core::ConversationSpillV2::BranchDecision{};
                     const bool allow_branch = bp.branch && !bp.blocked;
                     const strata::core::StoreProvenance* proof = nullptr;
                     strata::core::StoreProvenance upgraded;
-                    if (!img.store.store_id.zero() && img.store.head_tokens > 0 && img.store.head_kv_chain_id != 0) {
+                    if (ent && img.store_trusted && !img.store.store_id.zero() && img.store.head_tokens > 0 &&
+                        img.store.head_kv_chain_id != 0) {
                         proof = &img.store;
                         // A background writer may have advanced this store from the same live conversation
                         // after live_store was captured.  If the retained K/V is unchanged through the new
@@ -15899,7 +15939,7 @@ int main(int argc, char** argv) {
                     }
                     strata::core::ConversationSpillV2::PutResult pr;
                     const bool ok = spill_v2->put(img, rid, proof, e, ao,
-                                                  strata::core::delta::StatePolicy::exact, &pr, allow_branch);
+                                                  strata::core::delta::StatePolicy::exact, &pr, allow_branch, false, false);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                     if (ok) {
                         serial = pr.serial;
@@ -15922,12 +15962,14 @@ int main(int argc, char** argv) {
                             pr.head_tokens <= img.live.ids.size()) {
                             std::lock_guard<std::mutex> lk(live_store_mu);
                             live_store = {};
+                            live_store_trusted = false;
                             live_store.store_id = pr.store_id;
                             live_store.base_image_id = pr.commit_id;
                             live_store.head_tokens = pr.head_tokens;
                             live_store.head_kv_chain_id = pr.kv_chain_id;
                             live_store.first_dirty = pr.head_tokens;
                             live_store.chain = pr.chain;
+                            live_store_trusted = true;
                         }
                         if (!wrote && pr.head_tokens > img.live.ids.size()) {
                             std::fprintf(stderr, "strata serve: conversation cache: v2 kept the richer store for %zu tokens "
@@ -15999,6 +16041,11 @@ int main(int argc, char** argv) {
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
         // flight once written).  How many conversations went.
         auto spill_clear = [&]() -> size_t {
+            {
+                std::lock_guard<std::mutex> lk(live_store_mu);
+                live_store = {};
+                live_store_trusted = false;
+            }
             size_t n = 0;
             if (spill_writer) {
                 n += spill_writer->take_queued().size();
@@ -16150,16 +16197,24 @@ int main(int argc, char** argv) {
             auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
 #endif
                                         : strata::core::ConversationKvReuse{};
+            bool park_store_trusted = false;
             if (src.with_reuse) {
-                std::lock_guard<std::mutex> lk(live_store_mu);
-                // The live_store bound is the store this session was restored from or last appended to.  It
-                // proves the prefix only when the retained K/V is unchanged through that head; otherwise the
-                // park goes through store_append's explicit exact-prefix check (or is refused).
-                if (!live_store.store_id.zero() && live_store.head_tokens > 0 && live_store.head_kv_chain_id != 0 &&
-                    (uint64_t) reuse.unchanged_tokens >= live_store.head_tokens) {
-                    reuse.store = live_store;
-                    reuse.store.first_dirty = std::min<uint64_t>(reuse.store.first_dirty,
-                                                                 (uint64_t) reuse.unchanged_tokens);
+                strata::core::StoreProvenance attach;
+                bool authority = false;
+                {
+                    std::lock_guard<std::mutex> lk(live_store_mu);
+                    // B5 96k: the restore's reuse is often consumed by the prompt read, so reuse.kv can be
+                    // empty even though live_store still proves the full-head prefix.  Attach that store and
+                    // let store_append do the normal append (or an exact check if only a partial reuse is
+                    // left); do not require a retained K/V to survive for the same conversation.  An
+                    // untrusted (below-head replay) store is attached with authority=false so the park can
+                    // skip it instead of writing a duplicate base.
+                    if (strata::core::ConversationSpillV2::attach_live_store(
+                            live_store, live_store_trusted, (uint64_t) src.ids.size(),
+                            !reuse.kv.empty(), reuse.unchanged_tokens, attach, &authority)) {
+                        reuse.store = attach;
+                        park_store_trusted = authority;
+                    }
                 }
             }
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
@@ -16349,7 +16404,10 @@ int main(int argc, char** argv) {
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
-                if (saved && !park_store.store_id.zero() && park_store.head_tokens > 0) image.store = park_store;
+                if (saved && !park_store.store_id.zero() && park_store.head_tokens > 0) {
+                    image.store = park_store;
+                    image.store_trusted = park_store_trusted;
+                }
                 if (!saved) {
                     if (direct_spill)
                         std::fprintf(stderr, "strata serve: conversation cache: direct_spill failed: the capture could not be made (%s); "
@@ -21494,6 +21552,7 @@ int main(int argc, char** argv) {
                     {
                         std::lock_guard<std::mutex> lk(live_store_mu);
                         live_store = {};
+                        live_store_trusted = false;
                     }
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
@@ -22273,6 +22332,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::optional<strata::core::SavedConversation> incoming;
+            strata::core::StoreId incoming_branch;   // branch of a v2 take (zero: RAM/default)
             bool live_store_bound = false;   // the restored/continued live session carries a v2 provenance
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -22407,6 +22467,7 @@ int main(int argc, char** argv) {
                             incoming.emplace(std::move(image));
                             taken = strata::core::ConversationCache::Match{SIZE_MAX, restored_tokens,
                                                                           v2_spill_active ? plan.exact_state : sp.live, 0};
+                            if (v2_spill_active) incoming_branch = sp.branch;
                         } else {
                             if (!v2_spill_active && !taken_ok) spill_drop(sp.serial);   // v1 semantics unchanged
                             if (v2_spill_active && dst.corrupt)
@@ -22726,6 +22787,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lk(live_store_mu);
                     live_store = {};
+                    live_store_trusted = false;
                 }
                 const auto t0 = Clock::now();
                 if (!copy_from_slot(slot_source, slot_ck, err)) {
@@ -22739,6 +22801,7 @@ int main(int argc, char** argv) {
                     {
                         std::lock_guard<std::mutex> lk(live_store_mu);
                         live_store = {};
+                        live_store_trusted = false;
                     }
                     resume = 0;
                     from_live = false;
@@ -22862,6 +22925,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lk(live_store_mu);
                     live_store = {};
+                    live_store_trusted = false;
                 }
                 resume = parked.tokens;
                 from_live = false;
@@ -22907,11 +22971,24 @@ int main(int argc, char** argv) {
                                  mtp.kv_state().kv_mode, "ram",
                                  (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
+                // B5 move-order: capture the restored token count before moving live.ids/imgs, then pass it
+                // to the trust helper (the helper otherwise sees the now-empty image).
+                const uint64_t incoming_live_tokens = incoming->live.ids.size();
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
                 {
+                    bool incoming_trust = false;
+                    if (v2_spill_active && !incoming->store.store_id.zero()) {
+                        const auto ent = spill_v2->find_store(incoming->store.store_id);
+                        if (ent) incoming_trust = strata::core::ConversationSpillV2::incoming_trusts_store(
+                            *incoming, *ent, incoming_branch, incoming_live_tokens);
+                    }
                     std::lock_guard<std::mutex> lk(live_store_mu);
                     live_store = incoming->store;   // empty for a RAM image: no v2 bound
+                    // B0.8: the incoming store is the restored conversation's own store (full default head).
+                    // A->B->A switches therefore keep each conversation's trust; a checkpoint/prefix-only
+                    // restore does not become an append authority.
+                    live_store_trusted = incoming_trust;
                     live_store_bound = !live_store.store_id.zero() && live_store.head_tokens > 0;
                 }
                 if (stages.empty()) {
@@ -22951,6 +23028,7 @@ int main(int argc, char** argv) {
             if (!from_live && !live_store_bound && slot_source < 0 && !borrow) {
                 std::lock_guard<std::mutex> lk(live_store_mu);
                 live_store = {};
+                live_store_trusted = false;
             }
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
@@ -22962,6 +23040,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lk(live_store_mu);
                     live_store = {};
+                    live_store_trusted = false;
                 }
                 cvec_cached = want_cvec;
 #ifdef STRATA_WITH_LOOP

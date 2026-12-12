@@ -233,8 +233,10 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
-    // Runtime-only v2 provenance; a v1 session writer/reader ignores it.
+    // Runtime-only v2 provenance; a v1 session writer/reader ignores it.  store_trusted is the park
+    // authority bit: false marks a replay below the store head (attach for skip, never append/base).
     StoreProvenance store;
+    bool store_trusted = false;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {

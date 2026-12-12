@@ -211,6 +211,51 @@ public:
         const uint64_t M = img.live.ids.size();
         return (delta_tokens * image_kv_bytes(img)) / (M ? M : 1) + state_bytes(img.live);
     }
+    // B0.8: a v2 restore establishes the live_store/trust for the incoming conversation's own store.  It
+    // must be the default branch's full head (the exact head the store advertises), not a checkpoint below it
+    // and not another branch; a prefix-only checkpoint restore is a restore candidate but not an append
+    // authority.  Pure so the A/B switch tests can drive the same decision as the engine.
+    // B5 96k fix: the park image may have no retained K/V left (the restore's reuse was consumed by the
+    // prompt read).  A trusted live_store still names this conversation's store and its head is an
+    // immutable prefix, so attach it; with no reuse preserve first_dirty=head.  If a partial reuse exists,
+    // lower first_dirty to its unchanged extent so store_append exact-checks/refuses rather than trusting
+    // a rewritten prefix.
+    static bool attach_live_store(const delta::StoreProvenance& live, bool trusted, uint64_t live_tokens,
+                                  bool reuse_present, int64_t unchanged_tokens, delta::StoreProvenance& out,
+                                  bool* authority = nullptr) {
+        out = {};
+        if (authority) *authority = false;
+        if (live.store_id.zero() || live.head_tokens == 0 || live.head_kv_chain_id == 0) return false;
+        if (live.head_tokens > live_tokens) return false;
+        out = live;
+        if (!trusted) {
+            // A restore below the store head: attach the store so the park can recognize and skip the
+            // replay, but it carries no append authority.
+            out.first_dirty = 0;
+            return true;
+        }
+        if (reuse_present)
+            out.first_dirty = std::min<uint64_t>(out.first_dirty,
+                                                 (uint64_t) std::max<int64_t>(unchanged_tokens, 0));
+        if (authority) *authority = true;
+        return true;
+    }
+    static bool incoming_trusts_store(const SavedConversation& image, const Entry& e,
+                                      const delta::StoreId& restored_branch = {},
+                                      uint64_t restored_live_tokens = UINT64_MAX) {
+        if (e.kind != Kind::v2) return false;
+        if (image.store.store_id.zero() || image.store.head_tokens == 0 || image.store.head_kv_chain_id == 0)
+            return false;
+        if (!(image.store.store_id == e.store_id)) return false;
+        if (!restored_branch.zero() && !(restored_branch == e.default_branch)) return false;
+        if (image.store.head_tokens != e.head_tokens) return false;
+        if (image.store.head_kv_chain_id != e.provenance.head_kv_chain_id) return false;
+        // The engine moves incoming->live.ids/imgs into the live session before this check; pass the
+        // pre-move count (B5 move-order bug).  The default keeps the pure helper usable with an intact image.
+        const uint64_t live_tokens = restored_live_tokens == UINT64_MAX ? image.live.ids.size()
+                                                                       : restored_live_tokens;
+        return live_tokens >= e.head_tokens;
+    }
     // B4 engine gate (pure, testable without a model): decide whether an image may branch/rewind against an
     // entry.  A branch needs `live_source` (the main session, not a stale evicted copy), an exact state at the
     // fork, and a prefix proof (chain[D] or the explicit page check).  D=0 is a base, never a branch.
@@ -301,6 +346,13 @@ public:
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
     }
+    std::optional<Entry> find_store(const delta::StoreId& store_id) const {
+        if (store_id.zero()) return std::nullopt;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& e : entries_)
+            if (e.kind == Kind::v2 && e.store_id == store_id) return e;
+        return std::nullopt;
+    }
     std::optional<ForeignStore> foreign(size_t i) const {
         std::lock_guard<std::mutex> lk(mu_);
         if (i >= foreign_.size()) return std::nullopt;
@@ -368,12 +420,16 @@ public:
     }
 
     /// Park an image.  `provenance` is the restore/reuse proof; without it an append/branch uses an explicit
-    /// exact-prefix check.  A v1 entry is never promoted by a full rewrite; a new v2 base is written beside it and
-    /// the v1 pair is dropped only when the v2 head covers its live ids.
+    /// exact-prefix check (when prefix_fallback).  B0.7 automatic park passes prefix_fallback=false and
+    /// use_image_store=false: only an explicit StoreProvenance naming an existing store may append/branch;
+    /// otherwise a new base is allocated, never a prefix-only candidate.  A v1 entry is never promoted by a
+    /// full rewrite; a new v2 base is written beside it and the v1 pair is dropped only when the v2 head covers
+    /// its live ids.
     bool put(const SavedConversation& image, const delta::StoreIdentity& identity,
              const delta::StoreProvenance* provenance, std::string& error,
              const delta::AppendOptions& options = {}, delta::StatePolicy policy = delta::StatePolicy::exact,
-             PutResult* result_out = nullptr, bool allow_branch = true) {
+             PutResult* result_out = nullptr, bool allow_branch = true, bool prefix_fallback = true,
+             bool use_image_store = true) {
         error.clear();
         if (image.live.ids.empty()) { error = "empty conversation"; return false; }
 #ifdef STRATA_WITH_LOOP
@@ -387,8 +443,8 @@ public:
         }
         std::vector<SessionKvSource> sources;
         if (!delta::store_image_sources(image, sources, error)) return false;
-        if (provenance == nullptr && !image.store.store_id.zero() && image.store.head_tokens > 0 &&
-            image.store.head_kv_chain_id != 0)
+        if (provenance == nullptr && use_image_store && !image.store.store_id.zero() &&
+            image.store.head_tokens > 0 && image.store.head_kv_chain_id != 0)
             provenance = &image.store;
         const uint64_t M = image.live.ids.size();
         const uint64_t image_bytes = image_kv_bytes(image);
@@ -415,12 +471,13 @@ public:
             if (put_clearing) { error = "spill is being cleared"; return false; }
             size_t best = SIZE_MAX;
             uint64_t best_tokens = 0;
-            if (provenance && provenance->proves_prefix()) {
+            const bool provenance_store = provenance != nullptr && !provenance->store_id.zero();
+            if (provenance_store) {
                 for (size_t i = 0; i < entries_.size(); ++i) {
                     if (entries_[i].kind == Kind::v2 && entries_[i].store_id == provenance->store_id) best = i;
                 }
             }
-            if (best == SIZE_MAX) {
+            if (best == SIZE_MAX && prefix_fallback && !provenance_store) {
                 for (size_t i = 0; i < entries_.size(); ++i) {
                     if (entries_[i].cvec != identity.cvec || entries_[i].loop_key != identity.loop_key) continue;
                     const uint64_t t = entry_prefix(entries_[i], image);
