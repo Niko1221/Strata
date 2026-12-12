@@ -1459,8 +1459,9 @@ strata cpu pool: 7 of 15 worker cores share the larger (V-Cache) L3: the pool st
 ```
 
 The experts a worker streams then stay in one L3 instead of crossing between chiplets, which made the CPU part of a decode window
-steadier and shorter on a 9950X3D. Parts whose chiplets have equal L3 keep every core. `--pool-cores` and `--pool-workers` turn it
-off, `STRATA_POOL_ONE_L3=0` spans every core as before, and `STRATA_POOL_ONE_L3=1` applies it to a `--pool-workers` count as well.
+steadier and shorter on a 9950X3D. Parts whose chiplets have equal L3 keep every core, and so does a host thread on the other
+chiplet (`--host-core last`). `--pool-cores` and `--pool-workers` turn it off, `STRATA_POOL_ONE_L3=0` spans every core as before,
+and `STRATA_POOL_ONE_L3=1` applies it to a `--pool-workers` count as well (a count above the chiplet's cores is cut to them).
 
 ### Other threads (`--aux-cpus`, Linux, off by default)
 

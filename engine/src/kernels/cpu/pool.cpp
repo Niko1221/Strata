@@ -871,9 +871,11 @@ static std::vector<L3Domain> l3_domains() {
     std::vector<char> buf(len);
     if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) return {};
     std::vector<L3Domain> doms;
-    for (const char* p = buf.data(); p < buf.data() + len;) {
-        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+    for (DWORD off = 0; off < len;) {
+        const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (e->Size == 0 || off + e->Size > len) break;
         if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            // (GroupMask is the first group's; no asymmetric-L3 part has an L3 across processor groups)
             L3Domain d;
             d.bytes = e->Cache.CacheSize;
             const GROUP_AFFINITY& g = e->Cache.GroupMask;
@@ -881,7 +883,7 @@ static std::vector<L3Domain> l3_domains() {
                 if (g.Mask & (KAFFINITY(1) << bit)) d.lps.push_back((int) g.Group * 64 + bit);
             doms.push_back(std::move(d));
         }
-        p += e->Size;
+        off += e->Size;
     }
     return doms;
 }
@@ -927,13 +929,16 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
 #if defined(_WIN32)
     // On an X3D part the default pool keeps to the V-Cache die's L3 domain (pick_pool_l3_domain, pool_plan.hpp).  Not with
-    // --pool-cores, a configured --pool-workers or a hybrid (P/E) part.  STRATA_POOL_ONE_L3=0 spans every core as before;
-    // STRATA_POOL_ONE_L3=1 also applies it to a configured --pool-workers count.
+    // --pool-cores, a configured --pool-workers, a hybrid (P/E) part, an unknown core layout (the list would hold both threads
+    // of a core) or the host thread on another die (--host-core last: every wake-up would cross the die again).  The plan above
+    // still sets the count, capped at the die's cores.  STRATA_POOL_ONE_L3=0 spans every core as before; STRATA_POOL_ONE_L3=1
+    // also applies it to a configured --pool-workers count (cut to the die's cores, with a line saying so).
     {
         const char* e = std::getenv("STRATA_POOL_ONE_L3");
         const bool off = e != nullptr && e[0] == '0', force = e != nullptr && e[0] == '1';
-        if (!off && !explicit_cores_ && !topo_.is_hybrid && (n_workers <= 0 || force)) {
-            const std::vector<int> dom = pick_pool_l3_domain(l3_domains());
+        if (!off && !explicit_cores_ && !topo_.is_hybrid && topo_.layout_known && (n_workers <= 0 || force)) {
+            std::vector<int> dom = pick_pool_l3_domain(l3_domains());
+            if (topo_.host_core >= 0 && std::find(dom.begin(), dom.end(), topo_.host_core) == dom.end()) dom.clear();
             if (!dom.empty()) {
                 std::vector<int> cores, pkgs;
                 for (size_t i = 0; i < topo_.worker_cores.size(); ++i)
@@ -948,7 +953,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
                                              "(STRATA_POOL_ONE_L3=0 spans every core)\n", cores.size(), topo_.worker_cores.size());
                     topo_.worker_cores = std::move(cores);
                     topo_.worker_package = std::move(pkgs);
-                    if (n_workers <= 0 || n_workers > (int) topo_.worker_cores.size()) n_workers = (int) topo_.worker_cores.size();
+                    if (n_workers > (int) topo_.worker_cores.size()) {
+                        std::fprintf(stderr, "strata cpu pool: STRATA_POOL_ONE_L3=1: %d workers cut to the %zu cores of that CCD\n",
+                                     n_workers, topo_.worker_cores.size());
+                        n_workers = (int) topo_.worker_cores.size();
+                    }
                 }
             }
         }

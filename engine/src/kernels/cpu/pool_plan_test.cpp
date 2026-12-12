@@ -313,6 +313,8 @@ int main() {
         expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 7)}, {32 * MB, lps(8, 15)}, {16 * MB, lps(16, 23)}}).empty(),
                "l3: two largest equal: no change");
         expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 15)}}).empty(), "l3: one L3: no change");
+        expect(cpu::pick_pool_l3_domain({{32 * MB, lps(0, 7)}, {96 * MB, lps(8, 15)}, {32 * MB, lps(16, 23)}}) == lps(8, 15),
+               "l3: three domains, one larger: that one");
         expect(cpu::pick_pool_l3_domain({}).empty(), "l3: nothing reported: no change");
         expect(cpu::pick_pool_l3_domain({{96 * MB, lps(0, 7)}, {32 * MB, {}}}).empty(), "l3: an empty domain does not count");
     }
