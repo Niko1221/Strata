@@ -99,7 +99,8 @@ class FitNumber(unittest.TestCase):
         self.assertIsNotNone(why("Compact", 12.0, "cuda", 131072, "int8", True))
         self.assertIsNotNone(why("Ultra", 24.0, "cuda", 131072, "int8", True))
         self.assertIsNone(why("Compact", 24.0, "cuda", 131072, "int8", True))             # holds it
-        self.assertIsNone(why("Compact", 16.0, "cuda", 131072, "int8", True))             # 15.2 GiB needed
+        self.assertIsNotNone(why("Compact", 16.0, "cuda", 131072, "int8", True))          # the v3 Compact needs 18.8 GiB with the picture reader
+        self.assertIsNone(why("Compact", 20.0, "cuda", 131072, "int8", True))
         self.assertIsNone(why("Balanced", 32.0, "cuda", 131072, "int8", True))
         self.assertIsNone(why("Ultra", 48.0, "cuda", 131072, "int8", True))
         self.assertIsNone(why("Balanced", None, "cuda", 131072, "int8", True))            # card not readable
@@ -110,8 +111,9 @@ class FitNumber(unittest.TestCase):
 
     def test_a_smaller_context_can_make_a_card_a_full_fit(self):
         why = qwen4_fit.vision_reserve_zero_why
-        self.assertIsNotNone(why("Compact", 14.0, "cuda", 131072, "int8", True))
-        self.assertIsNone(why("Compact", 14.5, "cuda", 8192, "int8", True))
+        self.assertIsNotNone(why("Compact", 17.5, "cuda", 131072, "int8", True))
+        self.assertIsNotNone(why("Compact", 17.0, "cuda", 8192, "int8", True))
+        self.assertIsNone(why("Compact", 18.0, "cuda", 8192, "int8", True))
 
 
 class TheStart(unittest.TestCase):
@@ -123,7 +125,7 @@ class TheStart(unittest.TestCase):
             self.assertEqual(a.count("--vision-reserve-mib"), 1)
 
     def test_a_full_fit_card_is_unchanged(self):
-        for build, gib in (("Compact", 24.0), ("Compact", 16.0), ("Ultra", 48.0)):
+        for build, gib in (("Compact", 24.0), ("Compact", 20.0), ("Ultra", 48.0)):
             self.assertNotIn("--vision-reserve-mib", start(build, gib), (build, gib))
 
     def test_pictures_off_means_no_flag(self):

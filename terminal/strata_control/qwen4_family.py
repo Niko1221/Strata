@@ -52,28 +52,120 @@ PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip
                              ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
 
 
-#: Opt-in switch to run Qwen4-35B-A3B `.strata` builds (Compact / Balanced / Ultra) on the main `strata` engine on CUDA / HIP / SYCL
-#: (converting the small dense half to a GGUF while reading Section 4 experts in place from the `.strata` file).  Unset = `strata-q4-lite`
-#: unless the installed engine manifest explicitly declares ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main"); explicit 0/false/off/no
-#: always stays on `strata-q4-lite`.
+#: THE ROUTE of a Qwen4-35B-A3B `.strata` tier (Compact / Balanced / Ultra) on CUDA / HIP / SYCL: the main `strata` engine (converting the small dense half to a GGUF while reading Section 4 experts in
+#: place from the `.strata` file) or the standalone `strata-q4-lite`.  The DEFAULT (owner, 2026-12-10), when STRATA_QWEN4_ON_MAIN is not set: the main route when ALL of these hold
+#:   - the backend is CUDA or SYCL (MAIN_DEFAULT_BACKENDS; never AMD / HIP: the main route loses decode there, x0.65 - 0.79; a Mac is unchanged),
+#:   - the tier does not fit the card by the Control's own fit numbers (qwen4_fit.fits_card, judged with the size of the file that is installed: v2 or v3; Ultra included),
+#:   - the installed engine declares ENGINE_CAPABILITY_FLAGS["strata_on_main"];
+#: otherwise `strata-q4-lite` (a tier that fits, every AMD card, a card or an engine that cannot be judged).  STRATA_QWEN4_ON_MAIN=1 / true / on / yes forces the main route on every backend of MAIN_BACKENDS and 0 / false /
+#: off / no forces `strata-q4-lite`, whatever the card.
 QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
 MAIN_BACKENDS = ("cuda", "hip", "sycl")
+MAIN_DEFAULT_BACKENDS = ("cuda", "sycl")
+#: An installed .strata v2 Compact or Balanced keeps its route (strata-q4-lite) by default: what a v2 install ran on before is what it runs on, until the person updates it to v3 (the update then judges the v3 file: it spills a 12 GB card, so it
+#: goes to the main route).  Measured 2026-12-10 on the owner PC (RTX 5070 12 GB, Windows, the app's own 9.8K-token prompt, one run each): v2 Compact answers at 77.3 and 74.3 tok/s on strata-q4-lite and at 45.8 and 27.7 tok/s on the main route,
+#: because q4-lite streams the 15 % of v2 that does not fit well, while the Control's fit numbers call v2 Compact "not fitting" on every card under 16 GB.  True = judge a v2 file like any other (the rule of the brief, literally).
+MAIN_ROUTE_FOR_LEGACY = False
 
 
-def qwen4_on_main_enabled(env: dict | None = None, components=None) -> bool:
-    """Is the Qwen4 `.strata`-on-main-`strata` route active?
-    True when STRATA_QWEN4_ON_MAIN is truthy (1/true/on/yes), OR when the installed q4_lite engine declares
-    ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main") and STRATA_QWEN4_ON_MAIN is not explicitly falsy (0/false/off/no).
-    With released 0.2.29 / 0.1.78 manifests (which do not declare "strata_on_main") and STRATA_QWEN4_ON_MAIN unset, returns False."""
+def qwen4_on_main_forced(env: dict | None = None) -> bool | None:
+    """What the switch STRATA_QWEN4_ON_MAIN says: True (1/true/on/yes), False (0/false/off/no), None (unset or empty: the rule decides)."""
     src = os.environ if env is None else env
     raw = src.get(QWEN4_ON_MAIN_ENV)
     if raw is not None and str(raw).strip() != "":
         return str(raw).strip().lower() not in ("0", "false", "off", "no")
-    return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components)
+    return None
 
 
-def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
-    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?
+_ARC_VRAM: dict = {}
+
+
+def arc_vram_gib() -> float | None:
+    """The video memory (GiB) of the Intel Arc card Qwen4 runs on, for the route rule: the largest usable discrete Arc card of this PC (intel_app.arc_cards: Linux from the kernel's device list, Windows from the display
+    adapters); asked once per 30 s; None when none is found or the probe fails."""
+    import time
+    now = time.monotonic()
+    hit = _ARC_VRAM.get("v")
+    if hit is not None and now - hit[0] < 30.0:
+        return hit[1]
+    value = None
+    try:
+        from strata_control import intel_app
+        sizes = [float(c.get("vram_gb") or 0.0) for c in intel_app.arc_cards() if c.get("usable", True)]
+        value = max(sizes) if sizes and max(sizes) > 0 else None
+    except Exception:                                        # noqa: BLE001 - not judged
+        value = None
+    _ARC_VRAM["v"] = (now, value)
+    return value
+
+
+def route_vram_gib(backend=None, device=None) -> float | None:
+    """The video memory (GiB) of the card a start uses, for the route rule: NVIDIA by nvidia-smi (card_vram_gib), Intel Arc by its own card list (arc_vram_gib; the install passes the card it chose, every caller that does
+    not - the update, Load, the app's and the TUI's previews - reads it here); None for any other backend or when it cannot be read."""
+    be = str(backend or "cuda").strip().lower()
+    if be == "sycl":
+        return arc_vram_gib()
+    if be != "cuda":
+        return None
+    return card_vram_gib(device)
+
+
+def route_ram_gib() -> float | None:
+    """The physical RAM (GiB) of this PC for the route rule (psutil); None when it cannot be read (the RAM is then not judged)."""
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / (1 << 30)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+#: Does the main `strata` route read pictures on this backend?  NVIDIA and AMD: yes (strata-vision runs beside it).  Intel Arc: NO - the SYCL package holds `strata` and `strata-q4-lite` only, and strata-q4-lite reads
+#: pictures itself, so on Intel a tier with Read pictures on stays on strata-q4-lite (main_route_default) and vision_ready says no for the main route (a forced STRATA_QWEN4_ON_MAIN=1 starts without pictures, with its note).
+MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": False}
+
+
+def config_pictures(cfg, args=None) -> bool:
+    """Does this saved run config read pictures (`--vision` in its arguments or a "vision" section)?  What the route rule asks on Intel Arc."""
+    if not isinstance(cfg, dict):
+        return DEFAULT_VISION
+    arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
+    return "--vision" in arg_list or bool(cfg.get("vision"))
+
+
+def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, env: dict | None = None, components=None, pictures: bool | None = None) -> bool:
+    """The default route rule (see QWEN4_ON_MAIN_ENV above), WITHOUT the switch: True when the backend is CUDA or SYCL, the installed engine declares `strata_on_main`, the tier does not fit `vram_gib`
+    (None: read from the card where that is possible) with the file at hand (`model_bytes`: v2 or v3 size; None: the current pin), and this PC's RAM (`ram_gib`, None: read) covers the main route's own need
+    (qwen4_fit.main_ram_need_gib: the spilled experts stay in RAM and the engine holds its own working memory too; short of that the standalone `strata-q4-lite`, which needs less, stays).
+    A card that cannot be read is not judged: False."""
+    if build not in BUILDS:
+        return False
+    be = str(backend or "cuda").strip().lower()
+    if be not in MAIN_DEFAULT_BACKENDS or not engine_declares_for(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components, be):
+        return False
+    if not MAIN_ROUTE_PICTURES.get(be, True) and (DEFAULT_VISION if pictures is None else bool(pictures)):
+        return False                                          # Intel Arc: the main route has no picture reader, so a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
+    if not MAIN_ROUTE_FOR_LEGACY and model_bytes and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME:
+        return False                                          # an installed v2 file stays on strata-q4-lite until it is updated (MAIN_ROUTE_FOR_LEGACY)
+    vram = vram_gib if vram_gib is not None else route_vram_gib(be)
+    if qwen4_fit.fits_card(build, vram, ctx, model_bytes=model_bytes) is not False:
+        return False
+    ram = ram_gib if ram_gib is not None else route_ram_gib()
+    return ram is None or float(ram) >= qwen4_fit.main_ram_need_gib(build, vram, ctx, model_bytes=model_bytes)
+
+
+def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+    """Is the Qwen4 `.strata`-on-main-`strata` route active?  STRATA_QWEN4_ON_MAIN says it when it is set (1/true/on/yes: yes, 0/false/off/no: no).  Unset: the rule main_route_default decides, for the
+    build and backend named (without them there is nothing to judge: False, `strata-q4-lite`).  A manifest that does not declare "strata_on_main" (the released 0.1.78 engine) never gets the main route
+    by default."""
+    forced = qwen4_on_main_forced(env)
+    if forced is not None:
+        return forced
+    return main_route_default(build, backend, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, env=env, components=components, pictures=pictures)
+
+
+def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  By the switch, else by the default rule (qwen4_on_main_enabled).
+    `vram_gib`, `ctx` and `model_bytes` (the installed file's size) are what the rule judges the fit with; a caller that does not know them gets the card read where possible and the current pin.
     Per plan §8 Q1, multi-request runs (`parallel > 1`) stay on `strata-q4-lite` until continuous batching is enabled on the main Qwen4 route."""
     if build not in BUILDS:
         return False
@@ -86,12 +178,13 @@ def uses_main_converter(build=None, backend=None, *, env: dict | None = None, co
         par = 1
     if par > 1:
         return False
-    return qwen4_on_main_enabled(env=env, components=components)
+    return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures)
 
 
-def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> str:
-    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`)."""
-    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel):
+def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> str:
+    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`).  The route rule's inputs (vram_gib, ctx, model_bytes, ram_gib) are
+    uses_main_converter's."""
+    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures):
         return GGUF_PROGRAM
     src = "strata" if build in BUILDS else "gguf"
     return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
@@ -114,6 +207,8 @@ def package_has_program(program: str, backend=None, components=None) -> bool:
     if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
         if str(backend or "").lower() != "sycl" or (sycl_tiers_platform() and engine_declares(ENGINE_CAPABILITY_FLAGS["sycl_tiers"], components)):
             return True
+    if program != GGUF_PROGRAM and str(backend or "").lower() == "sycl" and sycl_tiers_platform() and installed_engine_version(components) is None and ENGINE_CAPABILITY_FLAGS["sycl_tiers"] in planned_features(components, "sycl"):
+        return True                                           # a PC with no Qwen4 engine yet: the SYCL package the feed offers it declares strata_tiers, so the tiers are listed and choosing one installs that engine
     return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
 
 
@@ -346,13 +441,76 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main"}
 
 
+#: WHAT THE ENGINE OF THIS CONTROL DECLARES, for a decision taken BEFORE that engine is on the disk (a fresh install: the Pictures screen, the model list, the route preview; the install itself installs the engine first and then
+#: reads the real manifest).  package_engine.py writes `strata_on_main` into every q4_lite package of this generation (cuda / hip / sycl); `strata_tiers` is the SYCL port's own word (only a port that serves) and is NEVER assumed.
+#: Used only while no q4_lite engine is installed; an installed engine always speaks for itself.
+PLANNED_ENGINE_FEATURES = ("strata_on_main",)
+#: ... per backend, what THIS release's packages declare (package_engine.py writes strata_on_main into every q4_lite package of cuda / hip / sycl; the 0.1.79 SYCL port, the only SYCL package that serves the tiers, declares
+#: strata_tiers too).  Used when no feed is kept; strata_tiers is judged with the port's own card rule (feed.engine_fit_reasons: Windows B70 / B65 = bmg-g31 only) so an older Arc card still lists none.
+PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main",), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
+#: the first q4_lite engine version that declares strata_on_main (the Control that has the route default ships engines of this generation); an older feed entry that carries no `features` is judged by it
+PLANNED_MAIN_ENGINE_MIN = "0.1.79"
+
+
+def _port_fits_this_pc() -> bool:
+    """Would the 0.1.79 SYCL port (built for bmg-g31) be offered to this PC by the feed's own rule?  False when the card is known not to fit; True when it fits or cannot be told apart (no card list)."""
+    try:
+        from strata_control import feed as feedmod, updater
+        hw = updater.detect_hardware()
+        if hw.get("backend") != "sycl":
+            return True
+        pkg = feedmod.EnginePackage(version="0.1.79", platform=str(hw.get("platform") or ""), backend="sycl", variant="port", archs=("bmg-g31",), min_driver={}, min_runtime=None, build_id="generation",
+                                    url="", format="tar.gz", size=1, sha256="0" * 64, manifest_sha256="0" * 64, installed_bytes=1, shape="q4_lite")
+        return not feedmod.engine_fit_reasons(pkg, hw)
+    except Exception:                                        # noqa: BLE001 - not judged: fits
+        return True
+
+
+def planned_features(components=None, backend=None) -> set:
+    """The capability words of the q4_lite engine this PC is about to install: the `features` of the entry the last verified feed (kept locally) offers for this PC; an entry that carries none (an older feed): the SYCL
+    `port` variant is the serving port (strata_tiers + strata_on_main), another entry of PLANNED_MAIN_ENGINE_MIN or newer declares strata_on_main; an older entry declares nothing.  No kept feed: PLANNED_ENGINE_FEATURES (the
+    engine of this Control's generation).  A kept feed with no engine for this PC: nothing (so an Intel card the feed has no tier package for lists none).  Never raises."""
+    try:
+        from strata_control import shape_engine
+        pkg = shape_engine.planned_package(SHAPE, components)
+        if pkg is None:
+            from strata_control import feed_models
+            if feed_models.cached_feed(components) is not None:
+                return set()
+            words = set(PLANNED_FEATURES_BY_BACKEND.get(str(backend or "").lower(), PLANNED_ENGINE_FEATURES))
+            if "strata_tiers" in words and not _port_fits_this_pc():
+                words.discard("strata_tiers")
+            return words
+        if pkg.features is not None:
+            return set(pkg.features)
+        if pkg.backend == "sycl" and str(pkg.variant or "").lower() == "port":
+            return {"strata_tiers", "strata_on_main"}
+        from strata_control import engine_component as ec
+        return {"strata_on_main"} if ec._version_key(str(pkg.version)) >= ec._version_key(PLANNED_MAIN_ENGINE_MIN) else set()
+    except Exception:                                        # noqa: BLE001
+        return set(PLANNED_FEATURES_BY_BACKEND.get(str(backend or "").lower(), PLANNED_ENGINE_FEATURES))
+
+
+def engine_declares_for(flag: str, components=None, backend=None) -> bool:
+    """engine_declares for a decision about ONE backend: the installed engine's manifest when there is one, else what the engine this PC is about to install declares on that backend (planned_features)."""
+    try:
+        from strata_control import shape_engine
+        if shape_engine.installed(SHAPE, components):
+            return engine_declares(flag, components)
+        return flag in planned_features(components, backend)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def engine_declares(flag: str, components=None) -> bool:
-    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  False when no engine is installed or the manifest has none.  Never raises."""
+    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  With NO q4_lite engine installed yet: what the engine this
+    Control installs declares (PLANNED_ENGINE_FEATURES), so a fresh install judges pictures, the draft layer and the route like the installed one will; the install flow reads the real manifest as soon as the engine is
+    in (setup.install_qwen4 installs it first).  False when the manifest has none.  Never raises."""
     try:
         from strata_control import shape_engine
         have = shape_engine.installed(SHAPE, components)
         if not have:
-            return False
+            return flag in planned_features(components)
         features = (getattr(have[-1], "raw", None) or {}).get("features")
         if isinstance(features, dict):
             return str(features.get(flag)) not in ("", "0", "None", "False", "false")
@@ -902,7 +1060,7 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
     if uses_main_converter(build, backend, env=env, components=components):
-        return True
+        return bool(MAIN_ROUTE_PICTURES.get(str(backend or "cuda").strip().lower(), True))          # Intel Arc: the main route has no picture reader (the package holds no strata-vision)
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
@@ -925,8 +1083,8 @@ HF_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
 
 #: file name -> (bytes, sha256)
 FILES = {
-    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
-    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+    "Qwen4-35B-A3B-Compact.strata": (15_262_613_504, "8719b8a8062958b26345759020c6f72317ef1a1acd83df2387ca032cf226cbf7"),      # .strata v3 (QAT, 2026-12-10); the v2 file is FILES_V2
+    "Qwen4-35B-A3B-Balanced.strata": (24_869_666_816, "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"),     # .strata v3 (QAT, 2026-12-10); the v2 file is FILES_V2
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
     "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),      # 2026-12-07: made from Qwen's new draft layer (revision e45bb952), PTQ only (lane MTP-1207); the earlier one: FILES_EARLIER
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
@@ -938,7 +1096,70 @@ FILES = {
 #: strata_control/drafter_source.sidecar_state); the new file is checked by FILES' value before it takes the old one's place.
 FILES_EARLIER = {"Qwen4-35B-A3B-MTP.strata": ("a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2",)}       # the co-trained sidecar of 2026-12-04 (Qwen's earlier draft layer)
 #: where a file is on the default source when that is NOT its local name.  The new sidecar is a new file in the repo (the old one stays for the Controls that pin it): same local name, same size.
-REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"}
+REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
+                "Qwen4-35B-A3B-Compact.strata": "Qwen4-35B-A3B-Compact-v3.strata", "Qwen4-35B-A3B-Balanced.strata": "Qwen4-35B-A3B-Balanced-v3.strata"}      # .strata v3: new names on the repo, the v2 files stay for the Controls that pin them
+#: THE EARLIER FILES (.strata v2 of Compact and Balanced): valid, runnable installs next to the v3 pins.  Same local name as v3; told apart by size (and by the finish mark's SHA-256).  An installed v2 file is
+#: never fetched again on its own and never called broken; it is offered the v3 update (tier_update), and only that update replaces it.  NOT FILES_EARLIER (a file of the same size that is fetched again by itself).
+FILES_V2 = {
+    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+}
+TIER_V2_NAME = "v2"
+TIER_V3_NAME = "v3"
+UPDATE_DISK_MARGIN_BYTES = 3_000_000_000          # free disk kept beyond the new file while it downloads beside the old one
+UPDATE_TEMP_SUFFIX = ".v3-update"                 # <model file>.v3-update.part / .v3-update: the download of the new file, next to the old one
+UPDATE_OLD_SUFFIX = ".v2-old"                     # the old file while the new one is moved in (put back when the move fails)
+
+
+def accepted_pins(name: str) -> list[tuple[int, str, str]]:
+    """Every (size, sha256, "v3"|"v2") a file of this local name is accepted at: the current pin first, then the earlier one (FILES_V2).  Empty for a name that is not a pinned file."""
+    out = []
+    if name in FILES:
+        out.append((FILES[name][0], FILES[name][1], TIER_V3_NAME if name in FILES_V2 else "current"))
+    if name in FILES_V2:
+        out.append((FILES_V2[name][0], FILES_V2[name][1], TIER_V2_NAME))
+    return out
+
+
+def size_matches(name: str, size) -> bool:
+    """Is `size` the size of an accepted file of this name (the current pin or the earlier v2 one)?"""
+    try:
+        return any(int(size) == p[0] for p in accepted_pins(name))
+    except (TypeError, ValueError):
+        return False
+
+
+def generation_of(name: str, size) -> str | None:
+    """"v3" (the current file of a tier that has an earlier one), "current" (any other pinned file), "v2" (the earlier file), None (not an accepted size)."""
+    try:
+        for s, _sha, gen in accepted_pins(name):
+            if int(size) == s:
+                return gen
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def pin_for_file(name: str, path) -> tuple[int, str] | None:
+    """The (size, sha256) an installed file is checked against: the pin whose size the file has (v3 or v2); the current pin when it has neither size (a partial or wrong file is judged against the new one)."""
+    try:
+        have = Path(path).stat().st_size
+    except OSError:
+        have = None
+    for s, sha, _gen in accepted_pins(name):
+        if have == s:
+            return s, sha
+    got = FILES.get(name)
+    return (got[0], got[1]) if got else None
+
+
+def v2_mark_state(text) -> str:
+    """What a finish mark (the text of <file>.done) says about a v2 file: "v2" (it holds the v2 SHA-256 of either tier), "none" (no mark or no SHA-256 in it: a hand-copied or older file, taken by its size),
+    "other" (it holds a SHA-256 that is none of the v2 files: not Strata's v2 file, left alone)."""
+    t = str(text or "")
+    if "sha256 " not in t:
+        return "none"
+    return "v2" if any(f"sha256 {sha}" in t for _s, sha in FILES_V2.values()) else "other"
 BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
@@ -1754,6 +1975,55 @@ def size_of(name: str) -> int | None:
     return got[0] if got else None
 
 
+def size_in(folder, name: str) -> int | None:
+    """The size a file of this name is expected at in : the earlier v2 size when that is the file there (a valid install), else the current pin."""
+    try:
+        have = (Path(folder) / name).stat().st_size
+    except OSError:
+        have = None
+    return have if (have is not None and generation_of(name, have) == TIER_V2_NAME) else size_of(name)
+
+
+def tier_update(folder, build: str | None) -> dict | None:
+    """Is an earlier (.strata v2) Compact or Balanced installed in `folder` and the v3 file available for it?  The answer for the "update available: v3" mark of the app and the Terminal:
+    {"build", "name", "path", "from": "v2", "to": "v3", "old_bytes", "new_bytes", "sha256": the v3 pin's}, or None (no such file, already v3, another size, a mark that names another file, a partial file).
+    The v2 file is a valid install: nothing here changes it, and no other part of Strata fetches v3 on its own.  Cheap: one stat and the small finish mark."""
+    if build not in BUILDS:
+        return None
+    name = MODEL_FILES[build]
+    if name not in FILES_V2:
+        return None
+    p = Path(folder) / name
+    try:
+        if not p.is_file() or p.stat().st_size != FILES_V2[name][0] or p.with_name(p.name + ".part").exists():
+            return None
+        try:
+            mark = p.with_name(p.name + ".done").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mark = ""
+        if v2_mark_state(mark) == "other":
+            return None
+    except OSError:
+        return None
+    return {"build": build, "name": name, "path": str(p), "from": TIER_V2_NAME, "to": TIER_V3_NAME, "old_bytes": FILES_V2[name][0], "new_bytes": FILES[name][0], "sha256": FILES[name][1]}
+
+
+def tier_update_hint(build: str | None, backend=None, vram_gib=None, ctx=None, pictures: bool | None = None) -> str | None:
+    """The one plain line for AMD (HIP) and Intel Arc (SYCL) when the v3 file would not fit the card but the v2 one does AND the route stays on strata-q4-lite: v3 may run slower on this PC (AMD: the main route loses decode
+    there; Intel: the main route has no picture reader, so a tier that reads pictures stays on q4-lite).  None otherwise (an NVIDIA card, a fitting v3, or an Intel tier whose update goes to the main route: pictures off)."""
+    be = str(backend or "").lower()
+    if build not in BUILDS or be not in ("hip", "sycl") or build not in qwen4_fit.BUILD_BYTES_V2:
+        return None
+    if be == "sycl" and uses_main_converter(build, be, vram_gib=vram_gib, ctx=ctx, model_bytes=qwen4_fit.BUILD_BYTES[build], pictures=pictures):
+        return None                                           # the v3 file runs on the main route there: faster, not slower
+    new_fits = qwen4_fit.fits_card(build, vram_gib, ctx)
+    old_fits = qwen4_fit.fits_card(build, vram_gib, ctx, model_bytes=qwen4_fit.BUILD_BYTES_V2[build])
+    return TIER_AMD_SLOWER_NOTE if (new_fits is False and old_fits is True) else None
+
+
+TIER_AMD_SLOWER_NOTE = "v3 may run slower on this PC."
+
+
 def sha256_of(name: str) -> str | None:
     got = FILES.get(name)
     return got[1] if got else None
@@ -1787,6 +2057,24 @@ def build_of_converted_file(path) -> str | None:
     for b in BUILDS:
         if name == b + ".gguf":
             return b
+    return None
+
+
+def saved_route_env(cfg, args=None) -> dict | None:
+    """The route a SAVED run config is on, as the `env` argument of the route functions (uses_standalone_host, vision_ready, mtp_ready, loop_ready, ...; the process environment with STRATA_QWEN4_ON_MAIN set, because those functions read their other switches from the same dict): STRATA_QWEN4_ON_MAIN=1 for a config converted for the
+    main `strata` (--pack + <Tier>.gguf), {STRATA_QWEN4_ON_MAIN: "0"} for a .strata tier saved on `strata-q4-lite` (its exe is the standalone program, no --pack), None for everything else (a config of another build, an
+    unknown exe, and any process where STRATA_QWEN4_ON_MAIN is set: the switch speaks).  THE DEFAULT RULE (main_route_default) CHOOSES A ROUTE FOR A FRESH INSTALL OR AN UPDATE; IT IS NEVER APPLIED TO A START THAT
+    ALREADY HAS ITS ROUTE: a saved q4-lite config on a card where the rule would say main is still a q4-lite start (it reads pictures with `--vision <file>`, takes its own flags)."""
+    if not isinstance(cfg, dict):
+        return None
+    if is_main_converted_config(cfg, args):
+        return {**os.environ, QWEN4_ON_MAIN_ENV: "1"}
+    if qwen4_on_main_forced() is not None:
+        return None
+    arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be in MAIN_BACKENDS and "--pack" not in arg_list and build_of_config(cfg, arg_list) in BUILDS and program_of(cfg.get("exe")) == STRATA_PROGRAM:
+        return {**os.environ, QWEN4_ON_MAIN_ENV: "0"}
     return None
 
 
@@ -2025,7 +2313,7 @@ def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path
     for d in dirs:
         p = d / name
         try:
-            if p.is_file() and (pin is None or p.stat().st_size == pin):
+            if p.is_file() and (pin is None or size_matches(name, p.stat().st_size)):        # the earlier v2 file of a tier is a valid install too
                 return p
         except OSError:
             continue
@@ -2047,7 +2335,7 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
     for name, (size, _sha) in FILES.items():
         p = base / name
         try:
-            if p.is_file() and p.stat().st_size == size:
+            if p.is_file() and size_matches(name, p.stat().st_size):        # v3 or the earlier v2 file
                 found[name] = p
         except OSError:
             continue
@@ -2099,12 +2387,12 @@ def ram_reserve_flag_ready() -> bool:
     return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False)) or engine_has("ram_reserve")
 
 
-def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
+def ram_reserve_args(build=None, backend=None, mib=None, env: dict | None = None) -> list[str]:
     """`["--ram-reserve-mib", "N"]` for a start of strata-q4-lite when its engine takes the flag and N is known; [] for the qwen4exp `strata` (the UD GGUF builds, a Mac tier: no flag there), and before the
     flag is ready."""
     if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
         return []
-    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend, env=env) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
     return [flag, str(int(mib))] if flag else []
 
 

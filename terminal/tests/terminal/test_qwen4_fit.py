@@ -19,8 +19,8 @@ from strata_control import qwen4_fit as T
 #: the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder), as the brief lists them
 SUMS = {
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
-    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
-    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (24_869_666_816, "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"),       # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
+    "Qwen4-35B-A3B-Compact.strata": (15_262_613_504, "8719b8a8062958b26345759020c6f72317ef1a1acd83df2387ca032cf226cbf7"),        # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
     "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),       # 2026-12-07: the sidecar of Qwen new draft layer (the 2026-12-04 one was a88c15d2..., F.FILES_EARLIER)
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
     "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
@@ -102,7 +102,9 @@ class Sources(unittest.TestCase):
             got = F.sources(env={}, cfg={}, shipped=p)
             self.assertEqual(got[0]["base"], "https://example.invalid/m")
             self.assertTrue(F.released(p))
-            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact-v3.strata"])        # v3 has new names on the repo, the v2 files stay there
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Balanced.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Balanced-v3.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Ultra.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Ultra.strata"])         # Ultra stays v2
 
     def test_a_source_set_by_hand_the_show_switch_or_a_file_list_the_family(self):
         self.assertTrue(F.offered(None, env={F.SOURCE_ENV: "https://example.invalid/x"}, cfg={}))

@@ -53,8 +53,8 @@ class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
                 # Mac Metal unchanged
                 self.assertTrue(F.uses_metal_converter(b, "metal"))
                 self.assertEqual(F.program_for(b, "metal", env=env), F.GGUF_PROGRAM)
-        self.assertEqual(FIT.recommend(16, 32), {"build": "Compact", "ple": "Q8"})
-        self.assertEqual(FIT.recommend_build(16, 32, env={}), {"build": "Compact", "ple": "Q8"})
+        self.assertEqual(FIT.recommend(16, 32), {"build": "Compact", "ple": "Q4"})          # (the v3 Compact file is bigger than v2: the Q8_0 table no longer fits beside it on 32 GB of RAM)
+        self.assertEqual(FIT.recommend_build(16, 32, env={}), {"build": "Compact", "ple": "Q4"})
 
     def test_env_switch_and_engine_capability_flag(self):
         with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.78", [])):
@@ -63,10 +63,13 @@ class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
             for falsy in ("0", "false", "off", "no", ""):
                 self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), repr(falsy))
 
-        # Engine declaring capability flag "strata_on_main" flips it automatically when env unset
+        # An engine declaring the capability flag "strata_on_main" does NOT flip every tier any more (release v3): the default rule needs a tier that does not fit the card (tests/terminal/test_qwen4_route_default.py)
         with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.79", ["strata_on_main"])):
-            self.assertTrue(F.qwen4_on_main_enabled(env={}))
-            self.assertEqual(F.program_for("Compact", "cuda", env={}), F.GGUF_PROGRAM)
+            self.assertFalse(F.qwen4_on_main_enabled(env={}))                                       # nothing named: nothing to judge
+            self.assertFalse(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=48.0, ram_gib=64.0))      # fits a 48 GB card: strata-q4-lite
+            self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=12.0, ram_gib=64.0))      # spills a 12 GB card: the main route
+            self.assertEqual(F.program_for("Compact", "cuda", env={}, vram_gib=12.0, ram_gib=64.0), F.GGUF_PROGRAM)
+            self.assertEqual(F.program_for("Compact", "cuda", env={}, vram_gib=48.0, ram_gib=64.0), F.STRATA_PROGRAM)
             # Explicit STRATA_QWEN4_ON_MAIN=0/false/off still forces fallback to strata-q4-lite
             for falsy in ("0", "false", "off", "no"):
                 self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), falsy)
@@ -352,11 +355,12 @@ class TestFitOnMainAndStopgap(unittest.TestCase):
         r12_24 = FIT.recommend_build(12.0, 24.0, backend="cuda", env=stop_env)
         self.assertEqual(r12_24["build"], "GSQ-RCO-IQ3_S")
         self.assertTrue(r12_24.get("stopgap"))
-        # 16 GB card at 512K where Compact spills (~18.3 GiB > 16) triggers stopgap; 16 GB at 128K (~14.0 GiB <= 16) keeps Compact
+        # 16 GB card at 512K where Compact spills triggers stopgap; with the v3 Compact file (14.2 GiB) a 16 GB card spills at 128K too
         r16_512k = FIT.recommend_build(16.0, 24.0, ctx=524288, backend="cuda", env=stop_env)
         self.assertEqual(r16_512k["build"], "GSQ-RCO-IQ3_S")
         self.assertTrue(r16_512k.get("stopgap"))
-        self.assertEqual(FIT.recommend_build(16.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "Compact")
+        self.assertEqual(FIT.recommend_build(16.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "GSQ-RCO-IQ3_S")
+        self.assertEqual(FIT.recommend_build(24.0, 24.0, ctx=131072, backend="cuda", env=stop_env)["build"], "Balanced")
         # 24 GB / 32 GB cards where .strata fits keep .strata!
         self.assertEqual(FIT.recommend_build(24.0, 32.0, backend="cuda", env=stop_env)["build"], "Balanced")
         self.assertEqual(FIT.recommend_build(32.0, 64.0, backend="cuda", env=stop_env)["build"], "Ultra")

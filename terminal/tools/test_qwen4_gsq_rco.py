@@ -25,6 +25,22 @@ GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three G
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
 
+_MODULE_PATCHES = ()
+
+
+def setUpModule():
+    """These tests model the INSTALLED engine's version: the engine a PC with no engine and no kept feed is about to install (qwen4_family.planned_features, test_qwen4_fresh_install.py) stays out."""
+    global _MODULE_PATCHES
+    patch = mock.patch.object(F, "planned_features", lambda components=None, backend=None: set())
+    _MODULE_PATCHES = (patch,)
+    patch.start()
+
+
+def tearDownModule():
+    for patch in reversed(_MODULE_PATCHES):          # (pytest does not run unittest.addModuleCleanup: stop them here, or they leak into the next module)
+        patch.stop()
+
+
 def engine(version):
     """installed_engine_version pinned (None = no engine installed)."""
     return mock.patch.object(F, "installed_engine_version", lambda components=None: version)

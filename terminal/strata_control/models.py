@@ -455,7 +455,7 @@ def _official_strata(family: str, name: str, total_bytes: int) -> bool:
         return ling32_family.size_of(name) == total_bytes
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family
-        return qwen4_family.size_of(name) == total_bytes
+        return qwen4_family.size_matches(name, total_bytes)          # the current pin or the earlier v2 file of Compact / Balanced
     if family == "hy4-flash":
         from strata_control import hy4_family
         return hy4_family.size_of(name) == total_bytes
