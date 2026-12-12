@@ -1,0 +1,7 @@
+index, name, memory.total [MiB], pcie.link.gen.max, pcie.link.width.current, pcie.link.width.max, power.limit [W]
+0, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 8, 16, 170.00 W
+1, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 8, 16, 170.00 W
+2, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 16, 16, 170.00 W
+3, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 8, 16, 170.00 W
+4, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 16, 16, 170.00 W
+5, NVIDIA GeForce RTX 3060, 12288 MiB, 3, 16, 16, 170.00 W
