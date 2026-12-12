@@ -680,6 +680,14 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
+    SSD_PREFIX = r"strata serve: conversation cache: "
+    SSD_ON = re.compile(SSD_PREFIX + r"SSD tier in .+, up to (\d+) MiB"
+                        r"(?:, \d+ folders? of (?:other models or )?ended engines removed)?"
+                        r"(?:, kept across restarts: (\d+) conversations? adopted from the last run, (\d+) MiB)?")
+    SSD_IO = re.compile(SSD_PREFIX +
+                        r"(?:(spilled) \d+ tokens to the SSD tier \([^)]*\) in \d+\.\d ms"
+                        r"|read \d+ tokens back from the SSD tier in \d+\.\d ms \(this prompt starts with \d+ of them\))"
+                        r"; on SSD (\d+), (\d+) MiB")
     # #6081: a park the cache refused, by reason (the engine's "skip parking (...)" / "allocation failed" lines; a
     # "skipped N tokens" line is put()'s refusal).  The first match names the reason; any other text is the size
     # estimate's own error ("estimate").
@@ -792,9 +800,20 @@ class ConvCacheLog:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
                 continue
+            st = self.state
+            m = self.SSD_ON.fullmatch(line)
+            if m:
+                st["disk_on"], st["disk_cap_mib"] = True, float(m.group(1))
+                if m.group(2) is not None:
+                    st["disk_files"], st["disk_mib"] = int(m.group(2)), float(m.group(3))
+                continue
+            m = self.SSD_IO.fullmatch(line)
+            if m:
+                st["disk_on"], st["disk_files"], st["disk_mib"] = True, int(m.group(2)), float(m.group(3))
+                st["disk_writes" if m.group(1) else "disk_reads"] += 1
+                continue
             m = self.EVENT.search(line)
             if m:
-                st = self.state
                 st["parked"], st["bytes"] = int(m.group(3)), int(m.group(4))
                 if m.group(5) is not None:
                     st["evictions"] = int(m.group(5))
