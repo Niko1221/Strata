@@ -5,8 +5,8 @@
 namespace tf_fitq {
 
 // SyAvT3 uses next-job first k-tile overlap and idle-CTA K-splitting.
-template <class Dec> constexpr bool gx_nx = false;
-template <> constexpr bool gx_nx<SyAvT3> = true;
+template <class Dec> inline constexpr bool gx_nx = false;
+template <> inline constexpr bool gx_nx<SyAvT3> = true;
 
 template <bool DOWN>
 FQ_DEV int gx_items_fs(const MoePlan& p, const MoeSide& m, int units, GxShared& sh) {
@@ -155,8 +155,8 @@ FQ_DEV void gx_body_nx(const MoePlan& p, const MoeSide& m, float* __restrict__ y
     }
 }
 
-template <class Dec> constexpr bool gx_ks = false;
-template <> constexpr bool gx_ks<SyAvT3> = true;
+template <class Dec> inline constexpr bool gx_ks = false;
+template <> inline constexpr bool gx_ks<SyAvT3> = true;
 constexpr int GX_KS_SLOTS = 1024;
 constexpr int GX_KS_TILES = 4;
 constexpr int GX_KS_MIN_KT = 64;
