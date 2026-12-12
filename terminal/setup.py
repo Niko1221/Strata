@@ -77,6 +77,7 @@ from strata_control import atomic
 from strata_control import prepared_files
 from strata_control import drafter_source
 from strata_control import state_epoch
+from strata_control import install_tiers
 from strata_control import draft_layer
 from strata_control import engine_component
 from strata_control import sysinfo
@@ -8315,6 +8316,181 @@ def add_custom_fields(cfg: dict) -> None:
         cfg["drafting"] = "auto"                       # the drafter is used while it helps and left off when it does not (hy4_kind: auto means the family's default)
 
 
+# ---- install tiers (exact / balanced / max) and tune-ups: strata_control/install_tiers.py, data/install-tiers.json
+TIER_ARGS: dict = {}          # set by main(): the --install-tier / --tune / --yes of this run
+
+
+def tier_machine_info(cfg: dict | None = None) -> dict:
+    """The machine as the tiers see it: the AMD card setup would use (HIP) or the first NVIDIA card, its arch, VRAM, RAM, OS."""
+    cfg = cfg or {}
+    try:
+        amd = [g for g in amd_gpus() if amd_problem(g) is None]
+    except Exception:
+        amd = []
+    try:
+        nv = gpus()
+    except Exception:
+        nv = []
+    g = (amd[0] if amd else (nv[0] if nv else {})) or {}
+    backend = "hip" if amd and cfg.get("backend") in (None, "hip") else (cfg.get("backend") or ("cuda" if nv else ""))
+    try:
+        disk = free_gb(home())
+    except Exception:
+        disk = 0.0
+    return install_tiers.machine_dict(gpu_name=str(g.get("name", "")), arch=g.get("arch", ""), vram_gb=g.get("vram_gb", 0.0), ram_gb=ram_gb(),
+                                     disk_gb=disk, os_name=sys.platform, backend=backend,
+                                     runtime=("ROCm" if backend == "hip" else ("CUDA" if backend == "cuda" else "")),
+                                     multi=bool(cfg.get("layer_split")))
+
+
+def tier_name_for(cfg: dict, args: dict | None = None) -> tuple[str, bool]:
+    """(the tier name, whether it was asked for on this run): --install-tier > STRATA_INSTALL_TIER > the config's remembered tier > exact."""
+    args = TIER_ARGS if args is None else args
+    if args.get("tier"):
+        return args["tier"], True
+    env = os.environ.get(install_tiers.TIER_VAR, "").strip().lower()
+    if env in install_tiers.TIERS:
+        return env, True
+    old = (cfg.get("install_tier") or {}).get("tier") if isinstance(cfg.get("install_tier"), dict) else None
+    return (old if old in install_tiers.TIERS else install_tiers.DEFAULT_TIER), False
+
+
+def apply_install_tier(cfg: dict) -> None:
+    """Called by write_setup_config once the run config is complete: resolves the tier for this model / GPU, asks (interactive terminal, tier
+    not given, data covers this GPU only), writes the engine options and the "install_tier" block.  Any other GPU / model: no change at all."""
+    try:
+        data = install_tiers.load()
+    except (OSError, ValueError) as e:
+        warn(f"install tiers: the data file could not be read ({e}); the defaults are kept")
+        return
+    tier, asked = tier_name_for(cfg)
+    if not asked and tier == "exact" and not TIER_ARGS.get("tune") and not isinstance(cfg.get("install_tier"), dict) and \
+            (TIER_ARGS.get("yes") or TIER_ARGS.get("no_interactive") or not sys.stdin.isatty()):
+        return                                         # the common case: nothing asked, nothing remembered, no terminal: not even a GPU probe
+    machine = tier_machine_info(cfg)
+    hit = install_tiers.match_engine(data, cfg.get("model_name"))
+    covered = hit is not None and install_tiers.applicable(hit[1], machine["arch"], machine["backend"], machine["multi"])[0]
+    explicit_env = set(os.environ) | {str(k) for k in (cfg.get("env") or {})}
+    roots = [ROOT.parent, ROOT, *([Path(cfg["exe"]).parent] if cfg.get("exe") else [])]
+    feats = install_tiers.build_features(os.environ, _build_json(cfg))
+    tune = TIER_ARGS.get("tune") or "none"
+    interactive = (covered and not asked and not TIER_ARGS.get("yes") and not TIER_ARGS.get("no_interactive")
+                   and sys.stdin.isatty() and TIER_ARGS.get("output", "human") == "human")
+    if interactive:
+        try:
+            plan = install_tiers.wizard(data, machine, input, say, model_name=cfg.get("model_name"), tune=TIER_ARGS.get("tune"),
+                                        features=feats, explicit_env=explicit_env, explicit_args=user_args_of(cfg), roots=roots)
+        except (KeyboardInterrupt, EOFError):
+            say()
+            raise SystemExit("cancelled: the run config was not written")
+        if plan is None:
+            raise SystemExit("cancelled: the run config was not written")
+        tier, tune = plan["tier"], plan["tune"]
+    res = install_tiers.resolve(data, tier, cfg.get("model_name"), machine["arch"], machine["backend"], multi=machine["multi"], features=feats,
+                                explicit_env=explicit_env, explicit_args=user_args_of(cfg), roots=roots)
+    install_tiers.apply_to_cfg(cfg, res)
+    if res.applies and (asked or interactive or cfg.get("install_tier")):
+        ok(res.startup_line())
+        if res.lossy:
+            warn(res.lossy_notice())
+        for line in res.skipped + res.kept:
+            warn(line)
+    elif asked and not res.applies and tier != "exact":
+        warn(f"--install-tier {tier}: {res.startup_line()}")
+    if tune in ("small", "large") and res.applies:
+        run_tune(tune, machine, cfg, data, res)
+
+
+def user_args_of(cfg: dict) -> set[str]:
+    return install_tiers.user_arg_names(cfg)
+
+
+def _build_json(cfg: dict) -> dict | None:
+    try:
+        return json.loads((Path(cfg["exe"]).parent / "BUILD.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def run_tune(mode: str, machine: dict, cfg: dict, data: dict, res) -> None:
+    """--tune small / large.  Every step that has no input on this install is SKIPPED with its reason (see install_tiers.small_tune_plan)."""
+    out_dir = home() / "tuning"
+    eng = Path(cfg["exe"]).parent if cfg.get("exe") else None
+    tuner = next((p for p in ([eng / n for n in ("tune_hipblaslt", "tune_hipblaslt.exe")] if eng else []) if p.is_file()), None)
+    shapes = next((p for p in ([eng / "tuning" / "shapes-canon.json"] if eng else []) if p.is_file()), None)
+    try:
+        ver = (_build_json(cfg) or {}).get("hipblaslt_version")
+        ver = int(ver) if ver else None
+    except (TypeError, ValueError):
+        ver = None
+    steps = install_tiers.small_tune_plan(machine, tuner=tuner, shapes_file=shapes, out_dir=out_dir, hipblaslt_version=ver)
+    lines = []
+    for st in steps:
+        if st.skipped:
+            lines.append(f"{st.name}: {st.skipped}")
+            continue
+        out_dir.mkdir(parents=True, exist_ok=True)
+        say(f"tune-up (small): {st.name} ...")
+        r = subprocess.run(st.command, capture_output=True, text=True)
+        if r.returncode == 0 and st.output and Path(st.output).is_file():
+            blk = cfg.setdefault("install_tier", {"tier": res.tier, "engine": res.engine, "arch": res.arch, "env": {}, "args": [], "lossy": [], "status": res.status, "skipped": []})
+            blk.setdefault("env", {})["STRATA_HIPBLASLT_TUNING"] = st.output   # a user table overrides the shipped one
+            blk["user_table"] = st.output
+            lines.append(f"{st.name}: wrote {st.output}")
+        else:
+            lines.append(f"{st.name}: the tuner failed (exit {r.returncode}); the shipped table / plain hipBLAS is used")
+    for ln in lines:
+        (ok if "wrote" in ln else warn)("tune-up (small): " + ln)
+    if mode == "large":
+        state = home() / "tuning" / "large-tune-state.json"
+        try:
+            rep = install_tiers.large_tune(data, machine, cfg.get("model_name"), state_path=state, measure=None,
+                                           gpu_busy=gpu_in_use, small=lambda: lines, say=say)
+            say("\n".join(rep["report"]))
+        except install_tiers.NotShipped as e:
+            warn(f"tune-up (large): not run: {e}")
+        except install_tiers.GpuBusy as e:
+            warn(f"tune-up (large): refused: {e}")
+
+
+def gpu_in_use() -> bool:
+    """True when a Strata engine (or another compute process) is running: the large tune-up refuses then.  Best effort: process names."""
+    try:
+        import psutil
+        me = os.getpid()
+        for p in psutil.process_iter(["pid", "name"]):
+            n = (p.info.get("name") or "").lower()
+            if p.info["pid"] != me and n.startswith("strata-") and "setup" not in n:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def tier_plan_only(a) -> int:
+    """--plan-json / --dry-run without an install: the machine, the tier choice (the wizard when interactive) and the plan; nothing is changed."""
+    data = install_tiers.load()
+    machine = tier_machine_info()
+    names = {k: e.get("plan_model_name") for k, e in data["engines"].items() if e.get("plan_model_name")}
+    model_name = None
+    if a.model:
+        model_name = next((n for n in names.values() if n.endswith(str(a.model).lower())), None) or str(a.model).lower()
+    elif getattr(a, "family", None):
+        model_name = next((n for n in names.values() if n.startswith(str(a.family).lower())), None)
+    feats = install_tiers.build_features(os.environ)
+    tier = a.install_tier or os.environ.get(install_tiers.TIER_VAR, "").strip().lower() or None
+    if a.plan_json:
+        plan = install_tiers.make_plan(data, machine, model_name or next(iter(names.values())), tier or "exact", a.tune or "none", features=feats,
+                                       roots=[ROOT.parent, ROOT])
+        print(json.dumps(plan, indent=1))
+        return 0
+    interactive = sys.stdin.isatty() and not a.yes and not a.no_interactive
+    plan = install_tiers.wizard(data, machine, input, say, model_name=model_name, models=None if model_name else list(names.values()),
+                                tier=tier, tune=a.tune, yes=not interactive, features=feats, roots=[ROOT.parent, ROOT])
+    say("(--dry-run: nothing was changed)")
+    return 0 if plan is not None else 1
+
+
 def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, explicit: list[str] | None = None, after_carry=None) -> None:
     """#629: setup's run config, written over an earlier one for the same model without losing what the user added
     to it: the keys setup does not write are carried over (carry_over), and the earlier file is kept as
@@ -8337,6 +8513,7 @@ def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, ex
         carry_user_args({}, cfg, explicit)              # a first install: only what this run's command line sets (nothing to report as kept)
     if after_carry is not None:                        # a check of the finished argument list (the person's own options are in it now)
         after_carry(cfg)
+    apply_install_tier(cfg)                            # --install-tier exact|balanced|max (strata_control/install_tiers.py); no change on an unlisted GPU / model
     state_epoch.stamp(cfg)                             # which generation of defaults these options were planned with (strata_control/state_epoch.py)
     user_args.stamp(cfg)                               # args_written: what setup wrote, for the next hand-edit check
     if "images" in cfg and cfg["images"] is None:      # --images no (or not downloaded): no image section
@@ -15056,8 +15233,21 @@ def main() -> int:
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
                          "Linux or Windows (chosen by itself when the PC has no NVIDIA card Strata can use), "
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
+    ap.add_argument("--install-tier", choices=list(install_tiers.TIERS), default=None, metavar="exact|balanced|max",
+                    help="the install tier (data/install-tiers.json): exact = upstream's answers plus our exact speed-ups (default; on a GPU the tiers "
+                         "were not measured on, every tier changes nothing); balanced = exact plus small measured quality differences; max = everything "
+                         "that is faster, larger quality cost. Measured on gfx1100 (RX 7900 XT), HIP. Also STRATA_INSTALL_TIER; an explicit setting of yours always wins")
+    ap.add_argument("--tune", choices=list(install_tiers.TUNES), default=None,
+                    help="the tune-up: none (default), small (minutes: this PC's own hipBLASLt table where a tuner ships, the existing per-system picks; exact) "
+                         "or large (hours, resumable: measures the tiers on this PC and recommends one; refuses while another engine uses the GPU)")
+    ap.add_argument("--dry-run", action="store_true", help="print the install-tier plan (machine, tier, switches, tune-up) and change nothing")
+    ap.add_argument("--plan-json", action="store_true", help="print the install-tier plan as JSON (for the Windows setup / the app) and change nothing")
+    ap.add_argument("--no-interactive", action="store_true", help="never ask the install-tier questions (the flags and --yes do the same)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    TIER_ARGS.update(tier=a.install_tier, tune=a.tune, yes=a.yes, no_interactive=a.no_interactive, output=a.output)
+    if a.plan_json or a.dry_run:
+        return tier_plan_only(a)
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)

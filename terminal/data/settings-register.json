@@ -82700,6 +82700,63 @@
     "app/host/server/qwen4.mjs": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'",
     "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
    }
+  },
+  {
+   "name": "--install-tier exact|balanced|max",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "exact",
+   "note": "the install tier (terminal/data/install-tiers.json): exact = upstream's answers plus our exact speed-ups (default; changes nothing on a GPU the tiers were not measured on); balanced = exact plus small measured quality differences; max = everything faster, larger quality cost. Measured on gfx1100 only. Written into the run config as engine options and an install_tier block",
+   "where": {
+    "terminal/setup.py": "\"--install-tier\"",
+    "terminal/strata_control/install_tiers.py": "TIERS = "
+   }
+  },
+  {
+   "name": "--tune none|small|large",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "none",
+   "note": "tune-up with the tier: small = this PC's own hipBLASLt table where a tuner is shipped plus the existing per-system picks (exact); large = measures the tiers on this PC and recommends one (opt-in, hours, resumable, refuses while an engine runs)",
+   "where": {
+    "terminal/setup.py": "\"--tune\""
+   }
+  },
+  {
+   "name": "--dry-run / --plan-json / --no-interactive",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "",
+   "note": "print the install-tier plan (text or JSON for the Windows setup / app) and change nothing; --no-interactive never asks the tier questions",
+   "where": {
+    "terminal/setup.py": "\"--plan-json\""
+   }
+  },
+  {
+   "name": "STRATA_INSTALL_TIER",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "",
+   "note": "exact / balanced / max: overrides the tier at a setup run (above the remembered one) and, at a server start, the env members of the run config's tier; a variable you set yourself always wins over a tier member",
+   "where": {
+    "terminal/strata_control/install_tiers.py": "TIER_VAR = \"STRATA_INSTALL_TIER\"",
+    "terminal/serve/server.py": "STRATA_INSTALL_TIER"
+   }
+  },
+  {
+   "name": "STRATA_TIER_BUILD_OPTS",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "",
+   "note": "the build options the binary has (for example STRATA_MMQ), when BUILD.json does not say: a tier member that needs a build option is skipped unless it is listed",
+   "where": {
+    "terminal/strata_control/install_tiers.py": "BUILD_OPTS_VAR = \"STRATA_TIER_BUILD_OPTS\""
+   }
   }
  ]
 }

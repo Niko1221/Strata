@@ -951,7 +951,7 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--mtp FILE --spec mtp (Mac)` | the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures | engine-flag | default |
 
 
-## Qwen4-35B-A3B options (21)
+## Qwen4-35B-A3B options (26)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).
@@ -980,4 +980,9 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 | `STRATA_QWEN4_ON_MAIN` | 1 runs the Qwen4-35B-A3B .strata tiers (Compact / Balanced / Ultra) on the main `strata` engine (CUDA, HIP, SYCL; not Metal) instead of strata-q4-lite: the dense half is converted once and the routed experts run in place with the CPU pool for the ones in host RAM. The host's switch sets it (qwen4.mjs QWEN4_ON_MAIN_SWITCH) and offers it only to an engine with the strata_on_main capability. Off by default; no engine code reads the variable | env | opt-in |
+| `--install-tier exact/balanced/max` | the install tier (terminal/data/install-tiers.json): exact = upstream's answers plus our exact speed-ups (default; changes nothing on a GPU the tiers were not measured on); balanced = exact plus small measured quality differences; max = everything faster, larger quality cost. Measured on gfx1100 only. Written into the run config as engine options and an install_tier block | setup-flag | opt-in |
+| `--tune none/small/large` | tune-up with the tier: small = this PC's own hipBLASLt table where a tuner is shipped plus the existing per-system picks (exact); large = measures the tiers on this PC and recommends one (opt-in, hours, resumable, refuses while an engine runs) | setup-flag | opt-in |
+| `--dry-run / --plan-json / --no-interactive` | print the install-tier plan (text or JSON for the Windows setup / app) and change nothing; --no-interactive never asks the tier questions | setup-flag | opt-in |
+| `STRATA_INSTALL_TIER` | exact / balanced / max: overrides the tier at a setup run (above the remembered one) and, at a server start, the env members of the run config's tier; a variable you set yourself always wins over a tier member | env | opt-in |
+| `STRATA_TIER_BUILD_OPTS` | the build options the binary has (for example STRATA_MMQ), when BUILD.json does not say: a tier member that needs a build option is skipped unless it is listed | env | opt-in |
 
