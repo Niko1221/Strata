@@ -179,11 +179,14 @@ public:
     std::vector<const uint8_t*> rdna23_host_slabs;
     std::vector<const uint8_t*> rdna23_vram_slabs;
     const uint8_t* const* d_vram_slab_ptrs = nullptr;
-    // E4a expert helper card (the tier's fourth home; --expert-helper-device, default off).  When helper_device >= 0 the overflow hot experts are
-    // STAGED as additional copies in the helper card's VRAM and their addresses live in d_helper_slab_ptrs, a device table allocated ON THE HELPER
-    // CARD: only kernels launched on the helper card dereference it (the expert dispatch there is wired separately).  The runtime tables
-    // (d_slab_ptrs / rdna23_host_slabs / rdna23_vram_slabs) never hold a helper-card address, so every current forward-pass path reads exactly
-    // today's homes.  expert_helper_home[k] = 1 when key k is staged; accounting: experts_helper / expert_helper_bytes.
+    // E4a/E4b expert helper card (the tier's fourth home; --expert-helper-device, default off).  When helper_device >= 0 the overflow hot experts
+    // are STAGED in the helper card's VRAM and their addresses live in d_helper_slab_ptrs, a device table allocated ON THE HELPER CARD: only a
+    // kernel launched on the helper card could dereference it, and the dispatch wires none (it is an authoritative hold, never a read target).
+    // In the replica mode (E4a: the tier kept the full pinned arena) the runtime homes do not move.  In the dispatch mode (E4b: the tier released
+    // the pinned pool range the staged experts occupied) their bytes exist ONLY on the helper card, and their runtime home is a pinned row of the
+    // tier's ring, refilled per layer by ElasticExperts::stage() with D2H copies on the helper card's own stream.  Either way the runtime tables
+    // (d_slab_ptrs / rdna23_host_slabs / rdna23_vram_slabs) never hold a helper-card address and the helper card runs no kernels.
+    // expert_helper_home[k] = 1 when key k is staged; accounting: experts_helper / expert_helper_bytes.
     std::vector<uint8_t> expert_helper_home;          // [il * n_exp + eid]
     const uint8_t* const* d_helper_slab_ptrs = nullptr;
     int helper_device = -1;
