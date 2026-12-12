@@ -435,6 +435,18 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(fp.mmproj.name, "mmproj-BF16.gguf")
         self.assertIsNone(fp.mtp)                                                      # the rt folder is not a Flash-Next draft layer
 
+    def test_a_custom_builds_own_name_keeps_the_sidecar_keys(self):
+        # a custom build's model_name names no published build and its trunk view is no published file: the GGUF the start
+        # names says the build (#8403's resolution, as serve reads it), so the MTP sidecar keys survive the record writer
+        custom = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-custom-my-tune-iq4_xs",
+                  "args": ["--native", "C:/m/trunk40-UD-IQ4_XS.gguf", "--ple-gguf", "C:/m/shard2.gguf"],
+                  F.MTP_CONFIG_KEY: "C:/m/mtp-rt", F.MTP_MODE_KEY: "on"}
+        cfg = R.derive_config(custom, S.LaunchSettings(family=FAM, drafting="auto"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+        self.assertIn(F.MTP_CONFIG_KEY, cfg)
+        self.assertEqual(cfg[F.MTP_CONFIG_KEY], "C:/m/mtp-rt")
+        self.assertIn(F.MTP_MODE_KEY, cfg)
+        self.assertEqual(cfg[F.MTP_MODE_KEY], "on")
+
     def test_the_three_strata_builds_are_unchanged(self):
         self.assertEqual(F.BUILDS, ("Compact", "Balanced", "Ultra"))
         self.assertEqual(qwen4_fit.ORDER, ("Compact", "Balanced", "Ultra"))
