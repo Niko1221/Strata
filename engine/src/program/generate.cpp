@@ -24986,13 +24986,15 @@ int main(int argc, char** argv) {
                             solo_dfr_cnt += dfr_n;
                         } else {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* taps = strata::core::qsa_kv_extended() ? df2_win_taps(dfr_n, err) : ver.tap_dev();
+                            if (!taps || !df2.context(taps, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
                     } else {
                         if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* taps = strata::core::qsa_kv_extended() ? df2_win_taps(dfr_n, err) : ver.tap_dev();
+                        if (!taps || !df2.draft(taps, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -25576,9 +25578,15 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) {
 #if defined(STRATA_HAVE_DFLASH2)
                     if (df2_end_update && use_df2 && req_df2 && !merged && produced_n < cap_now() && (df2_deferred || !draft_on)) {
-                        (void) flush_solo_df2(p);
-                        if (const float* tp_end = df2_win_taps(a + 1, err); tp_end != nullptr)
-                            (void) df2.context(tp_end, a + 1, p, err);
+                        if (!flush_solo_df2(p) && strata::core::qsa_kv_extended()) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        const float* tp_end = df2_win_taps(a + 1, err);
+                        if ((!tp_end || !df2.context(tp_end, a + 1, p, err)) && strata::core::qsa_kv_extended()) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
                         df2_deferred = false;
                     }
 #endif
