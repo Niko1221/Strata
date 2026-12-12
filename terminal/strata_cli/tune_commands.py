@@ -366,9 +366,9 @@ def auto(a: argparse.Namespace) -> int:
 
     def progress(p: dict[str, Any]) -> None:
         state.update(p)
-        state["minutes_left"] = None if p.get("eta_s") is None else max(1, int(round(p["eta_s"] / 60.0)))
+        state["minutes_left"] = None if not p.get("eta_s") else max(1, int(round(p["eta_s"] / 60.0)))
         state["text"] = (f"Finding the fastest settings for your PC… {minutes_text(p.get('eta_s'))}"
-                         if p.get("eta_s") is not None else "Finding the fastest settings for your PC…")
+                         if p.get("eta_s") else p["message"])
         _write_status(a.status_file, state)
         brackets = ", ".join(x for x in (run_words(p), minutes_text(p["eta_s"]) if p.get("eta_s") else "") if x)
         say(f"[{p.get('elapsed_s', 0) // 60:>3d}m] {p['message']}" + (f"  ({brackets})" if brackets else ""))
@@ -442,6 +442,8 @@ def _plan_words(p: dict[str, Any]) -> str:
     if p["try"]:
         lines.append("Would try, in this order:")
         lines += [f"  {t['label']}" for t in p["try"]]
+    elif any(t.get("reason_code") == "time" for t in p["left_out"]):
+        lines.append("There may be too little time to compare settings that need a restart.")
     else:
         lines.append("No other setting is worth trying on this PC; the tune would only measure your current settings.")
     if p["left_out"]:
@@ -450,7 +452,7 @@ def _plan_words(p: dict[str, Any]) -> str:
     over = p["minutes"] > p["budget_minutes"]
     lines.append(f"About {p['engine_runs']} engine runs of about {p['run_minutes']:g} minutes each, about {p['minutes']} minutes"
                  + (f", more than the {p['mode']} tune's {p['budget_minutes']}, so the last settings may not be reached. " if over else ". ")
-                 + "The first run measures your current settings; a setting that depends on what it measures may still be left out then.")
+                 + "The first run measures your current settings. Its results and timing can change which settings fit.")
     return "\n".join(lines)
 
 
