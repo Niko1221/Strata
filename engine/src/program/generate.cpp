@@ -1351,7 +1351,8 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
-                 "  --dump-follow-logits PATH  write full-vocabulary STRLOGIT rows for forced tokens in --serve\n"
+                 "  --dump-follow-logits PATH  write STRLOGIT v1 rows for STRATA_FOLLOW or STRATA_FOLLOW_DIR in --serve\n"
+                 "                       Keep stderr with the dump for prompt hashes and per-request row ranges.\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -5683,6 +5684,14 @@ int main(int argc, char** argv) {
     if (!o.dump_follow_logits.empty() && (!o.serve || o.batch || o.pipeline_windows > 0)) {
         std::fprintf(stderr, "strata generate: --dump-follow-logits requires single-slot --serve without pipelined windows\n");
         return 2;
+    }
+    if (!o.dump_follow_logits.empty()) {
+        const char* file = std::getenv("STRATA_FOLLOW");
+        const char* dir = std::getenv("STRATA_FOLLOW_DIR");
+        if ((!file || !*file) && (!dir || !*dir)) {
+            std::fprintf(stderr, "strata generate: --dump-follow-logits needs STRATA_FOLLOW or STRATA_FOLLOW_DIR\n");
+            return 2;
+        }
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -17902,6 +17911,7 @@ int main(int argc, char** argv) {
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         strata::core::FollowLogitDump follow_dump;
+        uint64_t dump_requests = 0, dump_rows = 0;
         if (!o.dump_follow_logits.empty() && !follow_dump.open(o.dump_follow_logits, static_cast<uint32_t>(ver.vocab()))) {
             std::printf("ERR cannot open follow logit dump: %s\n", o.dump_follow_logits.c_str());
             return 1;
@@ -23983,7 +23993,7 @@ int main(int argc, char** argv) {
             static const char* const dump_dir = [] { const char* d = std::getenv("STRATA_DUMP_TOKENS_DIR"); return d != nullptr && d[0] != '\0' ? d : nullptr; }();
             std::vector<int32_t> fol_keyed, dump_ids;
             char prompt_key[24] = "";
-            if (fol_dir != nullptr || dump_dir != nullptr) {
+            if (fol_dir != nullptr || dump_dir != nullptr || follow_dump) {
                 uint64_t h = 1469598103934665603ull;
                 for (int64_t t : ids) { h ^= (uint64_t) t; h *= 1099511628211ull; }
                 std::snprintf(prompt_key, sizeof prompt_key, "%016llx", (unsigned long long) h);
@@ -23999,6 +24009,7 @@ int main(int argc, char** argv) {
                 if (!fol_keyed.empty()) fol = &fol_keyed;
             }
             const bool dump_on = dump_dir != nullptr && fol == nullptr;
+            const uint64_t dump_begin = dump_rows;
             // a forced replay scores the loop it runs through: the rows whose inputs were the forced text (row 0 and the
             // rows behind accepted drafts) and how many of their own picks were the forced token.  Two loops that
             // compute the same rows agree here up to rounding at near-ties; a loop that verified a row on a wrong
@@ -25399,6 +25410,7 @@ int main(int argc, char** argv) {
                                         (long long) (p + i), o.dump_follow_logits.c_str());
                             return 1;
                         }
+                        ++dump_rows;
                         const int64_t token = outv[static_cast<size_t>(i)];
                         if (std::find(o.eos_ids.begin(), o.eos_ids.end(), token) != o.eos_ids.end()) break;
                         if (hold_on && token == req_hold_id) cap = max_new;
@@ -25979,6 +25991,18 @@ int main(int argc, char** argv) {
                 std::printf("ERR finalizing follow logit dump: %s\n", o.dump_follow_logits.c_str());
                 return 1;
             }
+            // Keep v1's reserved fields zero for existing readers. The prompt
+            // key is shared with STRATA_FOLLOW_DIR. Include unforced probes so
+            // a missing match cannot silently shift subsequent comparisons.
+            if (follow_dump) {
+                if (std::fprintf(stderr, "STRLOGIT request=%llu prompt=%s input=%lld first_row=%llu rows=%llu forced=%zu\n",
+                                 (unsigned long long) dump_requests++, prompt_key, (long long) n,
+                                 (unsigned long long) dump_begin, (unsigned long long) (dump_rows - dump_begin),
+                                 fol ? fol->size() : size_t{0}) < 0 || std::fflush(stderr) != 0) {
+                    std::printf("ERR writing follow logit request index\n");
+                    return 1;
+                }
+            }
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
@@ -26370,6 +26394,8 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        const bool empty_dump = follow_dump && dump_rows == 0;
+        if (empty_dump) std::fprintf(stderr, "strata serve: --dump-follow-logits captured no forced rows\n");
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif
@@ -26378,9 +26404,9 @@ int main(int argc, char** argv) {
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
         std::fflush(stdout);
         std::fflush(stderr);
-        std::_Exit(0);
+        std::_Exit(empty_dump ? 1 : 0);
 #endif
-        return 0;
+        return empty_dump ? 1 : 0;
     }
 
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
