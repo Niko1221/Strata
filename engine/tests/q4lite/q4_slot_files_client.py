@@ -4,7 +4,7 @@
   python3 q4_slot_files_client.py --dir /tmp/slots --slots 2 -- /path/strata-q4-lite --model X.strata --ple-gguf P.gguf --max-ctx 32768 --kv int8
 
 Checks, with greedy answers: a conversation written out, overwritten and read back goes on token for token like the one that stayed; in a batch slot, in slot 0 (with
-the drafter when --mtp is given), in the other slot, while another slot is decoding (both answers unchanged), and after an engine restart.  Damaged files and wrong
+the drafter when --mtp or --draft-model is given), in the other slot, while another slot is decoding (both answers unchanged), and after an engine restart.  Damaged files and wrong
 slots are refused (SERR) and the engine goes on.  Prints one line per check and RESULT OK | FAILED (exit code 0 | 1).
 """
 import argparse, os, queue, random, struct, subprocess, sys, threading
@@ -99,17 +99,27 @@ def main():
     ref = {}
     for k in ([a.slots - 1] if batch else []) + [0]:
         slot = k if k else None                                          # slot 0: the single request (with the drafter)
-        first, _ = e.gen(talk, slot=slot)
-        r = e.file(save(k, "s%d.slot" % k))
+        for length in range(48, 64):                                     # a DFlash2 answer cut inside a window leaves tokens `turn` does not go on from: another length
+            first, _ = e.gen(talk, length, slot=slot)
+            r = e.file(save(k, "s%d.slot" % k))
+            nxt = talk + first + turn
+            want, kept = e.gen(nxt, slot=slot)
+            if kept or not r.startswith("SAVED"):
+                break
         check("slot %d saved" % k, r.startswith("SAVED"), r)
-        nxt = talk + first + turn
-        want, kept = e.gen(nxt, slot=slot)
         e.gen(other, slot=slot)
         r = e.file(load(k, "s%d.slot" % k))
         check("slot %d restored" % k, r.startswith("RESTORED"), r)
         got, reused = e.gen(nxt, slot=slot)
         check("slot %d goes on token for token" % k, got == want and reused == kept >= len(talk), "reused %d of %d" % (reused, len(nxt)))
         ref[k] = (nxt, want, kept)
+    # an answer that ends inside an accepted draft window: the engine holds tokens after the last one sent, and they belong to the file
+    ended = []
+    for n in range(33, 45):
+        out, _ = e.gen(other, n)
+        r = e.file(save(0, "end.slot"))
+        ended.append("%d:%s" % (n, "ok" if r.startswith("SAVED") and len(out) == n else r))
+    check("an answer of any length can be saved", all(x.endswith(":ok") for x in ended), " ".join(x for x in ended if not x.endswith(":ok")))
     if batch and not a.quick:
         k = a.slots - 1
         r = e.file(load(0, "s%d.slot" % k))

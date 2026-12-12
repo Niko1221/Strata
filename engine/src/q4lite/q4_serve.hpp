@@ -576,7 +576,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     return false;
                 };
                 if (!sampled && E.window_ok(cfg.df2_tree_n)) {
-                    std::vector<int> df2_out;
+                    std::vector<int> df2_out, df2_unsent;
                     auto on_tok = [&](int dt) -> bool {
                         tok.push_back(dt);
                         ++made;
@@ -586,10 +586,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         return true;
                     };
                     if (!df2_run->decode_greedy(E, *df2_dev, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
-                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain)) {
+                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain, &df2_unsent)) {
                         proto("ERR dflash2: %s", err.c_str());
                         return 1;
                     }
+                    tok.insert(tok.end(), df2_unsent.begin(), df2_unsent.end());   // the engine holds them: without them the next turn and SAVE find a state longer than `tok`
                     spec_offered += static_cast<long>(df2_st.rounds) * std::max(1, cfg.df2_tree_n - 1);
                     spec_accepted += std::max<long>(0, static_cast<long>(df2_out.size()) - 1 - df2_st.rounds);
                 } else {

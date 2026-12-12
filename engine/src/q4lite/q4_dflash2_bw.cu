@@ -1481,8 +1481,9 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                                     std::vector<int>& out, Stats& stats, std::string& err,
                                     const std::function<bool(int)>& on_token,
                                     const std::function<bool()>& should_stop,
-                                    bool* out_need_plain) {
+                                    bool* out_need_plain, std::vector<int>* unsent) {
     if (out_need_plain) *out_need_plain = false;
+    if (unsent) unsent->clear();
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     stats = Stats{};
     out.clear();
@@ -1612,11 +1613,14 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             ++stats.rounds;
             if (keep > stats.max_accept) stats.max_accept = keep;
             bool stopped = false;
-            for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
-                out.push_back(h_am[i]);
-                if (on_token && !on_token(h_am[i])) { stopped = true; break; }
-                if (is_stop(h_am[i])) { stopped = true; break; }
+            int sent = 0;
+            while (!stopped && sent < keep && static_cast<int>(out.size()) < max_new) {
+                const int t = h_am[sent++];
+                out.push_back(t);
+                if (on_token && !on_token(t)) stopped = true;
+                else if (is_stop(t)) stopped = true;
             }
+            if (unsent) unsent->assign(h_am + sent, h_am + keep);
             prev_anchor = h_am[keep - 1];
             // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 or multi-turn RESUME is lossless!
             if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
@@ -1676,11 +1680,14 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         ++stats.rounds;
         if (keep > stats.max_accept) stats.max_accept = keep;
         bool stopped = false;
-        for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
-            out.push_back(acc[i]);
-            if (on_token && !on_token(acc[i])) { stopped = true; break; }
-            if (is_stop(acc[i])) { stopped = true; break; }
+        int sent = 0;
+        while (!stopped && sent < keep && static_cast<int>(out.size()) < max_new) {
+            const int t = acc[sent++];
+            out.push_back(t);
+            if (on_token && !on_token(t)) stopped = true;
+            else if (is_stop(t)) stopped = true;
         }
+        if (unsent) unsent->assign(acc + sent, acc + keep);
         if (stopped) break;
         if (should_stop && should_stop()) break;
         prev_anchor = next_anc;
@@ -1804,9 +1811,10 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
         for (int j = 0; j < keep; ++j) {
             const int t = emitted[j];
             seq.push_back(t);
+            if (stopped) continue;   // resident in the engine (or pending), not part of the answer
             ++made;
-            if (on_token && !on_token(t)) { stopped = true; break; }
-            if (made >= limit) { stopped = true; break; }
+            if (on_token && !on_token(t)) stopped = true;
+            else if (made >= limit) stopped = true;
         }
         if (stopped) break;
     }
@@ -1839,8 +1847,9 @@ bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2
 void Q4Dflash2Runner::destroy() {}
 bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
 bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
-                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
+                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain, std::vector<int>* unsent) {
     if (out_need_plain) *out_need_plain = false;
+    if (unsent) unsent->clear();
     err = kDf2HipMsg;
     return false;
 }
