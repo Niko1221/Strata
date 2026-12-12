@@ -70,6 +70,9 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     const int* step = src->step + static_cast<size_t>(qi) * kStepCount;
     const int pos = step[kStepPos], c0 = chunk * CHUNK;
     const int count = min(CHUNK, min(cap, max(0, step[kStepWidth])) - c0);
+    // Merge reads only the live chunks. Keep chunk zero for validation
+    // and launch accounting even for a completely empty selection.
+    if (count <= 0 && chunk != 0) return;
     const auto& desc = *src->desc;
     if (t == 0) {
         if (qi == 0 && kvh == 0 && chunk == 0) atomicAdd(&ext_simt_launches, 1ull);

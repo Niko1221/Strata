@@ -649,6 +649,8 @@ void extended_kv_zero_qsa_stage() {
     std::string err;
     check(session_extended_kv_ok(ss, err), "zero-QSA stage has no extended completion status");
     check(conversation_kv_rewind_session(ss, 3, false, err), "zero-QSA stage can rewind a nonempty live prefix");
+    KvRewindBounds bounds;
+    check(bounds.collect(ss, err) && bounds.available(3), "zero-QSA stage adds no rewind restriction");
     const std::vector<int32_t> ids{1, 2, 3, 4};
     const std::vector<ConversationImageKey> images;
     const std::vector<ConversationCheckpoint> checkpoints;
@@ -659,6 +661,7 @@ void extended_kv_zero_qsa_stage() {
     check(conversation_snapshot_restore(parked, ss, g, nullptr, err) == ConversationRestore::restored,
           "zero-QSA stage restores its running state");
     ss.owned_qsa_count = 1;
+    check(!bounds.collect(ss, err), "missing real binding is a rewind error, not a cache miss");
     check(!session_extended_kv_ok(ss, err) && !conversation_kv_rewind_session(ss, 3, false, err),
           "real QSA layer with no binding fails closed");
     ss.owned_qsa_count = 0;
@@ -698,6 +701,27 @@ void extended_kv_roundtrip(KvExtFormat format) {
     cuda_check(cudaMalloc(&arena, bytes));
     check(qsa_state_init(g, capacity, arena, st, KvPoolRole::Target) <= bytes && st.extended,
           "extended state fits its session byte estimate");
+    if (format == KvExtFormat::K8V4) {
+        // The tail changes only the target. The draft must still qualify
+        // for the same batched prompt path and use identically sized pools.
+        uint64_t plain_bytes = 0;
+        for (bool tail : {false, true}) {
+            qsa_set_kv_extended(tail ? policy : KvExtPolicy{});
+            QsaState draft;
+            const auto size = qsa_state_bytes(g, capacity, KvPoolRole::Draft, false);
+            if (!tail) plain_bytes = size;
+            check(size == plain_bytes && size > 0, "tail preserves the draft memory estimate");
+            void* storage = nullptr;
+            cuda_check(cudaMalloc(&storage, size));
+            const auto used = qsa_state_init(g, capacity, storage, draft, KvPoolRole::Draft, &st);
+            check(used && used <= size && draft.kv_int8 && !draft.kv_hybrid && !draft.kv_q4 &&
+                  !draft.extended && draft.k_q && draft.v_q && draft.k_scale && draft.v_scale &&
+                  st.kv_hybrid && qsa_kv_hybrid() && !qsa_kv_int8(), "K8V4 target keeps a plain INT8 draft");
+            cuda_check(cudaFreeHost(draft.host_step));
+            cuda_check(cudaFreeHost(draft.host_pos));
+            cuda_check(cudaFree(storage));
+        }
+    }
     qsa_state_zero(st, g, nullptr);
     const auto& x = *st.extended;
     const auto& d = x.binding;
@@ -755,6 +779,47 @@ void extended_kv_roundtrip(KvExtFormat format) {
           "legacy K/V verification refuses an extended state");
     ExtendedKvView view;
     check(view.bind(saved, end) && view.metadata.valid_from == from, "extended exact history is chronological and bounded");
+    SessionState owner{};
+    owner.qsa_states = &st;
+    owner.qsa_alloc = owner.owned_qsa_count = 1;
+    KvRewindBounds bounds;
+    check(bounds.collect(owner, error) && bounds.available(end) && bounds.available(prefix_end) &&
+          !bounds.available(end - 165) && !bounds.available(end + 1), "cached rewind bounds match the retained history");
+    std::array<uint8_t, 65536> scratch;
+    auto kv_hash = [&] {
+        uint64_t hash = 0;
+        check(kv_ext_snapshot_hash(st, g, end, scratch, hash, error), "hash logical K/V planes");
+        return hash;
+    };
+    const auto original_hash = kv_hash();
+    // The next free slot and the first live slot lie on opposite sides of a
+    // ring wrap in the grouped fixture. Only the live slot changes the hash.
+    if (end - from < x.layout.ring_capacity) {
+        cuda_check(cudaMemset(d.v_ring + (end & d.ring_mask) * 512, 0x21, 2));
+        cuda_check(cudaDeviceSynchronize());
+        check(kv_hash() == original_hash, "recycled exact storage is outside the state hash");
+    }
+    cuda_check(cudaMemset(d.k_ring + (from & d.ring_mask) * 512, 0x22, 2));
+    cuda_check(cudaDeviceSynchronize());
+    check(kv_hash() != original_hash, "a retained exact row changes the state hash");
+    size_t reused = 0;
+    auto incremental = saved;
+    check(conversation_kv_save(incremental, st, g, end, true, error, prefix_end, &reused) &&
+          reused > saved.pooled.size() && conversation_kv_save(restored, st, g, end, true, error) &&
+          equal(incremental, restored) && !equal(saved, restored),
+          "incremental capture keeps body prefixes and refreshes exact rows");
+    for (size_t part : {2u, 3u}) {
+        const auto [b, offset] = view.part(incremental, part);
+        check(b->visit(offset, 2, [](uint8_t* p, size_t n, size_t) {
+            std::memset(p, 0xff, n);
+            return true;
+        }), "write nonfinite retained row");
+        check(!conversation_kv_validate(incremental, st, g, end, true, error) &&
+              !conversation_kv_restore(incremental, st, g, end, true, error) &&
+              !conversation_kv_restore_prefix(incremental, st, g, end, prefix_end, true, error) &&
+              error.find("nonfinite exact row") != std::string::npos, "refuse nonfinite RAM rows for full and prefix restore");
+        incremental = saved;
+    }
     qsa_state_zero(st, g, nullptr);
     cuda_check(cudaDeviceSynchronize());
     // A reset need not erase inaccessible data. Overwrite the previous image
@@ -774,6 +839,7 @@ void extended_kv_roundtrip(KvExtFormat format) {
     }
     cuda_check(cudaDeviceSynchronize());
     check(conversation_kv_restore(saved, st, g, end, true, error), "extended K/V restore");
+    check(kv_hash() == original_hash, "restore reproduces the logical K/V hash across epochs");
     check(conversation_kv_save(restored, st, g, end, true, error) && equal(saved, restored),
           "extended K/V round trip is byte exact");
     check(!conversation_kv_can_restore_prefix(saved, end - 165), "extended K/V cannot invent recycled originals");
@@ -785,6 +851,14 @@ void extended_kv_roundtrip(KvExtFormat format) {
     check(prefix.committed_end == prefix_end && prefix.sealed_until ==
           kv_ext_sealed_until(prefix_end, d.tail_tokens, group) && prefix.status == 0,
           "extended prefix publishes the prefix frontier");
+    check(conversation_kv_save(incremental, st, g, prefix_end, true, error, prefix_end) &&
+          conversation_kv_save(restored, st, g, prefix_end, true, error) && equal(incremental, restored),
+          "reused planes shrink across a group or partial page");
+    check(conversation_kv_restore(saved, st, g, end, true, error) &&
+          conversation_kv_save(incremental, st, g, end, true, error, prefix_end) && equal(incremental, saved),
+          "reused planes grow without leaving scales at stale offsets");
+    check(conversation_kv_restore_prefix(saved, st, g, end, prefix_end, true, error),
+          "resume the prefix before provisional sealing");
     void* projected = nullptr;
     cuda_check(cudaMalloc(&projected, window_rows * 512 * sizeof(float)));
     cuda_check(cudaMemset(projected, 0, window_rows * 512 * sizeof(float)));
@@ -844,6 +918,9 @@ void extended_kv_roundtrip(KvExtFormat format) {
     session.qsa_states = &st;
     session.qsa_alloc = session.owned_qsa_count = 1;
     check(!session_extended_kv_ok(session, error), "nonfinite extended KV fails at the host completion boundary");
+    KvRewindBounds bad;
+    check(!bad.collect(session, error) && error.find("asynchronous error") != std::string::npos,
+          "a sticky failure cannot be downgraded to a replay from zero");
     KvExtState failed{};
     cuda_check(cudaMemcpy(&failed, d.state, sizeof(failed), cudaMemcpyDeviceToHost));
     check(failed.committed_end == accepted.committed_end && failed.status == (uint32_t) KvExtStatus::NonFinite,

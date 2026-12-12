@@ -271,6 +271,18 @@ int main() {
         const auto start = std::search(corrupt.begin(), corrupt.end(), marker, marker + sizeof(m));
         check(start != corrupt.end(), "v2 contains the exact extended metadata");
         const auto extent = (size_t) (start - corrupt.begin());
+        for (size_t side : {0u, 1u}) {
+            auto bad = raw;
+            const size_t last = extent + sizeof(m) + sizes[0] + sizes[1] + (side + 1) * sizes[2] - 2;
+            bad[last] = 0;
+            bad[last + 1] = side ? 0x7e : 0x7c;   // NaN or infinity, with a valid digest
+            const uint64_t digest = session_hash64(bad.data() + 64, bad.size() - 80, 0);
+            std::memcpy(bad.data() + bad.size() - 16, &digest, sizeof(digest));
+            spit(v2, bad);
+            check(!session_file_read(v2.string(), id, loaded, read, error) &&
+                  error.find("nonfinite extended K/V exact row") != std::string::npos && same(ext, loaded),
+                  "v2 rejects a nonfinite exact row before replacing the image");
+        }
         corrupt[extent + offsetof(ExtendedKvMetadata, sealed)] ^= 1;
         const uint64_t digest = session_hash64(corrupt.data() + 64, corrupt.size() - 80, 0);
         std::memcpy(corrupt.data() + corrupt.size() - 16, &digest, sizeof(digest));

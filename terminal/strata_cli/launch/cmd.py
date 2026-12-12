@@ -137,7 +137,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
-    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
+    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4). Experimental kvarn2 through kvarn8 require an installed Qwen4 GGUF CUDA engine with extended KV support.")
+    g.add_argument("--kv-tail", type=int, metavar="N", help="Qwen4 GGUF CUDA only. Keep recent rows in FP16, zero or a multiple of 128. KVarN also keeps its open group.")
+    g.add_argument("--kv-tail-tokens", type=int, metavar="N", help="alias for --kv-tail")
+    g.add_argument("--kv-kvarn-iters", type=int, choices=(8, 16), help="KVarN fitting iterations (default 16)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
@@ -369,6 +372,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.context = a.context
     if a.kv:
         s.kv = a.kv
+    tail, alias = getattr(a, "kv_tail", None), getattr(a, "kv_tail_tokens", None)
+    if tail is not None and alias is not None and tail != alias:
+        raise ValueError("--kv-tail and --kv-tail-tokens disagree.")
+    if tail is not None or alias is not None:
+        s.kv_tail = tail if tail is not None else alias
+    if getattr(a, "kv_kvarn_iters", None) is not None:
+        s.kv_kvarn_iters = a.kv_kvarn_iters
     if a.vision:
         s.vision = a.vision
     if a.parallel:
@@ -927,7 +937,7 @@ def _cfg_context(cfg: dict) -> int | None:
 
 def launch_info(name: str | None = None) -> dict | None:
     """Address, key and model name of a launch that is running (or the named preset), for `connect` and the monitor's Connect view."""
-    from strata_cli.launch import store
+    from strata_cli.launch import access, store
     running = running_launches()
     pick = None
     if name:
@@ -945,7 +955,10 @@ def launch_info(name: str | None = None) -> dict | None:
     if pick is None and preset is None:
         return None
     port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
-    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+    url = (pick or {}).get("url") or f"http://127.0.0.1:{port}"
+    urls = access.urls_for(S.LaunchSettings(access="lan", port=port)) if (pick or {}).get("host") == "0.0.0.0" else [url]
+    return {"url": url, "urls": urls, "lan_url": urls[1] if len(urls) > 1 else None,
+            "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
             "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
 
@@ -1072,7 +1085,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or S.extended_kv(s) or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False

@@ -103,7 +103,7 @@ struct SpecSampling {
     int pen_last_n = 64, pen_from = -1;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
 
 // Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
 void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,

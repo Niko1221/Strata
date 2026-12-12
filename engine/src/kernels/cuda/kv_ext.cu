@@ -37,7 +37,7 @@ __device__ KvExtStatus exact_range(const KvExtDesc& desc, KvExtAppend append,
         return KvExtStatus::InvalidAppend;
     const uint32_t tail = desc.tail_tokens;
     const uint32_t end = append.end;
-    const uint64_t capacity = kv_ext_ring_capacity(tail, desc.rewind_horizon, group);
+    const uint64_t capacity = kv_ext_ring_capacity(tail, desc.rewind_horizon, group, desc.max_context);
     range.sealed_until = kv_ext_sealed_until(end, tail, group);
     range.valid_from = end;
     range.ring_begin = end;
@@ -135,7 +135,7 @@ __device__ void rotate_to_exact(KvExtState& state, const float* input, uint16_t*
 template<bool Rotate>
 __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, KvExtQuerySrc* source,
                                 KvExtCurrent current, const int32_t* steps, uint32_t rows, uint32_t offset,
-                                const float* k, const float* v) {
+                                const float* k, const float* v, uint32_t expected_pos) {
     auto& state = *desc->state;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const uint32_t pos = static_cast<uint32_t>(*steps);
@@ -145,7 +145,8 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
                                 nullptr, pos, rows, nullptr, state.epoch, 0};
         if (atomicAdd(&state.status, 0u) == 0) {
             ExactRange range;
-            const auto error = exact_range(*desc, append, rows, range);
+            const auto error = expected_pos != UINT32_MAX && pos != expected_pos
+                ? KvExtStatus::InvalidAppend : exact_range(*desc, append, rows, range);
             if (error == KvExtStatus::Ok) {
                 state.pending_end = append.end;
                 state.pending_sealed_until = range.sealed_until;
@@ -155,20 +156,22 @@ __global__ void prepare_window(const KvExtDesc* desc, KvExtAppend* append_out, K
         }
     }
     if constexpr (Rotate) {
-        const uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-        if (warp >= (rows - offset) * (2 * kKvExtKvHeads)) return;
-        const bool value = warp & 1;
-        const uint32_t channel = (warp / 2) * kKvExtHeadDim;
-        auto* output = const_cast<uint16_t*>(value ? current.v : current.k) + offset * window_stride + channel;
-        rotate_to_exact(state, (value ? v : k) + channel, output, threadIdx.x & 31);
+        // The grid is capped even when prefill stages a very large chunk.
+        for (uint64_t warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+             warp < uint64_t{rows - offset} * (2 * kKvExtKvHeads); warp += gridDim.x * blockDim.x / 32) {
+            const bool value = warp & 1;
+            const uint64_t channel = (warp / 2) * kKvExtHeadDim;
+            auto* output = const_cast<uint16_t*>(value ? current.v : current.k) + uint64_t{offset} * window_stride + channel;
+            rotate_to_exact(state, (value ? v : k) + channel, output, threadIdx.x & 31);
+        }
     } else {
-        stage_fp16_rows(&state, k, v, const_cast<uint16_t*>(current.k) + offset * window_stride,
-                        const_cast<uint16_t*>(current.v) + offset * window_stride, (rows - offset) * window_stride);
+        stage_fp16_rows(&state, k, v, const_cast<uint16_t*>(current.k) + uint64_t{offset} * window_stride,
+                        const_cast<uint16_t*>(current.v) + uint64_t{offset} * window_stride, uint64_t{rows - offset} * window_stride);
     }
 }
 
-__global__ void commit_window(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
-                               uint32_t max_rows, const int32_t* accepted_rows) {
+__device__ void commit_layer(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
+                             uint32_t max_rows, const int32_t* accepted_rows) {
     auto& state = *desc->state;
     if (state.status) return;
     const uint32_t pos = static_cast<uint32_t>(*steps);
@@ -201,6 +204,16 @@ __global__ void commit_window(const KvExtDesc* desc, KvExtCurrent current, const
     if (threadIdx.x == 0)
         state = KvExtState{append.end, range.sealed_until, range.valid_from, state.epoch + 1,
                            append.end, range.sealed_until, 0, 0};
+}
+
+__global__ void commit_window(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
+                              uint32_t max_rows, const int32_t* accepted_rows) {
+    commit_layer(desc, current, steps, max_rows, accepted_rows);
+}
+
+__global__ void commit_layers(const KvExtCommitLayers layers, const int32_t* steps,
+                              uint32_t max_rows, const int32_t* accepted_rows) {
+    commit_layer(layers.desc[blockIdx.x], layers.current[blockIdx.x], steps, max_rows, accepted_rows);
 }
 
 __global__ void snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
@@ -311,10 +324,11 @@ uint32_t blocks(uint64_t count) {
 uint32_t append_rows(KvExtAppend append) { return kv_ext_sub(append.end, append.pos0); }
 
 cudaError_t launch_commit(const KvExtDesc* desc, AppendInput input, KvExtCurrent current,
-                          uint32_t stride, cudaStream_t stream) {
+                          uint32_t stride, cudaStream_t stream, uint64_t ring_capacity) {
     if (!input.max_rows) return cudaSuccess;
     if (!desc || !stride || !current.k || !current.v) return cudaErrorInvalidValue;
-    commit_exact<<<blocks(input.max_rows), threads, 0, stream>>>(desc, input, current, stride);
+    const uint64_t rows = ring_capacity && ring_capacity < input.max_rows ? ring_capacity : input.max_rows;
+    commit_exact<<<blocks(rows), threads, 0, stream>>>(desc, input, current, stride);
     return cudaGetLastError();
 }
 
@@ -368,20 +382,32 @@ cudaError_t kv_ext_prepare_dev(const KvExtDesc* desc, const KvExtAppend* append,
 
 cudaError_t kv_ext_prepare_window(const KvExtDesc* desc, KvExtAppend* append, KvExtQuerySrc* source,
                                   KvExtCurrent current, const int32_t* steps, uint32_t rows, uint32_t offset,
-                                  const float* k, const float* v, cudaStream_t stream, bool rotate) {
-    if (rows <= offset) return cudaErrorInvalidValue;
+                                  const float* k, const float* v, cudaStream_t stream, bool rotate, uint32_t expected_pos) {
+    if (rows <= offset || !desc || !append || !source || !current.k || !current.v || !steps || !k || !v)
+        return cudaErrorInvalidValue;
     if (rotate)
-        prepare_window<true><<<blocks((rows - offset + 1) / 2), threads, 0, stream>>>(
-            desc, append, source, current, steps, rows, offset, k, v);
+        prepare_window<true><<<blocks((uint64_t{rows - offset} + 1) / 2), threads, 0, stream>>>(
+            desc, append, source, current, steps, rows, offset, k, v, expected_pos);
     else
-        prepare_window<false><<<blocks((rows - offset) * window_stride / threads), threads, 0, stream>>>(
-            desc, append, source, current, steps, rows, offset, k, v);
+        prepare_window<false><<<blocks(uint64_t{rows - offset} * window_stride / threads), threads, 0, stream>>>(
+            desc, append, source, current, steps, rows, offset, k, v, expected_pos);
     return cudaGetLastError();
 }
 
 cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, const int32_t* steps,
                                  uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream) {
     commit_window<<<1, threads, 0, stream>>>(desc, current, steps, max_rows, accepted_rows);
+    return cudaGetLastError();
+}
+
+cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream) {
+    if (layers.count < 0 || layers.count > KvExtStatusSources::capacity) return cudaErrorInvalidValue;
+    if (!layers.count) return cudaSuccess;  // a split with no QSA layers
+    if (!steps || !max_rows) return cudaErrorInvalidValue;
+    for (int i = 0; i < layers.count; ++i)
+        if (!layers.desc[i] || !layers.current[i].k || !layers.current[i].v) return cudaErrorInvalidValue;
+    commit_layers<<<layers.count, threads, 0, stream>>>(layers, steps, max_rows, accepted_rows);
     return cudaGetLastError();
 }
 
@@ -399,14 +425,14 @@ cudaError_t kv_ext_collect_status(KvExtStatusSources sources, int32_t* mapped_re
 }
 
 cudaError_t kv_ext_commit_exact_host(const KvExtDesc* desc, KvExtAppend append, KvExtCurrent current,
-                                    uint32_t row_elements, cudaStream_t stream) {
-    return launch_commit(desc, {append, nullptr, append_rows(append)}, current, row_elements, stream);
+                                    uint32_t row_elements, cudaStream_t stream, uint64_t ring_capacity) {
+    return launch_commit(desc, {append, nullptr, append_rows(append)}, current, row_elements, stream, ring_capacity);
 }
 
 cudaError_t kv_ext_commit_exact_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
-                                   uint32_t row_elements, uint32_t max_rows, cudaStream_t stream) {
+                                   uint32_t row_elements, uint32_t max_rows, cudaStream_t stream, uint64_t ring_capacity) {
     if (!append) return cudaErrorInvalidValue;
-    return launch_commit(desc, {{}, append, max_rows}, current, row_elements, stream);
+    return launch_commit(desc, {{}, append, max_rows}, current, row_elements, stream, ring_capacity);
 }
 
 cudaError_t kv_ext_publish_host(const KvExtDesc* desc, KvExtAppend append, cudaStream_t stream) {

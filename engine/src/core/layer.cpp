@@ -675,6 +675,37 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
+#if defined(STRATA_USE_HIP)
+    // HIP: every array's new chunks are mapped BEFORE the first of them is written.  Zeroing an array's chunks before the next
+    // array is mapped faulted on an R9700 (gfx1201, ROCm 7.10, about one start in two of the Compact main route): the fill of
+    // the INT8 K/V's K-scale chunk, then the map of the V-scale chunk right next to it, and the first write there hit an
+    // unmapped page (amdgpu page fault, shader write) although hipMemMap and hipMemSetAccess had returned success - in 18 of
+    // 18 traced failures exactly that chunk.  A synchronize between the map and the fill did not help (4 of 10 starts still
+    // failed), mapping the whole pool first did (20 of 20).  The surfacing error is the next pool's hipMemAddressReserve
+    // ("an illegal memory access") or session_init's zeroing.
+    std::vector<int64_t> fresh;
+    bool mapped_all = true;
+    for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
+        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
+        const size_t had = fresh.size();
+        for (int64_t c = c0; c < c1; ++c)
+            if (!p.range.mapped(c)) fresh.push_back(c);
+        if (fresh.size() == had) continue;
+        if (!p.range.map_range(c0, c1, take)) {
+            std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
+                         fresh.size() - had);
+            mapped_all = false;
+        }
+    }
+    // what the chunks held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is - also the
+    // ones a failed map left mapped, which a later grow no longer counts as new
+    for (const int64_t c : fresh)
+        if (p.range.mapped(c) && cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+            std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return false;
+        }
+    return mapped_all;
+#else
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
@@ -695,6 +726,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
             }
     }
     return true;
+#endif
 }
 }  // namespace
 
@@ -780,15 +812,29 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
-uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
-    if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
+// Sizing and binding must agree without mutating the target's flags while
+// allocating an MTP layer. In particular, K8V4 always drafts in INT8.
+using strata::kernels::KvExtFormat;
+KvExtFormat pool_format(KvPoolRole role, int64_t ring_cells) {
+    if (role == KvPoolRole::Draft && qsa_kv_extended()) {
+        const auto* traits = kv_ext_traits(qsa_extended_policy().format);
+        if (traits) return traits->draft_format;
+    }
+    if (g_kv_hybrid)
+        return role == KvPoolRole::Draft || ring_cells > 0 ? KvExtFormat::Int8 : KvExtFormat::K8V4;
+    if (g_kv_q4) return KvExtFormat::Q4_0;
+    return g_kv_int8 ? KvExtFormat::Int8 : KvExtFormat::Fp16;
+}
+uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, KvExtFormat format) {
+    if (format == KvExtFormat::K8V4) {   // INT8 K (codes + scales) plus Q4_0 V
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2 +
                rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim) + 64;
     }
-    if (g_kv_q4) return (uint64_t) pages * s.page_size * strata::kernels::kv_q4_bytes_per_cell(s) + 64;
-    return int8 ? (uint64_t) pages * s.page_size * strata::kernels::kv_q8_bytes_per_cell(s) + 64
-                : (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
+    if (format == KvExtFormat::Q4_0) return (uint64_t) pages * s.page_size * strata::kernels::kv_q4_bytes_per_cell(s) + 64;
+    if (format == KvExtFormat::Int8 || format == KvExtFormat::Fp8)
+        return (uint64_t) pages * s.page_size * strata::kernels::kv_q8_bytes_per_cell(s) + 64;
+    return (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
 }
 }  // namespace
 
@@ -870,8 +916,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole r
         else if (!g_kv_elastic) n += (layout.k_plane_bytes + layout.v_plane_bytes);
     }
     if (!records && !(g_kv_elastic && p.mode == 0))   // the elastic K/V's pools are in their own VMM range
-        n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
-                           g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
+        n += kv_pool_bytes(s, p.slots, pool_format(role, ring_cells)) + 4 * 16;
     n += (uint64_t) p.pages * 4;                                               // page_table
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
@@ -924,15 +969,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         d.abi_version = kv_ext_abi_version;
         d.record_bytes = kv_ext_kvarn_record_bytes(format->k_bits);
     }
-    st.kv_int8 = g_kv_int8 && !g_kv_q4;
-    st.kv_q4 = g_kv_q4;
-    // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
-    // mtp.cpp). A streamed one keeps its host copy in the same three runs (kv_stream.cu, kKvHybrid).
-    if (g_kv_hybrid && ring_cells <= 0) {
-        st.kv_hybrid = true;
-        st.kv_int8 = false;
-        st.kv_q4 = false;
-    }
+    const auto storage = pool_format(role, ring_cells);
+    st.kv_int8 = storage == KvExtFormat::Int8 || storage == KvExtFormat::Fp8;
+    st.kv_q4 = storage == KvExtFormat::Q4_0;
+    st.kv_hybrid = storage == KvExtFormat::K8V4;
     st.kv_rot = records || st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
@@ -1187,7 +1227,7 @@ bool qsa_extended_prepare(const QsaState& st, const float* k, const float* v, co
            kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, offset, k, v, cs, rotate) == cudaSuccess &&
            (!kv_ext_group_size(ext.binding) ||
             kvarn_seal_eligible_dev(ext.desc, ext.append, current, kKvExtKvHeads, kKvExtHeadDim, rows, cs,
-                                    static_cast<KvExtFormat>(ext.binding.format)) == cudaSuccess);
+                                    static_cast<KvExtFormat>(ext.binding.format), offset) == cudaSuccess);
 #else
     return false;
 #endif

@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace strata::kernels { struct KvExtPolicy; }
 
@@ -66,9 +67,12 @@ void add_kv_ext_fingerprint(SessionIdentityBuilder& builder, const SessionConfig
 void set_kv_ext_snapshot_config(SessionConfig& config, const kernels::KvExtPolicy& policy);
 
 bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error);
+                             int64_t upto, bool index, std::string& error, int64_t unchanged_tokens = 0,
+                             size_t* reused_bytes = nullptr);
 bool kv_ext_snapshot_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error);
+bool kv_ext_snapshot_hash(const QsaState& st, const ModelGeometry& g, int64_t upto,
+                          std::array<uint8_t, 65536>& scratch, uint64_t& hash, std::string& error);
 bool kv_ext_snapshot_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error);
 bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -76,6 +80,15 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
 bool kv_ext_snapshot_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                            int64_t upto, bool index, size_t& bytes, std::string& error);
 void kv_ext_snapshot_read_limit(SessionReadLimits& limits, size_t layer, const QsaState& st);
+// Gather once on each owning device. Candidate selection can then distinguish
+// missing history from a failed state read without re-reading every layer.
+class KvRewindBounds {
+public:
+    bool collect(const SessionState& session, std::string& error);
+    bool available(uint32_t upto) const;
+private:
+    std::vector<ExtendedKvMetadata> layers_;
+};
 bool conversation_kv_rewind_session(const SessionState& session, uint32_t upto, bool publish, std::string& error);
 
 using KvExtSnapshotPhase = std::function<void(const char*, uint64_t)>;

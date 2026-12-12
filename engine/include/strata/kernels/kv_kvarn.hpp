@@ -67,9 +67,12 @@ void fwht256_cpu_ref(const float* source, float* target);
 cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, KvExtCurrent current,
                                     uint32_t heads, uint32_t head_dim, uint32_t tail,
                                     cudaStream_t stream, KvExtFormat format = KvExtFormat::Kvarn4);
+// prepared_rows is nonzero only for a continuation of the same split window.
+// The caller already sealed that prefix on this stream, in this epoch.
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
                                    uint32_t heads, uint32_t head_dim, uint32_t max_rows,
-                                   cudaStream_t stream, KvExtFormat format = KvExtFormat::Kvarn4);
+                                   cudaStream_t stream, KvExtFormat format = KvExtFormat::Kvarn4,
+                                   uint32_t prepared_rows = 0);
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,
                                      cudaStream_t stream, KvExtFormat format, bool key = false);
 cudaError_t kvarn_seal_attributes(cudaFuncAttributes* attributes, uint32_t bits = 4);

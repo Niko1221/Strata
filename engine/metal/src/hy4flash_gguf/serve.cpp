@@ -131,7 +131,7 @@ void say_err(const std::string& what) {
 
 int run(int argc, char** argv) {
     constexpr std::string_view value_options[] = {"--prefill-chunk"};
-    if (const char* flag = unsupported_kv_side_option(argc, argv, value_options)) {
+    if (const char* flag = unsupported_kv_option(argc, argv, value_options)) {
         std::fprintf(stderr, "strata hy4_flash: %s is unavailable for this model\n", flag);
         return 2;
     }

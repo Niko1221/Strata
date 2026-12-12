@@ -34,6 +34,7 @@
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/program/kv_options.hpp"
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
@@ -5402,8 +5403,8 @@ int strata::qwen35::run(int argc, char** argv) {
                 return 2;
             }
         }
-        else if (a == "--k" || a == "--v") {
-            std::fprintf(stderr, "strata-q36: %s is unavailable for this model. Use --kv to set the cache type\n", a.c_str());
+        else if (const char* name = strata::program::extended_kv_option(a)) {
+            std::fprintf(stderr, "strata-q36: %s is unavailable for this model\n", name);
             return 2;
         }
         else if (serve_mode && a.rfind("--", 0) == 0) {

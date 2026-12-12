@@ -307,6 +307,27 @@ def files_present(cfg: dict) -> list[str]:
     return missing
 
 
+def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
+    """Apply the explicit request only to this launch, after setup and saved overrides."""
+    from strata_control import qwen4_family as q4, user_args
+    try:
+        S.extended_kv_bytes(s)
+    except ValueError as exc:
+        raise LaunchError(str(exc), code=2) from None
+    if cfg.get(q4.LOOP_CONFIG_KEY):
+        raise LaunchError("Extended KV cannot run with Loop.", "Use --loop off.", 2)
+    options = ["--max-context", str(s.context), "--kv", s.kv or "int8", "--kv-resident", "0"]
+    if s.kv_tail is not None:
+        options += ["--kv-tail", str(s.kv_tail)]
+    if s.kv_kvarn_iters is not None:
+        options += ["--kv-kvarn-iters", str(s.kv_kvarn_iters)]
+    replaced = {"--max-context", "--max-ctx", "--kv", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"}
+    for key in ("args", user_args.USER_KEY):
+        if key in cfg:
+            cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
+    cfg.setdefault("args", []).extend(options)
+
+
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     """A copy of the installed run config with this launch's context, memory format and picture choice on its engine command, so the command
     the Advanced step shows is the one these choices run (the installed config only holds the choices it was installed with). Only the command
@@ -353,6 +374,8 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         elif s.vision in ("gpu", "cpu") and "--vision" in args:
             put("--vision-device", s.vision)
         cfg["args"] = args
+        if S.extended_kv(s):
+            _extended_kv_args(cfg, s)
         return cfg
     if s.context:
         put("--context" if cfg.get("arch") == "hy4-flash" else "--max-context", str(int(s.context)))
@@ -535,6 +558,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
+        if str(backend or "").lower() == "sycl":
+            return 1                                         # Intel Arc (both .strata and GGUF): single-slot decode avoids multi-slot KV/GDN VRAM pressure on 8..32 GB cards
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
@@ -1025,6 +1050,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    if S.extended_kv(s):
+        from strata_control import qwen4_family as q4, shape_engine
+        if (cfg.get("exe") != shape_engine.reference(q4.SHAPE) or (cfg.get("backend") or "cuda") != "cuda"
+                or cfg.get("arch") != q4.ARCH or not q4.is_gguf_build(q4.build_of_config(cfg))):
+            raise LaunchError("Extended KV requires the installed CUDA Qwen4 GGUF engine.", code=2)
+        _extended_kv_args(cfg, s)
     return cfg
 
 
@@ -1305,6 +1336,9 @@ class Runner:
 
     # ---- 1. the engine
     def ensure_engine(self) -> None:
+        if S.extended_kv(self.s):
+            self.check_extended_kv_engine()
+            return
         if S.is_hy4_gguf(self.s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(self.s, self.catalog.src)
@@ -1483,6 +1517,34 @@ class Runner:
         except Exception:                                    # noqa: BLE001
             return None
 
+    def check_extended_kv_engine(self) -> None:
+        """A released engine can have the same version but no extended cache kernels."""
+        from strata_control import engine_component as ec, qwen4_family as q4, shape_engine
+        try:
+            S.extended_kv_bytes(self.s)
+        except ValueError as exc:
+            raise LaunchError(str(exc), code=2) from None
+        root = Path(self.components_dir) if self.components_dir else None
+        try:
+            engine = shape_engine.find(q4.SHAPE, root, full=True)
+            if engine.backend != "cuda":
+                raise LaunchError("Extended KV requires the CUDA Qwen4 GGUF engine.", code=2)
+            exe = engine.exe.resolve()
+            env = os.environ.copy()
+            key = "PATH" if WINDOWS else "LD_LIBRARY_PATH"
+            env[key] = os.pathsep.join(ec.package_lib_dirs(exe.parent) + ([env[key]] if env.get(key) else []))
+            result = subprocess.run([str(exe), "--kv-capabilities"], cwd=exe.parent, env=env, timeout=10,
+                                    text=True, errors="replace", capture_output=True, check=True)
+            caps = json.loads(result.stdout)
+        except (ec.EngineMissing, OSError, subprocess.SubprocessError, ValueError):
+            raise LaunchError("Could not verify extended KV support.",
+                              "Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.", 2) from None
+        kv = self.s.kv or "int8"
+        if (not isinstance(caps, dict) or caps.get("version") != 1
+                or not isinstance(caps.get("formats"), list) or kv not in caps["formats"]):
+            raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
+        self.emit("engine", f"Installed Qwen4 CUDA engine supports {kv}.", 100)
+
     def ensure_shape_engine(self, shape: str) -> None:
         """Step 1 for a model of its own shape: the engine of that shape is installed (and the feed's newer one fetched), next to the Strata engine, which is not touched."""
         import argparse
@@ -1639,7 +1701,7 @@ class Runner:
         if ctx:
             args += ["--context", str(ctx)]
         args += ["--vision", self.vision_word()]             # (Hy4-Flash: images are on by default; setup takes any word but no / none as "on")
-        if s.kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
+        if s.kv and not S.extended_kv(s) and (not self.is_native_strata_family() or self.is_qwen4()):      # extended KV is applied to the launch only
             args += ["--kv", s.kv]
         elif s.kv and self.is_inkling():
             be = None
@@ -2236,7 +2298,7 @@ class Runner:
             from strata_control import intel_app
             s = self.s
             fd = self.catalog.tables()[1].get(s.family or "", {})
-            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4(), "qwen4": self.is_qwen4()} if self.is_native_strata_family() else fd)
             return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
         except Exception:                                    # noqa: BLE001
             return False
@@ -3070,6 +3132,20 @@ class Runner:
             out.append({"profile": pid, "name": pid[7:], "port": port, "choices": self._saved_choices(pid)})
         return out
 
+    def engine_alive(self, row: dict) -> bool:
+        """Best effort, #7586: True unless the running server itself says its engine is not loaded. A crash can leave the
+        server process up with the engine gone (`/health` `loaded: false`); a launch that reuses that row would print
+        "Already serving" while no model can answer. Anything unreadable counts as alive: only a clear `loaded: false`
+        says otherwise."""
+        try:
+            import urllib.request
+            headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{row['port']}/health", headers=headers),
+                                        timeout=4) as resp:
+                return bool(json.loads(resp.read().decode("utf-8", "replace")).get("loaded", True))
+        except Exception:                                    # noqa: BLE001 - the reuse question stays as it was
+            return True
+
     def running_phrase(self, row: dict) -> str:
         """`Gyro-S is running on port 8080 with 32K` for the restart question."""
         c = row.get("choices") or {}
@@ -3104,7 +3180,9 @@ class Runner:
         own = next((r for r in running if r["profile"] == self.profile), None)
         same_port = [r for r in running if r["profile"] != self.profile and r["port"] == int(self.s.port)]
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
-        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port):
+        own_alive = self.engine_alive(own) if own else True        # #7586: a server whose engine crashed is not one to reuse
+        if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port) \
+                and own_alive:
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
@@ -3120,8 +3198,15 @@ class Runner:
         what = "; ".join(self.describe_running(r) for r in blocking)
         if not self.restart:
             if self.confirm_restart is not None:
-                if not self.confirm_restart(f"{self.running_phrase(blocking[0])}. Restart it with these settings?", "Answers in progress stop."):
+                if own and not own_alive and blocking[0] is own:
+                    asked = f"{self.running_phrase(own)}, but its engine is not running. Restart it with these settings?"
+                else:
+                    asked = f"{self.running_phrase(blocking[0])}. Restart it with these settings?"
+                if not self.confirm_restart(asked, "Answers in progress stop."):
                     raise LaunchError("Left as it is: the running model keeps serving.", "", 130)
+            elif own and not own_alive and blocking[0] is own:
+                raise LaunchError(f"{self.running_phrase(own)}, but its engine is not running (it may have crashed).",
+                                  "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
             else:
                 raise LaunchError(f"A model is already running: {what}. These choices are different.",
                                   "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
@@ -3551,7 +3636,7 @@ class Runner:
                 from strata_control import shape_engine
                 try:
                     found = shape_engine.find(shape, Path(self.components_dir) if self.components_dir else None, full=False, title=self.model_title())
-                    engine = bool(found.usable)
+                    engine = found.backend == "cuda" if S.extended_kv(s) else bool(found.usable)
                     here = [found.version] if found.installed and found.version else []
                 except engine_component.EngineIntegrityError:
                     engine, here = False, ["installed"]          # an engine is here that did not pass the check: said as such below
@@ -3595,7 +3680,9 @@ class Runner:
             room = self.room_words(gb)
             if room:
                 text += " " + room
-        if not engine and here:
+        if S.extended_kv(s):
+            text += " Extended KV needs an installed CUDA engine. Support is checked before setup."
+        elif not engine and here:
             # B03: an engine IS installed, but this plan cannot use it (its signature cannot be checked here, or it is for another card): not "missing"
             text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Strata's check on this computer, so Strata looks for a working one "
                      "first. `strata components engine` says why.")
@@ -3604,7 +3691,7 @@ class Runner:
         if intel:
             text += " For the Intel card Strata builds the model's pack from your files itself, once; it takes a few minutes and downloads nothing."
         return {"gb": gb, "parts": parts, "engine_missing": not engine and not here, "engine_usable": engine, "own_files": st.own_files, "text": text,
-                "engine_update": self.engine_update_offer()}
+                "engine_update": None if S.extended_kv(s) else self.engine_update_offer()}
 
     def engine_update_offer(self) -> dict | None:
         """A newer engine for this model's shape that the last check found (a local file, no network), with its size: the launch fetches it at its Engine step, so the Save screen lists
@@ -3880,10 +3967,27 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable file keeps the launch as it was
             return
 
+    def intel_qwen4_plan_line(self) -> str:
+        """Intel Arc only (Control 0.1.78): the line of a Qwen4 start whose drafter Intel's rules take away (Auto on an Unsloth build or a build that does not fit; Drafting MTP on a build that does not fit the card),
+        e.g. "Drafting: off (Auto: ...)" with the plain reason; "" for every other backend and when the draft layer stays (the caller's static MTP line)."""
+        try:
+            from strata_control import drafting
+            base, cfg = self.installed_state()
+            want = self.drafting_inputs(cfg or {})
+            if str(want.get("backend") or "").strip().lower() != "sycl":
+                return ""
+            sig = self.drafting_signals(cfg or {}, want)
+            decision = drafting.decide(**want, **sig)
+            return drafting.summary_line(decision) if decision.drafter == "off" else ""
+        except Exception:                                    # noqa: BLE001
+            return ""
+
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_ling32() or (self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2"):
+        if self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2":
+            return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

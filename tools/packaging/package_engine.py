@@ -307,6 +307,8 @@ def _build_machine_runpaths(staging: Path, files: list[dict]) -> list[str]:
             continue
         if elf_check.is_elf(data):
             out += [f"{f['path']}: {entry}" for entry in elf_check.bad_entries(data)]
+            if not elf_check.dynstr_mapped(data):
+                out.append(f"{f['path']}: .dynstr (DT_STRTAB) is not covered by any PT_LOAD segment (strip before patchelf, #7663)")
     return out
 
 

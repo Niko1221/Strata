@@ -109,7 +109,15 @@ static void schedule() {
     CHECK(layout.k_plane_bytes == 9139200);
     CHECK(layout.exact_row_bytes == 2048 && layout.ring_bytes == 1048576);
     CHECK(kv_ext_layout(127, 0, 128, 128, 2, 256, layout));
-    CHECK(layout.groups == 0 && layout.k_plane_bytes == 0);
+    CHECK(layout.groups == 0 && layout.k_plane_bytes == 0 && layout.v_plane_bytes == 0);
+    CHECK(layout.ring_capacity == 128);
+    for (uint32_t group : {0u, 128u}) {
+        CHECK(kv_ext_layout(32768, 32768, 128, group, 2, 256, layout));
+        CHECK(layout.groups == 0 && layout.ring_capacity == 32768 && layout.ring_bytes == 67108864);
+        CHECK(kv_ext_layout(32769, 32768, 128, group, 2, 256, layout));
+        CHECK(layout.ring_capacity == 65536);
+    }
+    CHECK(kv_ext_layout(128, 0, 128, 0, 2, 256, layout) && layout.ring_capacity == 0);
     CHECK(!kv_ext_layout(INT32_MAX, 128, 128, 128, UINT32_MAX, UINT32_MAX - 127, layout));
 
     KvExtPolicy policy{};

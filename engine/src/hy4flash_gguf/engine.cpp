@@ -579,7 +579,7 @@ int run_impl(int argc, char** argv) {
         "--prefill-repeat", "--prefix-tokens", "--stop-ids", "--tokens", "--tokens-file", "--verify-bench",
         "--verify-depth", "--verify-offsets", "--verify-probe", "--verify-reps",
     };
-    if (const char* flag = unsupported_kv_side_option(argc, argv, value_options)) {
+    if (const char* flag = unsupported_kv_option(argc, argv, value_options)) {
         std::fprintf(stderr, "hy4_flash: %s is unavailable for this model\n", flag);
         return 2;
     }

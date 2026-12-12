@@ -17,6 +17,8 @@ from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
+from strata_control.qwen4_fit import KVARN_FORMATS
+
 SCHEMA = "strata.launch/1"
 
 #: setup.py's CONTEXTS (kept here only as the fallback when the installer files are not next to this terminal).
@@ -48,7 +50,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8")
+KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8") + KVARN_FORMATS
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -177,6 +179,8 @@ class LaunchSettings:
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
+    kv_tail: int | None = None
+    kv_kvarn_iters: int | None = None
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
@@ -214,6 +218,10 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        # Keep the identity of existing presets and already running servers.
+        for key in ("kv_tail", "kv_kvarn_iters"):
+            if d[key] is None:
+                d.pop(key)
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -521,11 +529,42 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     return out
 
 
+def extended_kv(s: LaunchSettings) -> bool:
+    return getattr(s, "kv", None) in KVARN_FORMATS or getattr(s, "kv_tail", None) is not None or getattr(s, "kv_kvarn_iters", None) is not None
+
+
+def extended_kv_bytes(s: LaunchSettings) -> int:
+    """Validate a launch before setup or downloads. The engine also checks each device."""
+    from strata_control import qwen4_family, qwen4_fit
+    if s.family != QWEN4_FAMILY or not qwen4_family.is_gguf_build(s.model):
+        raise ValueError("Extended KV requires a Qwen4-35B-A3B GGUF build on CUDA.")
+    if (s.parallel or 1) > 1 or s.loop == "on":
+        raise ValueError("Extended KV requires one request at a time and Loop off.")
+    if s.kv_kvarn_iters is not None and (s.kv not in KVARN_FORMATS or s.kv_kvarn_iters not in (8, 16)):
+        raise ValueError("--kv-kvarn-iters requires KVarN and a value of 8 or 16.")
+    if s.kv_tail is not None and type(s.kv_tail) is not int:
+        raise ValueError("--kv-tail requires an integer.")
+    if s.kv not in (None, "int8", "fp8", "q4_0", "k8v4", *KVARN_FORMATS):
+        raise ValueError("Use --kv int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8 with --kv-tail.")
+    if not s.context or s.context > qwen4_fit.max_context_for(s.model):
+        raise ValueError("Extended KV requires a context within the model's supported range.")
+    if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident", "--max-context")):
+        raise ValueError("Use the launch memory and context options without duplicate --set overrides.")
+    return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail)
+
+
 def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                 cards=None) -> list[Notice]:
     """Qwen4-35B-A3B: the build and PLE table this computer gets (strata_control/qwen4_fit.py: the one table), where they live, whether the card has an engine, and a plain line for a
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
+    if extended_kv(s):
+        try:
+            size = extended_kv_bytes(s)
+        except ValueError as exc:
+            return [Notice("error", str(exc))]
+        out.append(Notice("warn", f"Experimental {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB on the GPU before scratch and draft memory.",
+                          "Requires an installed Qwen4 GGUF CUDA engine with extended KV support on SM 7.5 or newer."))
     if s.family != QWEN4_FAMILY:
         chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
@@ -533,7 +572,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         return out
     from strata_control import qwen4_family as _q4f                  # the GGUF builds: one list (qwen4_family.GGUF_BUILDS)
     if s.model in _q4f.GGUF_BUILDS:      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
-        return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
+        return out + _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
         from strata_control import qwen4_family, qwen4_fit
@@ -613,7 +652,7 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     why_hidden = qwen4_family.gsq_hidden(build, gbe)          # a GSQ-RCO build (ISTA-DASLab's GGUFs): only where the engine has the kernels for its expert types (NVIDIA / AMD, engine 0.1.76 or newer)
     if why_hidden:
         out.append(Notice("warn", why_hidden + ".", "Choose another build."))
-    if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
+    if s.kv and not extended_kv(s):                           # extended formats are checked against the actual engine
         _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
@@ -739,6 +778,10 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
+        if s.kv_tail is not None:
+            parts.append(f"--kv-tail {s.kv_tail}")
+        if s.kv_kvarn_iters is not None:
+            parts.append(f"--kv-kvarn-iters {s.kv_kvarn_iters}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
         if s.parallel:

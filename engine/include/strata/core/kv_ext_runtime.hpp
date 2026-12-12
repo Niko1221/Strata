@@ -38,7 +38,7 @@ inline constexpr KvExtFormatTraits kKvExtFormats[] = {
     {"int8",   kernels::KvExtFormat::Int8,   1, false, 0, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Int8},
     {"fp8",    kernels::KvExtFormat::Fp8,    2, false, 0, 0,   0, false, false, true,  528, 528, kernels::KvExtFormat::Fp8},
     {"q4_0",   kernels::KvExtFormat::Q4_0,   3, false, 0, 0,   0, true,  true,  false, 288, 288, kernels::KvExtFormat::Q4_0},
-    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::K8V4},
+    {"k8v4",   kernels::KvExtFormat::K8V4,   4, false, 0, 0,   0, false, true,  false, 528, 288, kernels::KvExtFormat::Int8},
     {"kvarn2", kernels::KvExtFormat::Kvarn2, 6, true,  2, 2, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
     {"kvarn3", kernels::KvExtFormat::Kvarn3, 7, true,  3, 3, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
     {"kvarn4", kernels::KvExtFormat::Kvarn4, 5, true,  4, 4, 128, true,  true,  false,   0,   0, kernels::KvExtFormat::Q4_0},
@@ -138,12 +138,11 @@ void report_kv_ext_prefill_attention(bool timing);
 #if defined(STRATA_HAS_KV_EXT)
 bool prepare_extended_prompt(const QsaExtendedKv& ext, const float* k, const float* v,
                              uint16_t* k_exact, uint16_t* v_exact, const int32_t* steps,
-                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate,
-                             kernels::KvExtAppend& append, std::string& err);
+                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err);
 bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int32_t* ids,
                             const int32_t* steps, float* output, float* scratch, const kernels::QsaShapes& shape,
                             int64_t cap, int64_t batch, int64_t rows, cudaStream_t stream);
-bool commit_extended_prompt(const QsaState& st, kernels::KvExtAppend append,
+bool commit_extended_prompt(const QsaState& st, uint32_t rows,
                             const uint16_t* k, const uint16_t* v, cudaStream_t stream);
 #endif
 

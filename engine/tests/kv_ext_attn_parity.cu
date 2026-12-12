@@ -34,6 +34,12 @@ constexpr int D = 256, Q = 16 * D, KV = 2 * D, MaxCap = 2051;
 constexpr uint16_t Poison = 0x7e00;
 constexpr int Batch = 16;
 
+KvExtPromptResult expected_prompt(bool has_tc) {
+    const char* env = std::getenv("STRATA_PROMPT_ATTN_Q4");
+    if (env && std::strcmp(env, "0") == 0) return KvExtPromptResult::Disabled;
+    return has_tc ? KvExtPromptResult::Launched : KvExtPromptResult::Unsupported;
+}
+
 std::string format_name(KvExtFormat format) {
     constexpr const char* widths[] = {"kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"};
     const auto id = static_cast<uint32_t>(format);
@@ -359,10 +365,10 @@ struct Fixture {
     void compare(int n, int cap, bool has_tc, Stats& sm, Stats& mma, bool serial = false,
                  bool device_dispatch = false) {
         src.put(binding);
-        const bool launched = device_dispatch
+        const auto result = device_dispatch
             ? qsa_ext_prompt_batch(q.ptr, src.ptr, ids.ptr, cap, shapes, tc.ptr, n, nullptr)
             : qsa_ext_prompt_batch(q.ptr, src.ptr, ids.ptr, cap, shapes, tc.ptr, n, nullptr, format);
-        CHECK(launched == has_tc);
+        CHECK(result == expected_prompt(has_tc));
         if (has_tc) {
             got_tc.resize(n * Q);
             tc.get(got_tc.data(), got_tc.size());
@@ -496,6 +502,53 @@ void production_writer_parity(bool has_tc) {
     kv_set_fp8(previous_fp8);
 }
 
+// A six-bit reconstruction of the checkerboard's high code is ~65545,
+// even though every input and all three packed metadata fields are finite.
+void prompt_narrowing(Fixture& f, bool has_tc) {
+    CHECK(qsa_ext_prompt_batch(nullptr, f.src.ptr, f.ids.ptr, 1, f.shapes, f.tc.ptr, 1, nullptr)
+          == KvExtPromptResult::Error);
+    constexpr int rows = 129;
+    const auto fmt = kv_ext_kvarn_format_for_bits(6);
+    std::vector<uint16_t> extreme(rows * KV);
+    for (int r = 0; r < 128; ++r)
+        for (int d = 0; d < KV; ++d)
+            extreme[r * KV + d] = f16_from_f32((r + d) % 2 ? -65504.f : 65504.f);
+    for (int iterations : {8, 16}) for (bool key : {true, false}) {
+        f.prepare(fmt, 0, 0, rows);
+        auto desc = f.desc.get();
+        desc.iterations = iterations;
+        desc.rewind_horizon = 128;
+        f.desc.put(desc);
+        (key ? f.k.dc : f.v.dc).put(extreme);
+        const KvExtAppend append{0, rows, f.state.epoch};
+        CUDA(kvarn_seal_eligible_host(f.desc.ptr, append, {f.k.dc.ptr, f.v.dc.ptr}, 2, D, 0, nullptr, fmt));
+        CHECK(f.status.get().status == 0);
+        f.selections({127, 128}, 1, 1, false);
+        f.selected[1] = 0;
+        f.ids.put(f.selected);
+        // The SIMT path needs no narrowing. With a single cell its output
+        // is the reconstructed V itself, even above the largest finite half.
+        std::vector<float> output(2 * Q);
+        qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, 1, f.shapes, f.simt.ptr, f.scratch.ptr, 2, nullptr, fmt);
+        f.simt.get(output.data(), output.size());
+        CHECK(f.status.get().status == 0);
+        CHECK(std::all_of(output.begin(), output.end(), [](float x) { return std::isfinite(x); }));
+        if (!key) CHECK(output[Q] > 65504.f);
+        CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, 1, f.shapes, f.tc.ptr, 2, nullptr, fmt)
+              == expected_prompt(has_tc));
+        if (!has_tc) {
+            CHECK(f.status.get().status == 0);
+            continue;
+        }
+        CUDA(kv_ext_publish_host(f.desc.ptr, append, nullptr));
+        const auto state = f.status.get();
+        CHECK(state.status == static_cast<uint32_t>(KvExtStatus::NonFinite));
+        CHECK(state.committed_end == 0 && state.epoch == f.state.epoch);
+        f.tc.get(output.data(), output.size());
+        CHECK(std::all_of(output.begin(), output.end(), [](float x) { return x == 0.f; }));
+    }
+}
+
 void visibility_and_replay(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
     const int cap = 65;
     f.prepare(KvExtFormat::Kvarn4, 0, 127, 2);
@@ -515,7 +568,8 @@ void visibility_and_replay(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
     CUDA(cudaDeviceSynchronize());
     CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.simt.ptr, f.scratch.ptr, 2, stream);
-    if (has_tc) CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr, 2, stream));
+    if (has_tc) CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr, 2, stream)
+                      == KvExtPromptResult::Launched);
     CUDA(cudaStreamEndCapture(stream, &graph));
     CUDA(cudaGraphInstantiate(&replay, graph, 0));
     const auto run = [&] {
@@ -551,7 +605,8 @@ void visibility_and_replay(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
         verify_zero(f.simt);
         if (has_tc) {
             f.status.put(broken);
-            CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr, 2, nullptr));
+            CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr, 2, nullptr)
+                  == KvExtPromptResult::Launched);
             verify_zero(f.tc);
         }
     };
@@ -588,6 +643,7 @@ void parity(bool sanitizer, bool has_tc) {
     Fixture f(wrap_base + pair_rows, sanitizer ? pair_rows : 2048);
     Stats all_simt, all_mma;
     kv_ext_attn_counters_reset();
+    prompt_narrowing(f, has_tc);
     production_writer_parity(has_tc);
     for (const auto fmt : formats) {
         const bool kvarn = kv_ext_is_kvarn(static_cast<uint32_t>(fmt));
@@ -789,7 +845,7 @@ void benchmark(const cudaDeviceProp& prop, bool graph) {
             const float prefill = time_ms(8, [&] {
                 if (extended)
                     CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, Cap, f.shapes,
-                                               f.tc.ptr, N, cudaStreamPerThread, format));
+                                               f.tc.ptr, N, cudaStreamPerThread, format) == KvExtPromptResult::Launched);
                 else
                     CHECK(qsa_prompt_attn_batch(f.q.ptr, pools, f.ids.ptr, f.step.ptr, Cap, f.shapes,
                                                f.tc.ptr, N, cudaStreamPerThread));

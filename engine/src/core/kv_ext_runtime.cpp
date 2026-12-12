@@ -139,7 +139,9 @@ const char* configure_kv_ext(std::string& name, const KvExtOptions& options, int
             ? "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_ALL_PAIRS=ON)"
             : "KVarN pair was not compiled (rebuild with -DSTRATA_KVARN_K_GE_V=ON or -DSTRATA_KVARN_ALL_PAIRS=ON)";
 #endif
-    const auto legacy = found->draft_format;
+    // KVarN has no legacy target pools. For an overlay preserve the target
+    // format even when its draft uses a different representation (K8V4).
+    const auto legacy = found->is_kvarn ? found->draft_format : found->format;
     qsa_set_kv_int8(legacy == KvExtFormat::Int8 || legacy == fp8);
     qsa_set_kv_q4(legacy == KvExtFormat::Q4_0);
     qsa_set_kv_hybrid(legacy == KvExtFormat::K8V4);
@@ -278,29 +280,21 @@ void report_kv_ext_prefill_attention(bool timing) {
 #if defined(STRATA_HAS_KV_EXT)
 bool prepare_extended_prompt(const QsaExtendedKv& ext, const float* k, const float* v,
                              uint16_t* k_exact, uint16_t* v_exact, const int32_t* steps,
-                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate,
-                             strata::kernels::KvExtAppend& append, std::string& err) {
+                             uint32_t pos, uint32_t rows, cudaStream_t stream, bool rotate, std::string& err) {
     using namespace strata::kernels;
-    KvExtState state{};
     const auto& d = ext.binding;
-    // The host packer launches exactly the newly eligible groups. Read the
-    // epoch on this stream so restores and graph replays share one authority.
-    if (cudaMemcpyAsync(&state, d.state, sizeof(state), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaStreamSynchronize(stream) != cudaSuccess || state.status || state.committed_end != pos) {
-        err = "prefill: invalid extended KV state at position " + std::to_string(pos);
+    if (pos > d.max_context || !rows || rows > d.max_context - pos) {
+        err = "prefill: invalid extended KV range at position " + std::to_string(pos);
         return false;
     }
-    append = {pos, pos + rows, state.epoch};
+    // Bind the live epoch, validate the expected prompt position and stage
+    // current rows on one stream. No host readback between layers.
     const KvExtCurrent current{k_exact, v_exact};
-    const bool prepared = rotate
-        ? kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, 0, k, v, stream, true) == cudaSuccess
-        : kv_ext_stage_fp16_from_fp32(d.state, k, v, k_exact, v_exact, uint64_t{rows} * 512, stream) == cudaSuccess &&
-          kv_ext_bind_step(ext.desc, ext.append, ext.query, current, steps, rows, nullptr, 0, stream) == cudaSuccess &&
-          kv_ext_prepare_host(ext.desc, append, stream) == cudaSuccess;
-    if (!prepared ||
+    if (kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, 0,
+                              k, v, stream, rotate, pos) != cudaSuccess ||
         (kv_ext_group_size(d) &&
-         kvarn_seal_eligible_host(ext.desc, append, current, 2, 256, d.tail_tokens, stream,
-                                  static_cast<KvExtFormat>(d.format)) != cudaSuccess)) {
+         kvarn_seal_eligible_dev(ext.desc, ext.append, current, kKvExtKvHeads, kKvExtHeadDim, rows, stream,
+                                 static_cast<KvExtFormat>(d.format)) != cudaSuccess)) {
         err = "prefill: extended KV append failed";
         return false;
     }
@@ -312,7 +306,9 @@ bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int3
                             int64_t cap, int64_t batch, int64_t rows, cudaStream_t stream) {
     using namespace strata::kernels;
     const auto format = static_cast<KvExtFormat>(ext.binding.format);
-    if (qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format)) return true;
+    const auto result = qsa_ext_prompt_batch(q, ext.query, ids, cap, shape, output, rows, stream, format);
+    if (result != KvExtPromptResult::Disabled && result != KvExtPromptResult::Unsupported)
+        return result == KvExtPromptResult::Launched;
     const int64_t width = shape.n_head * shape.head_dim;
     for (int64_t first = 0; first < rows; first += batch) {
         if (kv_ext_set_query_steps(ext.query, steps + first * kStepCount, stream) != cudaSuccess) return false;
@@ -322,12 +318,13 @@ bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int3
     return true;
 }
 
-bool commit_extended_prompt(const QsaState& st, strata::kernels::KvExtAppend append,
+bool commit_extended_prompt(const QsaState& st, uint32_t rows,
                             const uint16_t* k, const uint16_t* v, cudaStream_t stream) {
     using namespace strata::kernels;
-    const auto* desc = st.extended->desc;
-    return kv_ext_commit_exact_host(desc, append, {k, v}, 512, stream) == cudaSuccess &&
-           kv_ext_publish_host(desc, append, stream) == cudaSuccess &&
+    const auto& ext = *st.extended;
+    return kv_ext_commit_exact_dev(ext.desc, ext.append, {k, v}, kKvExtKvHeads * kKvExtHeadDim, rows, stream,
+                                   ext.layout.ring_capacity) == cudaSuccess &&
+           kv_ext_publish_dev(ext.desc, ext.append, stream) == cudaSuccess &&
            qsa_extended_copy_status(st, stream);
 }
 #endif

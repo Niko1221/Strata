@@ -28,6 +28,11 @@ namespace strata::q4lite {
 using ling32::DevMat;
 using ling32::ExpertDesc;
 
+// "This matrix has data on the device".  ling32::DevMat's own conversion to bool is `p != nullptr` (the Ling engine's meaning, untouched); a Qwen4
+// stream-packed matrix (STRATA_Q4_PACK_S8) keeps only the packed copy (qp, ep) and no p, so every Qwen4 test for "is there such a matrix"
+// asks this instead.
+inline bool has_data(const DevMat& m) { return m.p != nullptr || m.qp != nullptr; }
+
 // GatedResidual (hyper-connection) of one sub-layer: hc_norm weight is the RAW checkpoint weight (the kernels apply 1 + w).
 struct HcWeights {
     const float* norm = nullptr;     // F32 [hc * D]
@@ -38,7 +43,8 @@ struct HcWeights {
 
 struct GdnLayer {
     DevMat qkv, z, out;              // S6_K [conv_dim, D], S6_K [val_dim, D], S8_K [D, val_dim]
-    const float *a = nullptr, *b = nullptr;       // fp32 [vheads, D] (BF16 on file)
+    const float *a = nullptr, *b = nullptr;          // fp32 [vheads, D] (0.2.29 default)
+    const uint16_t *a_bf16 = nullptr, *b_bf16 = nullptr; // native BF16 [vheads, D] (when STRATA_Q4_BF16_GATES / STRATA_Q4_ARCH=1)
     const float *conv = nullptr;                  // fp32 [conv_dim, conv_k]  (HF conv1d.weight [conv_dim,1,k])
     const float *A_log = nullptr, *dt_bias = nullptr, *norm = nullptr;   // [vheads], [vheads], [vdim]
 };
@@ -51,7 +57,8 @@ struct AttnLayer {
 };
 
 struct MoeLayer {
-    const float* gate = nullptr;     // fp32 [n_exp, D] (BF16 on file)
+    const float* gate = nullptr;         // fp32 [n_exp, D] (0.2.29 default)
+    const uint16_t* gate_bf16 = nullptr; // native BF16 [n_exp, D] (when STRATA_Q4_BF16_GATES / STRATA_Q4_ARCH=1)
     DevMat sh_gate, sh_up, sh_down;  // S8_K [I_shared, D] x2, [D, I_shared]
     const float* sh_gate_w = nullptr;   // fp32 [D] (BF16 [1, D] on file): sigmoid(w . x) scales the shared expert
 };
@@ -86,6 +93,13 @@ inline bool g_halo_s6_q8 = false;
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
         gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
+    if (!m.p && m.qp && m.ep) {
+        if (N <= d_gemv_nmax()) { gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s); return; }
+        if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;
+        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+        return;
+    }
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (g_halo_dense_q8 && d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f_q8_halo(m.p, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);

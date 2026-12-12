@@ -114,6 +114,22 @@ bool write_kv_ext(const SessionKvSource& layer, uint64_t end, const KvExtWriteHe
     return true;
 }
 
+static bool finite_exact_rows(const ConversationKv& image, const ExtendedKvView& view) {
+    // ConversationBuffer can split a row across segments. Read the half bits
+    // into aligned storage and skip the metadata preceding the K plane.
+    uint16_t chunk[4096];
+    for (size_t part = 2; part < 4; ++part) {
+        const auto [buffer, base] = view.part(image, part);
+        for (size_t pos = 0; pos < view.sizes[part]; pos += sizeof(chunk)) {
+            const size_t n = std::min<size_t>(sizeof(chunk), view.sizes[part] - pos);
+            if (!buffer->read(chunk, base + pos, n)) return false;
+            for (size_t i = 0; i < n / sizeof(uint16_t); ++i)
+                if ((chunk[i] & 0x7c00) == 0x7c00) return false;
+        }
+    }
+    return true;
+}
+
 bool read_kv_ext(ConversationKv& k, uint64_t end, uint32_t version, const SessionReadLimits& limits,
                  size_t layer_number, const uint64_t& remaining, const std::function<bool(void*, size_t)>& raw,
                  const std::function<bool(uint64_t&, uint64_t)>& count, const std::function<bool(const char*)>& fail) {
@@ -148,6 +164,7 @@ bool read_kv_ext(ConversationKv& k, uint64_t end, uint32_t version, const Sessio
                 return raw(p, n);
             })) return false;
     }
+    if (!finite_exact_rows(k, view)) return fail("nonfinite extended K/V exact row");
     uint64_t pooled = 0;
     const uint64_t expected = uint64_t(k.pooled_rows) * 128 * sizeof(float);
     if (!count(pooled, expected) || pooled != expected ||
@@ -208,6 +225,10 @@ void add_kv_ext_fingerprint(SessionIdentityBuilder& b, const SessionConfig& c) {
             b.u64("kv.v_bits", format->v_bits);
             b.u64("kv.v_record_bytes", kv_ext_kvarn_record_bytes(format->v_bits));
         }
+        // Older K8V4 tail sessions stored a hybrid draft instead of INT8.
+        // Bind the corrected draft only when MTP is present (-1 means absent).
+        if (format && format->format == KvExtFormat::K8V4 && c.mtp_window >= 0)
+            b.u64("kv.draft", kv_ext_traits(format->draft_format)->wire_id);
     }
 }
 
@@ -237,6 +258,34 @@ bool conversation_kv_can_restore_prefix(const ConversationKv& image, uint32_t up
            view.bind(image, view.metadata.end) && extended_prefix(view.metadata, upto, from);
 }
 
+bool KvRewindBounds::available(uint32_t upto) const {
+    uint32_t from = 0;
+    for (const auto& m : layers_) if (!extended_prefix(m, upto, from)) return false;
+    return true;
+}
+
+bool kv_ext_snapshot_hash(const QsaState& st, const ModelGeometry& g, int64_t upto,
+                          std::array<uint8_t, 65536>& scratch, uint64_t& hash, std::string& error) {
+    // Hash committed planes in wire order. The snapshot source orders wrapped
+    // exact rows and zeroes unused legacy cells. The index has its own hash.
+    SessionKvSource source;
+    if (!kv_ext_snapshot_source(source, st, g, upto, true, error)) return false;
+    SessionHasher h(hash);
+    h.update(&*source.extended, sizeof(*source.extended));
+    for (size_t part = 0; part < 4; ++part) {
+        for (size_t pos = 0; pos < source.sizes[part];) {
+            const size_t n = std::min(scratch.size(), source.sizes[part] - pos);
+            if (!source.read(part, pos, scratch.data(), n)) {
+                error = source.error();
+                return false;
+            }
+            h.update(scratch.data(), n);
+            pos += n;
+        }
+    }
+    hash = h.digest();
+    return true;
+}
 
 #if defined(STRATA_HAS_KV_EXT)
 namespace {
@@ -280,6 +329,7 @@ bool extended_validate(const ConversationKv& image, const QsaState& st, const Mo
     const auto m = extended_metadata(st, l, (uint32_t) upto, view.metadata.valid_from);
     if (std::memcmp(&m, &view.metadata, sizeof(m)) != 0)
         return extended_error(error, "image policy differs");
+    if (!finite_exact_rows(image, view)) return extended_error(error, "nonfinite exact row");
     return true;
 }
 
@@ -303,6 +353,7 @@ void standard_body_spans(std::vector<KvReadSpan>& spans, const void* pool, size_
 
 bool kv_ext_snapshot_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g, int64_t upto,
                      bool index, std::string& error) {
+    if (!st.extended) return extended_error(error, "missing snapshot binding");
     Layout l{};
     KvExtState state{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error) || !extended_state(st, state, error))
@@ -418,9 +469,34 @@ bool kv_ext_snapshot_restore(const ConversationKv& image, const QsaState& st, co
 }
 
 bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
+                             int64_t upto, bool index, std::string& error, int64_t unchanged_tokens,
+                             size_t* reused_bytes) {
     SessionKvSource source;
     if (!kv_ext_snapshot_source(source, st, g, upto, index, error)) return false;
+    std::array<size_t, 5> keep{};
+    if (unchanged_tokens) {
+        ExtendedKvView previous;
+        if (unchanged_tokens < 0 || unchanged_tokens > upto ||
+            !image.k_scale.read(&previous.metadata, 0, sizeof(previous.metadata)) ||
+            unchanged_tokens > previous.metadata.end)
+            return extended_error(error, "invalid unchanged prefix");
+        if (!extended_validate(image, st, g, previous.metadata.end, index, previous, error)) return false;
+        // Keep only complete, immutable groups or pages. Legacy scales trail
+        // the data and can move on growth. The exact ring always moves.
+        Layout prefix{};
+        const int64_t whole = unchanged_tokens / source.page_size * source.page_size;
+        if (!layout(st, g, whole, index, prefix, error)) return false;
+        if (source.extended->group) {
+            const auto m = extended_metadata(st, prefix, (uint32_t) whole, 0);
+            keep[0] = m.k_body;
+            keep[1] = m.v_body;
+        } else {
+            keep[0] = prefix.data;
+            keep[1] = prefix.value_data;
+        }
+        if (index && prefix.pooled_rows)
+            keep[4] = size_t(prefix.pooled_rows - 1) * g.idx_key_dim * sizeof(float);
+    }
     image.format = source.format; image.cells = source.cells; image.heads = source.heads;
     image.head_dim = source.head_dim; image.page_size = source.page_size;
     image.pooled_rows = source.pooled_rows; image.idx_dim = source.idx_dim;
@@ -429,11 +505,12 @@ bool kv_ext_snapshot_capture(ConversationKv& image, const QsaState& st, const Mo
     ExtendedKvView::allocate(image, view.metadata, view.sizes, source.sizes[4]);
     for (size_t part = 0; part < source.sizes.size(); ++part) {
         const auto [buffer, offset] = view.part(image, part);
-        if (!buffer->visit(offset, source.sizes[part],
+        if (!buffer->visit(offset + keep[part], source.sizes[part] - keep[part],
                 [&](uint8_t* p, size_t n, size_t at) { return source.read(part, at - offset, p, n); })) {
             error = source.error();
             return false;
         }
+        if (reused_bytes) *reused_bytes += keep[part];
     }
     return true;
 }
@@ -466,25 +543,46 @@ bool kv_ext_snapshot_validate(const ConversationKv& image, const QsaState& st, c
     return extended_validate(image, st, g, upto, index, view, error);
 }
 
-static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publish, std::string& error) {
-    KvExtState state{};
+static bool read_rewind_bounds(const QsaState& st, KvExtState& state, ExtendedKvMetadata& m, std::string& error) {
+    if (!st.extended) return extended_error(error, "binding is missing for rewind");
     if (!extended_state(st, state, error)) return false;
-    if (upto == state.committed_end) return true;
     const auto& d = st.extended->binding;
-    const uint32_t group = kv_ext_group_size(d);
-    ExtendedKvMetadata m{};
     m.end = state.committed_end;
     m.valid_from = state.tail_valid_from;
-    m.group = group;
+    m.group = kv_ext_group_size(d);
     m.tail = d.tail_tokens;
     m.rewind = d.rewind_horizon;
+    if (state.epoch == UINT32_MAX) return extended_error(error, "rewind epoch exhausted");
+    if (m.end > st.max_cells || state.sealed_until != kv_ext_sealed_until(m.end, m.tail, m.group) ||
+        m.valid_from < kv_ext_retained_lower_bound(m.end, m.tail, m.rewind, m.group) ||
+        m.valid_from > kv_ext_retained_lower_bound(m.end, m.tail, 0, m.group))
+        return extended_error(error, "invalid rewind frontier");
+    return true;
+}
+
+bool KvRewindBounds::collect(const SessionState& ss, std::string& error) {
+    for (int64_t j = 0; j < ss.owned_qsa_count; ++j) {
+        if (!ss.qsa_states) return extended_error(error, "binding is missing for rewind");
+        KvExtState state{};
+        ExtendedKvMetadata m{};
+        if (!read_rewind_bounds(ss.qsa_states[ss.qsa_ord0 + j], state, m, error)) return false;
+        layers_.push_back(m);
+    }
+    return true;
+}
+
+static bool rewind_extended_layer(const QsaState& st, uint32_t upto, bool publish, std::string& error) {
+    KvExtState state{};
+    ExtendedKvMetadata m{};
+    if (!read_rewind_bounds(st, state, m, error)) return false;
+    if (upto == state.committed_end) return true;
     uint32_t from = 0;
-    if (state.epoch == UINT32_MAX || !extended_prefix(m, upto, from))
+    if (!extended_prefix(m, upto, from))
         return extended_error(error, "checkpoint requires recycled exact rows");
     if (!publish) return true;
-    const auto sealed = kv_ext_sealed_until(upto, m.tail, group);
+    const auto sealed = kv_ext_sealed_until(upto, m.tail, m.group);
     const KvExtState next{upto, sealed, from, state.epoch + 1, upto, sealed, 0, 0};
-    return transfer(d.state, &next, sizeof(next), error);
+    return transfer(st.extended->binding.state, &next, sizeof(next), error);
 }
 
 void kv_ext_snapshot_read_limit(SessionReadLimits& limits, size_t layer, const QsaState& st) {
@@ -550,7 +648,7 @@ bool kv_ext_snapshot_rollback(const std::optional<SavedConversation>& backup, Se
 }
 #else
 bool kv_ext_snapshot_capture(ConversationKv&, const QsaState&, const ModelGeometry&,
-                             int64_t, bool, std::string& error) {
+                             int64_t, bool, std::string& error, int64_t, size_t*) {
     return extended_error(error, "requires CUDA");
 }
 bool kv_ext_snapshot_source(SessionKvSource&, const QsaState&, const ModelGeometry&,
@@ -567,6 +665,9 @@ bool kv_ext_snapshot_restore(const ConversationKv&, const QsaState&, const Model
 }
 bool kv_ext_snapshot_bytes(const ConversationKv&, const QsaState&, const ModelGeometry&,
                            int64_t, bool, size_t&, std::string& error) {
+    return extended_error(error, "requires CUDA");
+}
+bool KvRewindBounds::collect(const SessionState&, std::string& error) {
     return extended_error(error, "requires CUDA");
 }
 bool conversation_kv_rewind_session(const SessionState&, uint32_t, bool, std::string& error) {
