@@ -57,21 +57,23 @@ export async function refreshDownloads(): Promise<DownloadList> {
   emit();
   return value;
 }
+export const downloadPollDelay = (list: DownloadList): number => list.items.some(isActive) ? 1500 : 8000;
 const schedule = () => {
   if (timer) clearTimeout(timer);
   timer = null;
   if (!users || failed && !value.items.length) return;
-  timer = setTimeout(async () => { await refreshDownloads(); schedule(); }, value.active ? 1500 : 8000);
+  timer = setTimeout(async () => { await refreshDownloads(); schedule(); }, downloadPollDelay(value));
 };
 /** The background downloads, refreshed every 1.5 s while one is running and every 8 s otherwise, from any screen. */
 export function useDownloads(): DownloadList {
   const snapshot = useSyncExternalStore(cb => { listeners.add(cb); return () => { listeners.delete(cb); }; }, () => value, () => value);
+  const delay = downloadPollDelay(snapshot);
   useEffect(() => {
     users++;
     void refreshDownloads().finally(schedule);
     return () => { users--; if (!users && timer) { clearTimeout(timer); timer = null; } };
   }, []);
-  useEffect(() => { schedule(); }, [snapshot.active]);
+  useEffect(() => { schedule(); }, [delay]);
   return snapshot;
 }
 export async function downloadAction(action: 'pause' | 'resume' | 'cancel' | 'clear', id?: string): Promise<void> {
