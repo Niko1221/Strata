@@ -433,7 +433,7 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
                           int64_t unchanged_tokens, size_t* reused_bytes) {
-    if (st.extended) return kv_ext_snapshot_capture(image, st, g, upto, index, error);
+    if (st.extended) return kv_ext_snapshot_capture(image, st, g, upto, index, error, unchanged_tokens, reused_bytes);
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -729,8 +729,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         error = "conversation snapshot: prefix beyond the captured K/V";
         return false;
     }
-    if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     if (st.extended) return kv_ext_snapshot_restore(image, st, g, captured, upto, index, error);
+    if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};

@@ -22106,25 +22106,25 @@ int main(int argc, char** argv) {
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             if (strata::core::qsa_kv_extended() && resume > 0 && !from_live) {
-                auto available = [&](int64_t extent) {
-                    auto stage_available = [&](const strata::core::SessionState& owner) {
-                        std::string why;
-                        return strata::core::conversation_kv_rewind_session(owner, (uint32_t) extent, false, why);
-                    };
-                    if (!stage_available(ss)) return false;
-                    for (auto& st : stages) {
-                        const strata::core::OnDevice on(st->dev);
-                        if (!stage_available(st->ss)) return false;
-                    }
-                    return true;
-                };
-                if (!available(resume)) {
+                strata::core::KvRewindBounds bounds;
+                std::string why;
+                bool ok = bounds.collect(ss, why);
+                for (auto& st : stages) {
+                    if (!ok) break;
+                    const strata::core::OnDevice on(st->dev);
+                    ok = bounds.collect(st->ss, why);
+                }
+                if (!ok) {
+                    std::printf("ERR checking extended KV checkpoints: %s\n", why.c_str());
+                    return 1;
+                }
+                if (!bounds.available((uint32_t) resume)) {
                     const int64_t wanted = resume;
                     resume = 0;
                     for (const auto& c : checks) {
                         const auto extent = (int64_t) c.ids.size();
                         if (extent < wanted && extent > resume && c.stage_parts.size() == stages.size() &&
-                            starts_with(c.ids, c.imgs) && available(extent)) resume = extent;
+                            bounds.available((uint32_t) extent) && starts_with(c.ids, c.imgs)) resume = extent;
                     }
                     std::fprintf(stderr, "strata serve: extended KV prefix %lld needs recycled rows; replaying from %lld\n",
                                  (long long) wanted, (long long) resume);
@@ -25846,17 +25846,41 @@ int main(int argc, char** argv) {
                 };
                 const int64_t end_cell = std::min<int64_t>(((L + qs.page_size - 1) / qs.page_size) * qs.page_size,
                                                            ss.max_cells);   // = the primary state's max_cells
-                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {   // this session's owned QSA ordinals only
-                    const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+                auto hash_index = [&](const strata::core::QsaState& st) {
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
                     h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
                     h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
                                            h_pool_full);
-                    // KV streaming: the host copy is the identity layout and holds every cell
-                    for (const auto& [pool, w] : kv_arrays(st)) {
-                        h_kv = hash_cells(pool, w, 0, L, h_kv);
-                        h_stale = hash_cells(pool, w, L, end_cell, h_stale);
+                };
+                if (strata::core::qsa_kv_extended()) {
+                    std::string why;
+                    auto hash_owner = [&](const strata::core::SessionState& owner) {
+                        for (int64_t j = 0; j < owner.owned_qsa_count; ++j) {
+                            if (!owner.qsa_states) return false;
+                            const auto& st = owner.qsa_states[owner.qsa_ord0 + j];
+                            if (!strata::core::kv_ext_snapshot_hash(st, g, L, hash_buffer, h_kv, why)) return false;
+                            hash_index(st);
+                            if (!hash_ok) return false;
+                        }
+                        return true;
+                    };
+                    if (!hash_owner(ss)) hash_ok = false;
+                    for (auto& stage : stages) {
+                        if (!hash_ok) break;
+                        const strata::core::OnDevice on(stage->dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess || !hash_owner(stage->ss)) hash_ok = false;
+                    }
+                    if (!why.empty()) std::fprintf(stderr, "strata serve: state fingerprint: %s\n", why.c_str());
+                } else {
+                    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                        const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+                        hash_index(st);
+                        // KV streaming: the host copy is the identity layout and holds every cell
+                        for (const auto& [pool, w] : kv_arrays(st)) {
+                            h_kv = hash_cells(pool, w, 0, L, h_kv);
+                            h_stale = hash_cells(pool, w, L, end_cell, h_stale);
+                        }
                     }
                 }
                 uint64_t h_mtp = 1469598103934665603ull;
