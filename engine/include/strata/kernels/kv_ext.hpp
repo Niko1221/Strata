@@ -126,11 +126,14 @@ STRATA_KV_HD constexpr uint32_t kv_ext_retained_lower_bound(uint32_t end, uint32
     return kv_ext_sub(end, uint64_t{tail} + rewind);
 }
 
-STRATA_KV_HD constexpr uint64_t kv_ext_ring_capacity(uint32_t tail, uint32_t rewind, uint32_t group) {
+// Serialized images only carry the logical range. When the owning context is
+// known, bound the physical ring before rounding for mask-based addressing.
+STRATA_KV_HD constexpr uint64_t kv_ext_ring_capacity(uint32_t tail, uint32_t rewind, uint32_t group,
+                                                   uint64_t context = UINT64_MAX) {
     if (!tail && !group) return 0;
     const uint64_t rows = uint64_t{tail} + rewind + group;
     uint64_t capacity = 1;
-    while (capacity < rows) capacity <<= 1;
+    while (capacity < rows && capacity < context) capacity <<= 1;
     return capacity;
 }
 
@@ -159,7 +162,7 @@ STRATA_KV_HD constexpr bool kv_ext_layout(uint32_t context, uint32_t tail, uint3
                              layout.group_plane_bytes) ||
             !kv_ext_multiply(layout.groups, layout.group_plane_bytes, layout.record_plane_bytes)) return false;
     }
-    layout.ring_capacity = kv_ext_ring_capacity(tail, rewind, group);
+    layout.ring_capacity = kv_ext_ring_capacity(tail, rewind, group, context);
     if (layout.ring_capacity > (uint64_t{1} << 32) ||
         !kv_ext_multiply(uint64_t{heads} * dim, 4, layout.exact_row_bytes) ||
         !kv_ext_multiply(layout.ring_capacity, layout.exact_row_bytes, layout.ring_bytes)) return false;
@@ -232,7 +235,7 @@ STRATA_KV_HD constexpr KvExtPolicyError kv_ext_validate_policy(KvExtPolicy raw, 
     }
     if ((kvarn && raw.iterations != 8 && raw.iterations != 16) || (!kvarn && raw.iterations))
         return KvExtPolicyError::Iterations;
-    if (kv_ext_ring_capacity(raw.tail_tokens, raw.rewind_horizon, kvarn ? kKvExtGroupTokens : 0) >
+    if (kv_ext_ring_capacity(raw.tail_tokens, raw.rewind_horizon, kvarn ? kKvExtGroupTokens : 0, raw.max_context) >
         (uint64_t{1} << 32)) return KvExtPolicyError::Ring;
     out = raw;
     return KvExtPolicyError::None;
@@ -296,10 +299,21 @@ struct KvExtStatusSources {
     int count = 0;
 };
 cudaError_t kv_ext_collect_status(KvExtStatusSources sources, int32_t* mapped_result, cudaStream_t stream);
+// A stage's layers use disjoint storage but share the accepted prefix and step.
+struct KvExtCommitLayers {
+    const KvExtDesc* desc[KvExtStatusSources::capacity]{};
+    KvExtCurrent current[KvExtStatusSources::capacity]{};
+    int count = 0;
+};
+cudaError_t kv_ext_commit_layers(const KvExtCommitLayers& layers, const int32_t* steps,
+                                 uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
+// ring_capacity is a launch bound only. The validated range on device remains
+// authoritative and the copy loop strides across any remaining rows.
 cudaError_t kv_ext_commit_exact_host(const KvExtDesc* desc, KvExtAppend append, KvExtCurrent current,
-                                    uint32_t row_elements, cudaStream_t stream);
+                                    uint32_t row_elements, cudaStream_t stream, uint64_t ring_capacity = UINT64_MAX);
 cudaError_t kv_ext_commit_exact_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
-                                   uint32_t row_elements, uint32_t max_rows, cudaStream_t stream);
+                                   uint32_t row_elements, uint32_t max_rows, cudaStream_t stream,
+                                   uint64_t ring_capacity = UINT64_MAX);
 cudaError_t kv_ext_publish_host(const KvExtDesc* desc, KvExtAppend append, cudaStream_t stream);
 cudaError_t kv_ext_publish_dev(const KvExtDesc* desc, const KvExtAppend* append, cudaStream_t stream);
 // Save before committing; restore only a successfully saved journal for this same append

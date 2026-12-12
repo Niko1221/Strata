@@ -279,8 +279,71 @@ static void eager_append(Cache& cache, KvExtAppend append, KvExtCurrent current,
                                      cache.host.tail_tokens, stream,
                                      static_cast<KvExtFormat>(cache.host.format)));
     }
-    CUDA(kv_ext_commit_exact_host(cache.desc.ptr, append, current, stride, stream));
+    CUDA(kv_ext_commit_exact_host(cache.desc.ptr, append, current, stride, stream, cache.ring_rows));
     CUDA(kv_ext_publish_host(cache.desc.ptr, append, stream));
+}
+
+static void stage_commit_parity(const Stream& stream) {
+    // A context-sized tail needs only one physical row per position. Commit
+    // two layers in a graph, then inject a bad pending bound in the last one.
+    constexpr uint32_t end = 128;
+    Cache a(end, end, 128, 16, stream), b(end, end, 128, 0, stream, KvExtFormat::K8V4);
+    CHECK(a.ring_rows == end && b.ring_rows == end);
+    const auto k = input(end, true), v = input(end, false);
+    Buffer<uint16_t> kc(k.size()), vc(v.size());
+    kc.put(k.data(), k.size());
+    vc.put(v.data(), v.size());
+    Buffer<int32_t> step(1), accepted(1), status(1);
+    const int32_t zero = 0, keep = end - 1;
+    step.put(&zero, 1);
+    accepted.put(&keep, 1);
+    KvExtCommitLayers layers{};
+    CUDA(kv_ext_commit_layers(layers, step.ptr, end, accepted.ptr, stream));
+    layers.count = 2;
+    layers.desc[0] = a.desc.ptr;
+    layers.desc[1] = b.desc.ptr;
+    layers.current[0] = {kc.ptr, vc.ptr};
+    layers.current[1] = {vc.ptr, kc.ptr};
+    KvExtStatusSources sources{};
+    sources.count = 2;
+    sources.state[0] = a.state.ptr;
+    sources.state[1] = b.state.ptr;
+    sources.layer[0] = 3;
+    sources.layer[1] = 7;
+    stream.sync();
+    cudaGraph_t graph{};
+    cudaGraphExec_t executable{};
+    CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    CUDA(kv_ext_commit_layers(layers, step.ptr, end, accepted.ptr, stream));
+    CUDA(kv_ext_collect_status(sources, status.ptr, stream));
+    CUDA(cudaStreamEndCapture(stream, &graph));
+    CUDA(cudaGraphInstantiate(&executable, graph, 0));
+    CUDA(kv_ext_prepare_host(a.desc.ptr, {0, end, 1}, stream));
+    CUDA(kv_ext_prepare_host(b.desc.ptr, {0, end, 1}, stream));
+    CUDA(cudaGraphLaunch(executable, stream));
+    stream.sync();
+    CHECK(status.get_one() == 0);
+    verify_exact(a, k, v, keep, 2);
+    verify_exact(b, v, k, keep, 2);
+
+    CUDA(kv_ext_state_reset(a.state.ptr, stream));
+    CUDA(kv_ext_state_reset(b.state.ptr, stream));
+    CUDA(kv_ext_prepare_host(a.desc.ptr, {0, end, 3}, stream));
+    CUDA(kv_ext_prepare_host(b.desc.ptr, {0, 1, 3}, stream));
+    CUDA(kv_ext_collect_status(sources, status.ptr, stream));
+    stream.sync();
+    CHECK(status.get_one() == 0);
+    CUDA(cudaGraphLaunch(executable, stream));
+    cudaEvent_t done{};
+    CUDA(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+    CUDA(cudaEventRecord(done, stream));
+    CUDA(cudaEventSynchronize(done));
+    CHECK(status.get_one() == 8);
+    CHECK(b.state.get_one().status == static_cast<uint32_t>(KvExtStatus::InvalidAppend));
+    CHECK(b.state.get_one().committed_end == 0 && b.state.get_one().epoch == 3);
+    CUDA(cudaEventDestroy(done));
+    CUDA(cudaGraphExecDestroy(executable));
+    CUDA(cudaGraphDestroy(graph));
 }
 
 static void fused_window_parity(const Stream& stream, KvExtFormat format) {
@@ -298,7 +361,7 @@ static void fused_window_parity(const Stream& stream, KvExtFormat format) {
     // The first window commits across a seal. The second rejects the
     // suffix that would have made its provisional seal authoritative.
     for (const int32_t start : {253, 380}) {
-        Cache cache(end, 128, 128, 16, stream, format);
+        Cache cache(start + rows, 128, 128, 16, stream, format);
         eager_append(cache, {0, static_cast<uint32_t>(start), 1}, {seed_k.ptr, seed_v.ptr}, stream);
         stream.sync();
         std::vector<float> k_input(rows * stride), v_input(rows * stride);
@@ -330,10 +393,15 @@ static void fused_window_parity(const Stream& stream, KvExtFormat format) {
         }
         CUDA(kv_ext_prepare_window(cache.desc.ptr, append.ptr, query.ptr, current, steps.ptr, cut, 0,
                                    k_fp.ptr, v_fp.ptr, stream));
+        CUDA(kvarn_seal_eligible_dev(cache.desc.ptr, append.ptr, current, heads, dim, cut, stream, format));
         CUDA(kv_ext_prepare_window(cache.desc.ptr, append.ptr, query.ptr, current, steps.ptr, rows, cut,
                                    k_fp.ptr + cut * stride, v_fp.ptr + cut * stride, stream));
-        CUDA(kvarn_seal_eligible_dev(cache.desc.ptr, append.ptr, current, heads, dim, rows, stream, format));
+        CUDA(kvarn_seal_eligible_dev(cache.desc.ptr, append.ptr, current, heads, dim, rows, stream, format, cut));
         stream.sync();
+        Cache reference(start + rows, 128, 128, 16, stream, format);
+        eager_append(reference, {0, static_cast<uint32_t>(start + rows), 1}, {seed_k.ptr, seed_v.ptr}, stream);
+        stream.sync();
+        CHECK(reference.kr.get() == cache.kr.get() && reference.vr.get() == cache.vr.get());
         CHECK(query.get_one().step == steps.ptr + cut * kStepCount);
         CHECK(query.get_one().current_rows == rows);
         CHECK(std::equal(k.begin() + start * stride, k.begin() + (start + rows) * stride, current_k.get().begin()));
@@ -559,7 +627,7 @@ static void width_parity(const Stream& stream) {
         Cache device(rows, 0, 128, 16, stream, format);
         CUDA(kv_ext_prepare_dev(device.desc.ptr, params.ptr, rows, stream));
         CUDA(kvarn_seal_eligible_dev(device.desc.ptr, params.ptr, current, heads, dim, rows, stream, format));
-        CUDA(kv_ext_commit_exact_dev(device.desc.ptr, params.ptr, current, stride, rows, stream));
+        CUDA(kv_ext_commit_exact_dev(device.desc.ptr, params.ptr, current, stride, rows, stream, device.ring_rows));
         CUDA(kv_ext_publish_dev(device.desc.ptr, params.ptr, stream));
         stream.sync();
         CHECK(device.state.get_one().committed_end == rows && device.state.get_one().status == 0);
@@ -800,6 +868,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || (argc == 2 && std::strcmp(argv[1], "--sanitizer") == 0));
     width_parity(stream);
     stage_and_fwht(stream);
+    stage_commit_parity(stream);
     const bool sanitizer = argc == 2;
     for (uint32_t bits = 2; bits <= 8; ++bits) {
         const auto format = kv_ext_kvarn_format_for_bits(bits);

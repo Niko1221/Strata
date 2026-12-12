@@ -1219,7 +1219,7 @@ bool qsa_extended_prepare(const QsaState& st, const float* k, const float* v, co
            kv_ext_prepare_window(ext.desc, ext.append, ext.query, current, steps, rows, offset, k, v, cs, rotate) == cudaSuccess &&
            (!kv_ext_group_size(ext.binding) ||
             kvarn_seal_eligible_dev(ext.desc, ext.append, current, kKvExtKvHeads, kKvExtHeadDim, rows, cs,
-                                    static_cast<KvExtFormat>(ext.binding.format)) == cudaSuccess);
+                                    static_cast<KvExtFormat>(ext.binding.format), offset) == cudaSuccess);
 #else
     return false;
 #endif

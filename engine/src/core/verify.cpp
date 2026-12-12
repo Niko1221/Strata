@@ -1828,21 +1828,40 @@ bool collect_extended_status(const SessionState& ss, const ModelGeometry& g, int
     err = "verify: extended KV status collection failed";
     return false;
 }
-#endif
 
 bool commit_extended_rows(SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
                           const int32_t* step, uint32_t rows, cudaStream_t stream,
-                          const int32_t* commit, std::string& err) {
+                          const int32_t* commit, int32_t* status, bool batch, std::string& err) {
+    using namespace strata::kernels;
+    KvExtCommitLayers layers{};
+    const bool grouped = batch && status;  // mapped result implies the stage fits the layer array
     for (int64_t l = lo, qi = lo / g.qsa_interval; l < hi; ++l) {
         if (!is_qsa_layer(g, l)) continue;
         auto& layer = ss.qsa_states[qi++];
-        if (!layer.extended || !qsa_extended_commit(layer, step, rows, stream, commit)) {
+        if (!layer.extended || (grouped && layers.count >= KvExtStatusSources::capacity)) {
+            err = "verify: invalid extended KV commit layers";
+            return false;
+        }
+        if (grouped) {
+            const auto& ext = *layer.extended;
+            layers.desc[layers.count] = ext.desc;
+            layers.current[layers.count++] = {ext.k_current, ext.v_current};
+        } else if (!qsa_extended_commit(layer, step, rows, stream, commit) ||
+                   (!status && !qsa_extended_copy_status(layer, stream))) {
             err = "verify: extended KV commit failed";
             return false;
         }
     }
-    return true;
+    if (grouped && kv_ext_commit_layers(layers, step, rows, commit, stream) != cudaSuccess) {
+        err = "verify: extended KV stage commit failed";
+        return false;
+    }
+    // Publication can fail logically even when the kernel itself completed.
+    // Reuse the mapped word in stream order. The next window also sees the
+    // sticky status if it runs before an explicit wait_commit().
+    return !status || collect_extended_status(ss, g, lo, hi, status, stream, err);
 }
+#endif
 
 bool rollback_extended_indexer(const SessionState& ss, const ModelGeometry& g, int64_t lo, int64_t hi,
                                const float* tail_snap, int64_t position, cudaStream_t stream, std::string& err) {
@@ -4655,7 +4674,6 @@ bool Verifier::capture_commit(std::string& err) {
     try {
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
-        if (qsa_kv_extended()) ok = commit_extended_rows(ss, g, lb_, le_, step_, (uint32_t) MT, cs_, commit_, err);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
@@ -4665,6 +4683,11 @@ bool Verifier::capture_commit(std::string& err) {
         static const bool commit_batch = false;
 #else
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+#endif
+#if defined(STRATA_HAS_KV_EXT)
+        if (qsa_kv_extended())
+            ok = commit_extended_rows(ss, g, lb_, le_, step_, (uint32_t) MT, cs_, commit_,
+                                      m_kv_status_, commit_batch && !g_no_batch_kv, err);
 #endif
 #ifdef STRATA_WITH_LOOP
         const bool commit_loop_on = loop_adapter().loaded() && !bypass_loaded_;
@@ -6215,6 +6238,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         if ((!g_commit_async || next_ != nullptr) && !overlap_kv_commit) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+            if (!check_kv_status(err)) return false;
         } else if (!overlap_kv_commit) {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
@@ -6246,6 +6270,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             err = std::string("verify: commit: ") + cudaGetErrorString(status);
             return false;
         }
+        if (downstream_ok && !check_kv_status(err)) return false;
     }
     return downstream_ok;
 }
@@ -6270,6 +6295,7 @@ bool Verifier::wait_commit(std::string& err) {
         commit_pending_ = false;
         const cudaError_t se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        if (!check_kv_status(err)) return false;
     }
     return next_ == nullptr || next_->wait_commit(err);
 }

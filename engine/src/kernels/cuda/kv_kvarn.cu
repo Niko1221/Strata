@@ -218,6 +218,15 @@ __device__ bool load_tile(SealScratch& scratch, const uint16_t* ring, const uint
     return __syncthreads_or(invalid);
 }
 
+// The initial axes are both zero. Division by exp(0) only canonicalizes
+// signed zero. Keep the scan and reduction order identical on every pass.
+template<bool Initial>
+__device__ float scan_value(float value, float a, float b) {
+    if constexpr (Initial) return value == 0.0f ? 0.0f : value;
+    return normalized(value, a, b);
+}
+
+template<bool Initial>
 __device__ void scan_columns(SealScratch& scratch) {
     const int lane = threadIdx.x % 32;
     const int c = (threadIdx.x / 32) * tile_edge + 2 * (lane % 4);
@@ -227,8 +236,8 @@ __device__ void scan_columns(SealScratch& scratch) {
     for (int r = row_lane; r < width; r += tile_edge) {
         const float2 pair = __half22float2(tile_pair(scratch, r, c));
         const float a = scratch.a[r];
-        const float y0 = normalized(pair.x, a, b0);
-        const float y1 = normalized(pair.y, a, b1);
+        const float y0 = scan_value<Initial>(pair.x, a, b0);
+        const float y1 = scan_value<Initial>(pair.y, a, b1);
         s0 += y0;
         s1 += y1;
         ss0 += y0 * y0;
@@ -247,15 +256,16 @@ __device__ void scan_columns(SealScratch& scratch) {
     __syncthreads();
 }
 
-__device__ void scan_rows(SealScratch& scratch, bool update) {
+template<bool Initial>
+__device__ void scan_rows(SealScratch& scratch) {
     const int r = threadIdx.x / 4;
     const int word = threadIdx.x % 4;
     const float a = scratch.a[r];
     float sum = 0, squares = 0;
     for (int c = word * 2; c < width; c += tile_edge) {
         const float2 pair = __half22float2(tile_pair(scratch, r, c));
-        const float y0 = normalized(pair.x, a, scratch.b[c]);
-        const float y1 = normalized(pair.y, a, scratch.b[c + 1]);
+        const float y0 = scan_value<Initial>(pair.x, a, scratch.b[c]);
+        const float y1 = scan_value<Initial>(pair.y, a, scratch.b[c + 1]);
         sum += y0;
         sum += y1;
         squares += y0 * y0;
@@ -267,10 +277,10 @@ __device__ void scan_rows(SealScratch& scratch, bool update) {
     }
     // Each row's four lanes read a[r], then its lead lane replaces it.
     // Shuffle synchronization alone does not order these shared accesses.
-    if (update) __syncwarp();
+    if constexpr (!Initial) __syncwarp();
     if (word == 0) {
         const float deviation = sample_std(sum, squares);
-        if (update) {
+        if constexpr (!Initial) {
             const float next = update_axis(a, deviation);
             scratch.row_std[r] = deviation * codec_exp(a - next);
             scratch.a[r] = next;
@@ -416,7 +426,7 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
 
 template<int Bits>
 __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
-                                        KvExtCurrent current, uint32_t heads, uint32_t dim) {
+                                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t prepared_rows) {
     auto& state = *desc->state;
     // Read status once per CTA. A failing CTA can stop other provisional work,
     // but the decision must be uniform before any CTA-wide barrier.
@@ -426,7 +436,12 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     const uint64_t plane_tiles = uint64_t{heads} * slices;
     const uint64_t tile = blockIdx.x / 2;
     const uint64_t group = tile / plane_tiles;
-    const uint64_t start = uint64_t{state.sealed_until} + group * width;
+    // Only the split verifier explicitly supplies a sealed prefix. Never
+    // reuse pending bounds from an earlier graph replay or rejected draft.
+    const uint32_t begin = prepared_rows
+        ? kv_ext_sealed_until(append.pos0 + prepared_rows, desc->tail_tokens, width)
+        : state.sealed_until;
+    const uint64_t start = uint64_t{begin} + group * width;
     if (start >= state.pending_sealed_until || state.pending_end != append.end ||
         state.committed_end != append.pos0 || state.epoch != append.expected_epoch) return;
     __shared__ bool active;
@@ -461,8 +476,8 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     }
     __syncthreads();
     float best = CUDART_INF_F;
-    scan_columns(scratch);
-    scan_rows(scratch, false);
+    scan_columns<true>(scratch);
+    scan_rows<true>(scratch);
     select_best(scratch, best);
     for (uint32_t pass = 0; pass < desc->iterations; ++pass) {
         if (threadIdx.x < width) {
@@ -470,8 +485,8 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
             scratch.b[i] = update_axis(scratch.b[i], scratch.col_std[i]);
         }
         __syncthreads();
-        scan_rows(scratch, true);
-        scan_columns(scratch);
+        scan_rows<false>(scratch);
+        scan_columns<false>(scratch);
         select_best(scratch, best);
     }
     pack_tile(scratch, records[record_index], state, key);
@@ -493,7 +508,8 @@ __global__ void unpack_records(const KvarnRecord<Bits>* records, float* tiles, b
 }
 
 cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppend* device,
-                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream, uint32_t bits) {
+                        KvExtCurrent current, uint32_t heads, uint32_t dim, uint32_t groups, cudaStream_t stream,
+                        uint32_t bits, uint32_t prepared_rows = 0) {
     if (!desc || !heads || !dim || dim % width || bits < 2 || bits > 8) return cudaErrorInvalidValue;
     if (!groups) return cudaSuccess;
     const uint64_t per_group = 2 * uint64_t{heads} * (dim / width);
@@ -502,7 +518,7 @@ cudaError_t launch_seal(const KvExtDesc* desc, KvExtAppend host, const KvExtAppe
         per_group > SIZE_MAX / (kvarn_record_layout(width, width, bits).bytes * uint64_t{INT32_MAX / width})) return cudaErrorInvalidValue;
     return kvarn_dispatch_bits(bits, [&](auto bit) {
         kvarn_seal_group_kernel<bit.value><<<static_cast<unsigned>(grid), threads, 0, stream>>>(
-            desc, host, device, current, heads, dim);
+            desc, host, device, current, heads, dim, prepared_rows);
         return cudaGetLastError();
     });
 }
@@ -575,11 +591,12 @@ cudaError_t kvarn_seal_eligible_host(const KvExtDesc* desc, KvExtAppend append, 
 }
 
 cudaError_t kvarn_seal_eligible_dev(const KvExtDesc* desc, const KvExtAppend* append, KvExtCurrent current,
-                                   uint32_t heads, uint32_t head_dim, uint32_t max_rows, cudaStream_t stream, KvExtFormat format) {
-    if (!append) return cudaErrorInvalidValue;
-    const auto groups = static_cast<uint32_t>((uint64_t{max_rows} + width - 1) / width);
+                                   uint32_t heads, uint32_t head_dim, uint32_t max_rows, cudaStream_t stream,
+                                   KvExtFormat format, uint32_t prepared_rows) {
+    if (!append || prepared_rows > max_rows) return cudaErrorInvalidValue;
+    const auto groups = static_cast<uint32_t>((uint64_t{max_rows - prepared_rows} + width - 1) / width);
     return launch_seal(desc, {}, append, current, heads, head_dim, groups, stream,
-                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)));
+                       kv_ext_kvarn_bits(static_cast<uint32_t>(format)), prepared_rows);
 }
 
 cudaError_t kvarn_unpack_records_cuda(const void* records, uint32_t count, float* tiles,
