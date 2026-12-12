@@ -339,6 +339,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_COST_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/adapt_cost_guard.hpp",
+     "line": 76,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1285"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve adaptive tier: hold its measured cost to STRATA_ADAPT_COST_SHARE percent of the window time by cutting swaps and then lengthening the round period; 1 = resident RAM mode only, 2 = every mode; off unless set. [docs/DETAILS.md:1285]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_COST_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/adapt_cost_guard.hpp",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1285"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Percent of the window time STRATA_ADAPT_COST_GUARD lets the adaptive tier cost (default 5; a value outside (0, 50] is 5). [docs/DETAILS.md:1285]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_EVICT_SYNC",
    "backends": [
     "cuda-hip"
@@ -591,6 +651,36 @@
    "status": "default",
    "owner": "program",
    "note": "[reviewed] Pinning is on by default; the variable only picks a CPU or disables pinning (-1). [src comment: spare SMT sibling pinned by default]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_KMISS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/kmiss_tier.hpp",
+     "line": 20,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1286"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve adaptive tier: admit an expert after k misses in the last W rounds (W up to 8), as k,W; placement only; off unless set. [docs/DETAILS.md:1286]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -999,6 +1089,42 @@
    "status": "rollback",
    "owner": "program",
    "note": "[reviewed] \"STRATA_ADAPT_SIGNAL=host brings the callback back\"; v0.1.43.1 stream-order copy is the new default. [release-v0.1.43.1.md:10]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SWAPS_AUTO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13289,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/program/swap_budget.hpp",
+     "line": 17,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve adaptive tier: choose the swaps per round online in 8 to 192, starting from --adapt-swaps; off unless 1. [docs/DETAILS.md:1284]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -4292,6 +4418,36 @@
    "status": "default",
    "owner": "program",
    "note": "default 0.25 on low-VRAM cards (engine/include/strata/core/low_vram_rules.hpp:105, engine/src/program/generate.cpp:14825); 0 disables cache pinning",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CACHE_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 539,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1290"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve: the conversation cache's park and restore log lines also say the bytes moved and the GB/s; log only; off unless 1. [docs/DETAILS.md:1290]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24562,6 +24718,36 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[auto] documented for users (docs/INTEL_INT8_EXPERTS.md:26)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IDLE_ADAPT_DRAIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/idle_drain.hpp",
+     "line": 16,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1288"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve: land the adaptive round the last decode window left in flight while idle after DONE, instead of at the next request; off unless 1. [docs/DETAILS.md:1288]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46800,6 +46986,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MSG_CKPT_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 631,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1289"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve: also checkpoint a prompt read in front of its last message when it is at most N tokens and the prefix at least 8192; off unless N > 0. [docs/DETAILS.md:1289]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
@@ -60803,6 +61019,156 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 34,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1287"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve adaptive tier: add the last prompt chunk's routing to the tier's usage and run one blocking round before the first window; off unless nonzero. [docs/DETAILS.md:1287]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_MAX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 42,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1287"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_PROMPT_TAIL: the swap cap of the prompt-tail round (default no cap). [docs/DETAILS.md:1287]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_MIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 41,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1287"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_PROMPT_TAIL: prompts that read fewer tokens are left alone (default 256). [docs/DETAILS.md:1287]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_RANKS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 39,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1287"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_PROMPT_TAIL: router ranks counted per token (default 2). [docs/DETAILS.md:1287]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_TAIL_W",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/prompt_tail.hpp",
+     "line": 40,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1287"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_PROMPT_TAIL: tokens' worth added to the tier's usage (default 16). [docs/DETAILS.md:1287]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_V6",
    "backends": [
     "metal"
@@ -69269,6 +69635,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_REQ_TIMELINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/req_timeline.hpp",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1291"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve: one stderr line per request with the engine's stage times; log only; off unless 1. [docs/DETAILS.md:1291]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RESIDENT_HEADROOM_GIB",
    "backends": [
     "cuda-hip",
@@ -76100,6 +76496,36 @@
    "status": "opt-in",
    "owner": "spec",
    "note": "The suffix (prompt lookup) drafter's index: 1 = the #8211 index (8 ways, a 6-gram table, a cursor hint; about 3x the index memory), 0 = the 0.1.75.1 index (4 ways of the trigram table). Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). strata-q4-lite: on with STRATA_NV_Q4. Tests and tools: on. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SWAP_BUDGET_FIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/swap_budget.hpp",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_ADAPT_SWAPS_AUTO=1: restart the climb's clock at every request, keep the prompt-tail round out of the samples and drop a round slower than 4 times the running mean; off unless 1. [docs/DETAILS.md:1284]",
    "retire_after": "",
    "retired_in": ""
   },
