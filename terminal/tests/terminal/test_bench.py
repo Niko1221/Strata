@@ -45,7 +45,7 @@ class BenchTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         # The telemetry sampler reads the machine's real GPU on a timer; a card's first reading lands
         # between two benchmark runs and makes their reported environments differ. Use no GPU.
-        patcher = mock.patch("serve.telemetry.gpu_reader", lambda index=0, amd=False: _NoGpu())
+        patcher = mock.patch("serve.telemetry.gpu_reader", lambda index=0, family=None: _NoGpu())
         patcher.start()
         self.addCleanup(patcher.stop)
         tok = ByteTokenizer()
@@ -719,6 +719,18 @@ class BenchTests(unittest.TestCase):
         (out / "results.json").write_text(json.dumps(corrupt))
         with self.assertRaisesRegex(ProfileError, "unsupported benchmark report"):
             bench.load(out)
+
+
+class SelectedDeviceWords(unittest.TestCase):
+    """A replica run's selected devices say their engine family: cuda:0 and hip:0 are two different cards
+    (docs/REPLICAS.md), so a flat deduped index list ("0") never stands for a mixed-make run."""
+
+    def test_the_words_carry_each_devices_family(self):
+        self.assertEqual(bench._selected_words([0, 1]), "0, 1")
+        self.assertEqual(bench._selected_words([{"backend": "cuda", "index": 0}, {"backend": "hip", "index": 0}]), "cuda:0, hip:0")
+        self.assertEqual(bench._selected_words([{"index": 2}, {"backend": "", "index": 3}, {"backend": "cuda"}]), "2, 3, cuda:unavailable")
+        self.assertEqual(bench._selected_words(None), "")
+        self.assertEqual(bench._selected_words([]), "")
 
 
 if __name__ == "__main__":

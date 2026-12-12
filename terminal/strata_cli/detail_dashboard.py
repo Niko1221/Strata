@@ -13,7 +13,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from strata_cli import nav
-from strata_cli.client import card_link, complete_slots
+from strata_cli.client import card_link, card_suffix, cards_mixed, complete_slots, device_key
 from strata_cli.dashboard import (set_ascii_boxes, _rounded, _age, _current_batch_value, _current_sample,
                                   _device_role, _gib, _meter, _rate_spark, _spark,
                                   _state, _visual_pair, _visual_panel, MonitorHistory)
@@ -76,10 +76,11 @@ def _request_heading() -> Text:
     return _txt("  ID           STATE      ROUTE   PROMPT       OUT   SLOT/s   WAIT   1ST", "dim")
 
 
-def _device_lines(row: dict, *, selected: bool, topology: dict,
+def _device_lines(row: dict, *, selected: bool, topology: dict, mixed: bool,
                   history: MonitorHistory, glyphs: str, live: bool,
                   palette: dict[str, str], color: bool) -> list[Text]:
     index = row.get("index")
+    key = device_key(row)
     util = row.get("util") if live else None
     used = row.get("mem_used") if live else None
     total = row.get("mem_total") if live else None
@@ -87,14 +88,15 @@ def _device_lines(row: dict, *, selected: bool, topology: dict,
     temp = row.get("temp") if live else None
     marker = "▸" if selected else " "
     name = field(row.get("name"), 20)
-    header = _txt(f"{marker} GPU {number(index):<2}  {name}  {_device_role(index, topology):<4} "
+    header = _txt(f"{marker} GPU {number(index):<2}{card_suffix(row, mixed)}  {name}  "
+                  f"{_device_role(key, topology):<4} "
                   f"{number(util, '%'):>4}   {number(temp, 'C'):>4}   {number(power, 'W'):>5}",
                   palette["green"] if color else "")
     bars = _txt(f"  LOAD {_meter(util, 100, 14, glyphs)}   "
                 f"VRAM {_meter(used, total, 12, glyphs)}  {_gib(used)}/{_gib(total)}G",
                 palette["green"] if color else "")
-    trend = _txt(f"  RECENT {_spark(history.device_util.get(index) if live else (), glyphs, 17)}  "
-                 f"VRAM {_spark(history.device_vram.get(index) if live else (), glyphs, 15)}",
+    trend = _txt(f"  RECENT {_spark(history.device_util.get(key) if live else (), glyphs, 17)}  "
+                 f"VRAM {_spark(history.device_vram.get(key) if live else (), glyphs, 15)}",
                  "dim")
     return [header, bars, trend]
 
@@ -103,7 +105,8 @@ def _detail_lines(kind: str, row: dict, snapshot: dict, width: int,
                   live: bool) -> list[Text]:
     if kind == "device":
         topology = snapshot.get("topology") or {}
-        lines = [f"GPU {number(row.get('index'))}  {safe(row.get('name'), 40)}",
+        mixed = cards_mixed(snapshot.get("devices") or [])
+        lines = [f"GPU {number(row.get('index'))}{card_suffix(row, mixed)}  {safe(row.get('name'), 40)}",
                  f"Load {number(row.get('util') if live else None, '%')}  "
                  f"VRAM {_gib(row.get('mem_used') if live else None)}/"
                  f"{_gib(row.get('mem_total') if live else None)} GiB",
@@ -116,7 +119,7 @@ def _detail_lines(kind: str, row: dict, snapshot: dict, width: int,
                  # the link this card trained, not one card's link for the whole run (an x4 card was hidden behind
                  # an x8 card's "Gen5 x8"); "" when the server reports no link for this card
                  + (f"  Link {card_link(row)}" if card_link(row) else ""),
-                 _device_stage(topology, row.get("index"), width)]
+                 _device_stage(topology, row, width)]
     elif kind == "slot":
         lines = _slot_detail(row if live else {**row, "tok_s": None}, width)[1:]
     elif kind == "recent":
@@ -217,11 +220,12 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
         slot_lines.append(_txt(f"Slots {slot_start + 1}-{slot_start + len(slot_shown)} of {len(slot_rows)}", "dim"))
     device_lines: list[Text] = []
     device_start, device_shown = _window(devices, selected if pane == "devices" else 0, 4)
+    mixed = cards_mixed(devices)
     for i, row in enumerate(device_shown, device_start):
         index = row.get("index")
         device_lines.append(_txt(f"{'▸' if pane == 'devices' and i == selected else ' '} GPU "
-                                 f"{number(index)}  {field(row.get('name'), 18)}  "
-                                 f"{_device_role(index, topology):<4} "
+                                 f"{number(index)}{card_suffix(row, mixed)}  {field(row.get('name'), 18)}  "
+                                 f"{_device_role(device_key(row), topology):<4} "
                                  f"{number(row.get('util') if live else None, '%'):>4}  "
                                  f"{_gib(row.get('mem_used') if live else None)}/"
                                  f"{_gib(row.get('mem_total') if live else None)}G",
@@ -429,6 +433,7 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
               color: bool, palette: dict[str, str], width: int) -> Group:
     devices, topology = snapshot.get("devices") or [], snapshot.get("topology") or {}
     ram = snapshot.get("ram") or {}
+    mixed = cards_mixed(devices)
     top_h, mid_h, low_h = heights
     count = len(devices)
     watts = [row.get("power") for row in devices]
@@ -443,7 +448,7 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
     top_right = [_txt(f"HOST RAM {_gib(used)}/{_gib(total)} GiB  "
                       f"{_meter(used, total, 20, glyphs)}",
                       palette["violet"] if color else ""),
-                 _txt(f"GPU load history  {_rate_spark(history.device_util.get(devices[0].get('index')) if devices and live else (), glyphs)}",
+                 _txt(f"GPU load history  {_rate_spark(history.device_util.get(device_key(devices[0])) if devices and live else (), glyphs)}",
                       "dim"),
                  _txt("↑↓ select GPU  ·  Enter placement details", "dim")]
     # Two cards per column; selection scrolls in four-card pages.
@@ -453,7 +458,7 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
     for offset, row in enumerate(shown):
         column = columns[offset // 2]
         column.extend(_device_lines(row, selected=page + offset == selected,
-                                    topology=topology, history=history,
+                                    topology=topology, mixed=mixed, history=history,
                                     glyphs=glyphs, live=live, palette=palette,
                                     color=color))
         column.append(_txt(""))
@@ -465,9 +470,10 @@ def _hardware(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, in
     trends: list[Text] = [_txt("GPU     UTILIZATION TREND           VRAM TREND", "dim")]
     for row in devices[:max(1, low_h - 5)]:
         index = row.get("index")
-        trends.append(_txt(f"GPU {number(index):<3} "
-                           f"{_spark(history.device_util.get(index) if live else (), glyphs, 22):<23} "
-                           f"{_spark(history.device_vram.get(index) if live else (), glyphs, 18)}",
+        key = device_key(row)
+        trends.append(_txt(f"GPU {number(index):<3}{card_suffix(row, mixed)} "
+                           f"{_spark(history.device_util.get(key) if live else (), glyphs, 22):<23} "
+                           f"{_spark(history.device_vram.get(key) if live else (), glyphs, 18)}",
                            palette["green"] if color else ""))
     if not devices:
         trends.append(_txt("History unavailable", "dim"))

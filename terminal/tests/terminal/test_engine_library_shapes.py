@@ -130,3 +130,56 @@ class ShapeEngines(Base):
         self.assertIn("\n" + SHAPE + "\n", text)
         self.assertNotIn(FAMILY, text)
         self.assertNotIn("None", text)
+
+    def ctx_for(self, backend: str, target_backend: str):
+        """A context for a PC with cards of two makes; the installed shape engine package says `target_backend`."""
+        ctx = self.ctx()
+        ctx.hardware = {**self.hw, "backend": backend, "makes": ["cuda", "hip"]}
+        target = mock.Mock(backend=target_backend, version="0.1.59", root=Path("0.1.59-linux-x86_64-" + target_backend))
+        return ctx, "0.1.59-linux-x86_64-" + target_backend, target
+
+    def test_switching_to_another_makes_engine_saves_that_make_first(self):
+        # a PC with an NVIDIA and an AMD card: the chosen package is for the AMD card, so choosing it is choosing
+        # that card (the same choice `strata launch --backend amd` keeps), or a start picks the first make's engine
+        ctx, folder, target = self.ctx_for("cuda", "hip")
+        with mock.patch.object(ec, "scan", return_value=([target], [])), \
+                mock.patch.object(ec, "saved_backend", return_value="cuda"), \
+                mock.patch.object(ec, "save_backend") as saved, \
+                mock.patch.object(updater, "detect_hardware", return_value={"backend": "hip", "makes": ["cuda", "hip"]}), \
+                mock.patch.object(lib, "_use_shape_unlocked", return_value={"status": "switched", "changed": True}) as unlocked:
+            out = lib._use_shape(ctx, SHAPE, folder)
+        saved.assert_called_once_with("hip")
+        self.assertEqual(out["backend_saved"], "hip")
+        self.assertEqual(ctx.hardware["backend"], "hip")
+        unlocked.assert_called_once()
+
+    def test_a_failed_switch_leaves_the_make_as_it_was(self):
+        ctx, folder, target = self.ctx_for("cuda", "hip")
+        with mock.patch.object(ec, "scan", return_value=([target], [])), \
+                mock.patch.object(ec, "saved_backend", return_value="cuda"), \
+                mock.patch.object(ec, "save_backend") as saved, \
+                mock.patch.object(updater, "detect_hardware", return_value={"backend": "hip"}), \
+                mock.patch.object(lib, "_use_shape_unlocked", side_effect=updater.UpdateError("no", 5)):
+            with self.assertRaises(updater.UpdateError):
+                lib._use_shape(ctx, SHAPE, folder)
+        self.assertEqual([c.args[0] for c in saved.call_args_list], ["hip", "cuda"], "the make chosen before stays")
+
+    def test_an_engine_for_this_pcs_own_make_saves_nothing(self):
+        ctx, folder, target = self.ctx_for("cuda", "cuda")
+        with mock.patch.object(ec, "scan", return_value=([target], [])), \
+                mock.patch.object(ec, "save_backend") as saved, \
+                mock.patch.object(lib, "_use_shape_unlocked", return_value={"status": "switched"}) as unlocked:
+            out = lib._use_shape(ctx, SHAPE, folder)
+        saved.assert_not_called()
+        self.assertNotIn("backend_saved", out)
+        unlocked.assert_called_once()
+
+    def test_a_package_for_a_make_this_pc_does_not_have_saves_nothing(self):
+        ctx, folder, target = self.ctx_for("cuda", "hip")
+        ctx.hardware["makes"] = ["cuda"]                     # no AMD card: the switch runs as it always did, no choice is saved
+        with mock.patch.object(ec, "scan", return_value=([target], [])), \
+                mock.patch.object(ec, "save_backend") as saved, \
+                mock.patch.object(lib, "_use_shape_unlocked", return_value={"status": "switched"}):
+            out = lib._use_shape(ctx, SHAPE, folder)
+        saved.assert_not_called()
+        self.assertNotIn("backend_saved", out)

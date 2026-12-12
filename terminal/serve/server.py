@@ -3321,7 +3321,7 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
     it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
     try:
         from serve.telemetry import free_vram_mib
-        return free_vram_mib(int(index or 0), amd=amd)
+        return free_vram_mib(int(index or 0), family="hip" if amd else None)
     except Exception:                                  # noqa: BLE001
         return None
 
@@ -4286,7 +4286,7 @@ def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None
         return None
     out = {}
     for i in indices:
-        g = gpu_reader(i, amd=hip)
+        g = gpu_reader(i, family="hip" if hip else None)
         if not g.ok():
             return None
         total = g.read().get("mem_total")
@@ -5065,10 +5065,12 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1` (with replicas: any replica)."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        reads = getattr(self.engine, "reads_images", None)
+        images = reads() if callable(reads) else bool((getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and images)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5257,39 +5259,86 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    def free_vram_mib(self) -> int | None:
-        """Free VRAM on the engine's (first) GPU, from the backend's reader - NVML, the amdgpu sysfs files (#301) or
-        IOKit on macOS (Metal backend); on an integrated Intel GPU what the system can still give it (#6448) - through
-        telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
+    def _vram_cards(self) -> list[tuple]:
+        """Return the (family, index) pairs used by the free-VRAM check."""
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        backend = getattr(self, "backend", None)
+        if groups:
+            families = list(getattr(self, "replica_backends", None) or [])
+            out = []
+            for k, g in enumerate(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.extend((family, int(c)) for c in g)
+            return out
+        return [(backend, int(getattr(self, "gpu_index", 0) or 0))]
+
+    def _card_frees(self) -> list[tuple]:
+        """[(family, index, free_mib_or_None), ...] of every card the run's engines use, each read with its own
+        family through telemetry.free_vram_mib; [] when the reading fails (nothing is refused for that)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
-        except Exception:
-            return None
+            return [(family, index, free_vram_mib(index, family)) for family, index in self._vram_cards()]
+        except Exception:                                  # noqa: BLE001
+            return []
+
+    def free_vram_mib(self) -> int | None:
+        """Free VRAM on the engine's card(s), from the backend's reader - NVML, the amdgpu sysfs files (#301) or
+        IOKit on macOS (Metal backend); on an integrated Intel GPU what the system can still give it (#6448) - through
+        telemetry.free_vram_mib.  A replica run's cards are numbered per family (cuda:0 and hip:0 are two cards,
+        docs/REPLICAS.md): the free VRAM of the card with the most of them, each read with its own family.  None when
+        no card can be read (then nothing is refused)."""
+        frees = [free for _, _, free in self._card_frees() if free is not None]
+        return max(frees) if frees else None
 
     FATAL_GPU_MAX = 3            # fatal GPU errors of one engine within FATAL_GPU_WINDOW_S: after that it is not started again
     FATAL_GPU_WINDOW_S = 600.0
+
+    def _death_subjects(self) -> list[dict]:
+        """Return crash diagnostics for the standalone engine or for each dead replica."""
+        dead = getattr(self.engine, "dead_diagnostics", None)
+        if callable(dead):
+            return dead()
+        eng = self.engine
+        tail = ""
+        if hasattr(eng, "_crash_tail"):
+            try:
+                tail = str(eng._crash_tail() or "").strip()
+            except Exception:                           # noqa: BLE001 - a message about a crash never fails on reading the log
+                tail = ""
+        return [{"replica": None,
+                 "last_err": str(getattr(eng, "last_err", None) or "").strip(),
+                 "crash_tail": tail,
+                 "pid": getattr(getattr(eng, "proc", None), "pid", None),
+                 "log_path": getattr(eng, "log_path", None),
+                 "exit_code": eng.exit_code() if hasattr(eng, "exit_code") else None}]
 
     def _note_fatal_gpu_exit(self, code) -> None:
         """#4350: the engine ends itself after a fatal GPU error (the device context cannot be used again) and says so in its last
         ERR line.  The next request starts it again, like any engine death, with one plain line here; the request that was in
         flight already failed with a 503.  Three such deaths within ten minutes mean a restart will not help (a bad card, driver or
-        model state): then the server stops starting it and says so (503), until the ten minutes have passed."""
-        why = getattr(self.engine, "last_err", None) or ""
-        if "fatal GPU error" not in why:
+        model state): then the server stops starting it and says so (503), until the ten minutes have passed.  With replicas each
+        dead replica is its own subject: its own ERR line, its own process id and its own words in the message."""
+        subjects = [d for d in self._death_subjects() if "fatal GPU error" in (d.get("last_err") or "")]
+        if not subjects:
             return
-        pid = getattr(getattr(self.engine, "proc", None), "pid", None)
         seen = self.__dict__.setdefault("_fatal_gpu_pids", set())
         times = self.__dict__.setdefault("_fatal_gpu_times", [])
         now = time.time()
-        if pid not in seen:                              # one death counts once, however many requests find it dead
-            seen.add(pid)
-            times.append(now)
+        for d in subjects:
+            pid = d.get("pid")
+            if pid not in seen:                          # one death counts once, however many requests find it dead
+                seen.add(pid)
+                times.append(now)
         times[:] = [t for t in times if now - t < self.FATAL_GPU_WINDOW_S]
-        print(f"[strata] the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); the engine ended "
-              f"(exit code {code}) and is started again; the request that was running failed and can be sent again "
-              f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
+        for d in subjects:
+            why = d.get("last_err") or ""
+            who = f"replica {d['replica']}" if d.get("replica") is not None else "the engine"
+            rc = d.get("exit_code") if d.get("exit_code") is not None else code
+            print(f"[strata] the GPU reported a fatal error ({why[len('fatal GPU error:'):].strip()[:160]}); {who} ended "
+                  f"(exit code {rc}) and is started again; the request that was running failed and can be sent again "
+                  f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
         if len(times) >= self.FATAL_GPU_MAX:
+            why = subjects[-1].get("last_err") or ""
             raise EngineDied(f"the GPU reported a fatal error {len(times)} times in {self.FATAL_GPU_WINDOW_S / 60:g} minutes, so "
                              "the engine is not started again (the last: " + why[:160] + "). Check the graphics driver, the "
                              "card's temperature and power, and the log; a request after "
@@ -5301,33 +5350,33 @@ class Service:
     LAYER0_WORDS = ("layer 0 never rang", "operation not supported on global/shared address space")
 
     def _engine_last_words(self) -> str:
-        """The last error line the engine left: its own ERR line, else the end of its log since this start; '' when there is none."""
-        eng = self.engine
-        why = str(getattr(eng, "last_err", None) or "").strip()
-        if not why and hasattr(eng, "_crash_tail"):
-            try:
-                why = str(eng._crash_tail() or "").strip()
-            except Exception:                                   # noqa: BLE001 - a message about a crash never fails on reading the log
-                why = ""
-        lines = [x.strip() for x in why.splitlines() if x.strip()]
-        return lines[-1][:300] if lines else ""
+        """The last error line the engine left: its own ERR line, else the end of its log since this start; '' when there is none.
+        With replicas: the dead replica that left words, so the message quotes what actually died, not replica 0's."""
+        for d in self._death_subjects():
+            why = str(d.get("last_err") or "").strip() or str(d.get("crash_tail") or "").strip()
+            lines = [x.strip() for x in why.splitlines() if x.strip()]
+            if lines:
+                return lines[-1][:300]
+        return ""
 
     def _crash_loop_text(self, count: int, why: str) -> str:
-        eng = self.engine
-        log = getattr(eng, "log_path", None)
+        subjects = self._death_subjects()
         window = f"{self.CRASH_LOOP_WINDOW_S / 60:g} minutes"
         text = (f"The engine stopped {count} times in {window}, so it is not started again for now (restarting does not help when the same fault "
                 f"repeats). The last thing it said: {why or 'nothing (see the log)'}. ")
-        if log:
-            text += f"Its log: {log}. "
         seen = why
-        try:                                                    # the fault's own line may be above the last one
-            with open(log, "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - 16384))
-                seen += " " + f.read().decode("utf-8", "replace")
-        except (OSError, TypeError, ValueError):
-            pass
+        for d in subjects:                                     # every dead replica names its own log (a replica 1 crash is not replica 0's)
+            log = d.get("log_path")
+            if not log:
+                continue
+            text += f"Replica {d['replica']}'s log: {log}. " if d.get("replica") is not None else f"Its log: {log}. "
+            try:                                               # the fault's own line may be above the last one
+                with open(log, "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 16384))
+                    seen += " " + f.read().decode("utf-8", "replace")
+            except (OSError, TypeError, ValueError):
+                pass
         if any(w in seen for w in self.LAYER0_WORDS):
             text += ("This is the known fault of the Q8_0 tensor-core kernels (#6713, fixed in Strata 0.2.21): update to 0.2.21, or put "
                      "STRATA_HC_Q8_TC=0 and STRATA_HC_Q8_BF16TC=0 (both) in the model's run config \"env\" and start the model again. ")
@@ -5339,15 +5388,19 @@ class Service:
         dead, for ever (375 starts in five hours, nothing said). Three deaths within ten minutes mean another start will not help: then
         the server stops starting it and answers 503 with the engine's last error line, its log and, for the known Q8_0 fault, the way out.
         One death counts once however many requests find it dead; after the window it tries again. (A fatal GPU error has its own
-        counter above, with its own words.)"""
-        pid = getattr(getattr(self.engine, "proc", None), "pid", None)
+        counter above, with its own words.)  With replicas the subjects are each dead replica's own process: a replica 1
+        crash loop is counted and stopped by its own deaths, not by whichever process the calling thread happened to hold."""
+        subjects = self._death_subjects()
         seen = self.__dict__.setdefault("_crash_pids", set())
         times = self.__dict__.setdefault("_crash_times", [])
         now = time.time()
         times[:] = [t for t in times if now - t < self.CRASH_LOOP_WINDOW_S]
-        if pid is None:                                         # no process ever existed (the program is missing or cannot be run): that start already
-            return                                              # fails at once with its own plain reason ("the engine could not be started: ...")
-        if pid not in seen:
+        pids = [d.get("pid") for d in subjects]
+        if not any(p is not None for p in pids):                # no process ever existed (the program is missing or cannot be run): that start
+            return                                              # already fails at once with its own plain reason ("the engine could not be started: ...")
+        for pid in pids:
+            if pid is None or pid in seen:
+                continue
             seen.add(pid)
             times.append(now)
         if len(times) >= self.CRASH_LOOP_MAX:
@@ -5403,24 +5456,38 @@ class Service:
                 else:
                     print(f"[strata] the before_load command failed ({why}); checking the free VRAM", flush=True)
         if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
+            # One readable card that meets the free-VRAM threshold permits loading.
             free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib and self._release_orphan_encoder():
-                free = self.free_vram_mib()                      # the encoder's share is back: the card is judged without our own process (#4352)
+                free = self.free_vram_mib()                  # the encoder's share is back: the cards are judged without our own process (#4352)
             deadline = time.time() + self.vram_free_wait_s   # memory another process just gave back can take a moment
             while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
                 time.sleep(0.5)
                 free = self.free_vram_mib()
+            many = len(self._vram_cards()) > 1
+
+            def _figure():
+                if many:
+                    return ", ".join(f"{f} MiB on GPU {i} ({fam})" if f is not None
+                                     else f"GPU {i} ({fam}): no reading"
+                                     for fam, i, f in self._card_frees())
+                return f"{free} MiB of VRAM"
+
             if free is not None and free < self.min_free_vram_mib:
                 if hook_failed and not self.before_load_ignore_failure:
-                    print(f"[strata] the before_load command failed ({hook_failed}) and only {free} MiB of VRAM is "
-                          f"free (the model needs {self.min_free_vram_mib}): not loading; 503", flush=True)
-                raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
-                              f"{self.min_free_vram_mib} (min_free_vram_mib) - it stays unloaded until that is free"
+                    print(f"[strata] the before_load command failed ({hook_failed}) and only {_figure()} "
+                          f"{'are' if many else 'is'} free (the model needs {self.min_free_vram_mib}): "
+                          "not loading; 503", flush=True)
+                raise GpuBusy(f"the GPU{'s' if many else ''} {'are' if many else 'is'} in use by another program: "
+                              f"{_figure()}{'' if many else ' free'}, the model needs "
+                              f"{self.min_free_vram_mib} (min_free_vram_mib) - "
+                              + ("they stay unloaded until one of them has that much free" if many
+                                 else "it stays unloaded until that is free")
                               + (f"; the before_load command failed ({hook_failed})" if hook_failed else ""),
                               retry_after=15)
             if hook_failed and not self.before_load_ignore_failure:
-                print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
-                      "loading", flush=True)
+                print(f"[strata] the before_load command failed ({hook_failed}), but {_figure()} "
+                      f"{'are' if many else 'is'} free: loading", flush=True)
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
             print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
@@ -5671,18 +5738,62 @@ class Service:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
-                                       gpu_index=int(getattr(self, "gpu_index", 0) or 0),
-                                       gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
-            if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
+                                       gpu_cards=self._telemetry_cards())
+            engine = getattr(self, "engine", None)
+            if engine is not None and hasattr(engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
-                # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
-                def _any_gpu_busy():
-                    now = self.telemetry.snapshot()["now"]
-                    if (now.get("gpu_util") or 0) >= 10:
-                        return True
-                    return any((g.get("util") or 0) >= 10 for g in (now.get("gpus") or ()))
-                self.engine.gpu_busy = _any_gpu_busy
+                # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host
+                # sleeps). Watch each child's cards to detect progress during that child's request.
+                children = list(getattr(engine, "engines", None) or [engine])
+                for child, pairs in zip(children, self._busy_cards(engine, children)):
+                    child.gpu_busy = self._gpu_busy_of(pairs)
+
+    def _telemetry_cards(self) -> list[tuple]:
+        """Return the (family, index) pairs sampled by telemetry."""
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        backend = getattr(self, "backend", None)
+        if groups:
+            families = list(getattr(self, "replica_backends", None) or [])
+            out = []
+            for k, g in enumerate(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.extend((family, int(c)) for c in g)
+            return out
+        indices = list(getattr(self, "gpu_indices", None) or [])
+        if len(indices) > 1:
+            return [(backend, int(i)) for i in indices]
+        return [(backend, int(getattr(self, "gpu_index", 0) or 0))]
+
+    def _busy_cards(self, engine, children) -> list[list[tuple]]:
+        """Return the (family, index) pairs each child uses for its stall detector."""
+        if not hasattr(engine, "replica_view"):
+            return [self._telemetry_cards()]
+        backend = getattr(self, "backend", None)
+        groups = list(getattr(self, "replica_gpu_groups", None) or [])
+        families = list(getattr(self, "replica_backends", None) or [])
+        out = []
+        for k in range(len(children)):
+            if k < len(groups):
+                family = (families[k] if k < len(families) else None) or backend
+                out.append([(family, int(c)) for c in groups[k]])
+            else:
+                out.append(self._telemetry_cards())     # no group recorded for this replica: the run's cards
+        return out
+
+    def _gpu_busy_of(self, pairs):
+        """Build a stall-detector callback for one engine (#1317, #6473).
+
+        Use overall GPU load if any of the engine's per-card readings are missing."""
+        def busy():
+            snap = self.telemetry.snapshot()        # keeps the sampler awake while the engine is quiet (as before)
+            utils = [self.telemetry.card_util(family, index) for family, index in pairs]
+            if any((u or 0) >= 10 for u in utils):
+                return True
+            if any(u is None for u in utils):
+                now = (snap or {}).get("now") or {}
+                return (now.get("gpu_util") or 0) >= 10
+            return False
+        return busy
 
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
@@ -5829,7 +5940,7 @@ class Service:
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
-        parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        parked = self._conv_cache_state()
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
@@ -5876,7 +5987,7 @@ class Service:
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
-        cc = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        cc = self._conv_cache_state()
         rows += [
             ("strata:conversation_cache_parked", "gauge", "Conversations parked now", cc["parked"]),
             ("strata:conversation_cache_parks_total", "counter", "Conversations parked", cc["parks"]),
@@ -5887,6 +5998,47 @@ class Service:
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+
+    @staticmethod
+    def _merge_conv_states(states: list[dict]) -> dict:
+        """One conversation-cache state from every replica's log: the events and refusals add, the parked counts and
+        the bytes sum (each replica parks its own conversations), and the last event is the newest of the replicas."""
+        out = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
+               "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+               "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+        newest = None
+        for st in states:
+            for key in ("parked", "bytes", "evictions", "parks", "restores", "refused_total",
+                        "disk_files", "disk_writes", "disk_reads"):
+                out[key] += int(st.get(key) or 0)
+            out["disk_mib"] += float(st.get("disk_mib") or 0.0)
+            out["disk_cap_mib"] += float(st.get("disk_cap_mib") or 0.0)
+            out["disk_on"] = out["disk_on"] or bool(st.get("disk_on"))
+            for reason, n in (st.get("refused") or {}).items():
+                out["refused"][reason] = out["refused"].get(reason, 0) + int(n)
+            at = st.get("last_at")
+            if at is not None and (newest is None or at >= newest):
+                newest = at
+                out["last_event"], out["last_tokens"], out["last_at"] = st.get("last_event"), st.get("last_tokens"), at
+                out["last_refused"] = st.get("last_refused")
+        return out
+
+    def _conv_cache_state(self) -> dict:
+        """The conversation-cache state for /metrics and the Prometheus lines (#596): one engine's log as before; with
+        replicas, every replica's own log - each replica parks and restores in its own log, so all are read and the
+        counters added, or replicas 1..n would never be counted."""
+        engine = self.engine
+        logs = getattr(engine, "replica_logs", None)
+        if not callable(logs):
+            return self.conv_log.poll(getattr(engine, "log_path", None), getattr(engine, "log_start", None))
+        polls = self.__dict__.setdefault("_conv_logs", {})
+        states = []
+        for k, (path, start) in enumerate(logs()):
+            cl = polls.get(k)
+            if cl is None:
+                cl = polls[k] = ConvCacheLog()
+            states.append(cl.poll(path, start))
+        return self._merge_conv_states(states)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -5910,6 +6062,9 @@ class Service:
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            # replicas (opt-in): what each replica's engine is - index, family, version, VRAM, alive - beside the
+            # top-level fields, which stay replica 0's (the established contract); absent without replicas
+            **({"replicas": self.engine.replica_view()} if hasattr(self.engine, "replica_view") else {}),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
@@ -8181,20 +8336,32 @@ def make_handler(svc: Service):
                                visibility[stage["engine_ordinal"]]
                                if stage["engine_ordinal"] < len(visibility) else None}
                               for stage in reported]
-                    snapshot["topology"]["selected_devices"] = indices if replica_engines else visibility or indices
-                    replica_devices = getattr(svc, "replica_gpu_groups", []) if replica_engines else []
-                    snapshot["topology"]["replica_devices"] = [
-                        {"replica": i, "devices": list(devices)}
-                        for i, devices in enumerate(replica_devices[:16])]
+                    # Replica selections carry family and index. Ordinary runs send bare indices.
+                    families = list(getattr(svc, "replica_backends", None) or [])
+                    backend = getattr(svc, "backend", None)
+                    groups = list(getattr(svc, "replica_gpu_groups", None) or []) if replica_engines else []
+                    if replica_engines:
+                        selected = [{"backend": (families[k] if k < len(families) else None) or backend,
+                                     "index": int(card)}
+                                    for k, g in enumerate(groups) for card in g]
+                        snapshot["topology"]["selected_devices"] = selected
+                        snapshot["topology"]["replica_devices"] = [
+                            {"replica": i, "devices": [int(card) for card in g],
+                             "backend": (families[i] if i < len(families) else None) or backend}
+                            for i, g in enumerate(groups[:16])]
+                    else:
+                        snapshot["topology"]["selected_devices"] = visibility or indices
+                        snapshot["topology"]["replica_devices"] = []
                     replica_stages = []
                     for replica, child in enumerate((replica_engines or [])[:16]):
                         child_reported = (list(getattr(child, "terminal_stages", []) or [])
                                           if child.alive() else [])
                         spawn = getattr(child, "spawn", None)
                         child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
-                        configured_cards = (set(replica_devices[replica])
-                                            if replica < len(replica_devices) else set())
+                        # Interpret stage ordinals using the child's backend and visibility environment.
+                        child_family = (families[replica] if replica < len(families) else None) or backend
+                        child_visibility = visible_device_order(child_env, child_family)
+                        configured_cards = (set(groups[replica]) if replica < len(groups) else set())
                         child_stages = []
                         for stage in child_reported:
                             ordinal = stage["engine_ordinal"]
@@ -8212,11 +8379,19 @@ def make_handler(svc: Service):
                     snapshot["topology"]["source"] = "engine_start_log" if stages else None
                     snapshot["quality"]["placement"] = ("reported" if snapshot["topology"]["resolved"] else
                                                          "partial" if stages else "unavailable")
-                    present = {d.get("index") for d in snapshot["devices"]}
-                    for index in indices:
-                        if index not in present:
-                            snapshot["devices"].append({"index": index, "name": None, "mem_used": None,
-                                                        "mem_total": None, "util": None, "temp": None, "power": None})
+                    if replica_engines:
+                        present = {(d.get("backend"), d.get("index")) for d in snapshot["devices"]}
+                        for row in selected:
+                            if (row["backend"], row["index"]) not in present:
+                                snapshot["devices"].append({"index": row["index"], "backend": row["backend"],
+                                                            "name": None, "mem_used": None, "mem_total": None,
+                                                            "util": None, "temp": None, "power": None})
+                    else:
+                        present = {d.get("index") for d in snapshot["devices"]}
+                        for index in indices:
+                            if index not in present:
+                                snapshot["devices"].append({"index": index, "name": None, "mem_used": None,
+                                                            "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
             if path == "/api/requests" and svc.api_monitor:
@@ -9539,40 +9714,104 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
-def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
-    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
-    and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
+def _replica_engine(cfg: dict, i: int, rc: dict, exe: str, exe_ref, lib_dirs_base: list):
+    """Resolve a replica's executable and package library paths.
+
+    An explicit exe takes precedence. A different family resolves the primary component
+    reference for that family. HIP packages supply their own hipBLASLt tuning."""
+    spec = cfg.get("replicas")
+    entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
+    own = entry.get("exe")
+    ref = own if isinstance(own, str) and own.strip() else None
+    if ref is None and entry.get("backend"):
+        from serve import replicas as _rp
+        family = _rp._family(entry["backend"])
+        if family != _rp._family_or_none(cfg.get("backend")):
+            if not engine_component.is_reference(exe_ref):
+                raise _rp.ReplicaConfigError(f"the {family} replica needs a component engine or its own executable")
+            ref = exe_ref
+    if ref is None:
+        return exe, rc
+    if engine_component.is_reference(ref):
+        rc = {**rc, "exe": ref}
+        # Let start_replicas attach the replica number to any component resolution error.
+        exe_i = engine_component.expand(ref, rc)
+    else:
+        exe_i = ref if os.path.isabs(ref) else os.path.abspath(os.path.join(rc.get("cwd") or ".", ref))
+    rc = dict(rc, exe=exe_i, lib_dirs=[*engine_component.package_lib_dirs(Path(exe_i).parent), *(lib_dirs_base or [])])
+    if rc.get("backend") == "hip":
+        rc = hipblaslt_tuning.apply(rc, Path(exe_i).parent, say=lambda line: print(line, flush=True))
+    return exe_i, rc
+
+
+def start_replicas(cfg: dict, groups: list[list[int]], exe: str, lazy: bool, *, offline: bool = False,
+                   exe_ref=None, lib_dirs_base: list | None = None, tok=None):
+    """Resolve every child engine before starting any model load.
+
+    Start one engine per card group and return a ReplicaEngine to route requests."""
     from serve import replicas as rp
     n = len(groups)
-    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
-    print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
-          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
-          flush=True)
-    engines: list = [None] * n
+    backends = rp.replica_backends(cfg)
+    plans: list = []
     errors: list = []
-    arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
+    for i in range(n):
+        try:
+            rc = rp.replica_cfg(cfg, i, groups[i])
+            exe_i, rc = _replica_engine(cfg, i, rc, exe, exe_ref, lib_dirs_base or [])
+            extra = [*(effort_end_args(rc, exe_i, tok) or []), *loop_think_id_args(rc, exe_i, tok)]
+        except (engine_component.EngineMissing, OSError, ValueError, RuntimeError) as e:
+            errors.append((i, e))
+            continue
+        if exe_i != exe and qwen4_kind.is_qwen4(rc):         # a .strata build the other engine cannot serve (main checked the config's own engine)
+            blocked = qwen4_kind.serve_blocked(rc, exe_i)
+            if blocked:
+                errors.append((i, RuntimeError(blocked)))
+                continue
+        plans.append((i, rc, exe_i, extra))
+    if errors:
+        i, e = errors[0]
+        raise SystemExit(f"[strata] replica {i}" + (f" (the {backends[i]} engine)" if backends[i] else "") + f" cannot start: {e}")
+    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
+    if any(backends):
+        cards = ' | '.join(f"{(backends[k] or cfg.get('backend') or 'engine').upper()} on card "
+                           f"{','.join(map(str, groups[k]))}" for k in range(n))
+        print(f"[strata] {n} replicas ({cards}){' (own CPU cores each)' if cpus else ''}: requests go to the least busy "
+              f"one, a conversation back to its own", flush=True)
+    else:
+        print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
+              f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
+              flush=True)
+    engines: list = [None] * n
+    errors = []
+    # Sharing depends on the versions of the resolved engines and support for the arena flag.
+    versions = []
+    for (_, _, exe_i, _) in plans:
+        try:
+            versions.append(json.loads((Path(exe_i).parent / "BUILD.json").read_text()).get("version"))
+        except (OSError, ValueError):
+            versions.append(None)
+    arena, arena_note = rp.shared_arena_plan(cfg, n, engine_versions=versions,
+                                             strata_build=any(qwen4_kind.is_strata_build(rc) for (_, rc, _, _) in plans))
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
 
-    def one(i: int):
-        rc = rp.replica_cfg(cfg, i, groups[i])
+    def one(i: int, rc: dict, exe_i: str, extra: list):
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+            engines[i] = StrataEngine(exe_i, engine_args(rc, exe_i) + extra, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
+                                      retry_args=mtp_retry_args(rc, exe_i, extra), retry_vram_args=nodraft_retry_args(rc, exe_i, extra),
                                       inkling=inkling_kind.is_inkling(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
-    rc0 = rp.replica_cfg(cfg, 0, groups[0])
+    _, rc0, _, _ = plans[0]
     warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
     if os.environ.get("STRATA_REPLICA_START", "") == "serial":
-        for i in range(n):
-            one(i)
+        for plan in plans:
+            one(*plan)
     else:
-        ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        ts = [threading.Thread(target=one, args=plan) for plan in plans]
         for t in ts:
             t.start()
         for t in ts:
@@ -9585,8 +9824,9 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         errors.clear()
         print(f"[strata] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
               flush=True)
+        by_i = {plan[0]: plan for plan in plans}
         for i in failed:
-            one(i)
+            one(*by_i[i])
     if errors:
         for e in engines:
             if e is not None:
@@ -9599,10 +9839,12 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
             print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, lazy, offline=offline,
+                                  exe_ref=exe_ref, lib_dirs_base=lib_dirs_base, tok=tok)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
+    eng.__dict__["backends"] = [b or cfg.get("backend") for b in backends]   # each replica's engine family (for /metrics and /v1/status)
     if arena:
         eng.__dict__["arena_file"] = arena
         import atexit
@@ -9967,10 +10209,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--slot-save-path", default=None, metavar="DIR",
                     help="enable POST /slots/0?action=save|restore {\"filename\": NAME} (llama-server's API): the "
                          "conversation the engine holds, to or from DIR/NAME (also \"slot_save_path\" in the config)")
-    ap.add_argument("--replicas", type=int, default=None, metavar="N",
-                    help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
-                         "each, requests spread over them (also \"replicas\" in the config: a number, or "
-                         "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
+    ap.add_argument("--replicas", default=None, metavar="N|SPEC",
+                    help="data-parallel replicas (opt-in): N cuts the \"gpu\" list into N equal groups and runs one "
+                         "engine on each, requests spread over them; a SPEC names each replica's cards and engine "
+                         "family, e.g. cuda:0|hip:0 (entries separated by |, the family optional - 0|1 - and the cards "
+                         "of one entry comma-separated). Also \"replicas\" in the config: a number, or "
+                         "[{\"gpus\": [0], \"backend\": \"cuda\"}, {\"gpus\": [0], \"backend\": \"hip\"}] "
+                         "(docs/REPLICAS.md)")
     ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
@@ -10056,7 +10301,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
     lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
-        cfg["replicas"] = a.replicas
+        from serve import replicas as _rp
+        try:
+            cfg["replicas"] = _rp.parse_replicas_spec(a.replicas)     # a number, or "cuda:0|hip:0" (docs/REPLICAS.md)
+        except _rp.ReplicaConfigError as e:
+            ap.error(f"--replicas {e}")
     if a.split_serve is not None:
         pair = [x.strip() for x in a.split_serve.split(",")]
         if len(pair) != 2 or not all(x.isdecimal() for x in pair):
@@ -10134,6 +10383,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        from serve import replicas as rp
+        try:
+            spec = cfg.get("replicas")
+            if (isinstance(spec, list) and any(isinstance(entry, dict) and entry.get("backend") for entry in spec)
+                    and engine_component.is_reference(cfg.get("exe"))):
+                rp.first_replica_engine(cfg)
+            groups = rp.gpu_groups(cfg)
+            backends = rp.replica_backends(cfg)
+            if groups:
+                rp.check_backends(backends)               # every family the replicas name is committed here, and this PC has its cards
+        except rp.ReplicaConfigError as e:
+            raise SystemExit(f"[strata] config {e}")
+        exe_ref = cfg.get("exe")                          # the engine reference the replicas resolve per family (a plain path stays as it is)
+        lib_dirs_base = [str(d) for d in (cfg.get("lib_dirs") or [])]    # the library path from before the primary package's own folders
         cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
@@ -10175,11 +10438,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        from serve import replicas as rp
-        try:
-            groups = rp.gpu_groups(cfg)
-        except rp.ReplicaConfigError as e:
-            raise SystemExit(f"[strata] config {e}")
         if cfg.get("arch") == "hy4-flash" and groups:
             devices = [card for group in groups for card in group]
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
@@ -10233,13 +10491,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
         if groups:
-            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, lazy, offline=a.offline, exe_ref=exe_ref,
+                                    lib_dirs_base=lib_dirs_base, tok=tok)
         elif split:
             engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
         else:
             engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
-        warn_tight_ram(engine.info.get("arena_mib"))
+        arena_mibs = engine.arena_mibs() if hasattr(engine, "arena_mibs") else None
+        if arena_mibs is None:
+            warn_tight_ram(engine.info.get("arena_mib"))
+        else:                                           # replicas: every replica's arena (one copy when they share one)
+            warn_tight_ram(max(arena_mibs) if engine.__dict__.get("arena_file") and arena_mibs else sum(arena_mibs))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
         if note:                                        # #560 #516: before --open starts a browser on that card
@@ -10472,6 +10735,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
+        svc.replica_backends = backends                 # each replica's engine family (None: the config's own)
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
         svc.gpu_index = split["decode_gpu"]

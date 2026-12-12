@@ -509,5 +509,46 @@ class NeverAcquires(unittest.TestCase):
         self.assertIn("No engine for this PC", err.getvalue())
 
 
+class CachedEngineNotice(unittest.TestCase):
+    """The cached update notice belongs to the engine family it was offered for: a PC with cards of two makes keeps its
+    two engines apart, so a newer engine of the other family never silences the notice (and never inherits its comparison)."""
+
+    def write_state(self, root: Path, last: dict) -> None:
+        (root / ".updates").mkdir(parents=True, exist_ok=True)
+        (root / ".updates" / "state.json").write_text(json.dumps({"last_check": last}), encoding="utf-8")
+
+    def test_a_newer_engine_of_the_other_family_does_not_silence_the_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_package(root, version="0.1.7", backend="hip")
+            self.write_state(root, {"engine": "0.2.0", "engine_backend": "hip", "engine_installed": "0.1.7",
+                                    "control": ec.runtime_version(), "app": None})
+            self.assertEqual(ec.cached_offers(root)["engine"], "0.2.0")
+            make_package(root, version="0.3.0", backend="cuda")          # the other family's engine moves on
+            self.assertEqual(ec.cached_offers(root)["engine"], "0.2.0",
+                             "the cuda engine at 0.3.0 neither drops the hip offer nor is the version it is weighed against")
+            make_package(root, version="0.1.8", backend="hip")           # the offered family's own engine moves on
+            self.assertIsNone(ec.cached_offers(root)["engine"], "the family's own install changing drops the notice, as before")
+
+    def test_a_state_without_a_family_compares_the_newest_of_any(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_package(root, version="0.1.9", backend="cuda")
+            make_package(root, version="0.3.0", backend="hip")
+            self.write_state(root, {"engine": "0.4.0", "engine_installed": "0.3.0",
+                                    "control": ec.runtime_version(), "app": None})
+            self.assertEqual(ec.cached_offers(root)["engine"], "0.4.0")
+            self.assertEqual(ec.newest_installed_version(root), "0.3.0", "no family asked: the newest of any backend")
+            self.assertEqual(ec.newest_installed_version(root, backend="cuda"), "0.1.9")
+
+    def test_an_offer_not_newer_than_its_own_family_is_never_shown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_package(root, version="0.2.0", backend="hip")
+            self.write_state(root, {"engine": "0.2.0", "engine_backend": "hip", "engine_installed": "0.2.0",
+                                    "control": ec.runtime_version(), "app": None})
+            self.assertIsNone(ec.cached_offers(root)["engine"])
+
+
 if __name__ == "__main__":
     unittest.main()

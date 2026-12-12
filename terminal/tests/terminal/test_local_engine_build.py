@@ -1,7 +1,8 @@
 """#5114: `strata components add-build FOLDER` turns an engine built on this computer into a local, unsigned engine package. It is labelled as
 such (the engine list, doctor), it is used only because the person chose it (never picked by itself over a released engine), it can be removed
-again, and a build that does not run here (an illegal instruction on a CPU without AVX), is for another kind of card, or names no card family is
-refused with nothing written. Stub engines are shell scripts: POSIX only."""
+again, and a build that does not run here (an illegal instruction on a CPU without AVX), is for a kind of card this computer does not have, or
+names no card family is refused with nothing written. A build for another kind of card this computer does have (an AMD build beside the detected
+NVIDIA one) is accepted: the replicas run engines of several makes on one PC. Stub engines are shell scripts: POSIX only."""
 
 from __future__ import annotations
 
@@ -90,8 +91,9 @@ class AddBuild(UpdaterCase):
         self.assertEqual(cm.exception.exit_code, 5)
         self.assertFalse((self.components / "engine").exists() and any((self.components / "engine").glob("*-local")))
         other = "hip" if self.family["backend"] != "hip" else "cuda"
-        with self.assertRaises(local_engine.AddBuildError) as cm:
-            local_engine.add_build(self.components, make_build(self.root / "b2", backend=other), detected=self.family["backend"])
+        with mock.patch.object(ec, "gpu_makes_present", return_value={self.family["backend"]}):
+            with self.assertRaises(local_engine.AddBuildError) as cm:
+                local_engine.add_build(self.components, make_build(self.root / "b2", backend=other), detected=self.family["backend"])
         self.assertIn("engine", str(cm.exception))
         with self.assertRaises(local_engine.AddBuildError) as cm:
             self.add(make_build(self.root / "b3", record=False))
@@ -100,6 +102,19 @@ class AddBuild(UpdaterCase):
         empty.mkdir()
         with self.assertRaises(local_engine.AddBuildError):
             self.add(empty)
+
+    def test_a_build_for_another_card_this_pc_has_is_accepted(self):
+        # a PC with an NVIDIA and an AMD card: the AMD build runs on the AMD card, the same set serve/replicas.py's
+        # check_backends goes by (engine_component.gpu_makes_present)
+        self.install_current()
+        other = "hip" if self.family["backend"] != "hip" else "cuda"
+        archs = ["gfx1100"] if other == "hip" else ["86"]
+        with mock.patch.object(ec, "gpu_makes_present", return_value={self.family["backend"], other}):
+            out = local_engine.add_build(self.components, make_build(self.root / "b5", backend=other, archs=archs),
+                                         detected=self.family["backend"])
+        self.assertEqual(out["backend"], other)
+        self.assertEqual(out["folder"], f"0.1.61-{self.platform}-{other}-local")
+        self.assertTrue(ec.read_manifest(self.components / "engine" / out["folder"]).local)
 
     def test_the_command_and_doctor_say_it(self):
         from tests.terminal.launch_support import run_cli

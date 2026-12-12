@@ -22,7 +22,7 @@ from rich.table import Table
 from rich.text import Text
 
 from strata_cli import nav
-from strata_cli.client import card_link
+from strata_cli.client import card_link, card_suffix, cards_mixed
 from strata_cli.render import short_gpu, shares_memory          # noqa: F401 - the names stay importable from here (they live in the stdlib-only module; the Hardware tab uses shares_memory too)
 
 GIB = 2 ** 30
@@ -77,7 +77,8 @@ def _cards(hw: dict, static: dict) -> list[dict]:
     """Each graphics card's own readings when the server lists two or more (hardware.gpus); [] for one card or none: the Overview then
     draws exactly what it always drew."""
     raw = hw.get("gpus") if isinstance(hw.get("gpus"), list) else []
-    cards = [{"index": c.get("index"), "name": c.get("name"), "util": _num(c.get("util")), "mem_used": _gib(c.get("mem_used")),
+    cards = [{"index": c.get("index"), "backend": c.get("backend"),
+              "name": c.get("name"), "util": _num(c.get("util")), "mem_used": _gib(c.get("mem_used")),
               "mem_total": _gib(c.get("mem_total")), "temp": _num(c.get("temp")), "power": _num(c.get("power")),
               "power_limit": _num(c.get("power_limit")),
               # each card trains its own PCIe link, and can be capped below what the card itself can do: the tile shows
@@ -194,7 +195,7 @@ def build(metrics: dict | None) -> dict | None:
         # serve/telemetry.py pcie_bottleneck: lane rate x width, every field from that card, never a link made of two cards' numbers;
         # a card with no reading never wins); the Cards strip under it names every card's own.
         from serve.telemetry import pcie_bottleneck
-        slow = pcie_bottleneck([(c["index"], c) for c in cards])
+        slow = pcie_bottleneck([(c.get("backend"), c["index"], c) for c in cards])
         if slow is not None:
             g["pcie_gen"] = slow["gen"] if slow["gen"] is not None else slow["gen_max"]
             g["pcie_gen_max"] = slow["gen_max"]
@@ -309,12 +310,14 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
     t = Text(no_wrap=True, overflow="crop")
     t.append("Cards" + chr(10), style=f"bold {accent}")
     shown = cards[:4]
+    # a card's number is its family's own (docs/REPLICAS.md): when the run mixes families, the head names both
+    mixed = cards_mixed(shown)
     names = [short_gpu(c.get("name")) for c in shown]
     pad = min(16, max(len(n) for n in names))
     heads, tails = [], []
     for c, name in zip(shown, names):                          # the line's two text runs, the bar goes between them
         util, used, total = c["util"], c["mem_used"], c["mem_total"]
-        heads.append(f"GPU {c['index'] if c['index'] is not None else '?'}  {name[:pad]:<{pad}}  ")
+        heads.append(f"GPU {c['index'] if c['index'] is not None else '?'}{card_suffix(c, mixed)}  {name[:pad]:<{pad}}  ")
         mem = (f"{fmt(used, 1)} / {fmt(total, 0)} GB" if used is not None and total is not None else
                "shared memory" if shares_memory(c.get("name")) else "-- GB")                     # S8: no "-- GB" for a chip that has no memory of its own
         temp = f"{fmt(c['temp'])} {'C' if ascii_mode else '°C'}"

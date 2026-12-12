@@ -915,15 +915,20 @@ def check(ctx: Context, want_engine: bool = False) -> dict:
 def _last_check(ctx: Context, report: dict, control_version: str | None = None) -> dict:
     """What the feed offers that is newer than what is installed, kept for the notice a start or the app shows without touching the network
     (engine_component.cached_offers).  ``control_version``: the Control an update has just installed (the notice belongs to it, not to the one running)."""
+    offered = report["engine"]["offered"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None
+    family = (offered or {}).get("backend") or None      # the engine family the offer is for
     return {
         "at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(),
-        "engine": report["engine"]["offered"]["version"] if report["engine"]["status"] in ("available", "install") and report["engine"]["offered"] else None,
+        "engine": offered["version"] if offered else None,
+        # kept with the offer: the notice is compared against that family's own installed engine, so a newer engine of another
+        # family (a cuda+hip PC's second card) never drops it
+        "engine_backend": family,
         "app": report["app"]["offered"] if report["app"]["status"] == "available" else None,
         # the engines of model shapes (Inkling-2-Mini's): what the feed offers that is newer, with the installed version it was for (the notice is dropped when that changes)
         "shapes": {row["shape"]: {"version": row["offered"], "installed": row["installed"], "title": row["title"], "bytes": row.get("download_bytes") or 0}
                    for row in report.get("shape_engines") or [] if row["status"] == "available" and row["offered"]},
         # the versions this result is for, so a later Control, engine or app change drops the cached notice
-        "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components)}
+        "control": control_version or ec.runtime_version(), "engine_installed": ec.newest_installed_version(ctx.components, backend=family)}
 
 
 def new_stage(root: Path, prefix: str = "") -> Path:
@@ -2575,7 +2580,9 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
                                 "installed_before": _installed_before(name, ctx)})
                 failure = failure or exc
         if any(r.get("component") == "engine" and r.get("status") == "updated" for r in results):
-            state.data.get("last_check", {}).pop("engine", None)
+            last = state.data.get("last_check", {})
+            last.pop("engine", None)
+            last.pop("engine_backend", None)
         try:                                              # the feed was read for this update: what it offers that is still newer is kept for the app's one card
             now_control = next((r.get("installed_after") for r in results if r.get("component") == "control" and r.get("status") == "updated"), None)
             state.data["last_check"] = _last_check(ctx, {"engine": decide_engine(feed, ctx, state), "app": decide_app(feed, ctx),

@@ -51,10 +51,10 @@ class MonitoredGpu(unittest.TestCase):
             amd_tree(d)
             with mock.patch.object(telemetry, "SYSFS", d):
                 index = server.monitored_gpu([], {"HIP_VISIBLE_DEVICES": "1"}, "hip")
-                reader = telemetry.gpu_reader(index, amd=True)
+                reader = telemetry.gpu_reader(index, family="hip")
                 self.assertIn("R9700", reader.name())
                 self.assertEqual(reader.read()["util"], 97)
-                self.assertIn("MI50", telemetry.gpu_reader(0, amd=True).name(), "card 0 is the idle one the Monitor used to read")
+                self.assertIn("MI50", telemetry.gpu_reader(0, family="hip").name(), "card 0 is the idle one the Monitor used to read")
 
     def test_the_server_sets_its_card_through_monitored_gpu(self):
         src = Path(server.__file__).read_text(encoding="utf-8")

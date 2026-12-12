@@ -8,7 +8,7 @@ import unicodedata
 from typing import Any
 
 from strata_cli import nav
-from strata_cli.client import card_link, complete_slots
+from strata_cli.client import card_link, card_suffix, cards_mixed, complete_slots
 
 
 VIEWS = ("overview", "serving", "requests", "engine", "hardware", "logs")
@@ -244,9 +244,9 @@ def shares_memory(name: object) -> bool:
     return any(k in low for k in ("apple", "gb10", "strix halo", "8060s", "8050s", "8040s", "gfx1151"))
 
 
-def _device(row: dict, width: int) -> str:
+def _device(row: dict, width: int, mixed: bool = False) -> str:
     idx = row.get("index")
-    label = f"GPU {idx if idx is not None else '?'}"
+    label = f"GPU {idx if idx is not None else '?'}{card_suffix(row, mixed)}"
     used, total = row.get("mem_used"), row.get("mem_total")
     unified = shares_memory(row.get("name")) and used is None and total is None      # S8: no "--/--" for a chip that has no memory of its own
     mem = "shared memory" if unified else f"{number(used / 2**30 if isinstance(used, (int, float)) else None, '', 1)}/{number(total / 2**30 if isinstance(total, (int, float)) else None, ' GiB', 1)}"
@@ -263,11 +263,18 @@ def _device(row: dict, width: int) -> str:
     return _line(base + (f"  {link:>8}" if link else ""), width)
 
 
-def _device_stage(topology: dict, index: Any, width: int) -> str:
+def _device_stage(topology: dict, row: Any, width: int) -> str:
+    # a card is the (family, index) pair: cuda:0 and hip:0 are two cards (docs/REPLICAS.md), so the replica
+    # whose assignment is shown is the one whose family and index both match the selected card
+    index = row.get("index") if isinstance(row, dict) else row
+    backend = row.get("backend") if isinstance(row, dict) else None
+    backend = backend if isinstance(backend, str) else None
     if str(topology.get("mode") or "").startswith("replicas"):
-        for row in topology.get("replica_devices") or []:
-            if index in row.get("devices", []):
-                replica = row["replica"]
+        for replica_row in topology.get("replica_devices") or []:
+            replica_backend = replica_row.get("backend")
+            replica_backend = replica_backend if isinstance(replica_backend, str) else None
+            if replica_backend == backend and index in replica_row.get("devices", []):
+                replica = replica_row["replica"]
                 plan = next((entry for entry in topology.get("replica_stages") or []
                              if entry["replica"] == replica), None)
                 assigned = [stage for stage in plan["stages"] if stage.get("device_index") == index] if plan else []
@@ -275,7 +282,7 @@ def _device_stage(topology: dict, index: Any, width: int) -> str:
                     ranges = ", ".join(f"{stage['stage']}:{stage['layer_start']}-{stage['layer_end']}"
                                        for stage in assigned)
                     return _line(f"Replica R{replica} stage/layers {ranges} [engine log]", width)
-                cards = ",".join(str(device) for device in row["devices"])
+                cards = ",".join(str(device) for device in replica_row["devices"])
                 return _line(f"Replica R{replica} [configured cards {cards}; stage map unavailable]", width)
         return "Replica card assignment unavailable"
     stages = topology.get("stages") or []
@@ -338,13 +345,13 @@ def _stage_in_flight(work: dict, width: int) -> str:
     return _line(f"Stage in-flight {values} [host, {number(span, 's', 1)}, {number(age, 's', 1)} old]", width)
 
 
-def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
+def _device_detail(row: dict, topology: dict, width: int, mixed: bool = False) -> list[str]:
     used, total = row.get("mem_used"), row.get("mem_total")
     used_gib = used / 2**30 if isinstance(used, (int, float)) else None
     total_gib = total / 2**30 if isinstance(total, (int, float)) else None
     unified = shares_memory(row.get("name"))
     return ["DEVICE DETAIL  (read only)",
-            _line(f"GPU {number(row.get('index'))}   {safe(row.get('name'), 30)}", width),
+            _line(f"GPU {number(row.get('index'))}{card_suffix(row, mixed)}   {safe(row.get('name'), 30)}", width),
             _line((f"Memory shared with the computer   Util {number(row.get('util'), '%')}" if unified and used_gib is None and total_gib is None else
                    f"VRAM {number(used_gib, ' GiB', 1)} / {number(total_gib, ' GiB', 1)}   Util {number(row.get('util'), '%')}"), width),
             _line(f"Temperature {number(row.get('temp'), ' C')}   Power {number(row.get('power'), ' W')}" +
@@ -353,7 +360,7 @@ def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
                   (f" of {number(row.get('power_limit'), ' W')}" if row.get("power_limit") is not None else "") +
                   ("   PCIe not used (memory is shared)" if unified else f"   Link {card_link(row)}" if card_link(row) else ""), width),
             _line(f"Placement {safe(topology.get('mode'), 24)}; split {safe(topology.get('configured_split'), 24)}", width),
-            _device_stage(topology, row.get("index"), width)]
+            _device_stage(topology, row, width)]
 
 
 def _slot_detail(row: dict, width: int) -> list[str]:
@@ -375,6 +382,7 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
                   filter_text: str, selected: int, connect: bool = False) -> str:
     work, rates = snapshot.get("work") or {}, snapshot.get("rates") or {}
     topology, devices = snapshot.get("topology") or {}, snapshot.get("devices") or []
+    mixed = cards_mixed(devices)
     recent = snapshot.get("recent") or []
     lines += [f"Topology {safe(topology.get('mode'))}  |  Requested {number(work.get('slots_requested'))} / effective {number(work.get('slots_effective'))} slots  |  Groups {number(work.get('groups'))}",
               f"Outside slots {number(work.get('outside_slots'))}    Total output {number(rates.get('aggregate_output_tok_s'), ' tok/s', 1)} [common sample]    Disconnect cancels {number(work.get('client_disconnect_cancels'))}",
@@ -414,7 +422,7 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
             used, total = row.get("mem_used"), row.get("mem_total")
             memory = ("shared" if shares_memory(row.get("name")) and used is None and total is None else           # S8
                       f"{number(used / 2**30 if isinstance(used, (int, float)) else None, '', 1)}/{number(total / 2**30 if isinstance(total, (int, float)) else None, '', 1)}G")
-            right.append(_line(f"{'>' if i == selected else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
+            right.append(_line(f"{'>' if i == selected else ' '} GPU {number(row.get('index')):<2}{card_suffix(row, mixed)} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
     else:
         right.append("Per-device sensors unavailable")
     lines += [f"{field(left[i] if i < len(left) else '', left_width)}  {_line(right[i] if i < len(right) else '', width-left_width-2)}".rstrip()
@@ -474,6 +482,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
     rates = snapshot.get("rates") or {}
     topology = snapshot.get("topology") or {}
     devices = snapshot.get("devices") or []
+    mixed = cards_mixed(devices)
     recent = snapshot.get("recent") or []
     totals = snapshot.get("totals") or {}
     sampled = snapshot.get("sampled_at")
@@ -567,11 +576,11 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                 row = rows[index]
                 lines.append(f"{serving_pane.title()} {index + 1}/{len(rows)}")
                 if serving_pane == "devices":
-                    lines.append(_device(row, width))
+                    lines.append(_device(row, width, mixed))
                     if detail:
                         lines += [f"VRAM {number(row.get('mem_used') / 2**30 if isinstance(row.get('mem_used'), (int, float)) else None, ' GiB', 1)}",
                                   f"Util {number(row.get('util'), '%')}  Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
-                                  _device_stage(topology, row.get("index"), width)]
+                                  _device_stage(topology, row, width)]
                 else:
                     lines += [f"{safe(row.get('id') or row.get('request_id'), 12)} {safe(row.get('state'), 10)}",
                               f"slot {number(row.get('slot'))} group {number(row.get('group'))} {_request_work(row)}"]
@@ -589,10 +598,10 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
             if devices:
                 index = min(max(0, selected), len(devices) - 1)
                 row = devices[index]
-                lines += [f"Device {index + 1}/{len(devices)}", _device(row, width)]
+                lines += [f"Device {index + 1}/{len(devices)}", _device(row, width, mixed)]
                 if detail:
                     lines += [f"Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
-                              _device_stage(topology, row.get("index"), width)]
+                              _device_stage(topology, row, width)]
             else:
                 lines.append("Per-device sensors unavailable")
         elif view == "engine":
@@ -625,7 +634,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                   f"First engine token {number(recent[0].get('first_engine_token_s') if recent else None, ' s', 3)} [last completed, since queue entry]",
                   f"Completed     {number(totals.get('requests'))} [server lifetime]",
                   "", "Hardware"]
-        lines += [_device(d, width) for d in devices[:4]] or ["Per-device readings unavailable"]
+        lines += [_device(d, width, mixed) for d in devices[:4]] or ["Per-device readings unavailable"]
         lines += ["", "Recent requests (finished; identities unavailable in legacy telemetry)"]
         for i, r in enumerate(recent[:max(1, height-len(lines)-3)]):
             lines.append(_line(f"#{i+1:<3} {field(r.get('finish'), 13)} in {number(r.get('prompt_tokens')):<8} out {number(r.get('output_tokens')):<8} {number(r.get('duration_s'), ' s', 1)}", width))
@@ -680,9 +689,9 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                 index, start, end = _row_window(devices, selected, capacity)
                 lines.append(f"Devices {start + 1}-{end} of {len(devices)}  (Up/Down scroll; Enter detail)")
                 for i in range(start, end):
-                    lines.append(_line(("> " if i == index else "  ") + _device(devices[i], width - 2), width))
+                    lines.append(_line(("> " if i == index else "  ") + _device(devices[i], width - 2, mixed), width))
                 if detail:
-                    lines += _device_detail(devices[index], topology, width)
+                    lines += _device_detail(devices[index], topology, width, mixed)
             else:
                 lines.append("Per-device readings unavailable")
     elif view == "requests":

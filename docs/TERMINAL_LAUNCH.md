@@ -98,6 +98,7 @@ strata launch --show-key
 | `--mtp on\|off` | The draft layer. `off` saves about 1 GB of graphics memory and is slower. Default: on. |
 | `--drafting auto\|mtp\|dflash2\|off` | Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why. |
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
+| `--replicas N\|SPEC` | Run a full copy of the model per card group behind one address. Quote explicit groups such as `"cuda:0\|hip:0"`. See [replicas](REPLICAS.md). |
 | `--tune quick\|thorough\|skip`, `--tune-allow-small`, `--retune` | Tuning. `--retune` measures again; a model tuned before for the same choices on this computer reuses the stored result. |
 | `--set KEY=VALUE` | An advanced engine setting or `STRATA_*` variable (repeatable). Unknown names get a warning. |
 | `--pool-cores LIST` | Experimental: pin CPU workers to these logical processors, for example `2-14:2` ([DETAILS.md](DETAILS.md)). |
@@ -108,10 +109,10 @@ strata launch --show-key
 | `--yes` | No questions. It never restarts a running model. |
 | `--restart` | Stop a model that is serving other choices (or holds the port), then start these. |
 | `--open` | Open the server's web page once it serves. |
-| `--plan` | Show what would happen and exit. It lists the model, context, picture setting and what would download (0 when everything is here). |
+| `--plan` | Show the model, context, picture setting, and downloads, then exit. For a mixed-family run, it checks engine versions for each family and estimates model fit using the first replica's family. |
 | `--feed URL\|DIR` | The signed update feed. Default: `STRATA_UPDATE_FEED` or the project's. |
 | `--output human\|json` | Output format. |
-| `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). |
+| `--status`, `--stop`, `--show-key` | Show, stop, or print the key of the running launch (add `--preset NAME` to pick one). `--status` names each running launch's engine and its replica groups. |
 
 Presets are small files in `launch-presets/` beside the profiles folder. A run uses the shared profile `launch-<name>` and the shared
 tuning presets (`strata presets`), so the app sees them too.

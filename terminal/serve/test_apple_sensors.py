@@ -150,7 +150,7 @@ class AppleSensorsTest(unittest.TestCase):
         with mock.patch.object(telemetry.sys, "platform", "darwin"), \
                 mock.patch.object(telemetry, "apple_sensors", return_value="S") as sensors, \
                 mock.patch.object(telemetry, "_Amd") as amd:
-            telemetry.monitor_reader(0, amd=True)
+            telemetry.monitor_reader(0, family="hip")
             amd.assert_called_once_with(0)
             sensors.assert_not_called()                                   # a Mac that runs the AMD tests does not start the Apple calls
 

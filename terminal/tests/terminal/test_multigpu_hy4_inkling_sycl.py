@@ -128,6 +128,13 @@ class StallGuardMultiGpuTests(unittest.TestCase):
             def snapshot(self):
                 return self.snap
 
+            def card_util(self, family, index):
+                # this test's cards are all one family: the index picks the card, as the real reader's row does
+                for g in self.snap["now"].get("gpus") or ():
+                    if g.get("index") == index:
+                        return g.get("util")
+                return None
+
             def start(self):
                 pass
 

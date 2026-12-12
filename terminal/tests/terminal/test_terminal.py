@@ -652,6 +652,53 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(code, 5)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], 5)
 
+    def test_a_mixed_family_run_keeps_every_replica_row_and_keys_history_per_card(self):
+        """cuda:0 and hip:0 are two cards (docs/REPLICAS.md): a replica run's rows carry their family, both
+        replicas keep their row even when the indices repeat, uniqueness is judged within a family space, and
+        the history and the labels tell the two cards apart."""
+        from rich.console import Console
+        from strata_cli.dashboard import MonitorHistory, render_dashboard
+        sample = four_gpu_snapshot()
+        sample["sampled_at"] = time.time()
+        sample["topology"]["mode"] = "replicas (configured)"
+        sample["topology"]["replica_devices"] = [
+            {"replica": 0, "devices": [0, 1], "backend": "cuda"},
+            {"replica": 1, "devices": [0, 1], "backend": "hip"}]
+        sample["topology"]["selected_devices"] = [
+            {"backend": "cuda", "index": 0}, {"backend": "cuda", "index": 1},
+            {"backend": "hip", "index": 0}, {"backend": "hip", "index": 1}]
+        card = lambda index, backend, name, util: {"index": index, "backend": backend, "name": name, "util": util,
+                                                   "mem_used": 4 * 2**30, "mem_total": 16 * 2**30,
+                                                   "temp": 60.0, "power": 200.0}
+        sample["devices"] = [card(0, "cuda", "RTX 4070 Ti", 90), card(1, "cuda", "RTX 4070 Ti", 10),
+                             card(0, "hip", "RX 7900 XTX", 20), card(1, "hip", "RX 7900 XTX", 30)]
+        clean = sanitize_telemetry(sample)
+        self.assertEqual(clean["topology"]["replica_devices"],
+                         [{"replica": 0, "devices": [0, 1], "backend": "cuda"},
+                          {"replica": 1, "devices": [0, 1], "backend": "hip"}])
+        self.assertEqual(clean["topology"]["selected_devices"],
+                         [{"backend": "cuda", "index": 0}, {"backend": "cuda", "index": 1},
+                          {"backend": "hip", "index": 0}, {"backend": "hip", "index": 1}])
+        self.assertEqual([(d["backend"], d["index"]) for d in clean["devices"]],
+                         [("cuda", 0), ("cuda", 1), ("hip", 0), ("hip", 1)])
+        # a third replica claiming cuda:0 contradicts replica 0 within the cuda space: it is dropped, and the
+        # hip replica above is not (its index 0 is a different card)
+        sample["topology"]["replica_devices"].append({"replica": 2, "devices": [0], "backend": "cuda"})
+        self.assertEqual(len(sanitize_telemetry(sample)["topology"]["replica_devices"]), 2)
+        history = MonitorHistory()
+        history.add(clean, ("id", "mixed"))
+        self.assertEqual(set(history.device_util), {("cuda", 0), ("cuda", 1), ("hip", 0), ("hip", 1)})
+        self.assertEqual(list(history.device_util[("cuda", 0)]), [90])
+        self.assertEqual(list(history.device_util[("hip", 0)]), [20])
+        output = io.StringIO()
+        Console(file=output, width=110, color_system=None).print(render_dashboard(
+            clean, width=108, height=26, history=history, glyphs="ascii", color=False))
+        shown = output.getvalue()
+        self.assertIn("GPU 0 CUDA", shown)
+        self.assertIn("GPU 0 HIP", shown)
+        self.assertIn("GPU 1 CUDA", shown)
+        self.assertIn("GPU 1 HIP", shown)
+
 
 try:
     from strata_cli.monitor import MonitorApp, with_aggregate_rate
@@ -761,10 +808,10 @@ class HeadlessMonitorTests(unittest.TestCase):
         complete = four_gpu_snapshot()
         history.add(complete, ("id", "selected-cards"))
         history.add(sample, ("id", "selected-cards"))
-        self.assertEqual(list(history.device_util[3]), [complete["devices"][3]["util"], None])
-        self.assertEqual(list(history.device_vram[3]), [50.0, None])
-        self.assertNotIn(5, history.device_util)
-        self.assertNotIn(5, history.device_vram)
+        self.assertEqual(list(history.device_util[(None, 3)]), [complete["devices"][3]["util"], None])
+        self.assertEqual(list(history.device_vram[(None, 3)]), [50.0, None])
+        self.assertNotIn((None, 5), history.device_util)
+        self.assertNotIn((None, 5), history.device_vram)
         for width, height in ((110, 30), (80, 24)):
             with self.subTest(width=width):
                 output = io.StringIO()
@@ -786,8 +833,8 @@ class HeadlessMonitorTests(unittest.TestCase):
 
         duplicate = {**sample, "devices": sample["devices"] + [dict(sample["devices"][-1])]}
         history.add(duplicate, ("id", "selected-cards"))
-        self.assertIsNone(history.device_util[0][-1])
-        self.assertIsNone(history.device_vram[0][-1])
+        self.assertIsNone(history.device_util[(None, 0)][-1])
+        self.assertIsNone(history.device_vram[(None, 0)][-1])
         output = io.StringIO()
         Console(file=output, width=80, color_system=None).print(render_dashboard(
             duplicate, width=78, height=22, history=history, color=False))
@@ -802,12 +849,12 @@ class HeadlessMonitorTests(unittest.TestCase):
             history.add({"devices": [{"index": index, "util": 20}
                                      for index in range(start, start + 16)],
                          "rates": {"aggregate_output_tok_s": 42.0}}, ("id", "same"))
-            self.assertEqual(set(history.device_util), set(range(start, start + 16)))
-            self.assertEqual(set(history.device_vram), set(range(start, start + 16)))
+            self.assertEqual(set(history.device_util), {(None, index) for index in range(start, start + 16)})
+            self.assertEqual(set(history.device_vram), {(None, index) for index in range(start, start + 16)})
         history.add({"devices": [{"index": 32, "util": 40}]}, ("id", "same"))
-        self.assertEqual(set(history.device_util), {32})
-        self.assertEqual(set(history.device_vram), {32})
-        self.assertIsNone(history.device_vram[32][-1])
+        self.assertEqual(set(history.device_util), {(None, 32)})
+        self.assertEqual(set(history.device_vram), {(None, 32)})
+        self.assertIsNone(history.device_vram[(None, 32)][-1])
         self.assertEqual(list(history.output_rate)[-1], None)
         self.assertEqual(_output_trend(history.output_rate, "ascii", False), "Output trend  --")
 
@@ -821,8 +868,8 @@ class HeadlessMonitorTests(unittest.TestCase):
         sample["devices"][1]["mem_used"] = 18 * 2**30
         history = MonitorHistory()
         history.add(sample, ("id", "memory-samples"))
-        self.assertEqual(history.device_vram[0][-1], 25.0)
-        self.assertEqual(history.device_vram[1][-1], 75.0)
+        self.assertEqual(history.device_vram[(None, 0)][-1], 25.0)
+        self.assertEqual(history.device_vram[(None, 1)][-1], 75.0)
         output = io.StringIO()
         Console(file=output, width=110, color_system=None).print(render_dashboard(
             sample, width=108, height=28, history=history, glyphs="ascii", color=False))
@@ -832,18 +879,18 @@ class HeadlessMonitorTests(unittest.TestCase):
         sample["devices"][0]["mem_total"] = 0
         sample["devices"][1]["mem_used"] = 30 * 2**30
         history.add(sample, ("id", "memory-samples"))
-        self.assertIsNone(history.device_vram[0][-1])
-        self.assertIsNone(history.device_vram[1][-1])
+        self.assertIsNone(history.device_vram[(None, 0)][-1])
+        self.assertIsNone(history.device_vram[(None, 1)][-1])
         history.gap()
-        self.assertIsNone(history.device_vram[0][-1])
+        self.assertIsNone(history.device_vram[(None, 0)][-1])
         history.add(sample, ("id", "new-instance"))
-        self.assertEqual(len(history.device_vram[0]), 1)
-        self.assertIsNone(history.device_vram[0][-1])
+        self.assertEqual(len(history.device_vram[(None, 0)]), 1)
+        self.assertIsNone(history.device_vram[(None, 0)][-1])
 
         sample["devices"][0]["mem_used"] = 1e308
         sample["devices"][0]["mem_total"] = 1e308
         history.add(sample, ("id", "new-instance"))
-        self.assertEqual(history.device_vram[0][-1], 100.0)
+        self.assertEqual(history.device_vram[(None, 0)][-1], 100.0)
         output = io.StringIO()
         Console(file=output, width=110, color_system=None).print(render_dashboard(
             sample, width=108, height=28, history=history, glyphs="ascii", color=False))
@@ -913,7 +960,7 @@ class HeadlessMonitorTests(unittest.TestCase):
         history.gap()
         self.assertIsNone(history.batch_rows[-1])
         self.assertIsNone(history.pre_admit[-1])
-        self.assertIsNone(history.device_util[0][-1])
+        self.assertIsNone(history.device_util[(None, 0)][-1])
         after_gap = io.StringIO()
         Console(file=after_gap, width=110, color_system=None).print(render_dashboard(
             sample, width=108, height=28, history=history, glyphs="ascii", color=False))
@@ -1119,8 +1166,8 @@ class HeadlessMonitorTests(unittest.TestCase):
                 self.assertNotRegex(shown, r"queued-1[^\n]*out")
 
         history.add({"devices": [{"index": 0, "util": 90}]}, ("id", "restarted"))
-        self.assertEqual(list(history.device_util[0]), [90])
-        self.assertNotIn(1, history.device_util)
+        self.assertEqual(list(history.device_util[(None, 0)]), [90])
+        self.assertNotIn((None, 1), history.device_util)
         self.assertTrue(all("\u2800" <= char <= "\u28ff" for char in _spark([25, 75, 50, 100], "braille")))
         self.assertEqual(_spark([None, None], "braille"), "--")
         self.assertEqual(len(_spark([25, 75, 50, 100], "unicode")), 4)
@@ -1292,7 +1339,7 @@ class HeadlessMonitorTests(unittest.TestCase):
                     if expected in ("stale", "disconnected"):
                         self.assertIsNone(app.history.batch_rows[-1])
                         self.assertIsNone(app.history.pre_admit[-1])
-                        self.assertIsNone(app.history.device_util[0][-1])
+                        self.assertIsNone(app.history.device_util[(None, 0)][-1])
                     if expected == "connected":
                         self.assertIn("GPU 0", output.getvalue())
                         self.assertNotIn("CONNECTION LOST", output.getvalue())
@@ -1398,6 +1445,18 @@ class HeadlessMonitorTests(unittest.TestCase):
                 self.assertEqual(app.selection_notice, "Server instance changed; selection cleared")
                 await pilot.press("q")
         asyncio.run(exercise())
+
+    def test_device_identity_carries_the_family_only_when_the_row_names_one(self):
+        # a card's number is its family's own (docs/REPLICAS.md): two families sharing a number are two cards,
+        # so their selections keep two identities; a row with no family (an old server, a non-replica run)
+        # keeps the plain number its selection always had.
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": "cuda"}), ("device", "cuda:0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": "hip"}), ("device", "hip:0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0}), ("device", "0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 0, "backend": None}), ("device", "0"))
+        self.assertEqual(MonitorApp._identity("device", {"index": 3, "backend": ""}), ("device", "3"))
+        self.assertEqual(MonitorApp._identity("slot", {"slot": 7}), ("slot", "7"))
+        self.assertEqual(MonitorApp._identity("live", {"id": "finishing-1"}), ("live", "finishing-1"))
 
     def test_table_keys_and_device_identity_survive_reorder(self):
         initial = four_gpu_snapshot()

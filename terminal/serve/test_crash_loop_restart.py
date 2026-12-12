@@ -39,7 +39,7 @@ def service(engine):
                                 loaded=lambda: False, _vision_down=lambda: False)
     for name in ("FATAL_GPU_MAX", "FATAL_GPU_WINDOW_S", "CRASH_LOOP_MAX", "CRASH_LOOP_WINDOW_S", "LAYER0_WORDS"):
         setattr(svc, name, getattr(S.Service, name))
-    for name in ("_note_fatal_gpu_exit", "_note_crash_loop", "_engine_last_words", "_crash_loop_text", "ensure_loaded"):
+    for name in ("_death_subjects", "_note_fatal_gpu_exit", "_note_crash_loop", "_engine_last_words", "_crash_loop_text", "ensure_loaded"):
         setattr(svc, name, getattr(S.Service, name).__get__(svc))
     return svc
 
@@ -136,6 +136,36 @@ class CrashLoop(unittest.TestCase):
         svc = service(eng)
         self.ask(svc, 10)
         self.assertEqual(eng.restarts, 10, "loading it again after an unload is not counted")
+
+    def test_a_crash_looping_second_replica_is_counted_by_its_own_deaths(self):
+        """The deduped pid must be the DEAD replica's, not replica 0's (or the calling thread's): replica 1 dying three
+        times trips the limit even though replica 0 never died, and the refusal quotes replica 1's words."""
+        class ReplicaFront:
+            """A replica stand-in: replica 0's process never dies; every start of replica 1 dies again with a new pid."""
+
+            def __init__(self):
+                self.proc = types.SimpleNamespace(pid=7)        # replica 0's process: stable, never a death subject
+                self.restarts = 0
+                self.deaths = 0
+                self.unloaded = False
+
+            def dead_diagnostics(self):
+                return [{"replica": 1, "last_err": "replica one boom", "crash_tail": "", "pid": 100 + self.deaths,
+                         "log_path": None, "exit_code": 3}]
+
+            def exit_code(self):
+                return 3
+
+            def restart(self):
+                self.restarts += 1
+                self.deaths += 1                                # the next death carries a new process id
+
+        front = ReplicaFront()
+        refused = self.ask(service(front), 5)
+        self.assertEqual(front.restarts, 2, "restarted for the first two deaths of replica 1, never again")
+        self.assertEqual(len(refused), 3)
+        self.assertIn("The engine stopped 3 times in 10 minutes", refused[0])
+        self.assertIn("replica one boom", refused[0], "the refusal quotes the dead replica's own words")
 
 
 if __name__ == "__main__":

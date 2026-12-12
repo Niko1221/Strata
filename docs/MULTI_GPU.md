@@ -91,6 +91,8 @@ estimated 2 GB of its own buffers.
   offer only the cards the engine can drive, and say so when the other make has the bigger card. AMD cards share a model among
   themselves: `./setup.sh --backend hip --gpus 1,0` ([AMD_HIP.md](AMD_HIP.md)).
   A prompt read on one card and an answer made on another, with the session handed over in RAM, is a different opt-in: [SPLIT_SERVE.md](SPLIT_SERVE.md).
+  [Data-parallel replicas](REPLICAS.md) can serve a full copy of the model on each card through one server address.
+  Each replica uses its own engine. A layer split is limited to cards of one make.
 
 ## How the split works
 

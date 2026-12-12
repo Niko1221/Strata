@@ -141,7 +141,12 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     if not ok:
         raise AddBuildError(f"a {family} engine cannot run on this computer ({why})", 5)
     if detected and family not in (detected, "cpu"):
-        raise AddBuildError(f"this is a {family} engine, and this computer's graphics card needs a {detected} engine", 5)
+        # a card of that make beside the detected one (a PC with an NVIDIA and an AMD card): the build runs on it, the same
+        # set serve/replicas.py's check_backends goes by (engine_component.gpu_makes_present)
+        here = ec.gpu_makes_present()
+        if family not in here:
+            raise AddBuildError(f"this is a {family} engine, and this computer has no {ec.MAKE_NAMES.get(family, family)} card "
+                                f"(its graphics card needs a {detected} engine)", 5)
     version = _version_of(exe, folder)
     archs = archs_of(build, family)
     if not archs and family == "cuda":

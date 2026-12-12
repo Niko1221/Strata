@@ -676,14 +676,14 @@ class CudaAndHip(Fetch):
             def read(self):
                 return {"mem_total": self.total}
         gib = 1 << 30
-        with mock.patch("serve.telemetry.gpu_reader", lambda index, amd=False: Reader(72 * gib)):
+        with mock.patch("serve.telemetry.gpu_reader", lambda index, family=None: Reader(72 * gib)):
             self.assertEqual(drafting.card_vram_mib({"gpu": 0}, "cuda", ["sm_120"]), 72 * 1024)
             self.assertEqual(drafting.card_vram_mib({}, "cuda", ["sm_120"]), 72 * 1024, "no card named: card 0, as the server asks")
             self.assertIsNone(drafting.card_vram_mib({"gpu": [0, 1]}, "cuda", ["sm_120"]), "several cards")
             self.assertIsNone(drafting.card_vram_mib({"gpu": "0,1"}, "cuda", ["sm_120"]))
             self.assertIsNone(drafting.card_vram_mib({"gpu": 0}, "cuda", ["sm_121"]), "the Spark: one pool")
             self.assertIsNone(drafting.card_vram_mib({"gpu": 0}, "hip", ["gfx1151"]), "Strix Halo")
-        with mock.patch("serve.telemetry.gpu_reader", lambda index, amd=False: Reader(None)):
+        with mock.patch("serve.telemetry.gpu_reader", lambda index, family=None: Reader(None)):
             self.assertIsNone(drafting.card_vram_mib({"gpu": 0}, "cuda", ["sm_120"]), "a driver that does not answer")
 
 

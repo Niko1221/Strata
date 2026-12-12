@@ -1568,13 +1568,16 @@ class _IntelWin:
         return out
 
 
-def gpu_reader(index=0, amd=False):
-    """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
-    IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
-    on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
-    if amd:
+def gpu_reader(index=0, family=None):
+    """Select a reader for the requested family and runtime index.
+
+    Use amdgpu sysfs for HIP and IOAccelerator for Metal. The default reader
+    tries NVML, then Intel sysfs on Linux or DXGI on Windows if NVML is unavailable.
+    macOS defaults to Metal."""
+    if family == "hip":
         return _Amd(index)
+    if family == "metal":
+        return _Metal(index)
     if sys.platform == "darwin":
         return _Metal(index)
     nv = _Nvml(index)
@@ -1589,17 +1592,16 @@ def gpu_reader(index=0, amd=False):
     return nv
 
 
-def monitor_reader(index=0, amd=False):
-    """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
-    has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
-    (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
-    gpu_reader, so their decisions are unchanged."""
-    g = gpu_reader(index, amd)
-    if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
+def monitor_reader(index=0, family=None):
+    """Select the telemetry reader, with ADL2 for HIP on Windows.
+
+    Monitor sampling can also opt in to Apple Silicon temperature and power sensors."""
+    g = gpu_reader(index, family)
+    if sys.platform == "darwin" and family in (None, "metal") and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
             g.attach_sensors(sensors)
-    if amd and os.name == "nt" and not g.ok():
+    if family == "hip" and os.name == "nt" and not g.ok():
         return _AmdWin(index)
     return g
 
@@ -1710,10 +1712,10 @@ def windows_amd_cards(adapters=None) -> list:
     return discrete or cards
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, family=None):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
     free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    g = gpu_reader(index, family)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -1840,58 +1842,60 @@ PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 
 
 def pcie_bottleneck(reads) -> dict | None:
-    """The card whose PCIe link carries the least: lane rate of its generation x its width, all five fields from that ONE card (#5801 #5981),
-    never a link put together from two cards.  The generation is the one the link can reach (pcie_gen_max; the current one when that is
-    not reported), since NVML reports a lower one while a card is idle; the width is the negotiated one.  A card whose generation or
-    width is unknown never wins.  None when no card reports both.  One card: that card."""
+    """Return the card with the lowest estimated PCIe bandwidth, or None.
+
+    Each reading is a (family, index, reading) tuple. Rank complete readings by
+    negotiated width and maximum reported generation, falling back to current
+    generation when needed. NVML can report a lower generation at idle."""
     best = None
-    for index, r in reads:
+    for fam, index, r in reads:
         gen = r.get("pcie_gen_max") if r.get("pcie_gen_max") is not None else r.get("pcie_gen")
         width = r.get("pcie_width")
         if gen not in PCIE_LANE_GBS or not isinstance(width, (int, float)) or width <= 0:
             continue
         rate = PCIE_LANE_GBS[gen] * width
         if best is None or rate < best[0]:
-            best = (rate, index, r)
+            best = (rate, fam, index, r)
     if best is None:
         return None
-    _, index, r = best
-    return {"card": index, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"), "width": r.get("pcie_width"),
-            "width_max": r.get("pcie_width_max")}
+    _, fam, index, r = best
+    return {"card": index, "backend": fam, "gen": r.get("pcie_gen"), "gen_max": r.get("pcie_gen_max"),
+            "width": r.get("pcie_width"), "width_max": r.get("pcie_width_max")}
 
 
 class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
-        """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
-        engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
-        the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
-        PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
-        card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
-        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
+    def __init__(self, extra=None, gpu_cards=None):
+        """Sample the requested (family, index) pairs and any extra series from extra().
+
+        Per-card readings are in gpus. The aggregate readings sum memory, power and
+        PCIe traffic, average load, and report the highest temperature. Legacy link
+        fields describe the first card. gpu_pcie_bottleneck identifies the slowest link."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
-        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
-        self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
-        self.gpu = self.gpus[0][1]
+        self._card_util: dict = {}
+        cards = list(gpu_cards) if gpu_cards else [(None, 0)]
+        self.gpus = [(fam, i, monitor_reader(i, fam)) for fam, i in cards]
+        self.gpus = [(fam, i, g) for fam, i, g in self.gpus if g.ok()] or self.gpus[:1]
+        self.gpu = self.gpus[0][2]
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
-        gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
+        gpu_name = " + ".join(g.name() or "?" for _, _, g in self.gpus) if self.gpu.ok() else None
         win_amd = None
-        if gpu_name is None and amd and os.name == "nt":
+        hip_idx = [i for fam, i in cards if fam == "hip"]
+        if gpu_name is None and hip_idx and os.name == "nt":
             # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
             # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
-            cards = windows_amd_cards()
-            win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
+            registry = windows_amd_cards()
+            win_amd = [registry[i] for i in hip_idx if 0 <= i < len(registry)] or registry[:1]
             gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
         # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere
         vram_total = None
@@ -1906,7 +1910,7 @@ class Telemetry:
             # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
             # dashboard said "not readable (NVML)" or showed empty tiles with no word why
             "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
-                         "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok()
+                         "driver); the engine's own VRAM figures are in its log" if hip_idx and not self.gpu.ok()
                          else getattr(self.gpu, "note", None)),
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
@@ -1922,6 +1926,10 @@ class Telemetry:
         self._idle_wait = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def card_util(self, family, index):
+        """Return the latest utilization for (family, index), or None when unavailable."""
+        return self._card_util.get((family, index))
 
     def _disk(self):
         if not self.ps:
@@ -1942,11 +1950,12 @@ class Telemetry:
     def sample(self):
         s = {}
         if self.gpu.ok():
-            reads = [(i, g.read()) for i, g in self.gpus]
-            g = dict(reads[0][1])
+            reads = [(fam, i, g.read()) for fam, i, g in self.gpus]
+            self._card_util = {(fam, i): r.get("util") for fam, i, r in reads}
+            g = dict(reads[0][2])
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
+                    return [r[k] for _, _, r in reads if r.get(k) is not None]
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
@@ -1956,16 +1965,19 @@ class Telemetry:
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
-                s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
-                              "power_limit": r.get("power_limit"),
+                # Preserve the family alongside the runtime index.
+                s["gpus"] = [{"index": i, "backend": fam, "name": reader.name(), "util": r.get("util"),
+                              "mem_used": r.get("mem_used"), "mem_total": r.get("mem_total"), "temp": r.get("temp"),
+                              "power": r.get("power"), "power_limit": r.get("power_limit"),
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
-                             for (i, r), (_, reader) in zip(reads, self.gpus)]
+                             for (fam, i, reader), (_, _, r) in zip(self.gpus, reads)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+        else:
+            self._card_util = {}
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)
