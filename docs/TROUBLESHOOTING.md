@@ -191,6 +191,17 @@ without pictures: `strata launch --vision off` (source checkout: `START-HERE.bat
 requests run. Do not disable system-wide protection as a routine fix, and include the blocked file and the exact message in
 a bug report. Feed signatures and Windows code signing are different checks.
 
+**Windows desktop update stops at 100% and the old version returns.**
+
+The download can complete before Windows refuses to launch the installer (`os error 4551`). Check the app version after
+restart. Strata reports that the update did not finish if the previous version starts again. The updater's download signature
+and Windows Authenticode are separate checks. See [Windows code signing](SAFETY.md).
+
+Keep Windows protections enabled. In Event Viewer, open **Applications and Services Logs → Microsoft → Windows → CodeIntegrity
+→ Operational**. Look for an event naming the installer at the time of the failure. See the [App Control event guide](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/windows-defender-application-control/operations/event-id-explanations).
+Check the [official releases](https://github.com/Niko1221/Strata/releases) for a supported installer, and avoid PowerShell snippets
+from untrusted replies.
+
 **UPDATE.bat / update.sh say "git pull did not succeed", or "has no commit in common" (#1276).**
 This is for a source checkout. The repository's history was cleaned up on 2026-10-06, so a clone made before that cannot
 be updated with `git pull`. The scripts from 0.1.40.2 handle it: when no tracked file is edited they keep your old commits
