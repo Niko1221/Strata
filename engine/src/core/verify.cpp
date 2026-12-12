@@ -74,6 +74,9 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -87,6 +90,9 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -895,6 +901,9 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
     if (commit_done_) cudaEventDestroy(commit_done_);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (taps_ready_ev_) cudaEventDestroy(taps_ready_ev_);
+#endif
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
     if (prof_pin_) cudaFreeHost(prof_pin_);
@@ -960,7 +969,7 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
         if (!v->tap_layers_.empty() && v->tap_on_) {
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess)) ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;
@@ -1047,7 +1056,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             }
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess)) ||
                  cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;
@@ -1072,6 +1081,33 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
     }
     return true;
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+bool Verifier::enable_taps_ready_event(std::string& err) {
+    if (taps_ready_ev_ != nullptr) return true;
+    if (!tap_on_ || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr
+#ifdef STRATA_WITH_LOOP
+        || cyclic()
+#endif
+    ) {
+        err = "verify: taps_ready_event requires single-stage tapping verifier";
+        return false;
+    }
+    for (const auto& row : exec_)
+        for (cudaGraphExec_t e : row)
+            if (e != nullptr) { err = "verify: taps_ready_event must be enabled before graph capture"; return false; }
+    for (const auto& row : exec_nr_)
+        for (cudaGraphExec_t e : row)
+            if (e != nullptr) { err = "verify: taps_ready_event must be enabled before graph capture"; return false; }
+    const OnDevice on_device(device_);
+    if (cudaEventCreateWithFlags(&taps_ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        err = std::string("verify: taps_ready_ev_ create: ") + cudaGetErrorString(cudaGetLastError());
+        taps_ready_ev_ = nullptr;
+        return false;
+    }
+    return true;
+}
+#endif
 
 // STRATA_TAP_FILE: one record per row of the window: int32 position, int32 input token, then n_taps x n_embd floats
 void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
@@ -1561,6 +1597,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
         }();
         int lo = 0, top = 0;
+        if (green_ != nullptr && green_->active()) {
+            int prio = 0;
+            if (hi && cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess) prio = top;
+            else if (gprio) prio = gp;
+            if (green_->create_decode_stream(s, prio)) return cudaSuccess;
+        }
         if (hi) {
             if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
                 cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess)
@@ -1613,7 +1655,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
             for (int i = 0; i < 2 && okb; ++i)
-                okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
+                okb = ((green_ != nullptr && green_->active()) ? make_stream(&df_side_[i], 0) : cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking)) == cudaSuccess &&
                       cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
             if (!okb) { cudaGetLastError(); df_branch_ = false; }
         }
@@ -1646,10 +1688,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
-        ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
+        (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
+        ((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
@@ -1666,7 +1708,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if defined(STRATA_GPU_METAL)
         device_hits_ = false;
 #else
-        device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
+        device_hits_ = (!all_resident_ || hits.leaves) && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
                        device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
 #endif
         if (device_hits_) device_plan_ = false;
@@ -1800,6 +1842,7 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
+    last_rec_bitplane_ = -1;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
     SessionState& ss = *ss_;
@@ -2398,10 +2441,45 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
+                bool gdn_qkvz_fused = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+#ifdef STRATA_HAVE_DENSE_I8_TC_MULTI
+                if (n > 8 && wqkv->native_type == 8 && wg->native_type == 8) {
+                    gdn_qkvz_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(
+                        8, xq_, (int) N, n,
+                        wqkv->native_data, qkv + (size_t) tb * C, (int) C,
+                        wg->native_data, z_ + (size_t) tb * ZV, (int) ZV,
+                        nullptr, nullptr, 0, cs);
+                }
+#endif
+                static const int dense_fuse_env = [] {
+                    const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                    if (e == nullptr || e[0] == '\0') return -1;
+                    return e[0] == '0' ? 0 : 1;
+                }();
+                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_current());
+                static const int dense_fuse_min_t = [] {
+                    const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+                    return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                }();
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
+                                               n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                               wqkv->native_type == 8 && wg->native_type == 8 &&
+                                               dense_i8_tc_decode_enabled();
 #else
-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                const bool gdn_can_fuse_qkvz = !gdn_qkvz_fused && dense_fuse_on && !batch_rec_ && !tree_rec_ &&
+                                               n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                               wqkv->native_type == 8 && wg->native_type == 8 &&
+                                               dense_i8_tc_decode_enabled();
+#endif
+#else
+                const bool gdn_can_fuse_qkvz = false;
+#endif
+#ifdef STRATA_WITH_LOOP
+                if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz && gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+#else
+                if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz && side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
 #endif
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2427,10 +2505,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
-                    fork(1);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                df_side_[1]);
+                    if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz) {
+                        fork(1);
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                    df_side_[1]);
+                    }
                 }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                if (gdn_can_fuse_qkvz) {
+                    const strata::kernels::DenseI8TcQ8Out outs[2] = {
+                        {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                        {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                    };
+                    gdn_qkvz_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(xq_, (int) N, n, outs, 2, cs);
+                    if (!gdn_qkvz_fused) {
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                        mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                        gdn_qkvz_fused = true;
+                    }
+                }
+#endif
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !tree_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
@@ -2440,10 +2534,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj && !gdn_qkvz_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj && !gdn_qkvz_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -2495,7 +2589,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (br) {   // gate, beta and z, before the recurrence reads them
 #endif
                     join(0);
-                    join(1);
+                    if (!gdn_qkvz_fused) join(1);
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (has_ab_l) {
@@ -2515,16 +2609,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !gdn_qkvz_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !gdn_qkvz_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (!gdn_qkvz_fused && gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #else
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (!gdn_qkvz_fused && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #endif
                     err = "verify: the gate projection's branch could not join";
                     return false;
@@ -2707,18 +2801,78 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 const bool qbr = br && qb;
 #endif
+                bool qsa_qkv_fused = false;
+                auto try_fuse_qsa_qkv = [&]() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+#ifdef STRATA_HAVE_DENSE_I8_TC_MULTI
+                    if (n > 8 && wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
+                        qsa_qkv_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(
+                            8, xq_, (int) N, n,
+                            wq->native_data, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD),
+                            wk->native_data, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                            wv->native_data, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                            cs);
+                    }
+#endif
+#endif
+                };
                 if (qbr) {
-                    fork(0);
-                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                (int) (NH * 2 * HD), n, df_side_[0]);
-                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
-                                      df_side_[0]);
-                    norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
-                    fork(1);
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                              IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                    try_fuse_qsa_qkv();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                    static const int qsa_fuse_env = [] {
+                        const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                        if (e == nullptr || e[0] == '\0') return -1;
+                        return e[0] == '0' ? 0 : 1;
+                    }();
+                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_current());
+                    static const int qsa_fuse_min_t = [] {
+                        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+                        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                    }();
+                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
+                                                  n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                                  wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
+                                                  dense_i8_tc_decode_enabled();
+#else
+                    const bool qsa_can_fuse_qkv = false;
+#endif
+                    if (qsa_can_fuse_qkv) {
+                        fork(1);
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                  IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
+                        const strata::kernels::DenseI8TcQ8Out outs[3] = {
+                            {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        qsa_qkv_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(xq_, (int) N, n, outs, 3, cs);
+#endif
+                        if (qsa_qkv_fused) {
+                            fork(0);
+                            copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
+                                              df_side_[0]);
+                            norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
+                            if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
+                        }
+                    }
+                    if (!qsa_can_fuse_qkv || !qsa_qkv_fused) {
+                        fork(0);
+                        if (!qsa_qkv_fused)
+                            native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                        (int) (NH * 2 * HD), n, df_side_[0]);
+                        copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
+                                          df_side_[0]);
+                        norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
+                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                        if (!qsa_can_fuse_qkv) {
+                            fork(1);
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                      IQ * ID, N, IQ * ID, n, df_side_[1]);
+                            norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                        }
+                    }
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -2896,15 +3050,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (rows_ok) {
-                            strata::kernels::QsaScoreRows sr;
-                            sr.n = n_rows;
-                            for (int t = tb; t < te; ++t) {
-                                const QsaState& sx = slot_ss(t).qsa_states[qi];
-                                sr.pooled[t - tb] = sx.idx_pooled;
-                                sr.dead[t - tb] = sx.idx_dead;
+                            // QsaScoreRows holds at most 8 rows per launch (qsa_select.hpp), whereas rows_ok
+                            // allows up to kAttnRowsMax (16) for qsa_decode_attn_batch_rows; chunk scores by 8.
+                            for (int t0 = tb; t0 < te; t0 += 8) {
+                                const int m = std::min(te - t0, 8);
+                                strata::kernels::QsaScoreRows sr;
+                                sr.n = m;
+                                for (int i = 0; i < m; ++i) {
+                                    const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                    sr.pooled[i] = sx.idx_pooled;
+                                    sr.dead[i] = sx.idx_dead;
+                                }
+                                qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
+                                                      max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, ns);
                             }
-                            qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows,
-                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
                             qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
                             return;
@@ -2971,11 +3130,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
-                    else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
-                                                                   qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
-                    else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                     (int) (NH * 2 * HD), n, ns);
+                    if (!qsa_qkv_fused) {
+                        if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                        else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
+                                                                       qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+                        else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                         (int) (NH * 2 * HD), n, ns);
+                    }
 #ifdef STRATA_WITH_LOOP
                     if (has_qsa_l)
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
@@ -3020,8 +3181,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
+                if (!qbr) try_fuse_qsa_qkv();
                 if (side_proj) {   // the queries beside the keys and values (fork b063c13)
-                    if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
+                    if (!qsa_qkv_fused && q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
                     }
@@ -3030,8 +3192,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!qsa_qkv_fused) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -3063,10 +3227,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
                         const auto& sx = slot_ss(first).qsa_states[qi];
                         if (!ok || !sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
+                        const bool shared_pool = sx.shared_kv != nullptr && !sx.host.present();
                         for (int j = 0; j < groups.ng; ++j)
-                            if (groups.group[j].page_table == sx.page_table || groups.group[j].k_q == sx.k_q ||
-                                groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
-                                groups.group[j].v_scale == sx.v_scale ||
+                            if (groups.group[j].page_table == sx.page_table ||
+                                (!shared_pool && (groups.group[j].k_q == sx.k_q ||
+                                 groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
+                                 groups.group[j].v_scale == sx.v_scale)) ||
                                 (sx.host.k_q && groups.group[j].host.k_q == sx.host.k_q) ||
                                 (sx.host.v_q && groups.group[j].host.v_q == sx.host.v_q) ||
                                 (sx.host.k_scale && groups.group[j].host.k_scale == sx.host.k_scale) ||
@@ -3157,6 +3323,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
+                bool qsa_gated_q8_done = false;
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -3333,12 +3500,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
-                // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
+                // STRATA_QSA_SPLIT_ATTN=1|2: split tensor-core attention where it applies (int8 KV, sm_80+);
+                // fuse output gate + Q8_1 quantization directly into merge when no post-attn FWHT or QSA LoRA runs.
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          attn_step, cap_, s,
-                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                static const bool split_fuse_q8_env = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_FUSE_Q8"); return !v || v[0] != '0'; }();
+#ifdef STRATA_WITH_LOOP
+                const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid && !has_qsa_l;
+#else
+                const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid;
+#endif
+                if (can_fuse_qsa_q8 && qsa_decode_attn_split_gated_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                                      attn_step, cap_, s,
+                                                                      attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                                      (uint64_t) n * (uint64_t) attn_scratch_floats_,
+                                                                      qfull_ + tb * NH * 2 * HD, xq_, n, cs)) {
+                    qsa_gated_q8_done = true;
+                    il_ready = false;
+                } else if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                                 attn_step, cap_, s,
+                                                                 attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                                 (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
@@ -3346,19 +3527,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t) {
-                    if (native_qsa_enabled())
-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                              (int) NH, (int) HD, cs);
+                if (!qsa_gated_q8_done) {
+                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
                     else
-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    for (int t = tb; t < te; ++t) {
+                        if (native_qsa_enabled())
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (!qsa_gated_q8_done) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
@@ -3482,6 +3665,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
+#ifdef STRATA_Q4_OPT
+                bool router_fused_done = false;
+                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
+                    router_gemv_and_plan_256x8_enabled()) {
+                    const bool want_plan = ar_on() && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported();
+                    const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                                                    ? (const uint16_t*) w_sgi->data
+                                                    : nullptr;
+                    int32_t* pl_slot = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    uint32_t* rf_ctr = reinterpret_cast<uint32_t*>(pl_slot + plan_i32_);
+                    router_fused_done = router_gemv_and_plan_256x8(
+                        mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
+                        w_aux_ptr, w_aux_ptr ? (sh_g_ + tb) : nullptr, 1,
+                        ids_ + tb * K, w_ + tb * K, n, want_plan,
+                        want_plan ? (hits_.d_res + l * g.n_expert) : nullptr,
+                        hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                        pl_slot, (long long) max_t_ * K, m_plan_err_, rf_ctr, cs);
+                    if (router_fused_done) {
+                        sg_ready = (w_aux_ptr != nullptr);
+                        plan_fused = want_plan;
+                    }
+                }
+                if (!router_fused_done) {
+#endif
                 if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
@@ -3508,6 +3715,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
 #endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+#ifdef STRATA_Q4_OPT
+                }
+#endif
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
@@ -4087,12 +4297,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
         return true;
     }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !tree_rec_ && T <= kVerifyMaxT) {
+        if (cudaEventRecordWithFlags(taps_ready_ev_, cs, cudaEventRecordExternal) != cudaSuccess) {
+            err = "verify: record taps_ready_ev_";
+            return false;
+        }
+    }
+#endif
 
     // ---- the head, T columns, and the argmax of each.  The final mixer and the head matvec take at most
     // kFusedGrMaxT columns a launch: a longer window (--lookup-max-t) runs them in chunks of that many columns (one
     // chunk - the same launches as before - for every window up to kFusedGrMaxT tokens)
     stamp(g.n_layers, 0, 0);
-    head_bitplane_used_ = false;
+    bool rec_bitplane = false;
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -4192,7 +4410,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                        head_bitplane_used_ = true;
+                        rec_bitplane = true;
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -4212,7 +4430,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
-                    head_bitplane_used_ = true;
+                    rec_bitplane = true;
                 } else {
                     native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
@@ -4224,7 +4442,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!rec_bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -4236,6 +4454,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
+        last_rec_bitplane_ = rec_bitplane ? 1 : 0;
     }
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
@@ -4511,6 +4730,8 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    if (last_rec_bitplane_ >= 0 && T >= 1 && T <= strata::kernels::kVerifyLongT)
+        head_bitplane_used_[T] = (last_rec_bitplane_ != 0);
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
@@ -4907,6 +5128,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (ss_->shared_kv && !shared_kv_prepare_write(*ss_, pos0, T, (void*) cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
@@ -5013,6 +5235,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const OnDevice on_device(device_);
     last_batch_ = false;
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
@@ -5038,6 +5261,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
+    if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
@@ -5205,6 +5429,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
         (void) cudaStreamQuery(cs_);
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
+#if defined(STRATA_VERIFY_HGL)
+            && !threaded_launch
+#endif
+        ) {
+            taps_launch_cb_(T, pos0);
+        }
+#endif
         VDBG("launched\n");
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
@@ -5248,7 +5481,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                (void) release_gpu_waits(5000);
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -5484,7 +5720,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
-        ensure_head_logits(T);
+        ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -5544,6 +5780,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static int32_t lrec = 0;
         if (lf != nullptr) {
             ensure_full_logits(T, true);
+            ensure_head_logits(T, true);
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
             const cudaError_t le = cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
             if (le == cudaSuccess) {
@@ -5567,6 +5804,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static bool reported = false;
         if (!reported) {
             ensure_full_logits(T, true);
+            ensure_head_logits(T, true);
             std::vector<float> h((size_t) T * (size_t) n_vocab_);
             cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost);
             for (int t = 0; t < T && !reported; ++t) {
@@ -5738,18 +5976,29 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-void Verifier::ensure_head_logits(int T) {
-    if (!head_bitplane_used_ || head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
+void Verifier::ensure_head_logits(int T, bool sync) const {
+#if defined(STRATA_GPU_METAL)
+    (void) T;
+    (void) sync;
+#else
+    if (bitplane_logits_materialized_ || T < 1 || T > strata::kernels::kVerifyLongT || !head_bitplane_used_[T] ||
+        head_ == nullptr || !head_->loaded() || head_mixed_ == nullptr || head_logits_ == nullptr)
         return;
+    const OnDevice on_device(device_);
     const int64_t N = g_->n_embd;
-    for (int h0 = 0; h0 < T; h0 += strata::kernels::kFusedGrMaxT) {
-        const int HT = std::min(T - h0, strata::kernels::kFusedGrMaxT);
+    // Materialize in chunks of xq_'s full capacity (min(max_t_, kVerifyMaxT)) rather than kFusedGrMaxT (=8),
+    // avoiding redundant ceil(T/8)x output.weight reads on wide non-greedy windows.
+    const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
+    for (int h0 = 0; h0 < T; h0 += step) {
+        const int HT = std::min(T - h0, step);
         strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
     }
-    head_bitplane_used_ = false;
+    if (sync) (void) cudaStreamSynchronize(cs_);
+    bitplane_logits_materialized_ = true;
+#endif
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -5773,10 +6022,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         err = "window_logprobs: no head logits for this window";
         return false;
     }
-    if (head_bitplane_used_) {
-        ensure_head_logits(T);
-        (void) cudaStreamSynchronize(cs_);
-    }
+    ensure_head_logits(T, true);
     ensure_full_logits(T, true);
     // run() synchronized cs_ before returning, so the head of this window is complete
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
@@ -6238,6 +6484,8 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
+    if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
+        head_bitplane_used_[S] = (last_rec_bitplane_ != 0);
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
@@ -6540,6 +6788,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
     const OnDevice on_device(device_);
+    split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
@@ -6868,11 +7118,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     batch_ple_pending_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int t = 0; t < S; ++t)
-        if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
+    for (int t = 0; t < S; ++t) {
+        SessionState& sx = *slots_[(size_t) rows[t]];
+        if (pos[t] < 0 || pos[t] + 1 > sx.max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+        if (sx.shared_kv && !shared_kv_prepare_write(sx, pos[t], 1, (void*) cs_, err)) return false;
+    }
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -6986,6 +7239,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
@@ -7301,6 +7555,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         }
     }
     ensure_full_logits(S, false);
+    ensure_head_logits(S, false);
     std::vector<SamplerSlotRow> sampled;
     sampled.reserve(draws.size());
     for (const auto& row : draws) {
@@ -7328,6 +7583,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         if (r < 0) return false;
         if (r == 0) continue;
         ensure_full_logits(S, false);
+        ensure_head_logits(S, false);
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
         any = true;
     }
@@ -7339,6 +7595,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
@@ -7558,6 +7815,7 @@ bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
     ensure_full_logits(last_t_, true);
+    ensure_head_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -7667,6 +7925,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const Clock::time_point t0 = Clock::now();
     last_batch_ = false;
     split_logits_materialized_ = false;
+    bitplane_logits_materialized_ = false;
     bool staged = pl_prestaged_ && last_t_ == T && last_pos0_ == pos0;
     for (int t = 0; staged && t < T; ++t) staged = last_tokens_[t] == tokens[t];
     if (staged && ss.ple.ready() && ple_stage())
@@ -7857,6 +8116,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
+        ensure_head_logits(T, false);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);

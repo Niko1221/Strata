@@ -6,6 +6,7 @@
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
 #include "q4_lru_bw.hpp"
+#include "q4_prefill.hpp"
 #include "q4_prefill_bw.hpp"
 #include "q4_tree_bw.hpp"
 #include "q4_verify_bw.hpp"
@@ -330,6 +331,7 @@ struct Q4Engine::Impl {
     float** d_ple_hist_tab = nullptr;
     std::map<uint64_t, cudaGraphExec_t> gbatch;
     std::map<uint64_t, int> gbatch_state;
+    uint64_t graph_epoch = 0;   // gpu::scratch_epoch() the multi-row graphs (gwin / gcom / gwin_fused / gwinS / gbatch / gtree / gcond) were captured under (#8955)
     // Blackwell Stage 9: DFlash2 block-input taps + Tree16 single-graph verify+commit + Zero-Doorbell Conditional WHILE Graph
     std::vector<int> tap_layers;
     int tap_slot[64] = {};
@@ -961,6 +963,28 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (I.spec_off_inited) {
         I.spec_off.sync_slabs(*m_);
         I.spec_off.begin_forward();
+    }
+    if (const uint64_t ep = gpu::scratch_epoch(); ep != I.graph_epoch) {
+        // #8955: a larger batch (or dense_release) freed and reallocated the tensor-core / prefill scratch since the multi-row graphs were captured, so they
+        // still hold the old addresses.  Drop them and reset their state to 0 so the next call warms up eagerly (safe if buffers were released) before
+        // re-capturing.  The decode graphs (N == 1) never touch that scratch.
+        I.graph_epoch = ep;
+        for (int n = 0; n < 65; ++n) {
+            if (I.gwin[n]) { cudaGraphExecDestroy(I.gwin[n]); I.gwin[n] = nullptr; }
+            if (I.gcom[n]) { cudaGraphExecDestroy(I.gcom[n]); I.gcom[n] = nullptr; }
+            if (I.gwin_fused[n]) { cudaGraphExecDestroy(I.gwin_fused[n]); I.gwin_fused[n] = nullptr; }
+            if (I.gwinS[n]) { cudaGraphExecDestroy(I.gwinS[n]); I.gwinS[n] = nullptr; }
+            if (I.gcomS[n]) { cudaGraphExecDestroy(I.gcomS[n]); I.gcomS[n] = nullptr; }
+            I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = 0;
+        }
+        for (auto& kv : I.gbatch) if (kv.second) cudaGraphExecDestroy(kv.second);
+        I.gbatch.clear();
+        I.gbatch_state.clear();
+        for (auto& kv : I.gtree) if (kv.second) cudaGraphExecDestroy(kv.second);
+        I.gtree.clear();
+        I.gtree_state.clear();
+        for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
+        I.gcond.clear();
     }
 #if !defined(STRATA_USE_HIP)
     // Only lazily initialize decode LRU during decode (N <= 4) so it NEVER steals VRAM from prefill DMA staging on 16 GB cards!

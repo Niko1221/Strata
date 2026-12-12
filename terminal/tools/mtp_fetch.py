@@ -1,12 +1,13 @@
 """tools/mtp_fetch.py - plan v0.3, P0.3/P6: the MTP block from the BF16 checkpoint, without the checkpoint.
 
-The GSQ-RCO GGUF ships no MTP head. The BF16 checkpoint (Qwen/Qwen3.8-Flash-Next, 360 GB in 131 shards) does:
-31 `mtp.*` tensors scattered over 28 shards. Safetensors puts a JSON header (name -> dtype, shape, byte range)
-at the start of each shard, so HTTP range requests can read the headers and then only the MTP tensors.
+The GSQ-RCO GGUF ships no MTP head. The BF16 checkpoints do: 31 `mtp.*` tensors scattered across safetensors shards
+(Qwen/Qwen3.8-Flash-Next: 5.21 GB, default; Qwen/Qwen4-35B-A3B: 1.72 GB, pass `--family qwen4-35b-a3b`). Safetensors
+puts a JSON header (name -> dtype, shape, byte range) at the start of each shard, so HTTP range requests can read the
+headers and then only the MTP tensors.
 
-    python tools/mtp_fetch.py inventory --out DIR          # headers only (a few KB per shard)
-    python tools/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the MTP tensors themselves, resumable
-    python tools/mtp_fetch.py verify --out DIR             # the fetched tensors against SHA256 (exit 3: bad ones)
+    python tools/mtp_fetch.py inventory --out DIR [--family qwen4-35b-a3b]  # headers only (a few KB per shard)
+    python tools/mtp_fetch.py fetch --out DIR [--family qwen4-35b-a3b]      # the MTP tensors themselves, resumable
+    python tools/mtp_fetch.py verify --out DIR [--family qwen4-35b-a3b]     # check against pinned SHA256 (exit 3: bad)
 
 `fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range,
 sha256). It never downloads anything but the ranges named in the headers. Nothing here runs a model.
@@ -514,6 +515,45 @@ def check_range(status, content_range, start, end):
 QWEN4_REPO = "Qwen/Qwen4-35B-A3B"
 QWEN4_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"       # = strata_control/qwen4_family.HF_REVISION (a test keeps the two equal)
 
+# #8602: named checkpoint families so manual CLI runs for Qwen4 select the Qwen4-35B-A3B checkpoint
+# explicitly instead of silently falling back to the Qwen3.8-Flash-Next default (5.21 GB, n_expert=512).
+FAMILY_ALIASES = {
+    "qwen3.8-flash-next": "qwen3.8-flash-next",
+    "flash-next": "qwen3.8-flash-next",
+    "qwen4-35b-a3b": "qwen4-35b-a3b",
+    "qwen4": "qwen4-35b-a3b",
+}
+
+
+def family_repo(family: str) -> str:
+    """Pinned resolve base URL for a named model family, honouring HF_ENDPOINT and STRATA_SOURCE=modelscope."""
+    key = FAMILY_ALIASES.get((family or "").strip().lower())
+    if not key:
+        raise ValueError("unknown family %r (expected one of: %s)" % (family, ", ".join(sorted(FAMILY_ALIASES))))
+    source = (os.environ.get("STRATA_SOURCE") or "").strip().lower()
+    if source in ("ms", "modelscope"):
+        ms = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
+        repo = QWEN4_REPO if key == "qwen4-35b-a3b" else "Qwen/Qwen3.8-Flash-Next"
+        return ms + "/models/%s/resolve/master/" % repo
+    hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
+    if key == "qwen4-35b-a3b":
+        return hf + "/%s/resolve/%s/" % (QWEN4_REPO, QWEN4_REVISION)
+    rev = os.environ.get("STRATA_MTP_REVISION") or PINNED_REVISION
+    return hf + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % rev
+
+
+def repo_label(url: str) -> str:
+    """Short `org/repo @ rev` label extracted from a resolve URL so CLI banners show which checkpoint is read."""
+    parts = [p for p in urllib.parse.urlsplit(url).path.split("/") if p]
+    if "resolve" in parts:
+        i = parts.index("resolve")
+        repo_parts = parts[1:i] if parts[:1] == ["models"] else parts[:i]
+        rev = parts[i + 1] if i + 1 < len(parts) else ""
+        if repo_parts:
+            short_rev = rev[:12] if len(rev) == 40 else rev
+            return "%s @ %s" % ("/".join(repo_parts), short_rev) if short_rev else "/".join(repo_parts)
+    return url
+
 
 def pins() -> dict:
     """The pinned SHA256 of every tensor this run reads (name -> hex), {} when it reads something that is not pinned.  Flash-Next: the pinned
@@ -636,7 +676,7 @@ def fetch(out, only):
     _PROGRESS[0] = progress
     progress.show(force=True)
     source = urllib.parse.urlsplit(REPO).netloc or REPO
-    print("  The draft layer's tensors: %d (%.2f GB), read from %s" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source),
+    print("  The draft layer's tensors: %d (%.2f GB), read from %s (%s)" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source, repo_label(REPO)),
           file=sys.stderr, flush=True)
     Watchdog(progress, source).start()
     table = pins()
@@ -733,10 +773,19 @@ def main():
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
-    ap.add_argument("--repo", help="the BF16 checkpoint's resolve base URL to read the MTP tensors from (default: the pinned Qwen/Qwen3.8-Flash-Next revision); "
-                                   "a finetune that keeps them in its own repo, e.g. https://huggingface.co/<user>/<finetune>/resolve/main/ - its tensors are not checked against the pinned SHA256")
+    ap.add_argument("--family", choices=sorted(FAMILY_ALIASES),
+                    help="named checkpoint family for pinned MTP tensors (default: qwen3.8-flash-next; "
+                         "pass --family qwen4-35b-a3b or --family qwen4 for Qwen4-35B-A3B)")
+    ap.add_argument("--repo", help="explicit BF16 checkpoint resolve base URL to read the MTP tensors from "
+                                   "(default: the pinned Qwen/Qwen3.8-Flash-Next revision - for Qwen4-35B-A3B pass "
+                                   "--family qwen4-35b-a3b or its resolve URL; a finetune URL like "
+                                   "https://huggingface.co/<user>/<finetune>/resolve/main/ is not checked against pinned SHA256)")
     a = ap.parse_args()
-    if a.repo:
+    if a.family and a.repo:
+        ap.error("--family and --repo cannot be used together")
+    if a.family:
+        REPO = family_repo(a.family)
+    elif a.repo:
         REPO = a.repo if a.repo.endswith("/") else a.repo + "/"
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
         bad = verify(a.out)

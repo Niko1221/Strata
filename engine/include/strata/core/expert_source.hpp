@@ -962,6 +962,14 @@ public:
     /// refill reads them again).  The mappings stay; a later read faults the bytes in from the file.  Returns the bytes
     /// released (0: nothing, or not Linux).
     uint64_t drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep);
+    /// Opt-in host page-cache eviction (STRATA_EVICT_VRAM_PAGE_CACHE=1|auto) for VRAM-resident expert
+    /// byte ranges after GPU upload completes (adapted from the clean-room posix_fadvise(DONTNEED) pattern
+    /// in MIT PcificLtd/perence flat_image.rs). Coalesces contiguous dropped byte spans per mapped file
+    /// descriptor before inward page-alignment, then issues madvise(MADV_DONTNEED) + posix_fadvise(DONTNEED)
+    /// so clean page-cache pages are immediately returned to the OS without disturbing any kept (non-VRAM)
+    /// neighbor pages. Returns bytes evicted (0 when nothing evicted or not Linux).
+    uint64_t evict_vram_resident_page_cache(const std::function<bool(int64_t, int64_t)>& keep,
+                                            uint64_t* coalesced_ranges_out = nullptr);
     /// Windows, experts.bin, a file tier that reads through the file cache (--resident-experts): the startup reads -
     /// the GPU cache's fill from the profile and the RAM copy (pin_cache_complement) - go unbuffered (read_direct)
     /// with the view closed meanwhile.  Through the mapping they put the file's pages in the working set beside the

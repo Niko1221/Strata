@@ -1600,10 +1600,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             if (!eng.spec_launch(wide_ids, wide_N, err, false)) return false;
             int32_t h_keep = 1;
             int32_t h_am[64] = {};
-            if (cudaMemcpyAsync(&h_keep, eng.spec_dev().keep, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaMemcpyAsync(h_am, eng.spec_dev().am, static_cast<size_t>(wide_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-                cudaStreamSynchronize(st) != cudaSuccess) {
-                err = "q4_dflash2_runner: wide round D2H failed";
+            cudaError_t ce = cudaMemcpyAsync(&h_keep, eng.spec_dev().keep, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_am, eng.spec_dev().am, static_cast<size_t>(wide_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(st);
+            if (ce != cudaSuccess) {
+                err = std::string("q4_dflash2_runner: wide round D2H failed: ") + cudaGetErrorString(ce);
                 return false;
             }
             const int keep = std::max(1, std::min(wide_N, static_cast<int>(h_keep)));

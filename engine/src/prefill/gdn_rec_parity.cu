@@ -610,7 +610,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        if (major < 8 || sms < HV || (size_t) smem < kTcScanSmem<false>) return cudaErrorNotSupported;
+        static const bool any_sms = [] {
+            const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (major < 8 || (!any_sms && sms < HV) || (size_t) smem < kTcScanSmem<false>) return cudaErrorNotSupported;
     }
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
@@ -956,7 +960,7 @@ int check_chunked(int64_t T, uint64_t seed) {
     Inputs in(T, seed);
     return check_variant(in, "chunked (STRATA_GDN_CHUNKED)", gdn_rec_chunked, "sm_80+, 128 SMs, 93.7 KB a block");
 }
-constexpr const char* kTcNeeds = "sm_80+, 48 SMs, 122 KB a block";
+constexpr const char* kTcNeeds = "sm_80+, 48 SMs (or STRATA_GDN_TC_ANY_SMS=1), 122 KB a block";
 int check_tc(int64_t T, uint64_t seed) {
     Inputs in(T, seed);
     return check_variant(in, "tc (STRATA_GDN_TC=1)", gdn_rec_tc, kTcNeeds);

@@ -204,7 +204,7 @@ int main(int argc, char** argv) {
         }
         ck(cudaStreamSynchronize(s), "bsync");
 
-        for (int T : {32, 64}) {
+        for (int T : {32, 48, 64}) {
             const int cap = T * 8;
             std::vector<unsigned long long> hptr;
             std::vector<int32_t> hstart, hdst, htok;
@@ -218,52 +218,54 @@ int main(int argc, char** argv) {
 
             const size_t n_el = (size_t) cap * (size_t) n_embd;
             ck(cudaMemsetAsync(d_out0, 0, n_el * 4, s), "z0");
-            ck(cudaMemsetAsync(d_out1, 0, n_el * 4, s), "z1");
-            ck(cudaMemsetAsync(d_out2, 0, n_el * 4, s), "z2");
-
             k::native_expert_set_mode(8, 0);
             set_env("STRATA_MOE_W64_TC", "0");
             k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out0, s, 0);
-
-            k::native_expert_set_mode(-1, 0);
-            set_env("STRATA_MOE_W64_TC", "5");
-            // Verify inside CUDA Graph + 5 replays + eager determinism
-            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
-            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "cap0");
-            k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out1, s, 0);
-            ck(cudaStreamEndCapture(s, &gr), "cap1");
-            ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "inst");
-            ck(cudaGraphDestroy(gr), "gdes");
-            for (int r = 0; r < 5; ++r) ck(cudaGraphLaunch(ge, s), "gl");
-            ck(cudaStreamSynchronize(s), "sync1");
-            k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out2, s, 0);
-            ck(cudaStreamSynchronize(s), "sync2");
-            ck(cudaGraphExecDestroy(ge), "ged");
-
+            ck(cudaStreamSynchronize(s), "sync0");
             std::vector<float> o0(n_el), o1(n_el), o2(n_el);
             ck(cudaMemcpy(o0.data(), d_out0, n_el * 4, cudaMemcpyDeviceToHost), "r0");
-            ck(cudaMemcpy(o1.data(), d_out1, n_el * 4, cudaMemcpyDeviceToHost), "r1");
-            ck(cudaMemcpy(o2.data(), d_out2, n_el * 4, cudaMemcpyDeviceToHost), "r2");
 
-            const bool det = (std::memcmp(o1.data(), o2.data(), n_el * 4) == 0);
-            double sum_sq_d = 0.0, sum_sq_r = 0.0;
-            float max_abs = 0.0f;
-            int n_nan = 0;
-            for (size_t i = 0; i < n_el; ++i) {
-                if (!std::isfinite(o1[i])) ++n_nan;
-                const double d = (double) o1[i] - (double) o0[i];
-                max_abs = std::max(max_abs, (float) std::fabs(d));
-                sum_sq_d += d * d;
-                sum_sq_r += (double) o0[i] * (double) o0[i];
+            for (const char* mode_s : {"1", "5"}) {
+                ck(cudaMemsetAsync(d_out1, 0, n_el * 4, s), "z1");
+                ck(cudaMemsetAsync(d_out2, 0, n_el * 4, s), "z2");
+                k::native_expert_set_mode(-1, 0);
+                set_env("STRATA_MOE_W64_TC", mode_s);
+                // Verify inside CUDA Graph + 5 replays + eager determinism
+                cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "cap0");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out1, s, 0);
+                ck(cudaStreamEndCapture(s, &gr), "cap1");
+                ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "inst");
+                ck(cudaGraphDestroy(gr), "gdes");
+                for (int r = 0; r < 5; ++r) ck(cudaGraphLaunch(ge, s), "gl");
+                ck(cudaStreamSynchronize(s), "sync1");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out2, s, 0);
+                ck(cudaStreamSynchronize(s), "sync2");
+                ck(cudaGraphExecDestroy(ge), "ged");
+
+                ck(cudaMemcpy(o1.data(), d_out1, n_el * 4, cudaMemcpyDeviceToHost), "r1");
+                ck(cudaMemcpy(o2.data(), d_out2, n_el * 4, cudaMemcpyDeviceToHost), "r2");
+
+                const bool det = (std::memcmp(o1.data(), o2.data(), n_el * 4) == 0);
+                double sum_sq_d = 0.0, sum_sq_r = 0.0;
+                float max_abs = 0.0f;
+                int n_nan = 0;
+                for (size_t i = 0; i < n_el; ++i) {
+                    if (!std::isfinite(o1[i])) ++n_nan;
+                    const double d = (double) o1[i] - (double) o0[i];
+                    max_abs = std::max(max_abs, (float) std::fabs(d));
+                    sum_sq_d += d * d;
+                    sum_sq_r += (double) o0[i] * (double) o0[i];
+                }
+                const double rel_rms = std::sqrt(sum_sq_d / std::max(sum_sq_r, 1e-12));
+                if (!det || n_nan > 0 || rel_rms > 2e-3) {
+                    std::fprintf(stderr, "FAIL w64_tc m=%s (%d,%d) T=%d ng=%d det=%d nan=%d max_abs=%.3e rel_rms=%.3e\n",
+                                 mode_s, tg, td, T, ng, (int) det, n_nan, max_abs, rel_rms);
+                    return 1;
+                }
+                std::printf("  PASS w64_tc m=%s (%2d,%2d) T=%2d ng=%3d det=1 max_abs=%.2e rel_rms=%.2e\n",
+                            mode_s, tg, td, T, ng, max_abs, rel_rms);
             }
-            const double rel_rms = std::sqrt(sum_sq_d / std::max(sum_sq_r, 1e-12));
-            if (!det || n_nan > 0 || rel_rms > 2e-3) {
-                std::fprintf(stderr, "FAIL w64_tc (%d,%d) T=%d ng=%d det=%d nan=%d max_abs=%.3e rel_rms=%.3e\n",
-                             tg, td, T, ng, (int) det, n_nan, max_abs, rel_rms);
-                return 1;
-            }
-            std::printf("  PASS w64_tc (%2d,%2d) T=%2d ng=%3d det=1 max_abs=%.2e rel_rms=%.2e\n",
-                        tg, td, T, ng, max_abs, rel_rms);
 
             if (bench && T == 64 && ((tg == 12 && td == 13) || (tg == 12 && td == 14) || (tg == 13 && td == 14))) {
                 cudaEvent_t e0, e1;
@@ -339,27 +341,32 @@ int main(int argc, char** argv) {
                 k::native_expert_set_mode(8, 0);
                 set_env("STRATA_MOE_W64_TC", "0");
                 k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, bcap, bcap, d_xq, d_scr, d_out0, s, 0);
-                k::native_expert_set_mode(-1, 0);
-                set_env("STRATA_MOE_W64_TC", "5");
-                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, bcap, bcap, d_xq, d_scr, d_out1, s, 0);
-                ck(cudaStreamSynchronize(s), "bsync");
+                ck(cudaStreamSynchronize(s), "bsync0");
                 std::vector<float> bo0(nel), bo1(nel);
                 ck(cudaMemcpy(bo0.data(), d_out0, nel * 4, cudaMemcpyDeviceToHost), "br0");
-                ck(cudaMemcpy(bo1.data(), d_out1, nel * 4, cudaMemcpyDeviceToHost), "br1");
-                double sd = 0.0, sr = 0.0; float ma = 0.0f;
-                for (size_t i = 0; i < nel; ++i) {
-                    const double d = (double) bo1[i] - (double) bo0[i];
-                    ma = std::max(ma, (float) std::fabs(d));
-                    sd += d * d; sr += (double) bo0[i] * (double) bo0[i];
+                for (const char* bm : {"1", "5"}) {
+                    ck(cudaMemsetAsync(d_out1, 0, bcap * (size_t) n_embd * 4, s), "bz1");
+                    k::native_expert_set_mode(-1, 0);
+                    set_env("STRATA_MOE_W64_TC", bm);
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, bcap, bcap, d_xq, d_scr, d_out1, s, 0);
+                    ck(cudaStreamSynchronize(s), "bsync");
+                    ck(cudaMemcpy(bo1.data(), d_out1, nel * 4, cudaMemcpyDeviceToHost), "br1");
+                    double sd = 0.0, sr = 0.0; float ma = 0.0f;
+                    for (size_t i = 0; i < nel; ++i) {
+                        const double d = (double) bo1[i] - (double) bo0[i];
+                        ma = std::max(ma, (float) std::fabs(d));
+                        sd += d * d; sr += (double) bo0[i] * (double) bo0[i];
+                    }
+                    const double rel = std::sqrt(sd / std::max(sr, 1e-12));
+                    // Compact cold grid (mode=5) must be 0-ULP bitwise identical on pure-cold (ntiles=0, 256 cold groups!)
+                    const bool exact_cold = (case_id == 1 && bm[0] == '5') ? (std::memcmp(bo0.data(), bo1.data(), nel * 4) == 0) : true;
+                    if (!exact_cold || rel > 2e-3) {
+                        std::fprintf(stderr, "FAIL hot/cold m=%s boundary case=%d exact_cold=%d rel=%.3e\n", bm, case_id, (int) exact_cold, rel);
+                        return 1;
+                    }
+                    std::printf("  PASS hot/cold m=%s %s (12,14): exact_cold=%d max_abs=%.2e rel_rms=%.2e\n",
+                                bm, case_id == 0 ? "boundary(cnt=1..64)" : "pure-cold(256grps)", (int) exact_cold, ma, rel);
                 }
-                const double rel = std::sqrt(sd / std::max(sr, 1e-12));
-                const bool exact_cold = (case_id == 1) ? (std::memcmp(bo0.data(), bo1.data(), nel * 4) == 0) : true;
-                if (!exact_cold || rel > 2e-3) {
-                    std::fprintf(stderr, "FAIL hot/cold boundary case=%d exact_cold=%d rel=%.3e\n", case_id, (int) exact_cold, rel);
-                    return 1;
-                }
-                std::printf("  PASS hot/cold %s (12,14): exact_cold=%d max_abs=%.2e rel_rms=%.2e\n",
-                            case_id == 0 ? "boundary(cnt=1..64)" : "pure-cold(ntiles=0)", (int) exact_cold, ma, rel);
             }
         }
         // Edge case: ng == 0 (empty call must not crash or corrupt)

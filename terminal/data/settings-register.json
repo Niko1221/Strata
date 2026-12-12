@@ -2869,6 +2869,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_ITL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23652,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:213"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_BATCH_ITL_MIN_CHUNK)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_ITL_TARGET_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23647,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:211"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_BATCH_ITL_TARGET_MS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_MTP",
    "backends": [
     "cuda-hip",
@@ -5622,6 +5682,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CUDA_STACK_BYTES",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5949,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_CUDA_STACK_BYTES)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CVEC_FUSE",
    "backends": [
     "cuda-hip",
@@ -6578,6 +6666,68 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_I8_TC_FUSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2456,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2823,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_TC_K512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2935,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0-ULP bit-exact; 0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_I8_TC_L2ACT",
    "backends": [
     "cuda-hip"
@@ -6640,6 +6790,34 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "code_default=9 in engine/src/kernels/cuda/native_mmvq.cu:3769; minimum token batch threshold for INT8 TC dense GEMM",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_TC_Q8_ONLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3862,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in guard for STRATA_DENSE_I8_TC (0=off default, 1=on): restricts dense_i8_tc_mmvq at T<=8 to Q8_0 (type 8) and large Q6_K outputs (n_out>=16384, e.g. lm_head), keeping sub-8-bit Q4_K/Q5_K/IQ4_XS/Q6_K dense projections on native_mmvq_il.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7157,6 +7335,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2688,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in CUDA sm_80+ DFlash2 BF16 attention split-K (65-chunk loop-free 32-key kernel for kv_heads<=4, 33-chunk for kv_heads>4) with cooperative SMEM merge (default 0)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_ATTN_TC",
    "backends": [
     "cuda-hip"
@@ -7186,6 +7392,34 @@
    "status": "rollback",
    "owner": "kernels/cuda",
    "note": "default on in engine/src/kernels/cuda/dflash2.cu:1705; =0 rolls back DFlash2 tensor-core attention to scalar path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_BATCH_AUTO",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 19039,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_DF2_BATCH_AUTO)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7678,6 +7912,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_KV_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2696,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in CUDA sm_80+ DFlash2 all-layer 2-launch fused INT8 TC record_kv (0-ULP bitwise identical to per-layer TC record_kv) and L-1 selector quant reuse (default 0)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_LOG_MIB",
    "backends": [
     "cuda-hip",
@@ -7773,6 +8035,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_MAX_ACTIVE_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 19039,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_DF2_MAX_ACTIVE_SLOTS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_MM",
    "backends": [
     "metal"
@@ -7835,6 +8125,34 @@
    "status": "research",
    "owner": "sycl/program",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_OVERLAP_CTX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 28055,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "engine/core",
+   "note": "opt-in CUDA DFlash2 speculative context update overlapped beside target lm_head via external taps-ready event on solo decode (0-ULP bitwise identical, default 0)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -8198,6 +8516,34 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_SM120_GEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in CUDA sm_120 DFlash2 DP4A GEMM dispatch table (Q4_0 v31/v40/v41, Q8_0 v24/v15; 0-ULP bitwise identical to default table, sm_86 untouched, default 0)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9867,6 +10213,34 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[auto] tunable with a built-in default 2 (sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp:419)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EVICT_VRAM_PAGE_CACHE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13924,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_EVICT_VRAM_PAGE_CACHE)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12743,6 +13117,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_PIPE_T8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2093,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1562"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_GDN_PIPE_T8)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_PP",
    "backends": [
     "hip",
@@ -13061,6 +13465,40 @@
    "status": "default",
    "owner": "prefill",
    "note": "the engine's own default on Linux CUDA (arch_defaults.cpp gdn_default_env_cuda, applied in generate.cpp; owner yes 2026-11-07; QUAL-GDN KL mean 0.0019): TC=1, CONVL2=2; the engine still gates the scan at run time; NAME=0 turns it off; a value you set is kept",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_TC_ANY_SMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gdn_rec_parity.cu",
+     "line": 614,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 2116,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "[checked] opt-in (CUDA): allows the split GDN TC scan to run on <48-SM sm_80+ GPUs (e.g. RTX 3060/4060/5060) across waves; non-bitwise reduction order, zero effect on >=48-SM GPUs; Windows CUDA also requires STRATA_GDN_TC=1 (src/prefill/kernels.cu; adapted from dzubakin/strata-scoria, MIT).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14128,6 +14566,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GREEN_PREFILL_MIN_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6800,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:223"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_GREEN_PREFILL_MIN_TOKENS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GREEN_PREFILL_SMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6799,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:220"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_GREEN_PREFILL_SMS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GROUPED_PAIR_MIN_HITS",
    "backends": [
     "cuda-hip",
@@ -14399,6 +14897,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[reviewed] Code says opt-in, bitwise; only a combined-flags slowdown, no explicit not-shipped verdict. [src/kernels/cuda/fused_gr.cu:1641]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_DOWN_NOSPILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5601,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0) zero-spill 0-ULP per-T schedule for Q8_0 hyper-connection down (gr_down_q8_nospill_kernel / gr_down_q8_fast_kernel) when STRATA_GR_DOWN_RPW is unset: T=1 orig rpw=1, T=2 nospill rpw=1 prefetch, T=3..7 orig rpw=2, T=8 nospill rpw=2 streaming (STACK:0 LOCAL:0 on sm_86 and sm_120; eliminates sm_120 T=6..8 register spills).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -17584,6 +18110,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_Q8_UP_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5467,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP decoupled Q8_0 HC up path on q4_lite CUDA (0=off default, 1=fast with 4-CTA DSM cluster, 2=fast without cluster). Pairs exact-FP32 launch_down_fast_pfs with gr_up_q8_tc_q4_fast_kernel (FROM_MID=false at T=1, gr_mid + FROM_MID=true at T>=2).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_REQ8",
    "backends": [
     "cuda-hip"
@@ -17628,6 +18182,36 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:1118), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_SOA128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 7585,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1562"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_HC_SOA128)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -35836,6 +36420,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IQ3_SH9",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7571,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP 9th-route Q8_0 shared-expert fusion and NT=512 GU + 8-lane sub-warp Down for IQ3_S(21), IQ3_XXS(18), IQ2_S(22), and IQ4_XS(23) on q4_lite CUDA sm_75+ (0=off default, 1=on). Also accelerates routed-only IQ layers when enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ4XS512_MIN",
    "backends": [
     "cpu"
@@ -37617,6 +38229,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_HOST_LAZY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 659,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux): reserves streamed KV host copy via mmap and pins pages in steps as context grows (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_HOST_REGISTER",
    "backends": [
     "cuda-hip"
@@ -37649,6 +38289,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Documented override of pinning order (WSL2 auto-detected). [phaseA-tests/split145/v1/docs/DETAILS.md:86]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_HOST_SHRINK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 1061,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux, requires STRATA_KV_HOST_LAZY=1): unregisters and remaps host KV pages past a shorter conversation via MAP_FIXED anonymous mmap so ROCm KFD and CUDA release RAM (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37912,6 +38580,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_STREAM_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/kv_stream.cu",
+     "line": 264,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "[checked] opt-in (CUDA/HIP): zero-spill templated kv_stream copy + 128-bit int4 vectorized page resolve for streamed host KV (engine/src/kernels/cuda/kv_stream.cu).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46800,6 +47496,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_2TIER_VOCAB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in 2-tier draft vocabulary auto-switching (0 MiB extra VRAM): requires a multi-script draft_vocab.bin subset in the MTP runtime folder (no-op on the full 248K head). Uses Tier-0 base prefix on English/code and promotes immediately to full Tier-1 for 32 rounds whenever any prompt or verified token lies in Tier-1. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
@@ -46956,6 +47680,118 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_COND_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 154,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA 12.4+ single-graph conditional MTP draft chain (cudaGraphCondTypeIf) with direct graph capture, fused step-end conditional gating, hoisted staging, and deferred tail sync. Measured on single-card setups; on multi-card PCIe --layer-split configurations where taps cross PCIe, extra stream syncs can add TTFT and decode overhead. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_CONF_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in cumulative MTP draft confidence threshold in (0, 1] (prod p_i >= tau) for adaptive K early-stop; keeps all computed drafts (T >= 2). Ignored under STRATA_SPEC_PROB=1 pick gate (use STRATA_SPEC_PROB_GATE=top). Off (0) by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_DUAL_STREAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 139,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA dual-stream MTP overlap on side_ (fc_emb || fc_hid, K/V+append || Q+norm_rope, and next-step hnorm+fc_hidden behind LM head GEMV), bit-exact with single-stream MTP. Measured on single-card setups; on multi-card PCIe --layer-split configurations where taps cross PCIe, extra stream syncs can add TTFT and decode overhead. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_FAST_PROB_SAMPLE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 146,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA 2-kernel dynamic-top_k + inline-penalty + fused-select draft sampler for STRATA_SPEC_PROB=1 at temp > 0 (no-op under greedy temp=0), bit-exact with spec_draft_sample + mtp_select. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47541,6 +48377,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_STOCH_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 98,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in cumulative p_top1 early-stop threshold in (0, 1] for stochastic MTP drafting (STRATA_SPEC_PROB=1 with STRATA_SPEC_PROB_GATE=top, or STRATA_SPEC_COUPLED=1), overriding STRATA_MTP_CONF_TAU on sampled requests. Off (0) by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_TOP2",
    "backends": [
     "cuda-hip",
@@ -47687,6 +48551,41 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Test injection for the NaN guard. [phaseA-tests/sweep-1011.md:56]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NATIVE_DENSE_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 252,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 386,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": false,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (off by default): =1 packs all NativeDense projection matrices and STRATA_HC_Q8 copies into one contiguous 256-byte-aligned cudaMalloc arena instead of one cudaMalloc per matrix, eliminating per-matrix 2 MiB CUDA driver granule fragmentation across all models and batch sizes (0-ULP; unset preserves legacy per-matrix allocations).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53292,6 +54191,69 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MXFP8_HCDOWN",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 541,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1069,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Enable MXFP8 hc_down GEMM on sm_120 (requires STRATA_PF_MXFP8=1): fuses xn_fp8 quant into R16 HC write at T>=4096 when STRATA_PF_R16=1 and STRATA_PF_FUSE_INJECT=1, and allows unfused run_16 for N>=256, K>=8192 at T>=1024.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MXFP8_IQD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fp8_mxf_tc.cu",
+     "line": 1646,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "code_default=0 in engine/src/prefill/moe_fp8_mxf_tc.cu:1646; opt-in (=1) Blackwell sm_120a/sm_121a MXFP8 v3 MoE prefill coverage for i-quant downs (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS) and extra i-quant GUs (IQ2_XXS, IQ2_XS, IQ1_M).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MXFP8_MIN_N",
    "backends": [
     "cuda-hip"
@@ -53387,6 +54349,62 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "code_default=0 in engine/src/prefill/moe_fp8_mxf_tc.cu:724; opt-in Blackwell MXFP8 MoE prefill tensor-core path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MXFP8_MOE_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fp8_mxf_tc.cu",
+     "line": 1638,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Fallback toggle (=1) to select the v2 WR=128xTR=128 MXFP8 MoE kernel instead of the v3 WR=256xTR=128 super-tile when STRATA_PF_MXFP8_MOE=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MXFP8_N512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 545,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (=1, active with STRATA_PF_MXFP8=1) lowers MXFP8 dense prefill min_n from 1024 to 512 for direct Q8_0 and Q6_K projections (attn_k/v, sh_gate/up).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53492,6 +54510,34 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_OWN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "code_default=0 in engine/src/program/generate.cpp:10353; opt-in (=1 auto up to prefill_auto_max, or =N cap) raises owned prefill chunk above 2048 using idle VRAM after expert cache sizing (keeping >= 4 GiB free, zero cache slot lending).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54180,6 +55226,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_R16",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1031,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Zero-VRAM scaled FP16 hyper-connection residual (R16 = fp16(R * 0.25)) during CUDA prefill, halving residual DRAM traffic.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59317,6 +60391,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PREFIX_AUTO_CKPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 24745,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_PREFIX_AUTO_CKPT)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PREFIX_COW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "env_flag_set"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_PREFIX_COW)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PRIMARY_DEVICE",
    "backends": [
     "cuda",
@@ -60386,6 +61516,40 @@
    "status": "rollback",
    "owner": "prefill",
    "note": "[reviewed] Bit-identical new prompt attention path shipped in 0.1.22; =1 restores old behaviour. [release-v0.1.22.md:6]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PROMPT_ATTN_P2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 5224,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 5358,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA sm_80+ G<=8 QSA prompt attention fast paths (0=default 0-ULP Free-Half i8v3, 1=2-pass Q.K + Free-Half s16 P.V, 2=2-pass Q.K + Free-Half u16 P.V, 3=3-pass split3 Q.K + Free-Half u16 P.V transposed fused-gate p2t)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67340,6 +68504,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SPLIT_FUSE_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3506,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core",
+   "note": "Fuse QSA output gate + Q8_1 quantization directly into split decode attention merge when STRATA_QSA_SPLIT_ATTN>0 (default on under split attn; 0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_SPLIT_MAX_SP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 5044,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Override maximum split-K partitions for split QSA decode attention (STRATA_QSA_SPLIT_ATTN=1|2; default auto up to 32).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_STAT",
    "backends": [
     "hip"
@@ -69725,6 +70945,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ROPE_TABLE_SKIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 1118,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in: omits QsaState RoPE cos/sin table allocation (64 MiB at 262K, 256 MiB at 1M) when native rope and native QSA indexer are active and STRATA_ROPE_TABLE=1 is unset (src/core/layer.cpp, include/strata/core/rope_table_skip.hpp; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ROUTER_BLOCK",
    "backends": [
     "hip",
@@ -69761,6 +71009,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTER_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 4143,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 0-ULP single-launch 65-CTA fused BF16 router GEMV (+ shared-expert gate aux CTA) + top-8 (+ optional all-resident deterministic plan) for q4_lite (N=2048, NE=256, K=8) at T=1 and T=5..8 on CUDA sm_70+ (0=off default, 1=on; skips T=2..4).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -71655,6 +72931,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SHARED_KV_CELLS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 63,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_SHARED_KV_CELLS)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_KV_POOL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 47,
+     "backend": "cuda-hip",
+     "fn": "env_flag_set"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_SHARED_KV_POOL)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SH_FORK_LATE",
    "backends": [
     "cuda-hip",
@@ -72179,6 +73511,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SLOT_KV_ELASTIC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8915,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_SLOT_KV_ELASTIC)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SLOT_RAM_RESERVE_GIB",
    "backends": [
     "cuda-hip"
@@ -72346,6 +73706,34 @@
    "status": "research",
    "owner": "",
    "note": "[reviewed] #5866, opt-in (off by default): =1 with STRATA_SLOT_READ=1: a slot that is the only one of its group that runs reads its turn in windows of 8 rows instead of its draft rows. Measured on 2x RTX A4000, IQ3_XXS, two 60K-token conversations taking turns, 4 interleaved rounds: first token of a later turn 12.13 -> 10.45 s (-13.9%, 4 of 4 rounds), read 42.0 -> 48.6 tokens/s, same tokens. A turn read through the main sessions took 2.29 s there, so the slot read itself stays opt-in.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SLOT_SLIM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 9006,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in consolidated PR #9141 switch (STRATA_SLOT_SLIM)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -76100,6 +77488,34 @@
    "status": "opt-in",
    "owner": "spec",
    "note": "The suffix (prompt lookup) drafter's index: 1 = the #8211 index (8 ways, a 6-gram table, a cursor hint; about 3x the index memory), 0 = the 0.1.75.1 index (4 ways of the trigram table). Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). strata-q4-lite: on with STRATA_NV_Q4. Tests and tools: on. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SUFFIX_V3",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 1191,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Opt-in Stage 3A speculative-editing generalization of SuffixDrafter/ShadowSam (#8707): forward-cursor proximity re-lock (+16 bonus in [cursor, cursor+512], partial-accept retention), yield-based SilenceTracker (<0.25 yield and <2.0 mean accepted), longest-continuation ShadowSam endpos, reverse-chunked 128K prompt coverage, contiguous monotonic line-number stripping, and <think>/reply shadow indexing. 1 on, 0 off. Unset: off (0.1.75.1) unless the main card enables #8211 defaults (nv8211.hpp). Greedy output is unchanged.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -82701,5 +84117,6 @@
     "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
    }
   }
- ]
+ ],
+ "count": 2108
 }

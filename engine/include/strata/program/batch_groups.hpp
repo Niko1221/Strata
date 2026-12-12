@@ -45,6 +45,34 @@ inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, in
     return std::min(want, requested_cap);
 }
 
+/// Default active-slot ceiling for GGUF native-expert batch DFlash2 auto-backoff (#8956).
+/// At B=1..4, DFlash2 drafting accelerates each slot; at B>=5 on GGUF native MoE, skipping
+/// per-slot drafting avoids wider verify windows, MoE expert fan-out, and per-slot D2H tap syncs.
+inline constexpr int kDf2AutoMaxActiveSlots = 4;
+
+/// Resolve the active-slot threshold for batch DFlash2 backoff (0 = disabled, preserving default behavior).
+/// Explicit STRATA_DF2_MAX_ACTIVE_SLOTS takes precedence (<=0 disables, >0 sets threshold).
+/// Otherwise STRATA_DF2_BATCH_AUTO=1 enables kDf2AutoMaxActiveSlots on native GGUF packs.
+inline int df2_max_active_slots(const char* max_active_env, const char* auto_env, bool native_gguf) {
+    if (max_active_env != nullptr && max_active_env[0] != '\0') {
+        const int n = std::atoi(max_active_env);
+        return n > 0 ? n : 0;
+    }
+    if (auto_env != nullptr && auto_env[0] != '\0' && auto_env[0] != '0' && native_gguf)
+        return kDf2AutoMaxActiveSlots;
+    return 0;
+}
+
+/// True when the batch round should back off from DFlash2 drafting because active_slots exceeds max_active_slots.
+inline bool df2_batch_backoff(int active_slots, int max_active_slots) {
+    return max_active_slots > 0 && active_slots > max_active_slots;
+}
+
+/// Pack active slots in canonical ascending slot order when they fit in one window so CUDA graphs reuse 100%.
+inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
+    return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;
+}
+
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
 /// (The floor is where a fixed interval measured best on 2x RTX 3090 with two conversations whose experts do not all

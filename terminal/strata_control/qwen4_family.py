@@ -968,25 +968,25 @@ GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
-GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
-#: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+GGUF_REVISION = "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"   # 2026-12-07 Unsloth MTP update (blk.40.* updated; blk.0..39, PLE shard 2, mmproj byte-identical to 85a51187); setup.py builds the file addresses from the repo, this revision and the path
+#: THE per-quant table (all six Unsloth rows at GGUF_REVISION 252c8a4e; earlier 2026-12-04 85a51187 shard 1 hashes are accepted in GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
-                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")},
     "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
-                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832")},
     "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
-                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30")},
     # 0.2.27 (Q4-UD): the Q5 / Q6 / Q8 quants.  trunk_view and pack are the sizes the install wrote (5090 box, 2026-12-04); extra_gb = trunk view + pack + about 2 GB for the drafter runtime.  top1 / kl (None = not run yet), vram_min_gib: see the notes.  An MoE: the trunk that does not fit
     # the card streams from RAM / SSD, so vram_min_gib is only the "everything on the card" floor (a hint, never a block).  `ple` names the PLE table shard of the quant (GGUF_PLE_SHARDS: it is NOT the same file in every quant).
     "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
     "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
     #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
@@ -1054,8 +1054,19 @@ def gguf_ple_kind(build=None) -> str:
 GGUF_FILES = {
     "shard1": GGUF_QUANTS[GGUF_BUILD]["shard1"],
     "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL), the same bytes in every quant
-    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
     "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
+}
+#: earlier published Unsloth GGUF hashes (2026-12-04, HF rev 85a51187 / mirror rev 0cf55b45) whose bytes changed under the SAME file name and size when Unsloth updated blk.40 on 2026-12-07 (rev 252c8a4e).
+#: For Unsloth builds, qwen4_split_gguf.py drops blk.40.* and the drafter comes from HF_REVISION, so blk.0..39 is byte-identical and an earlier shard 1 is accepted without re-downloading 17-40 GB.
+GGUF_FILES_EARLIER = {
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": ("c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",),
+    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": ("513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",),
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": ("5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",),
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": ("763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",),
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": ("078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",),
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": ("fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",),
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf": ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",),
 }
 #: where a file is in the repo (the local name is the last part: every file lands beside the others).  Shard 2 is fetched from the UD-Q4_K_XL folder for every quant (identical bytes, one local name).
 GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": GGUF_BUILD + "/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
@@ -1070,6 +1081,10 @@ GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
 #: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): tools/qwen4_mtp_rt.py --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
 #: draft vocabulary (setup.refresh_draft_vocab).  Its own folder name: the BF16-route runtime of the Unsloth builds (mtp-rt) is another drafter and stays what it is.
 GGUF_MTP_RT_FILE = "mtp-rt-blk40"
+GGUF_MTP_RT_SIDECAR = "mtp-rt-sidecar"
+MTP_SIDECAR_ENV = "STRATA_QWEN4_MTP_SIDECAR"
+MTP_SIDECAR_CONFIG_KEY = "qwen4_mtp_sidecar"
+MTP_SIDECAR_KINDS = ("rt", "gguf", "safetensors", "strata")
 GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
@@ -1543,6 +1558,103 @@ def gguf_files(build=None) -> dict:
         out["shard1"] = GGUF_QUANTS[q]["shard1"]
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
     return out
+
+
+def gguf_earlier_shas(build=None, role="shard1") -> tuple[str, ...]:
+    """Earlier published SHA-256 values accepted for one role of a Qwen4 GGUF build (Unsloth's 2026-12-04 shard 1 whose blk.0..39 trunk is byte-identical to 2026-12-07).  Empty for GSQ-RCO shard 1 (which upgrades blk.40 via mtp_patch) and for unchanged shared files."""
+    q = _quant(build)
+    if q in GSQ_BUILDS and role == "shard1":
+        return ()
+    entry = gguf_files(q).get(role)
+    if not entry:
+        return ()
+    return tuple(GGUF_FILES_EARLIER.get(entry[0].rsplit("/", 1)[-1], ()))
+
+
+def mtp_sidecar_choice(cli_path=None, *, env: dict | None = None, own_mtp=None) -> tuple[Path | None, str | None]:
+    """Resolve an explicit standalone MTP sidecar path and its source by precedence:
+    1) CLI `--mtp-sidecar PATH` ("cli"),
+    2) environment `STRATA_QWEN4_MTP_SIDECAR` ("env"),
+    3) `--gguf-file mtp=PATH` ("gguf-file").
+    Empty or whitespace-only values are ignored.  Returns (None, None) when no explicit sidecar was requested."""
+    for raw, source in (
+        (cli_path, "cli"),
+        ((os.environ if env is None else env).get(MTP_SIDECAR_ENV), "env"),
+        (own_mtp, "gguf-file"),
+    ):
+        text = str(raw).strip() if raw is not None else ""
+        if text:
+            return Path(os.path.expanduser(text)), source
+    return None, None
+
+
+def validate_mtp_sidecar(path: str | os.PathLike, *, gguf: bool = True, metal: bool = False) -> tuple[str | None, str | None]:
+    """Validate an explicit standalone Qwen4 MTP sidecar path and return (kind, error).
+    `kind` is one of MTP_SIDECAR_KINDS ("rt", "gguf", "safetensors", "strata") on success, or None with a plain error string."""
+    import struct
+    p = Path(os.path.expanduser(str(path)))
+    if not p.exists():
+        return None, f"MTP sidecar does not exist: {p}"
+    if p.is_dir():
+        if metal:
+            if (p.parent / METAL_MTP_GGUF).is_file():
+                return "rt", None
+            return None, f"MTP runtime folder {p} has no {METAL_MTP_GGUF} beside it (required on Mac Metal)"
+        if not gguf:
+            return None, f"a .strata build expects an MTP .strata sidecar file, not a directory ({p})"
+        if (p / "dense.bin").is_file():
+            return "rt", None
+        return None, f"MTP runtime folder {p} does not contain dense.bin"
+    if not p.is_file():
+        return None, f"MTP sidecar is neither a file nor a directory: {p}"
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+    if size <= 0:
+        return None, f"MTP sidecar file is empty: {p}"
+    suffix = p.suffix.lower()
+    if suffix == ".gguf":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .gguf MTP sidecar is only supported for non-Metal GGUF builds"
+        try:
+            with open(p, "rb") as f:
+                magic = f.read(4)
+        except OSError as e:
+            return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+        if magic != b"GGUF":
+            return None, f"{p.name} is not a valid GGUF file (missing GGUF magic header)"
+        return "gguf", None
+    if suffix == ".safetensors":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .safetensors MTP sidecar is only supported for non-Metal GGUF builds"
+        if size < 8:
+            return None, f"{p.name} is not a valid safetensors file (too small)"
+        try:
+            with open(p, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                if hdr_len <= 0 or hdr_len > (64 << 20) or 8 + hdr_len > size:
+                    return None, f"{p.name} is not a valid safetensors file (invalid header length)"
+                hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None, f"{p.name} is not a valid safetensors file (unreadable JSON header)"
+        if not isinstance(hdr, dict) or not hdr:
+            return None, f"{p.name} is not a valid safetensors file (empty tensor header)"
+        return "safetensors", None
+    if suffix == ".strata":
+        if gguf and not metal:
+            return None, f"{p.name}: a GGUF build expects a .gguf/.safetensors MTP sidecar or a runtime folder containing dense.bin, not a .strata file"
+        return "strata", None
+    return None, f"unsupported MTP sidecar format {p.name!r} (expected a .gguf, .safetensors, .strata file, or a runtime folder holding dense.bin)"
+
+
+def mtp_sidecar_pack_args(path: str | os.PathLike, out_dir: str | os.PathLike, kind: str) -> list[str]:
+    """Arguments for tools/qwen4_mtp_rt.py when packing an explicit standalone MTP sidecar file."""
+    if kind == "gguf":
+        return ["--gguf", str(path), "--out", str(out_dir), "--experts", "native"]
+    if kind == "safetensors":
+        return ["--safetensors", str(path), "--out", str(out_dir), "--experts", "q8_0"]
+    raise ValueError(f"MTP sidecar kind {kind!r} does not need qwen4_mtp_rt.py packing")
 
 
 def gguf_remote(build=None) -> dict:
