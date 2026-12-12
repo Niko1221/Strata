@@ -576,8 +576,79 @@ def is_strata_build(cfg: dict | None) -> bool:
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
     if build not in qwen4_family.BUILDS:
         return False
+    if _unconverted_tier(cfg):              # the config still starts strata-q4-lite on the .strata file: STRATA_QWEN4_ON_MAIN=1 in the environment does not
+        return True                         # change the program it names, and the main engine's flags would end that start with exit 2 (it has not been converted)
     par = _requested_parallel([str(a) for a in (cfg.get("args") or [])], cfg) or 1
     return qwen4_family.uses_standalone_host(build, cfg.get("backend"), parallel=par)
+
+
+def _unconverted_tier(cfg: dict) -> bool:
+    """The run config's model file is the `.strata` tier itself: a start that was never converted for the main `strata` engine (a converted one names
+    `<Tier>.gguf` with `--pack`, qwen4_family.is_main_converted_config), so its program is strata-q4-lite whatever the exe reference spells."""
+    from strata_control import qwen4_family
+    if qwen4_family.is_main_converted_config(cfg):
+        return False
+    model = str(qwen4_family.model_arg([str(a) for a in (cfg.get("args") or [])]) or "")
+    return model.lower().endswith(".strata")
+
+
+#: strata-q4-lite runs on exactly one card (engine/src/q4lite/q4_main.cpp: --gpu / --device is one number).  Said once at a start that selects more.
+ONE_CARD_NOTE = ("Qwen4-35B-A3B {build}: its engine (strata-q4-lite) runs on one graphics card, so {n} cards are selected but only one is used{why}. "
+                 "The main strata engine can spread this model over every card (a layer split): {how}")
+ONE_CARD_HOW_OFF = "STRATA_QWEN4_ON_MAIN is set to off here, so it stays on one card."
+
+
+def selected_cards(cfg: dict | None) -> list[int]:
+    """The cards the run config selects (Main last, Off cards left out: serve.server_parts.engines.gpu_list); [] when it cannot be read."""
+    try:
+        from serve.server_parts import engines
+        return list(engines.gpu_list(cfg or {}))
+    except Exception:                                       # noqa: BLE001 - a config whose cards cannot be read selects none
+        return []
+
+
+def _on_main_refused(cfg: dict, env: dict | None) -> bool:
+    """STRATA_QWEN4_ON_MAIN set to 0 / false / off / no, in the run config's env or the environment: the person keeps strata-q4-lite."""
+    from strata_control import qwen4_family
+    for src in ((cfg.get("env") or {}), (os.environ if env is None else env)):
+        raw = src.get(qwen4_family.QWEN4_ON_MAIN_ENV)
+        if raw is not None and str(raw).strip() != "":
+            return str(raw).strip().lower() in ("0", "false", "off", "no")
+    return False
+
+
+def two_card_route(cfg: dict | None, env: dict | None = None) -> tuple[str, str] | None:
+    """What a start of a `.strata` tier on strata-q4-lite does with two or more selected cards:
+    None (not such a start, or one card), ("convert", "") when it can move to the main `strata` engine and its layer split,
+    or ("one-card", why) when it stays on one card (why: "" or a short reason for the note)."""
+    if not isinstance(cfg, dict) or not is_qwen4(cfg):
+        return None
+    from strata_control import qwen4_family
+    if qwen4_family.is_main_converted_config(cfg) or not _unconverted_tier(cfg) or qwen4_family.build_of_config(cfg) not in qwen4_family.BUILDS:
+        return None
+    if len(selected_cards(cfg)) < 2:
+        return None
+    if str(cfg.get("backend") or "cuda").strip().lower() not in qwen4_family.MAIN_BACKENDS:
+        return ("one-card", " (the main engine does not run this build on this backend)")
+    if _on_main_refused(cfg, env):
+        return ("one-card", "off")
+    par = _requested_parallel([str(a) for a in (cfg.get("args") or [])], cfg) or 1
+    if par > 1:
+        return ("one-card", f" (the main engine takes this model with one request at a time, and {par} are set)")
+    return ("convert", "")
+
+
+def one_card_note(cfg: dict, why: str = "") -> str:
+    """The line for a `.strata` start that keeps one card of several."""
+    from strata_control import qwen4_family
+    build = qwen4_family.build_of_config(cfg) or "build"
+    if why == "off":
+        how = ONE_CARD_HOW_OFF
+    elif why:
+        how = "when that changes, the next `strata launch` prepares it by itself."
+    else:
+        how = "start it with `strata launch`, which prepares that by itself when two or more cards are selected."
+    return ONE_CARD_NOTE.format(build=build, n=len(selected_cards(cfg)), why="" if why == "off" else why, how=how)
 
 
 def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -632,6 +703,9 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
+    route = two_card_route(cfg) if announce else None
+    if route is not None:                                               # several cards selected, one used: never silent (#8565)
+        print(f"[strata] {one_card_note(cfg, route[1])}", flush=True)
     build = qwen4_family.build_of_config(cfg, out)                      # #8403: a config copied to another model_name runs the same file, so the file says the build
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
         if announce and (cfg.get(qwen4_family.LOOP_CONFIG_KEY) or any(f in out for f in qwen4_family.ALL_LOOP_FLAGS)):        # never silent: the person asked for Loop and does not get it
