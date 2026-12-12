@@ -5,6 +5,7 @@ Intel .strata port has no --serve yet): a version gate would offer tiers that en
 from __future__ import annotations
 
 import sys
+import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,13 +16,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
-UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
-ALL_GGUFS = tuple(F.GGUF_BUILDS)
+UD = tuple(g for g in F.GGUF_BUILDS if g.startswith("UD-"))
+SYCL_GGUFS = UD + tuple(F.GSQ_BUILDS)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
+_MODULE_PATCHES = ()
+
+
+def setUpModule():
+    """These tests model an INSTALLED engine (or a feed that offers no tier package): what a PC with no engine and no kept feed is about to install (qwen4_family.planned_features: the generation default) and the card
+    of the PC the tests run on (the route default) stay out; test_qwen4_fresh_install.py has those."""
+    global _MODULE_PATCHES
+    _MODULE_PATCHES = (mock.patch.object(F, "planned_features", lambda components=None, backend=None: set()), mock.patch.dict(os.environ, {"STRATA_QWEN4_ON_MAIN": "0"}))
+    for patch in _MODULE_PATCHES:
+        patch.start()
+
+
+def tearDownModule():
+    for patch in reversed(_MODULE_PATCHES):          # (pytest does not run unittest.addModuleCleanup: stop them here, or they leak into the next module)
+        patch.stop()
+
+
 def ggufs_for(version):
-    return ALL_GGUFS if version in ("0.1.76", "0.2.0", None) else UD
+    return SYCL_GGUFS if version in ("0.1.76", "0.2.0", None) else UD
 
 
 def engine(declares=True, holds_program=True, windows=True, version="0.1.75"):
@@ -59,14 +77,15 @@ class Offer(unittest.TestCase):
         self.assertEqual(offered, UD + TIERS)                                  # UD first, the tiers as options
         self.assertEqual(default, "UD-Q4_K_XL")                                # recommend, never force
         offered76, default76 = self.offered(declares=True, version="0.1.76")
-        self.assertEqual(offered76, ALL_GGUFS + TIERS)
+        self.assertEqual(offered76, SYCL_GGUFS + TIERS)
         self.assertEqual(default76, "UD-Q4_K_XL")
 
     def test_other_backends_keep_their_order_and_default(self):
         for backend in ("cuda", "hip"):
             for kw in ({"declares": True}, {"declares": False}):
                 offered, default = self.offered(backend=backend, **kw)
-                self.assertEqual(offered, TIERS + UD, (backend, kw))
+                extra = F.qwen4_atomic.BUILDS if backend == "cuda" else ()
+                self.assertEqual(offered, TIERS + UD + extra, (backend, kw))
                 self.assertEqual(default, "Compact", (backend, kw))
 
 
