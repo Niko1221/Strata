@@ -165,6 +165,15 @@ public:
         residency_[(size_t) layer * n_expert_ + new_expert] = old;
         old = kNotResident;
     }
+#if defined(STRATA_HAVE_Q4S)
+    /// Publish a cross-layer replacement after its slot copy has completed (used when Q4S variable-size victims
+    /// must be chosen from another layer whose slot capacity >= candidate blob bytes).
+    void replace_any(int64_t old_layer, int32_t old_expert, int64_t new_layer, int32_t new_expert) {
+        auto& old = residency_[(size_t) old_layer * n_expert_ + old_expert];
+        residency_[(size_t) new_layer * n_expert_ + new_expert] = old;
+        old = kNotResident;
+    }
+#endif
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -200,6 +209,11 @@ public:
     /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
     /// `bytes` (plan v0.3 P6): the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
     bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
+#if defined(STRATA_HAVE_Q4S)
+    /// Asynchronous multi-part copy on `stream` (mirrors `fill_slot_queued_parts`): each `parts[i].n` bytes at
+    /// `parts[i].p` land at byte `parts[i].at` of `slot`. Checks `slot_capacity(slot) >= max_end`.
+    bool fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err);
+#endif
 
     /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
     /// the token path the fill and the kernel that reads it are ordered by one stream and waiting would be a
