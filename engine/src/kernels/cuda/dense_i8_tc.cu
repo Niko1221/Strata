@@ -4920,6 +4920,17 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
 
 #include "dense_q6k_cpasync.cuh"
 
+bool dense_i8_tc_q6k_bm64_dec_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_Q6K_BM64_DEC");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (!on) return false;
+    alignas(16) static const uint8_t dummy_w[16] = {};
+    alignas(16) static const uint8_t dummy_x[16] = {};
+    return dense_i8_tc_q6k_cpasync_mode(dummy_w, dummy_x, 256) > 0;
+}
+
 // ---- Double-Buffered cp.async.cg Q8_0 INT8 Tensor Core Kernel (BM=16, K_CHUNK=256, T=1..64) ----
 // Double-buffers Q8_0 weights and Q8_1 activations via L2-coherent cp.async.cg (LDGSTS.E.BYPASS.128, zero L1 stale
 // hazard) pipelined across INT8 mma.m16n8k32 tiles.  Reuses sx/red in a union so T<=8 fits in 13.0 KiB (<= 16 KiB
@@ -6570,10 +6581,7 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     if (ggml_type == kTypeQ6_K) {
         const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, n_in);
         if (q6mode > 0) {
-            static const bool q6_bm64_dec = [] {
-                const char* e = std::getenv("STRATA_Q6K_BM64_DEC");
-                return e != nullptr && e[0] != '\0' && e[0] != '0';
-            }();
+            const bool q6_bm64_dec = dense_i8_tc_q6k_bm64_dec_enabled();
             if (T <= 8) {
                 if (q6_bm64_dec && n_out >= 16384) {
                     const unsigned g64 = (unsigned) ((n_out + 63) / 64);
