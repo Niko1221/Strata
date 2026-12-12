@@ -13,6 +13,7 @@ import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
 import { splitLinks } from '../lib/autolink';
+import { closesFence, openFence, type MarkdownFence } from '../lib/markdown-fence';
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
     js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
@@ -95,6 +96,12 @@ function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: stri
       {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
     </code>);
 }
+function renderInlineCode(code: string, key: number | string, handlers?: FileClickHandlers): ReactNode {
+    const fileRef = parseInlineFileRef(code);
+    if (fileRef)
+        return renderFileSpan(fileRef, key, code, fileRef.dir ? code : undefined, handlers);
+    return <code key={key} className="md-code">{code}</code>;
+}
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
@@ -109,13 +116,8 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
                 } }}>{image[1] || plan.href}</a>;
             return <Fragment key={i}>{image[1] || part}</Fragment>;
         }
-        if (part.startsWith('`') && part.endsWith('`')) {
-            const inner = part.slice(1, -1);
-            const fileRef = parseInlineFileRef(inner);
-            if (fileRef)
-                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers);
-            return <code key={i} className="md-code">{inner}</code>;
-        }
+        if (part.startsWith('`') && part.endsWith('`'))
+            return renderInlineCode(part.slice(1, -1), i, handlers);
         if (part.startsWith('**') && part.endsWith('**'))
             return <strong key={i}>{part.slice(2, -2)}</strong>;
         if (part.startsWith('*') && part.endsWith('*'))
@@ -147,6 +149,24 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
 function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
+    // A triple-backtick run at the start of a line can also be the opener of an inline code span.
+    const leading = /^ {0,3}(\x60{3,})/.exec(text);
+    if (leading) {
+        const openingEnd = leading[0].length;
+        const rest = text.slice(openingEnd);
+        for (const run of rest.matchAll(/\x60+/g)) {
+            if (run[0].length !== leading[1].length) continue;
+            const code = rest.slice(0, run.index);
+            return <>
+                {leading[0].slice(0, -leading[1].length)}
+                {renderInlineCode(code, 'leading-code', handlers)}
+                {inlineText(rest.slice(run.index + run[0].length), onOpenLink, imageSession, handlers)}
+            </>;
+        }
+    }
+    return inlineText(text, onOpenLink, imageSession, handlers);
+}
+function inlineText(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     if (!hasMath(text))
         return inlineMarks(text, onOpenLink, imageSession, handlers);
     return text.split(/(`[^`]+`)/g).map((chunk, c) => {
@@ -187,7 +207,7 @@ export function failedCall(lines: string[], at: number): { raw: string; end: num
 /** Does this line continue the paragraph above it, or does it start a block of its own? */
 export function continuesParagraph(lines: string[], at: number): boolean {
     const line = lines[at];
-    if (!line.trim() || /^\s*```/.test(line) || failedCall(lines, at) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
+    if (!line.trim() || openFence(line) || failedCall(lines, at) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
         return false;
     if (line.includes('|') && at + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[at + 1]))
         return false;
@@ -290,15 +310,16 @@ export function splitMarkdownSegments(text: string): string[] {
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
-    let fenceCheck = false;
+    let fenceCheck: MarkdownFence | null = null;
     let openMathDelim = '';
     let openMathLine = -1;
     for (let k = 0; k < lines.length; k++) {
         const raw = lines[k];
-        if (/^\s*```/.test(raw)) {
-            fenceCheck = !fenceCheck;
+        if (fenceCheck) {
+            if (closesFence(raw, fenceCheck)) fenceCheck = null;
             continue;
         }
+        fenceCheck = openFence(raw);
         if (fenceCheck)
             continue;
         const trimmed = raw.trim();
@@ -328,25 +349,28 @@ export function splitMarkdownSegments(text: string): string[] {
     const segments: string[] = [];
     let segStart = 0;
     let segChars = 0;
-    let inFence = false;
+    let inFence: MarkdownFence | null = null;
     let inToolCall = false;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        if (/^\s*```/.test(line)) {
-            inFence = !inFence;
+        if (inFence) {
+            if (closesFence(line, inFence)) inFence = null;
             segChars += line.length + 1;
             continue;
         }
-        if (!inFence) {
-            if (!inToolCall && /^\s*<tool_call>/.test(line)) {
-                if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
-                    inToolCall = true;
-            }
-            else if (inToolCall && line.includes('</tool_call>')) {
-                inToolCall = false;
-            }
+        inFence = openFence(line);
+        if (inFence) {
+            segChars += line.length + 1;
+            continue;
         }
-        if (i > segStart && i < mathHoldFrom && !inFence && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
+        if (!inToolCall && /^\s*<tool_call>/.test(line)) {
+            if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
+                inToolCall = true;
+        }
+        else if (inToolCall && line.includes('</tool_call>')) {
+            inToolCall = false;
+        }
+        if (i > segStart && i < mathHoldFrom && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
             segments.push(lines.slice(segStart, i).join('\n'));
             segStart = i;
             segChars = 0;
@@ -386,11 +410,12 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i++;
             continue;
         }
-        if (/^\s*```/.test(line)) {
-            const language = line.trim().slice(3);
+        const fence = openFence(line);
+        if (fence) {
+            const language = fence.info;
             const body: string[] = [];
             const key = i++;
-            while (i < lines.length && !/^\s*```/.test(lines[i]))
+            while (i < lines.length && !closesFence(lines[i], fence))
                 body.push(lines[i++]);
             i++;
             const code = body.join('\n');
