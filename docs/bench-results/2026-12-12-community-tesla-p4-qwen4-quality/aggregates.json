@@ -6,6 +6,18 @@
    "retrieval": "3/4",
    "tool_call": "3/4"
   },
+  "iq3s-think-low": {
+   "total": "9/12",
+   "instruction": "2/4",
+   "retrieval": "3/4",
+   "tool_call": "4/4"
+  },
+  "iq3s-think-medium": {
+   "total": "11/12",
+   "instruction": "3/4",
+   "retrieval": "4/4",
+   "tool_call": "4/4"
+  },
   "iq3s-think": {
    "total": "11/12",
    "instruction": "3/4",
@@ -77,6 +89,38 @@
    "truncated": 0
   }
  },
+ "ladder_temp1_vendor_sampling": {
+  "iq3s/t1-low (temp 1.0)": {
+   "per_tier": {
+    "aime": "3/3",
+    "gpqa": "11/12",
+    "mmlu": "4/8"
+   },
+   "total": "18/23",
+   "wall_s": 1155.3,
+   "truncated": 0
+  },
+  "iq3s/t1-medium (temp 1.0)": {
+   "per_tier": {
+    "aime": "3/3",
+    "gpqa": "10/12",
+    "mmlu": "4/8"
+   },
+   "total": "17/23",
+   "wall_s": 1940.0,
+   "truncated": 0
+  },
+  "iq3s/t1-xhigh (temp 1.0)": {
+   "per_tier": {
+    "aime": "3/3",
+    "gpqa": "10/12",
+    "mmlu": "5/8"
+   },
+   "total": "18/23",
+   "wall_s": 1321.0,
+   "truncated": 0
+  }
+ },
  "multi_seed_temp0p7": {
   "aime-repeat-xxs": {
    "aime-16-1": "8/8",
@@ -102,6 +146,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "aime-16-1": {
@@ -109,6 +156,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "aime-19-2": {
@@ -116,6 +166,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-7-9": {
@@ -123,6 +176,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-8-8": {
@@ -130,6 +186,9 @@
    "iq3s/off": "F",
    "iq3s/low": "P",
    "iq3s/medium": "F",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "F",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-22-5": {
@@ -137,6 +196,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-23-10": {
@@ -144,6 +206,9 @@
    "iq3s/off": "F",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-26-1": {
@@ -151,6 +216,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-55-11": {
@@ -158,6 +226,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-108-7": {
@@ -165,6 +236,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-139-4": {
@@ -172,6 +246,9 @@
    "iq3s/off": "F",
    "iq3s/low": "F",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "gpqa-151-6": {
@@ -179,6 +256,9 @@
    "iq3s/off": "F",
    "iq3s/low": "F",
    "iq3s/medium": "F",
+   "iq3s/t1-low (temp 1.0)": "F",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "F",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "gpqa-173-2": {
@@ -186,6 +266,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-188-0": {
@@ -193,6 +276,9 @@
    "iq3s/off": "F",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "gpqa-189-3": {
@@ -200,6 +286,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "mmlu-164-2": {
@@ -207,6 +296,9 @@
    "iq3s/off": "F",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "mmlu-1229-1": {
@@ -214,6 +306,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "mmlu-1890-7": {
@@ -221,6 +316,9 @@
    "iq3s/off": "F",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "F",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "mmlu-2978-6": {
@@ -228,6 +326,9 @@
    "iq3s/off": "F",
    "iq3s/low": "F",
    "iq3s/medium": "F",
+   "iq3s/t1-low (temp 1.0)": "F",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "F",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "mmlu-3532-5": {
@@ -235,6 +336,9 @@
    "iq3s/off": "F",
    "iq3s/low": "F",
    "iq3s/medium": "F",
+   "iq3s/t1-low (temp 1.0)": "F",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "F",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "mmlu-4084-4": {
@@ -242,6 +346,9 @@
    "iq3s/off": "F",
    "iq3s/low": "F",
    "iq3s/medium": "F",
+   "iq3s/t1-low (temp 1.0)": "F",
+   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-xhigh (temp 1.0)": "F",
    "iq3xxs/xhigh (default effort)": "F"
   },
   "mmlu-9208-0": {
@@ -249,6 +356,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   },
   "mmlu-10366-3": {
@@ -256,6 +366,9 @@
    "iq3s/off": "P",
    "iq3s/low": "P",
    "iq3s/medium": "P",
+   "iq3s/t1-low (temp 1.0)": "P",
+   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-xhigh (temp 1.0)": "P",
    "iq3xxs/xhigh (default effort)": "P"
   }
  }

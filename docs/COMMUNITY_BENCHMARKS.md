@@ -139,7 +139,10 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-12: Tesla P4 8 GB (sm_61, 75 W), Core i5-4670K (no AVX2), ~31 GiB RAM](bench-results/2026-12-12-community-tesla-p4-qwen4-quality/README.md):
   quality-only report (no throughput claims): official sanity 11/12 (IQ3_S) vs 9/12 (IQ3_XXS) with thinking — every failure a
   correct value inside a JSON fence, the same pattern the R9700 run above observed; 23-case reasoning ladder at temp 0:
-  thinking off 13/23, then 18/23 at `low`, `medium` and `xhigh` alike — the effort curve saturates at `low` (IQ3_XXS 17/23,
+  thinking off 13/23, then 18/23 at `low`, `medium` and `xhigh` alike — effort
+  saturation is task-dependent: the ladder saturates at `low` but the official
+  sanity track needs `medium` (9/12 at low, 11/12 at medium/xhigh), and vendor
+  sampling (temp 1.0) reproduces the ladder plateau (IQ3_XXS 17/23,
   shown within single-case noise by 8-seed re-runs); `high` is not a distinct level on engine `0.1.77` (probe: `high`
   tokenizes and answers identically to `medium`).
 

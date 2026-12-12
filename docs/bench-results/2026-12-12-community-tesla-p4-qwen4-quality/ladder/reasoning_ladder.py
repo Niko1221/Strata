@@ -73,9 +73,13 @@ def cases():
     return out
 
 
-def ask(url, c, budget, mode, effort=None):
+def ask(url, c, budget, mode, effort=None, temperature=0.0, top_p=None, top_k=None):
     payload = {'messages': [{'role': 'user', 'content': c['prompt']}],
-               'temperature': 0, 'seed': 1, 'max_tokens': budget}
+               'temperature': temperature, 'seed': 1, 'max_tokens': budget}
+    if top_p is not None:
+        payload['top_p'] = top_p
+    if top_k is not None:
+        payload['top_k'] = top_k
     if effort:
         payload['reasoning_effort'] = effort
     if mode == 'off':
@@ -105,6 +109,9 @@ def main():
     p.add_argument('--mode', choices=['think', 'off'], default='think')
     p.add_argument('--effort', choices=['low', 'medium', 'high', 'xhigh'], default=None,
                    help='reasoning_effort sent to the server (think mode only)')
+    p.add_argument('--temperature', type=float, default=0.0)
+    p.add_argument('--top-p', type=float, default=None)
+    p.add_argument('--top-k', type=int, default=None)
     p.add_argument('--dry-run', action='store_true',
                    help='only list cases still missing; no server requests and no summary rewrite')
     a = p.parse_args()
@@ -128,7 +135,8 @@ def main():
     for i, c in enumerate(todo, 1):
         try:
             res = ask(a.url, c, a.budget, a.mode,
-                      a.effort if a.mode == 'think' else None)
+                      a.effort if a.mode == 'think' else None,
+                      a.temperature, a.top_p, a.top_k)
         except Exception as e:
             res = {'tier': c['tier'], 'gold': c['gold'], 'src_index': c['src_index'],
                    'passed': False, 'error': str(e)[:250]}

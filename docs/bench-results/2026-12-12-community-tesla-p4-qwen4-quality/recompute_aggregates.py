@@ -23,6 +23,9 @@ runs = {'iq3s/xhigh (default effort)': 'reasoning-q4-tango-iq3s-16384.jsonl',
         'iq3s/off': 'reasoning-q4-tango-iq3s-off16k.jsonl',
         'iq3s/low': 'reasoning-q4-tango-iq3s-low.jsonl',
         'iq3s/medium': 'reasoning-q4-tango-iq3s-medium.jsonl',
+        'iq3s/t1-low (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-low.jsonl',
+        'iq3s/t1-medium (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-medium.jsonl',
+        'iq3s/t1-xhigh (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-xhigh.jsonl',
         'iq3xxs/xhigh (default effort)': 'reasoning-q4-tango-iq3xxs-16384.jsonl'}
 lad = {}
 matrix = {}
@@ -39,7 +42,8 @@ for label, f in runs.items():
                   'wall_s': round(sum(w for _, _, w in per.values()), 1),
                   'truncated': sum(1 for l in open(os.path.join(BASE, 'ladder', f))
                                    if json.loads(l).get('finish_reason') == 'length')}
-agg['ladder_temp0_single_shot'] = lad
+agg['ladder_temp0_single_shot'] = {k: v for k, v in lad.items() if 't1-' not in k}
+agg['ladder_temp1_vendor_sampling'] = {k: v for k, v in lad.items() if 't1-' in k}
 
 # --- multi-seed repeats (temp 0.7, seeds 1..K)
 ms = {}

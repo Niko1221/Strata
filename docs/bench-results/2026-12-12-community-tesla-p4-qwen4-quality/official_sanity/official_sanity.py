@@ -7,6 +7,9 @@ from strata_cli.bench_standard import evaluate as bs_evaluate  # repo's official
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:8080'
 NO_THINK = '--no-think' in sys.argv
+EFFORT = None
+if '--effort' in sys.argv:
+    EFFORT = sys.argv[sys.argv.index('--effort') + 1]
 
 reqs = sorted(glob.glob('/srv/Strata/terminal/bench/prompts/standard-v1/requests/sanity-*.json'))
 results = []
@@ -18,6 +21,8 @@ for path in reqs:
     if spec.get('tools'):
         payload['tools'] = spec['tools']
         payload['tool_choice'] = spec.get('tool_choice', 'auto')
+    if EFFORT:
+        payload['reasoning_effort'] = EFFORT
     if NO_THINK:
         payload['chat_template_kwargs'] = {'enable_thinking': False}
     try:
