@@ -4113,9 +4113,10 @@ def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
         other = lambda p: (c := gguf_choice(p.name)) is not None and c[1] != model and model_quant(c[1]).lower() == model_quant(model).lower()   # noqa: E731
         found = [p for p in found if not other(p)]
         mine = [p for p in found if model.lower() in p.name.lower() or model_quant(model).lower() in p.name.lower()]
-        pick = mine if mine else found
-        if len(pick) == 1:
-            first = pick[0]
+        if len(mine) == 1:
+            first = mine[0]
+        elif len(found) == 1 and gguf_choice(found[0].name) is None:
+            first = found[0]                           # a renamed set, never the published shards of another size
     m = SHARD_NAME.search(first.name)
     total = int(m.group(2)) if m else 1
     if not m or total < 1:
