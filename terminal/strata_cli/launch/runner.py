@@ -2726,6 +2726,7 @@ class Runner:
         if base.get("arch") == "hy4-flash":
             hy4_flash.apply_runtime_defaults(cfg, self.s, self.catalog.computer())
         self.say_remembered_cards(base)
+        cfg = self.apply_qwen4_cards(cfg)
         self.apply_four_card(cfg)
         self.apply_split_engine(cfg)
         wait = self.start_wait()
@@ -2738,6 +2739,47 @@ class Runner:
         write_private(out, cfg)
         self.config_path = out
         return out
+
+    def apply_qwen4_cards(self, cfg: dict) -> dict:
+        """A Qwen4-35B-A3B `.strata` tier (Compact / Balanced / Ultra) with two or more cards selected: strata-q4-lite runs on one card, so the tier is
+        prepared for the main `strata` engine (setup.qwen4_main_prepare_if_needed: the dense half converted once, the experts read in place from the
+        .strata file; later starts find it done) and runs as a layer split over the cards.  When that cannot be done (STRATA_QWEN4_ON_MAIN=0, several
+        requests at once, too little disk, a failed step) the start stays on one card and says so in one line.  Never stops a launch (#8565)."""
+        from serve import qwen4_kind
+        from strata_control import qwen4_family
+        try:
+            route = qwen4_kind.two_card_route(cfg)
+        except Exception:                                    # noqa: BLE001 - never stop a launch over an option
+            return cfg
+        if route is None:
+            return cfg
+        action, why = route
+        if action == "convert":
+            build = qwen4_family.build_of_config(cfg) or "the model"
+            cards = qwen4_kind.selected_cards(cfg)
+            self.emit("config", f"Qwen4-35B-A3B {build} on {len(cards)} cards: preparing it for the main strata engine, which splits the model over the cards "
+                                f"(the first time this converts the model's dense half, about {qwen4_family.main_disk_need_bytes(build) / 1e9:.0f} GB on disk; the download is kept).", None)
+            try:
+                setup = self.catalog.strata.setup_module()
+                main_exe = qwen4_family.exe_reference(build, cfg.get("backend") or "cuda", env={qwen4_family.QWEN4_ON_MAIN_ENV: "1"})
+                resolved = qwen4_kind._resolve_exe_path(main_exe, cfg)
+                reader = (Path(resolved).parent / getattr(setup, "VEXE", "strata-vision")) if resolved else None
+                out = setup.qwen4_main_prepare_if_needed(cfg, reader=reader, env={qwen4_family.QWEN4_ON_MAIN_ENV: "1"}) if setup is not None else cfg
+            except Exception as e:                           # noqa: BLE001 - the tier still starts, on one card
+                out = cfg
+                why = f" (preparing it for the main engine failed: {e})"
+            if out is not cfg and qwen4_family.is_main_converted_config(out):
+                for k in ("gpu", "gpu_order", "gpu_none", "gpu_roles", "gpu_cards"):        # the cards this launch chose ride along (prepare copies the config, this keeps it explicit)
+                    if k in cfg:
+                        out[k] = cfg[k]
+                self.emit("config", f"Qwen4-35B-A3B {build}: runs on the main strata engine over cards {', '.join(map(str, cards))} (a layer split, Main card last).", None)
+                return out
+            if not why:
+                why = " (it could not be prepared for the main engine; the line above says why)"
+        text = qwen4_kind.one_card_note(cfg, why)
+        self.notices.append(text)
+        self.emit("config", text, None, level="warn")
+        return cfg
 
     def apply_split_engine(self, cfg: dict) -> None:
         """The all-cards split engine (docs/SPLIT_ENGINE.md): by itself ("auto", the default) for a Qwen model on this PC's NVIDIA or AMD (gfx1201) cards that passes
