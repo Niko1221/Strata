@@ -10,6 +10,8 @@
 //   4. the penalty window length matches the target's (serve caps the history at 4,096).
 #include "strata/core/coupled_draft.hpp"
 
+#include <cmath>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -69,6 +71,38 @@ void check_history(std::mt19937& rng, int cap, int h, int n_consumed, int n_draf
         ring[(size_t) (cap + j)] = drafts[(size_t) j];   // coupled_merge_kernel appends the draft after sampling it
     }
 }
+// sampler.cu's `gumbel_exp`, written out again here (the verifier's noise): gumbel_exp() of coupled_draft.hpp (the DFlash-2 selector's)
+// must give the same value for the same (seed, counter, token), or the draft and the verifier stop sharing their noise.
+double sampler_cu_gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -std::log(u);
+}
+
+void check_gumbel(std::mt19937_64& rng) {
+    double sum = 0.0;
+    int64_t above_one = 0;
+    const int64_t n = 2000000;
+    for (int64_t i = 0; i < n; ++i) {
+        const uint64_t seed = rng(), counter = rng() >> 20;
+        const uint32_t token = (uint32_t) (rng() % 262144);
+        const double e = gumbel_exp(seed, counter, token);
+        check(e == sampler_cu_gumbel_exp(seed, counter, token), "gumbel_exp = sampler.cu's formula, bit for bit");
+        check(e == gumbel_exp(seed, counter, token), "gumbel_exp is a function of its arguments");
+        check(std::isfinite(e) && e > 0.0, "gumbel_exp is finite and positive");
+        sum += e;
+        if (e > 1.0) ++above_one;
+    }
+    // E ~ Exp(1): mean 1 (standard error 0.0007 over 2e6 draws), P(E > 1) = e^-1 = 0.3679 (standard error 0.0003)
+    check(std::fabs(sum / (double) n - 1.0) < 0.005, "gumbel_exp: mean of Exp(1) (x1000)", (long long) (sum / (double) n * 1000), 1000);
+    check(std::fabs((double) above_one / (double) n - std::exp(-1.0)) < 0.002, "gumbel_exp: P(E > 1) = 1/e (x10000)", (long long) (above_one * 10000 / n), 3679);
+    check(gumbel_exp(1, 2, 3) != gumbel_exp(1, 2, 4), "different tokens, different noise");
+    check(gumbel_exp(1, 2, 3) != gumbel_exp(1, 3, 3), "different counters, different noise");
+}
 }  // namespace
 
 int main() {
@@ -109,6 +143,8 @@ int main() {
         check(coupled_hist_len(pln, kCoupledHistCap) == target, "penalty window length = the target's",
               coupled_hist_len(pln, kCoupledHistCap), target);
     }
+    // ---- 5: the Gumbel-max noise of the DFlash-2 selector (STRATA_DF2_COUPLED)
+    { std::mt19937_64 grng(20261212); check_gumbel(grng); }
     std::printf("  %lld checks, %d failed\n", (long long) g_checks, g_fail);
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -1789,13 +1790,16 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 template <bool Q4>
 __global__ void select_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
                               const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_) {
+                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_,
+                              const int32_t* anchor_pos_, const int32_t* sample_meta_) {
     const float* DF2_PDL_RESTRICT hp = hp_;
     const float* DF2_PDL_RESTRICT unary = unary_;
     const int32_t* DF2_PDL_RESTRICT tok = tok_;
     const int32_t* DF2_PDL_RESTRICT anchor_tok = anchor_tok_;
     int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
     float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    const int32_t* DF2_PDL_RESTRICT anchor_pos = anchor_pos_;
+    const int32_t* DF2_PDL_RESTRICT sample_meta = sample_meta_;
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1829,15 +1833,120 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
         __syncthreads();
         if (i == rows - 1) pdl_trigger();
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < kDf2TopK; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
-            prev = out_tok[i];
+            const bool coupled = sample_meta != nullptr && anchor_pos != nullptr && sample_meta[6] != 0;
+            const float tau = coupled ? __int_as_float(sample_meta[2]) : 0.0f;
+            bool did_coupled = false;
+            if (coupled && isfinite(tau) && tau > 0.0f) {
+                // Sort the 16 candidates descending by score, breaking ties by lower token id (matching sampler.cu).
+                // Non-finite scores sink to the end so finite candidates are always ranked first.
+                auto comes_before = [&](int a, int b) -> bool {
+                    const float va = sc[a], vb = sc[b];
+                    const bool fa = isfinite(va), fb = isfinite(vb);
+                    if (fa != fb) return fa;
+                    if (va != vb) return va > vb;
+                    return tok[i * kDf2TopK + a] < tok[i * kDf2TopK + b];
+                };
+                int ord[kDf2TopK];
+                for (int j = 0; j < kDf2TopK; ++j) ord[j] = j;
+                for (int a = 1; a < kDf2TopK; ++a) {
+                    const int key = ord[a];
+                    int b = a - 1;
+                    while (b >= 0 && comes_before(key, ord[b])) { ord[b + 1] = ord[b]; --b; }
+                    ord[b + 1] = key;
+                }
+                const float mx0 = sc[ord[0]];
+                if (isfinite(mx0)) {
+                    const float top_p = __int_as_float(sample_meta[3]);
+                    const float min_p = __int_as_float(sample_meta[4]);
+                    const int top_k = sample_meta[5];
+                    // Exact sampler.cu::sampled_tail_warp filter order: top_k -> top_p (raw) -> min_p (raw) -> temperature -> Gumbel-max.
+                    int n_keep = (top_k > 0 && top_k < kDf2TopK) ? top_k : kDf2TopK;
+                    if (top_p < 1.0f) {
+                        double raw_ex[kDf2TopK];
+                        double raw_sum = 0.0;
+                        for (int k = 0; k < n_keep; ++k) {
+                            const float sv = sc[ord[k]];
+                            raw_ex[k] = isfinite(sv) ? exp((double) sv - (double) mx0) : 0.0;
+                            raw_sum += raw_ex[k];
+                        }
+                        int cut = n_keep;
+                        if (raw_sum > 0.0 && isfinite(raw_sum)) {
+                            double cum = 0.0;
+                            for (int k = 0; k < n_keep; ++k) {
+                                cum += raw_ex[k] / raw_sum;
+                                if (cum >= (double) top_p) { cut = k + 1; break; }
+                            }
+                        } else {
+                            cut = 1;
+                        }
+                        n_keep = cut > 0 ? cut : 1;
+                    }
+                    if (min_p > 0.0f) {
+                        const float thresh = mx0 + logf(min_p);
+                        int nk = 0;
+                        while (nk < n_keep && isfinite(sc[ord[nk]]) && sc[ord[nk]] >= thresh) ++nk;
+                        n_keep = nk > 0 ? nk : 1;
+                    }
+                    // Center finite logits in double before dividing by tau so tiny tau cannot trigger inf - inf -> NaN.
+                    double wts[kDf2TopK];
+                    double kept_sum = 0.0;
+                    const double inv_tau = 1.0 / (double) tau;
+                    for (int k = 0; k < n_keep; ++k) {
+                        const float sv = sc[ord[k]];
+                        const double d = isfinite(sv) ? ((double) sv - (double) mx0) * inv_tau : -INFINITY;
+                        wts[k] = isfinite(d) ? exp(d) : 0.0;
+                        kept_sum += wts[k];
+                    }
+                    if (kept_sum > 0.0 && isfinite(kept_sum)) {
+                        const uint64_t seed = ((uint64_t) (uint32_t) sample_meta[0]) | (((uint64_t) (uint32_t) sample_meta[1]) << 32);
+                        const uint64_t ctr = (uint64_t) (int64_t) (*anchor_pos) + (uint64_t) i;
+                        int best_k = 0;
+                        double best_r = -1.0;
+                        for (int k = 0; k < n_keep; ++k) {
+                            const int32_t cand_tok = tok[i * kDf2TopK + ord[k]];
+                            const double r = (wts[k] / kept_sum) / strata::core::gumbel_exp(seed, ctr, (uint32_t) cand_tok);
+                            if (r > best_r) { best_r = r; best_k = k; }
+                        }
+                        const int bj = ord[best_k];
+                        out_tok[i] = tok[i * kDf2TopK + bj];
+                        // Note: in coupled mode out_prob[i] is the sampled token's probability under the tempered, truncated selector distribution.
+                        out_prob[i] = (float) (wts[best_k] / kept_sum);
+                        prev = out_tok[i];
+                        did_coupled = true;
+                    }
+                }
+            }
+            if (!did_coupled) {
+                if (coupled) {
+                    // Finite deterministic fallback if coupled sampling hit non-finite scores or underflowed weights.
+                    int bj = 0;
+                    float bv = sc[0];
+                    for (int j = 1; j < kDf2TopK; ++j)
+                        if (isfinite(sc[j]) && (!isfinite(bv) || sc[j] > bv || (sc[j] == bv && tok[i * kDf2TopK + j] < tok[i * kDf2TopK + bj]))) {
+                            bv = sc[j];
+                            bj = j;
+                        }
+                    float z = 0.0f;
+                    if (isfinite(bv)) {
+                        for (int j = 0; j < kDf2TopK; ++j)
+                            if (isfinite(sc[j])) z += __expf(sc[j] - bv);
+                    }
+                    out_tok[i] = tok[i * kDf2TopK + bj];
+                    out_prob[i] = (isfinite(z) && z > 0.0f) ? (1.0f / z) : 1.0f;
+                    prev = out_tok[i];
+                } else {
+                    // Default uncoupled path: bit-for-bit identical to upstream (preserves shortlist-order tie-breaking).
+                    int bj = 0;
+                    float bv = sc[0];
+                    for (int j = 1; j < kDf2TopK; ++j)
+                        if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                    float z = 0.0f;
+                    for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                    out_tok[i] = tok[i * kDf2TopK + bj];
+                    out_prob[i] = 1.0f / z;
+                    prev = out_tok[i];
+                }
+            }
         }
         __syncthreads();
     }
@@ -2380,15 +2489,17 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
-    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, nullptr);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
+    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, nullptr, anchor_pos, sample_meta);
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     cudaStream_t st = (cudaStream_t) stream;
-    if (pair_scratch != nullptr && rows > 1) {
+    if (pair_scratch != nullptr && sample_meta == nullptr && rows > 1) {
         const int nblocks = 1 + (rows - 1) * kDf2TopK;
         if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
         else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
@@ -2397,8 +2508,8 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
         check("select_walk");
         return;
     }
-    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, anchor_pos, sample_meta);
+    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, anchor_pos, sample_meta);
     check("select");
 }
 

@@ -7256,6 +7256,74 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_COUPLED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 45,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23576,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26893,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in, off unless set. For a request that samples (not greedy, temperature above 0) the DFlash2 selector walk draws its drafts with Gumbel-max noise keyed like the verifier's, and the verifier's pick becomes Gumbel-max too (as STRATA_SPEC_GUMBEL=1); the coupled meta buffer is 40 ints only when on; the pair walk is not used. A startup line says so. Not proven bitwise.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_COUPLED_MIN_P",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23580,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in, off unless set (a number from 0 to 1). With STRATA_DF2_COUPLED=1, a sampling request that sets no spec_min_p of its own uses this value as its draft probability cut instead of the server's --spec-min-p.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_CTX_BATCH",
    "backends": [
     "cuda-hip"
