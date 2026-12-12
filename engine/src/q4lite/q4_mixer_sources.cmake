@@ -9,4 +9,5 @@ set(Q4_MIXER_KERNELS
   ${engine_root}/src/prefill/gdn_chunk.cu
   ${engine_root}/src/q4lite/q4_gdn.cu ${engine_root}/src/q4lite/q4_gdn_tc.cu ${engine_root}/src/q4lite/q4_gdn_wmma.cu ${engine_root}/src/q4lite/q4_attn.cu)
 set(Q4_MIXER_FASTMATH ${_kc}/native_rope.cu ${_kc}/native_qsa.cu ${_kc}/native_qsa_indexer.cu ${_kc}/native_qsa_score.cu)
+include("${engine_root}/cmake/strata_kv_ext.cmake")
 set(Q4_MIXER_DEFS STRATA_GDN_PAIR_GROUPED=1 STRATA_VERIFY_MAX_T=16)

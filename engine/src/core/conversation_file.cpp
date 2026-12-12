@@ -644,14 +644,17 @@ struct Out {
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
     template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
+    void slice(const ConversationBuffer& b, size_t offset, size_t size) {
+        ok = b.visit(offset, size, [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; }) && ok;
+    }
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
-        b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
+        slice(b, 0, b.size());
     }
     // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
-    void source(const SessionKvSource& s, size_t part) {
+    void source(const SessionKvSource& s, size_t part, bool with_length = true) {
         const size_t size = s.sizes[part];
-        u64(size);
+        if (with_length) u64(size);
         if (!f) { count(size); return; }
         for (size_t at = 0; at < size && ok;) {
             size_t room = 0;
@@ -699,7 +702,13 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-            for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            if (k.extended || k.format == kExtendedConversationKv) {
+                if (!write_kv_ext(k, s.live.ids.size(),
+                        [&](const auto& meta) { o.raw(&meta, sizeof(meta)); },
+                        [&](size_t part, bool length) { o.source(k, part, length); })) { o.ok = false; return; }
+            } else {
+                for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            }
         }
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -709,7 +718,16 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.kv.size());
     for (const auto& k : s.kv) {
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-        o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
+        if (k.format == kExtendedConversationKv) {
+            if (!write_kv_ext(k, s.live.ids.size(),
+                    [&](const auto& meta) { o.raw(&meta, sizeof(meta)); },
+                    [&](const ConversationBuffer& b, size_t offset, size_t n, bool length) {
+                        if (length) o.u64(n);
+                        o.slice(b, offset, n);
+                    })) { o.ok = false; return; }
+        } else {
+            o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
+        }
     }
 #ifdef STRATA_WITH_LOOP
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -725,6 +743,8 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    uint32_t version = kVersion;
+    bool saw_extension = false;
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -798,6 +818,15 @@ bool get_payload(In& in, SavedConversation& s) {
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
+        if (k.format == kExtendedConversationKv) {
+            if (!read_kv_ext(k, s.live.ids.size(), in.version, in.limits, in.kv_layer, in.left,
+                    [&](void* dst, size_t bytes) { return in.raw(dst, bytes); },
+                    [&](uint64_t& n, uint64_t limit) { return in.count(n, 1, limit); },
+                    [&](const char* why) { return in.fail(why); })) return false;
+            in.saw_extension = true;
+            continue;
+        }
+        if (kv_ext_layer_expected(in.limits, in.kv_layer)) return in.fail("missing extended K/V layer");
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
     }
@@ -821,10 +850,10 @@ bool has_stage_parts(const SavedConversation& s) {
 
 // header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
-void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
+void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, uint32_t version) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
-    const uint32_t version = kVersion, size = kHeader;
+    const uint32_t size = kHeader;
     std::memcpy(h + 8, &version, 4);
     std::memcpy(h + 12, &size, 4);
     std::memcpy(h + 16, &id.model, 8);
@@ -914,6 +943,7 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.u64("cvec", c.cvec);
     b.u64("switches", c.switches.size());
     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
+    add_kv_ext_fingerprint(b, c);
     return b.digest();
 }
 
@@ -1088,6 +1118,7 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     for (uint64_t i = 0; i < l.max_kv_layers; ++i) {
         n = sat_add(n, 7 * 8);
         for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
+        if (i < l.max_kv_extension_bytes.size()) n = sat_add(n, l.max_kv_extension_bytes[(size_t) i]);
     }
     return std::min(n, l.max_file_bytes);
 }
@@ -1113,6 +1144,10 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: the state is too large for this build";
         return false;
     }
+    if (!sizing.ok) { error = "session file: invalid extended K/V image"; return false; }
+    const bool extended = sources
+        ? std::any_of(sources->begin(), sources->end(), [](const auto& k) { return k.extended.has_value(); })
+        : std::any_of(image.kv.begin(), image.kv.end(), [](const auto& k) { return k.format == kExtendedConversationKv; });
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
@@ -1144,7 +1179,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.write_fault = injected(fault, "write");
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
-    header_bytes(h, id, payload);
+    header_bytes(h, id, payload, extended ? kExtendedSessionVersion : kVersion);
     bool ok = f.write(h, kHeader);
     SessionHasher hash(0);
     Out out;
@@ -1279,7 +1314,14 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
+    if (version != kVersion && version != kExtendedSessionVersion) {
+        error = "session file: unsupported version " + std::to_string(version);
+        return false;
+    }
+    if (limits.extended_policy && version != kExtendedSessionVersion) {
+        error = "session file: extended K/V requires version 2";
+        return false;
+    }
     if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
@@ -1298,7 +1340,9 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
+    in.version = version;
     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+    if (version == kExtendedSessionVersion && !in.saw_extension) { error = "session file: missing v2 extension"; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
     uint8_t t[kTrailer];
     if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }

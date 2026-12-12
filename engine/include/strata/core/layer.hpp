@@ -32,11 +32,14 @@
 // `s_gemv_q8k_parity` and `bf16_gemv_parity`.
 #pragma once
 
+#include "strata/core/kv_ext_runtime.hpp"
+
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_ext.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -47,6 +50,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace strata::core {
@@ -207,7 +211,20 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+struct QsaExtendedKv {
+    strata::kernels::KvExtDesc binding{};
+    strata::kernels::KvExtDesc* desc = nullptr;
+    strata::kernels::KvExtQuerySrc* query = nullptr;
+    strata::kernels::KvExtAppend* append = nullptr;
+    uint16_t* k_current = nullptr;
+    uint16_t* v_current = nullptr;
+    float* verify_dead = nullptr;
+    int32_t* verify_block_pos = nullptr;
+    strata::kernels::KvExtLayout layout{};
+};
+
 struct QsaState {
+    std::unique_ptr<QsaExtendedKv> extended;
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;
     /// Plan v0.3 P7: INT8 KV (qsa_set_kv_int8). Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64.
@@ -284,7 +301,19 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvPoolRole role,
+                         bool with_rope = true, int64_t ring_cells = 0);
+void qsa_set_kv_extended(const strata::kernels::KvExtPolicy& policy);
+bool qsa_kv_extended();
+bool qsa_kv_streams(const ModelGeometry& g, int64_t max_cells);
+void qsa_extended_allocation(const QsaState& st, const ModelGeometry& g, uint64_t& mapped, uint64_t& reserved);
+// The readback is captured with the layer. Read the pinned result after the stream completes.
+bool qsa_extended_copy_status(const QsaState& st, void* stream);
+bool qsa_extended_restore_indexer(const QsaState& st, const ModelGeometry& g, int64_t pos, void* stream);
+bool qsa_extended_prepare(const QsaState& st, const float* k, const float* v, const int32_t* steps,
+                          uint32_t rows, void* stream, uint32_t offset = 0, bool rotate = false);
+bool qsa_extended_commit(const QsaState& st, const int32_t* steps, uint32_t rows, void* stream,
+                         const int32_t* accepted_rows = nullptr);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -331,7 +360,7 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvPoolRole role,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
@@ -389,6 +418,7 @@ struct QsaBuffers {
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);
+uint64_t qsa_layer_attn_scratch_floats(int64_t cap, const strata::kernels::QsaShapes& s);
 uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b);
 
 /// `x` (n_embd f32) through one QSA layer to `out` (n_embd f32) at sequence position `pos`.

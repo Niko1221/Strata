@@ -5,6 +5,7 @@ Ling, Inkling, Hy4 and the Qwen lists are checked unchanged at the end."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import unittest
@@ -291,6 +292,111 @@ class Flags(unittest.TestCase):
         self.assertEqual(S.PLE_MODES, tuple(k.lower() for k in F.PLE_KINDS))
         self.assertEqual(S.QWEN4_FAMILY, F.FAMILY)
         self.assertEqual(S.MTP_MODES, ("on", "off", "auto"))
+
+
+class ExtendedKv(unittest.TestCase):
+    base = dict(BASE, model_name="qwen4-35b-a3b-ud-iq4_xs", args=["--native", "trunk.gguf", "--max-context", "32768",
+                                                                   "--kv", "int8", "--kv-resident", "16384"])
+
+    def settings(self, *args):
+        s, _ = C.settings_from_args(Flags().parse(*args))
+        return s.copy(family=FAM, model="UD-IQ4_XS", context=65536)
+
+    def test_flags_preset_and_final_args(self):
+        s = self.settings("--kv", "kvarn4", "--kv-tail-tokens", "0", "--kv-kvarn-iters", "8")
+        self.assertEqual(S.LaunchSettings.from_dict(s.to_dict()), s)
+        self.assertIn("--kv kvarn4 --kv-tail 0 --kv-kvarn-iters 8", S.flags_text(s))
+        self.assertNotIn("kv_tail", S.LaunchSettings().to_dict())
+        for cfg in (R.apply_choices(self.base, s), R.derive_config(self.base, s, bool_flags=tune_knobs.BOOL_FLAGS)):
+            for flag, want in (("--kv", "kvarn4"), ("--kv-tail", "0"), ("--kv-kvarn-iters", "8"),
+                               ("--max-context", "65536"), ("--kv-resident", "0")):
+                self.assertEqual(cfg["args"].count(flag), 1)
+                self.assertEqual(value(cfg["args"], flag), want)
+        self.assertEqual(value(self.base["args"], "--kv"), "int8")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.settings("--kv-tail", "0", "--kv-tail-tokens", "128")
+
+    def test_side_overrides_inherit_the_base_and_keep_legacy_words(self):
+        for flags, expected in (("--v q4", "k8v4"), ("--k int8 --v q4_0", "k8v4"), ("--kv q4 --k int8", "k8v4"),
+                                ("--k q4 --kv k8v4", "q4_0"), ("--kv k8v4 --v int8", "int8"),
+                                ("--k fp16 --v fp16", "fp16"), ("--kv kvarn4 --k kvarn4", "kvarn4")):
+            with self.subTest(flags=flags):
+                s = self.settings(*flags.split())
+                self.assertEqual(s.kv, expected)
+                self.assertEqual(S.kv_args(s.kv), ["--kv", expected])
+                self.assertEqual(S.extended_kv(s), expected == "kvarn4")
+        for flags in ("--k kvarn6", "--kv q4_0 --v int8", "--k fp8 --v int8", "--kv k8v8 --k int8"):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                self.settings(*flags.split())
+
+    def test_mixed_plan_preset_fit_and_engine_config(self):
+        s = self.settings("--v", "kvarn4", "--kv", "kvarn6", "--kv-tail", "0", "--kv-kvarn-iters", "8")
+        self.assertEqual(s.kv, "kvarn6/kvarn4")
+        self.assertEqual(S.LaunchSettings.from_dict(s.to_dict()), s)
+        with mock.patch("strata_cli.launch.store.load", return_value=s.copy()):
+            self.assertEqual(self.settings("--preset", "mixed", "--k", "kvarn5").kv, "kvarn5/kvarn4")
+        self.assertIn("--k kvarn6 --v kvarn4 --kv-tail 0", S.flags_text(s))
+        self.assertEqual(qwen4_fit.kv_bytes_per_token(s.kv), 6880)
+        self.assertEqual(S.extended_kv_bytes(s), 435 * (1 << 20))
+        notes = S.check_qwen4(s, vram_gb=24, ram_gb=64, vendor="nvidia")
+        self.assertIn("kvarn6/kvarn4 cache and exact ring need 435.00 MiB", notes[0].text)
+        base = dict(self.base, user_args=["--k", "kvarn2", "--v", "kvarn3", "--kv", "k8v4"])
+        for cfg in (R.apply_choices(base, s), R.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS)):
+            self.assertNotIn("--kv", cfg["args"])
+            self.assertFalse(cfg.get("user_args"))
+            for flag, want in (("--k", "kvarn6"), ("--v", "kvarn4"), ("--kv-tail", "0"), ("--kv-kvarn-iters", "8")):
+                self.assertEqual(cfg["args"].count(flag), 1)
+                self.assertEqual(value(cfg["args"], flag), want)
+        with self.assertRaises(ValueError):
+            S.extended_kv_bytes(s.copy(extra={"--k": "kvarn4"}))
+
+    def test_layout_for_grouped_and_legacy(self):
+        mib = 1 << 20
+        self.assertEqual(qwen4_fit.kv_bytes_per_token("kvarn2"), 3040)
+        self.assertEqual(qwen4_fit.kv_bytes_per_token("kvarn8"), 10720)
+        self.assertEqual(S.extended_kv_bytes(self.settings("--kv", "kvarn4")), 511 * 80 * 8960 + 10 * mib)
+        self.assertEqual(qwen4_fit.kv_cache_bytes(65536, "kvarn4", 0), 355 * mib)
+        self.assertEqual(qwen4_fit.kv_cache_bytes(65537, "kvarn4", 0), 355 * mib)
+        self.assertEqual(qwen4_fit.kv_cache_bytes(32768, "kvarn4", 32768), 640 * mib)
+        self.assertEqual(S.extended_kv_bytes(self.settings("--kv-tail", "128")), 65536 * 10560 + 5 * mib)
+        self.assertEqual(qwen4_fit.kv_cache_bytes(65536, "q4_0", 2048), 65536 * 5760 + 80 * mib)
+        notes = S.check_qwen4(self.settings("--kv", "kvarn4"), vram_gb=24, ram_gb=64, vendor="nvidia")
+        self.assertIn("359.32 MiB", notes[0].text)
+        self.assertFalse(any("int8 is used" in n.text for n in notes))
+
+    def test_unsupported_routes_cannot_silently_drop_the_request(self):
+        s = self.settings("--kv", "kvarn4")
+        for changes in (dict(family="qwen"), dict(model="Compact"), dict(kv_tail=3), dict(kv_tail=-128), dict(kv_tail=65664),
+                        dict(parallel=2), dict(loop="on"), dict(kv="int8", kv_kvarn_iters=8), dict(kv="fp16", kv_tail=128)):
+            with self.subTest(**changes), self.assertRaises(ValueError):
+                S.extended_kv_bytes(s.copy(**changes))
+        for cfg in (BASE, dict(self.base, backend="hip"), dict(self.base, exe="another.exe")):
+            with self.assertRaises(R.LaunchError):
+                R.derive_config(cfg, s, bool_flags=tune_knobs.BOOL_FLAGS)
+
+    def test_existing_component_must_advertise_the_format(self):
+        r = runner_for(FAM, model="UD-IQ4_XS", context=65536, kv="kvarn4")
+        r.emit = mock.Mock()
+        r.components_dir = None
+        with mock.patch("strata_control.shape_engine.find") as find, mock.patch("strata_control.shape_engine.ensure") as fetch, \
+                mock.patch.object(R.subprocess, "run") as run:
+            find.return_value = mock.Mock(exe=Path("fake"), backend="cuda")
+            for output in ("old engine", "{}", '{"version":2,"formats":["kvarn4"]}', '{"version":1,"formats":["int8"]}'):
+                run.return_value.stdout = output
+                with self.assertRaises(R.LaunchError):
+                    r.ensure_engine()
+            run.return_value.stdout = '{"version":1,"formats":["kvarn4"],"pairs":[]}'
+            r.ensure_engine()
+            self.assertEqual(run.call_args.args[0], [str(Path("fake").resolve()), "--kv-capabilities"])
+            self.assertTrue(find.call_args.kwargs["full"])
+            r.s = self.settings("--k", "kvarn6", "--v", "kvarn4")
+            for pairs in ([], ["4/6"], "6/4", None):
+                run.return_value.stdout = json.dumps({"version": 1, "formats": ["kvarn4", "kvarn6"], "pairs": pairs})
+                with self.assertRaisesRegex(R.LaunchError, "6/4"):
+                    r.ensure_engine()
+            run.return_value.stdout = '{"version":1,"formats":["kvarn4","kvarn6"],"pairs":["6/4"]}'
+            r.ensure_engine()
+            fetch.assert_not_called()
 
 
 class Notices(unittest.TestCase):

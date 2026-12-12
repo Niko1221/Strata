@@ -34,6 +34,7 @@
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/program/kv_options.hpp"
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
@@ -5401,6 +5402,10 @@ int strata::qwen35::run(int argc, char** argv) {
                 std::fprintf(stderr, "strata-q36: --kv takes fp32, fp16, fp8 or fp4 (not %s)\n", v.c_str());
                 return 2;
             }
+        }
+        else if (const char* name = strata::program::extended_kv_option(a)) {
+            std::fprintf(stderr, "strata-q36: %s is unavailable for this model\n", name);
+            return 2;
         }
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped

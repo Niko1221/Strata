@@ -8,6 +8,8 @@
 #pragma once
 
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/kv_ext_snapshot.hpp"
+#include "strata/kernels/kv_ext.hpp"
 
 #include <array>
 #include <cstddef>
@@ -80,6 +82,8 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    std::optional<strata::kernels::KvExtPolicy> extended_kv;
+    uint32_t kv_basis = 0;
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
@@ -181,6 +185,7 @@ struct SessionKvSource {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
     std::array<size_t, 5> sizes{};
+    std::optional<ExtendedKvMetadata> extended;
     std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
     std::function<std::string()> error;
 };
@@ -228,6 +233,10 @@ struct SessionReadLimits {
     // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled).
     // A layer past the end of the list is bounded by the payload only.
     std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+    // Per-layer cap for the v2 metadata and four body/ring slices. The pooled
+    // index is bounded by max_kv_bytes[i][4]. Zero denotes a legacy layer.
+    std::vector<uint64_t> max_kv_extension_bytes;
+    std::optional<ExtendedKvMetadata> extended_policy;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;

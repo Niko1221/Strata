@@ -253,8 +253,48 @@ New fields may be added to an event; a reader should ignore fields it does not k
 | `--kv-streaming on\|off\|auto` | Keeps the context's KV cache in RAM and only the part attention reads in VRAM (`--kv-resident 32768`), so more experts fit on the GPU. Costs about 13.7 KB of RAM per context token (1.7 GB at 128K). Setup turns it on from 64K when the RAM has room; `on` overrides the RAM test with a note. Never under WSL. |
 | `--kv-grow` (or `STRATA_KV_GROW=1`; `--no-kv-grow` turns it off) | The KV takes VRAM only for the cells the requests reach; the expert cache holds the rest and gives slots back as the context grows. Needs one GPU, an expert profile, the whole KV in VRAM and every expert in RAM. Otherwise the engine says so and stays off. On HIP it uses virtual memory management (`STRATA_HIP_VMM=0` turns that off). It pays on cards of about 24 GB or less with contexts of 128K and more. |
 
+For the native CUDA Qwen4-35B engine (SM 75 or later), `--kv kvarn2` through `--kv kvarn8`
+set both the key and value cache. Use `--k` and `--v` to set each side, for example
+`--k kvarn6 --v kvarn4`. Each side flag overrides that side of `--kv` regardless of order.
+`--k int8 --v q4_0` is equivalent to `--kv k8v4`. KVarN requires full GPU KV residency
+(`--kv-resident 0`). Its default FP16 tail is 128 tokens. The open group adds another 1 to 128
+rows including the query, even with `--kv-tail 0`. These limits apply to rows selected by attention.
+
+The default CUDA build has 17 KVarN pairs. Widths 8 and 7 share a tier, widths 6 and 5 share another,
+and 4, 3, and 2 each have their own tier.
+The key width must be at least the value width, and the two widths must be in the same tier or
+neighboring tiers. This includes all seven symmetric pairs plus `8/7`, `8/6`, `8/5`, `7/6`,
+`7/5`, `6/5`, `6/4`, `5/4`, `4/3`, and `3/2` (key bits / value bits). At CMake configure time,
+`-DSTRATA_KVARN_K_GE_V=ON` builds all 28 pairs with key width at least value width.
+`-DSTRATA_KVARN_ALL_PAIRS=ON` builds all 49 ordered pairs and takes precedence when both options are enabled.
+
 `STRATA_KV_HOST_REGISTER=1` forces the KV host copy to be pinned with `cudaHostRegister` (the order WSL2 uses
 automatically); `0` forces `cudaHostAlloc` first.
+
+#### Experimental KVarN and FP16 tails
+
+These options need a Qwen4-35B-A3B (`q4_lite`) CUDA build with extended KV support.
+Run the native engine with `--kv-capabilities` alone to list the formats it includes.
+Every GPU holding the cache needs compute capability 7.5 or newer. Use one request at
+a time and keep the whole cache on the GPUs (`--kv-resident 0`). Layer splitting is
+supported. Turn off Loop, short attention, tree verification and pipelined windows.
+
+For example, add `--kv kvarn4 --kv-tail 128` to the native command or to `strata launch`.
+The launcher requires a Qwen4 GGUF model and checks the installed CUDA engine before
+setup. It sets full residency for you.
+
+- `--kv kvarn2` through `--kv kvarn8` set the bit width for both keys and values.
+  Fitting takes 16 iterations by default. The other choice is `--kv-kvarn-iters 8`.
+- `--kv-tail N` (also `--kv-tail-tokens N`) takes zero or a multiple of 128 up to the
+  context limit. For `int8`, `k8v4`, `q4_0` and supported `fp8` builds, the last N rows
+  use FP16. The default is zero. KVarN defaults to 128 and also keeps the open group
+  in FP16, adding 1 to 128 rows including the current token even at `--kv-tail 0`.
+  This changes the precision of rows attention selects. It does not force their selection.
+
+Allow extra VRAM for the FP16 buffer. It includes rewind history and rounds up to a
+power of two. Long rewinds can require processing the prompt again. Extended caches
+use version 2 conversation files. Keep the same model and cache settings, including
+tail length and fitting iterations, to resume a saved conversation.
 
 ### Low-RAM modes (chosen by setup)
 
