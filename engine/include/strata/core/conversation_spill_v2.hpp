@@ -171,6 +171,7 @@ public:
         entries_.clear();
         foreign_.clear();
         epochs_.clear();
+        pinned_.clear();
         next_serial_ = 1;
         tick_ = 0;
         budget_ = Budget{cap, 0, 0, 0};
@@ -210,6 +211,37 @@ public:
     static uint64_t estimate_delta_bytes(const SavedConversation& img, uint64_t delta_tokens) {
         const uint64_t M = img.live.ids.size();
         return (delta_tokens * image_kv_bytes(img)) / (M ? M : 1) + state_bytes(img.live);
+    }
+    // C2: the same estimate for a streamed capture, whose K/V bytes live in the sources rather than image.kv.
+    static uint64_t source_kv_bytes(const std::vector<SessionKvSource>& sources) {
+        uint64_t n = 0;
+        for (const auto& s : sources)
+            for (size_t i = 0; i < s.sizes.size(); ++i) n += s.sizes[i];
+        return n;
+    }
+    static uint64_t estimate_delta_bytes(const std::vector<SessionKvSource>& sources, uint64_t live_tokens,
+                                         const ConversationCheckpoint& live, uint64_t delta_tokens) {
+        return (delta_tokens * source_kv_bytes(sources)) / (live_tokens ? live_tokens : 1) + state_bytes(live);
+    }
+    /// C2 P1 pure decisions shared with generate and its CPU regression tests.  Only a candidate that actually
+    /// wins (more tokens than the RAM/slot/live prefix) may be pinned; a pin left on an unchosen entry would make
+    /// the outgoing park's budget eviction fail and turn a soft skip into an ERR.
+    static bool serial_pin_selected(bool serial_park, uint64_t serial, int64_t tokens, int64_t best_other) {
+        return serial_park && serial != 0 && tokens > best_other;
+    }
+    /// A serial-park capture failure is not fatal: the deferred take is dropped and the prompt is read again.
+    /// (Non-serial parks keep their historical ERR.)
+    static bool serial_park_failure_fatal(bool serial_park) { return !serial_park; }
+    /// A v1 take fills no RestorePlan; its restored prefix is the image's live token count.  The same fallback
+    /// covers any take that returns an image without a plan.
+    static uint64_t serial_take_tokens(const delta::RestorePlan& plan, const SavedConversation& image) {
+        return plan.restore_tokens ? plan.restore_tokens : (uint64_t) image.live.ids.size();
+    }
+    static bool serial_take_live(const delta::RestorePlan& plan, bool v1_live) {
+        return plan.restore_tokens ? plan.exact_state : v1_live;
+    }
+    static delta::StoreId serial_take_branch(const delta::RestorePlan& plan, const delta::StoreId& v1_branch) {
+        return plan.restore_tokens ? plan.branch : delta::StoreId{};
     }
     // B0.8: a v2 restore establishes the live_store/trust for the incoming conversation's own store.  It
     // must be the default branch's full head (the exact head the store advertises), not a checkpoint below it
@@ -363,6 +395,22 @@ public:
         const auto it = epochs_.find(serial);
         return it == epochs_.end() ? 0 : it->second;
     }
+    /// C2 serial park: keep `serial` through a concurrent put/eviction.  The LRU victim scan skips every pinned
+    /// entry; if the cap cannot be met without one, the put is refused (the store keeps its old head) instead of
+    /// evicting the conversation the restore is about to read.  Always paired with unpin_serial (RAII at the call
+    /// site); pinning a serial that is not present is a no-op.
+    void pin_serial(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (index_locked(serial) != SIZE_MAX) pinned_.insert(serial);
+    }
+    void unpin_serial(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pinned_.erase(serial);
+    }
+    bool is_pinned(uint64_t serial) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pinned_.count(serial) != 0;
+    }
 
     /// Recursive inode-deduped physical bytes of recognized artifacts under `<root>/fp-<fingerprint>`.  This
     /// static form cannot split own/foreign; use disk_bytes_split when an identity is available.
@@ -431,6 +479,33 @@ public:
              PutResult* result_out = nullptr, bool allow_branch = true, bool prefix_fallback = true,
              bool use_image_store = true) {
         error.clear();
+        std::vector<SessionKvSource> sources;
+        if (!delta::store_image_sources(image, sources, error)) return false;
+        return put_impl(image, sources, identity, provenance, error, options, policy, result_out, allow_branch,
+                        prefix_fallback, use_image_store);
+    }
+
+    /// C2 capture: `meta` carries the live ids/images, running state and checkpoints, but no K/V; `sources`
+    /// supplies the same bytes as store_image_sources would, read straight from the live device/pinned pools.
+    /// The append, head commit and delta accounting are put()'s; only the source of the K/V differs.
+    bool put_streamed(const SavedConversation& meta, const std::vector<SessionKvSource>& sources,
+                      const delta::StoreIdentity& identity, const delta::StoreProvenance* provenance,
+                      std::string& error, const delta::AppendOptions& options = {},
+                      delta::StatePolicy policy = delta::StatePolicy::exact, PutResult* result_out = nullptr,
+                      bool allow_branch = true, bool prefix_fallback = true, bool use_image_store = true) {
+        error.clear();
+        if (sources.empty()) { error = "streamed capture has no K/V sources"; return false; }
+        if (!meta.kv.empty()) { error = "streamed capture meta carries a host K/V image"; return false; }
+        return put_impl(meta, sources, identity, provenance, error, options, policy, result_out, allow_branch,
+                        prefix_fallback, use_image_store);
+    }
+
+    bool put_impl(const SavedConversation& image, const std::vector<SessionKvSource>& sources,
+                  const delta::StoreIdentity& identity,
+                  const delta::StoreProvenance* provenance, std::string& error,
+                  const delta::AppendOptions& options, delta::StatePolicy policy,
+                  PutResult* result_out, bool allow_branch, bool prefix_fallback, bool use_image_store) {
+        error.clear();
         if (image.live.ids.empty()) { error = "empty conversation"; return false; }
 #ifdef STRATA_WITH_LOOP
         const bool loop_mismatch = identity.loop_key != image.loop_key;
@@ -441,13 +516,11 @@ public:
             error = "identity cvec/loop mismatch (new store/base required, never a merge)";
             return false;
         }
-        std::vector<SessionKvSource> sources;
-        if (!delta::store_image_sources(image, sources, error)) return false;
         if (provenance == nullptr && use_image_store && !image.store.store_id.zero() &&
             image.store.head_tokens > 0 && image.store.head_kv_chain_id != 0)
             provenance = &image.store;
         const uint64_t M = image.live.ids.size();
-        const uint64_t image_bytes = image_kv_bytes(image);
+        const uint64_t image_bytes = source_kv_bytes(sources);
 
         uint64_t candidate_serial = 0;
         uint64_t candidate_epoch = 0;
@@ -522,7 +595,8 @@ public:
                                     (image_prefix || !store_prefix ||
                                      (provenance && provenance->proves_prefix() && provenance->head_tokens < candidate_head));
                 if (branch && D > 0) {
-                    const uint64_t page = image.kv.empty() ? 4 : (uint64_t) std::max<int64_t>(image.kv[0].page_size, 1);
+                    const uint64_t page = sources.empty() || sources[0].page_size <= 0
+                                              ? 4 : (uint64_t) sources[0].page_size;
                     const uint64_t pages_d = (D + page - 1) / page;
                     const uint64_t delta = M > D ? M - D : 0;
                     uint64_t branch_extra = pages_d * 192 + 192 + (64u << 10);
@@ -842,6 +916,95 @@ public:
         return delta::store_plan_restore(e.file, identity, target_tokens, limits, plan, error, status, branch);
     }
 
+    /// C3: plan a streamed restore without materializing anything (CPU only: head, log, page map, state header).
+    /// The plan's admit is the streaming one (state plus the read scratch), so a 13.5 GB target is not refused by
+    /// the full-image RAM preflight.  A plan_stale is replanned once; only a structural corrupt is quarantined.
+    bool take_serial_plan(uint64_t serial, const delta::StoreIdentity& identity, uint64_t target_tokens,
+                          const SessionReadLimits& limits, delta::RestorePlan& plan, std::string& error,
+                          delta::StoreStatus* status = nullptr, delta::StoreId branch = {},
+                          uint64_t expect_epoch = 0) {
+        error.clear();
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+            if (expect_epoch && entries_[i].epoch != expect_epoch) { error = "stale spill epoch"; return false; }
+            e = entries_[i];
+        }
+        if (e.kind == Kind::v1) { error = "v1 entry has no streamed restore plan"; return false; }
+        delta::StoreStatus st;
+        bool ok = delta::store_plan_restore(e.file, identity, target_tokens, limits, plan, error, &st, branch, false, true);
+        if (!ok && st.plan_stale) {
+            st = delta::StoreStatus{};
+            plan = {};
+            error.clear();
+            ok = delta::store_plan_restore(e.file, identity, target_tokens, limits, plan, error, &st, branch, false, true);
+        }
+        if (!ok) {
+            if (st.corrupt) quarantine_and_remove(serial, "stream plan: corrupt store");
+            if (status) *status = st;
+            return false;
+        }
+        touch(serial);
+        if (status) *status = st;
+        return true;
+    }
+
+    /// C3: the state half of a streamed restore.  `plan` came from take_serial_plan (same entry); this adds the
+    /// branch's lower state-backed checkpoints, each decoded into host state (~132 MB at 1M), and the live ids/images.
+    /// No K/V page is read and no full image is built; the caller streams the plan's pages into the live pools.
+    bool take_serial_streamed_meta(uint64_t serial, const delta::StoreIdentity& identity,
+                                   const delta::RestorePlan& plan, const SessionReadLimits& limits,
+                                   SavedConversation& meta, std::string& error,
+                                   delta::StoreStatus* status = nullptr, delta::StoreId branch = {}) {
+        error.clear();
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const size_t i = index_locked(serial);
+            if (i == SIZE_MAX) { error = "no such spill entry"; return false; }
+            e = entries_[i];
+        }
+        if (e.kind == Kind::v1) { error = "v1 entry has no streamed restore plan"; return false; }
+        SavedConversation out;
+        out.geometry = plan.geometry;
+        out.layer_lo = plan.layer_lo;
+        out.layer_hi = plan.layer_hi;
+        out.cvec = plan.cvec;
+#ifdef STRATA_WITH_LOOP
+        out.loop_key = plan.loop_key;
+#endif
+        out.live.ids = plan.ids;
+        out.live.imgs = plan.images;
+        for (const auto& cp : plan.checkpoints) {
+            if (!cp.has_state || cp.tokens >= plan.restore_tokens) continue;
+            delta::RestorePlan cplan;
+            delta::StoreStatus cst;
+            std::string ce;
+            SavedConversation cimg;
+            if (!delta::store_plan_restore(e.file, identity, cp.tokens, limits, cplan, ce, &cst, branch, false, true) ||
+                !delta::store_restore_state(cplan, limits, cimg, nullptr, ce, &cst)) {
+                // A missing/corrupt lower state is a per-checkpoint miss, not a store failure (as take_serial).
+                if (cst.corrupt) { error = ce; return false; }
+                continue;
+            }
+            out.checkpoints.push_back(std::move(cimg.live));
+        }
+        std::sort(out.checkpoints.begin(), out.checkpoints.end(),
+                  [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids.size() < b.ids.size(); });
+        out.store = {};
+        out.store.store_id = plan.store_id;
+        out.store.base_image_id = plan.base_image_id;
+        out.store.head_tokens = plan.restore_tokens;
+        out.store.head_kv_chain_id = plan.kv_chain_id;
+        out.store.first_dirty = plan.restore_tokens;
+        out.store.chain = plan.chain;
+        meta = std::move(out);
+        if (status) *status = delta::StoreStatus{};
+        return true;
+    }
+
     /// Restore a serial at `target_tokens` (0 = entry head/anchor).  A v2 plan is planned once and retried once on
     /// plan_stale; only a structural corrupt_store is quarantined/dropped.  A transient/memory/stale failure keeps
     /// the entry.
@@ -1051,6 +1214,7 @@ public:
             e = entries_[i];
             epochs_[serial] = e.epoch + 1;
             budget_.drop(e.bytes);
+            pinned_.erase(serial);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
         }
         std::error_code ec;
@@ -1061,6 +1225,16 @@ public:
             std::filesystem::remove(e.file, ec);
             if (!e.sidecar.empty()) std::filesystem::remove(e.sidecar, ec);
         }
+        return true;
+    }
+    /// C3: a streamed restore found a corrupt payload (checksum/state).  Move the store to quarantine without
+    /// deleting it; the healthy stores and this tier's other heads are untouched.  The caller then ends FATAL.
+    bool quarantine_serial(uint64_t serial, const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (index_locked(serial) == SIZE_MAX) return false;
+        }
+        quarantine_and_remove(serial, reason);
         return true;
     }
     bool drop(size_t i) {
@@ -1084,6 +1258,7 @@ public:
                 dropped.push_back(e);
             }
             entries_.clear();
+            pinned_.clear();
         }
         for (const auto& e : dropped) {
             if (e.kind == Kind::v2) {
@@ -1102,6 +1277,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         foreign_.clear();
+        pinned_.clear();
         ns_.close();
     }
 
@@ -1340,10 +1516,21 @@ private:
     std::filesystem::path sidecar_path(uint64_t serial) const {
         return ns_.dir() / ("conv-" + std::to_string(serial) + ".meta");
     }
+    void touch(uint64_t serial) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t i = index_locked(serial);
+        if (i == SIZE_MAX) return;
+        entries_[i].used = ++tick_;
+        if (!entries_[i].sidecar.empty()) {
+            std::error_code ec;
+            std::filesystem::last_write_time(entries_[i].sidecar, std::filesystem::file_time_type::clock::now(), ec);
+        }
+    }
     size_t lru_locked(uint64_t keep) const {
         size_t best = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].serial == keep) continue;
+            if (pinned_.count(entries_[i].serial)) continue;   // C2 serial park: the pending restore's entry
             if (best == SIZE_MAX || entries_[i].used < entries_[best].used) best = i;
         }
         return best;
@@ -1416,6 +1603,7 @@ private:
             e = entries_[i];
             epochs_[serial] = e.epoch + 1;
             budget_.drop(e.bytes);
+            pinned_.erase(serial);
             entries_.erase(entries_.begin() + (ptrdiff_t) i);
         }
         quarantine_entry(e, reason);
@@ -1693,6 +1881,7 @@ private:
     std::vector<Entry> entries_;
     std::vector<ForeignStore> foreign_;
     std::map<uint64_t, uint64_t> epochs_;   // serial -> tombstone/next epoch
+    std::set<uint64_t> pinned_;             // C2 serial park: never an LRU victim (restore pending)
     Budget budget_;
     uint64_t next_serial_ = 1;
     uint64_t tick_ = 0;

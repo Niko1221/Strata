@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/progress.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -1063,6 +1064,107 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     }
     fingerprint = hash;
     return true;
+}
+
+ConversationRestore conversation_snapshot_restore_streamed(SavedConversation& meta,
+                                                           const delta::RestorePlan& plan,
+                                                           SessionState& ss, const ModelGeometry& g,
+                                                           const QsaState* draft, std::string& error,
+                                                           delta::StoreStatus* status) {
+    error.clear();
+    if (status) *status = delta::StoreStatus{};
+    auto bad = [&](const char* why) { error = why; return ConversationRestore::invalid; };
+    const size_t nqsa = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
+    auto own_state = [&](size_t i) -> const QsaState& { return ss.qsa_states[(size_t) ss.qsa_ord0 + i]; };
+    if (meta.geometry != plan.geometry || meta.layer_lo != ss.layer_lo || meta.layer_hi != ss.layer_hi ||
+        meta.live.ids != plan.ids || meta.live.imgs != plan.images)
+        return bad("streamed restore metadata does not match its plan");
+    const size_t layers = nqsa + (draft ? 1 : 0);
+    if (plan.layers.size() != layers || (nqsa && ss.qsa_states == nullptr))
+        return bad("streamed restore layer count does not match the runtime");
+    const int64_t upto = (int64_t) plan.restore_tokens;
+    if (upto < 0 || upto > ss.max_cells)
+        return bad("streamed restore target exceeds the session");
+    std::vector<Layout> layouts(plan.layers.size());
+    for (size_t i = 0; i < plan.layers.size(); ++i) {
+        const bool index = i < nqsa;
+        const QsaState& st = index ? own_state(i) : *draft;
+        const auto& r = plan.layers[i];
+        if (!layout(st, g, upto, index, layouts[i], error) || !valid(st, layouts[i], upto, error))
+            return ConversationRestore::invalid;
+        if (r.format != layouts[i].format || (r.indexed ? 1 : 0) != (index ? 1 : 0) ||
+            r.heads != g.n_head_kv || r.head_dim != g.head_dim || r.page_size != layouts[i].page_size ||
+            r.idx_dim != g.idx_key_dim)
+            return bad("streamed restore store geometry does not match the runtime");
+        const uint64_t plan_page = (uint64_t) std::max<int64_t>(r.page_size, 1);
+        const uint64_t plan_pages = ((uint64_t) upto + plan_page - 1) / plan_page;
+        const std::array<uint64_t, 4> bytes = {layouts[i].data, layouts[i].value_data, layouts[i].scales,
+                                               layouts[i].value_scales};
+        for (int p = 0; p < 4; ++p)
+            if (plan_pages * r.page_bytes[p] != bytes[(size_t) p])
+                return bad("streamed restore store page size does not match the runtime");
+        const uint64_t pooled_rows = upto > 0 ? (uint64_t) upto / plan_page + 1 : 0;
+        if (index && pooled_rows * r.row_bytes != layouts[i].pooled)
+            return bad("streamed restore store index row size does not match the runtime");
+    }
+    conversation_checkpoint_join(nullptr);
+    conversation_park_join();   // the outgoing park's K/V copy must be done before its pools are rewritten
+    auto state_at = [&](uint32_t layer) -> const QsaState* {
+        return layer < nqsa ? &own_state(layer) : draft;
+    };
+    auto copy_in = [&](uint32_t layer, uint32_t part, uint64_t offset, const uint8_t* data, size_t n,
+                       bool zero) -> bool {
+        const QsaState* st = state_at(layer);
+        if (st == nullptr || part >= 5) return false;
+        auto dst = pools(*st);
+        if (dst[part] == nullptr) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst[part]) + offset;
+        const bool host = (part < 4 && st->kv_mode != 0);
+        if (host) {
+            if (zero) std::memset(p, 0, n);
+            else std::memcpy(p, data, n);
+            return true;
+        }
+        const cudaError_t e = zero ? cudaMemset(p, 0, n)
+                                   : cudaMemcpy(p, data, n, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess) return true;
+        error = std::string("streamed restore copy: ") + cudaGetErrorString(e);
+        return false;
+    };
+    try {
+        delta::RestoreSink sink;
+        sink.write = [&](uint32_t layer, uint32_t part, uint64_t offset, const uint8_t* data, size_t n) {
+            return copy_in(layer, part, offset, data, n, false);
+        };
+        sink.zero = [&](uint32_t layer, uint32_t part, uint64_t offset, size_t n) {
+            return copy_in(layer, part, offset, nullptr, n, true);
+        };
+        delta::StoreStatus dst;
+        if (!delta::store_restore_plan_streamed(plan, SessionReadLimits{}, sink, meta, nullptr, error, &dst)) {
+            if (status) *status = dst;
+            return dst.plan_stale ? ConversationRestore::invalid : ConversationRestore::transfer_failed;
+        }
+        if (!conversation_checkpoint_restore(meta.live, ss, g, error)) {
+            if (status) status->error = delta::StoreError::invalid;
+            return ConversationRestore::transfer_failed;
+        }
+        progress_beat();
+        for (size_t i = 0; i < plan.layers.size(); ++i) {
+            const QsaState& st = i < nqsa ? own_state(i) : *draft;
+            if (!refresh_residency(st, g, upto, error)) {
+                if (status) status->error = delta::StoreError::invalid;
+                return ConversationRestore::transfer_failed;
+            }
+            progress_beat();   // one layer's residency refill queued
+        }
+        return ConversationRestore::restored;
+    } catch (const std::bad_alloc&) {
+        // A partial write has already landed; the caller must end the request/process (never decode).  The
+        // store is untouched and keeps its head.
+        if (status) status->error = delta::StoreError::memory;
+        error = "streamed restore out of memory; a partial restore must not be decoded from";
+        return ConversationRestore::transfer_failed;
+    }
 }
 
 void conversation_park_join() {

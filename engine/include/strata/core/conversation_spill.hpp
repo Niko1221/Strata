@@ -15,6 +15,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -402,6 +403,8 @@ public:
         try {
             SessionWriteOptions wo;
             wo.min_free_bytes = min_free_bytes;
+            // The v1 spill writes the session file here, on the request thread: every 16 MiB block is progress.
+            wo.progress = [](uint64_t, uint64_t) { progress_beat(); };
             ok = session_file_write(f.string(), image, id, written, error, wo);
         } catch (...) {
             std::lock_guard<std::mutex> lk(mu_);

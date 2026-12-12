@@ -385,9 +385,22 @@ struct RestorePlan {
 // one boundary page per layer/part needed to recompute kv_chain_id(T); no K/V prefix is read.
 // `branch` selects a non-default branch (zero = the default branch).  A demoted/missing-state target restores at the
 // nearest state-backed anchor at or below the requested target and reports it in `restore_tokens`.
+/// `stream`: the caller will materialize the page table into live pools through a RestoreSink instead of a full
+/// SavedConversation image.  The plan is identical; only its RAM preflight counts the state payload and the 4 MiB
+/// read scratch, not the (possibly 13.5 GB) K/V image.
 bool store_plan_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens,
                         const SessionReadLimits& limits, RestorePlan& plan, std::string& error,
-                        StoreStatus* status = nullptr, StoreId branch = {}, bool allow_cold = false);
+                        StoreStatus* status = nullptr, StoreId branch = {}, bool allow_cold = false,
+                        bool stream = false);
+
+/// C3: a streaming restore's destination.  `write`/`zero` receive (layer index in plan.layers, part 0..4, byte
+/// offset within that part's pool, data, bytes).  The delta layer never knows what the pool is: host pinned memory
+/// (kv_mode != 0), a device pool (kv_mode == 0), or a test buffer.  Returning false makes the restore fail without
+/// touching the store.
+struct RestoreSink {
+    std::function<bool(uint32_t layer, uint32_t part, uint64_t offset, const uint8_t* data, size_t n)> write;
+    std::function<bool(uint32_t layer, uint32_t part, uint64_t offset, size_t n)> zero;
+};
 
 // Plan + materialize a full SavedConversation at the target.  K/V buffers are page-rounded at target_tokens with
 // cells >= target zeroed; an exact state supplies the boundary `dead` row.  On failure `image` is unchanged.
@@ -400,6 +413,20 @@ bool store_restore(const std::string& path, const StoreIdentity& identity, uint6
 // unlink between plan and read cannot invalidate it.  Returns plan_stale if the plan has no fds for a page/state.
 bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits, SavedConversation& image,
                         IoStats* io, std::string& error, StoreStatus* status = nullptr);
+
+/// C3: materialize a plan's K/V through `sink` (4 MiB runs, same checksums/order) and its running state into
+/// `meta.live`; no K/V image is allocated.  `meta` also gets the plan's geometry/ids/images and, for an exact head,
+/// the live state as a checkpoint.  The store is read-only; a failure leaves it untouched.  The sink may already
+/// have received earlier pages when a later checksum/read fails (the caller treats that as FATAL: never decode from
+/// a partially restored session).
+bool store_restore_plan_streamed(const RestorePlan& plan, const SessionReadLimits& limits, const RestoreSink& sink,
+                                 SavedConversation& meta, IoStats* io, std::string& error,
+                                 StoreStatus* status = nullptr);
+
+/// C3: the state half alone (no K/V page reads, no image): used for the state-backed checkpoints below a streamed
+/// restore target.  Fills `meta.live` (ids/images from the plan, running state from the state payload).
+bool store_restore_state(const RestorePlan& plan, const SessionReadLimits& limits, SavedConversation& meta,
+                         IoStats* io, std::string& error, StoreStatus* status = nullptr);
 
 // Boundary-row override for a metadata-only fork: the exact state's `dead` rows are the authority.
 struct PovrInfo {

@@ -4,6 +4,7 @@
 // manifest.<gen> generations behind a dual-slot head, content-addressed full state blobs.  See A-DESIGN Rev2 and
 // A-S1-GO.  CPU-only, POSIX-only prototype; no CUDA calls.
 #include "strata/core/conversation_delta.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1317,6 +1318,7 @@ bool read_segment_meta(const std::string& path, SegmentMeta& s, IoStats* io, std
     }
     if (!r.ok) { ::close(fd); return fail(error, StoreError::invalid, "truncated segment metadata"); }
     ::close(fd);
+    progress_beat();   // one segment's metadata/page-hash table parsed (tens of MB at 1M)
     return true;
 }
 bool segment_identity_ok(const SegmentMeta& s, const StoreIdentity& id, std::string& error) {
@@ -1431,6 +1433,7 @@ bool write_segment(const std::string& dir, const StoreIdentity& identity, const 
                 }
                 if (fault) { const int e = fault("segment_write"); if (e) return fail_errno(error, "injected segment_write", e); }
                 if (!write_at(t.fd, x.data_offset + done * pb, block.data(), (size_t) (n * pb), error)) return false;
+                progress_beat();   // 1 MiB written: the 1M park writes ~13 GiB here, the watchdog must see it move
                 done += n;
             }
             x.part_hash = part_hash.digest();
@@ -1515,6 +1518,7 @@ bool write_segment(const std::string& dir, const StoreIdentity& identity, const 
     if (!meta.b.empty() && !write_at(t.fd, token_ids_off, meta.b.data(), meta.b.size(), error)) return false;
     if (fault) { const int e = fault("segment_fsync"); if (e) return fail_errno(error, "injected segment_fsync", e); }
     if (::fsync(t.fd) != 0) return fail_errno(error, "fsync segment", errno);
+    progress_beat();   // a segment flush: seconds on a busy 1M store, not a hang
     t.close();
     const std::string final = dir + "/" + segment_name(s.id);
     auto verify = [&](std::string& e) -> bool {
@@ -1527,7 +1531,9 @@ bool write_segment(const std::string& dir, const StoreIdentity& identity, const 
     };
     if (fault) { const int e = fault("segment_publish"); if (e) return fail_errno(error, "injected segment_publish", e); }
     if (!publish_no_replace(t, final, verify, error)) return false;
+    progress_beat();   // the rename landed; the folder flush follows
     if (!fsync_dir(dir, nullptr, error)) return false;
+    progress_beat();
     out = std::move(s);
     return true;
 }
@@ -1639,6 +1645,7 @@ bool write_state(const std::string& dir, const StoreIdentity& identity, const Co
     auto put = [&](const std::vector<uint8_t>& v) -> bool {
         if (!v.empty() && !write_at(t.fd, at, v.data(), v.size(), error)) return false;
         at += v.size();
+        progress_beat();   // one running-state array (gdn can be ~100 MB)
         return true;
     };
     if (fault) { const int e = fault("state_write"); if (e) return fail_errno(error, "injected state_write", e); }
@@ -1674,6 +1681,7 @@ bool read_state_payload(const std::string& path, const StateHeader& s, std::vect
     ::close(fd);
     if (!ok) return false;
     if (io) io->payload_bytes_read += payload.size();
+    progress_beat();   // one state payload (gdn can be ~100 MB)
     if (session_hash64(payload.data(), payload.size(), kSeedState) != s.payload_hash)
         return fail(error, StoreError::invalid, "state payload checksum mismatch");
     return true;
@@ -1701,6 +1709,7 @@ bool read_state_payload_fd(int fd, StateHeader& s, std::vector<uint8_t>& payload
     const bool ok = payload.empty() || read_at(fd, s.data_off, payload.data(), payload.size(), error);
     if (!ok) return false;
     if (io) io->payload_bytes_read += payload.size();
+    progress_beat();   // one state payload, read through the plan-owned fd
     if (session_hash64(payload.data(), payload.size(), kSeedState) != s.payload_hash)
         return fail(error, StoreError::invalid, "state payload checksum mismatch");
     return true;
@@ -2422,6 +2431,7 @@ bool build_versions(const Loaded& s, const std::vector<EntryData>& data, std::ve
             for (uint32_t p = 0; p < (l.indexed ? 5u : 4u); ++p) {
                 const auto& bp = s.manifest.base.parts[i][p];
                 for (uint64_t pg = 0; pg < bp.page_count; ++pg) {
+                    if ((pg & 0xffffu) == 0) progress_beat();   // every 64K page versions
                     PageVersion v;
                     v.layer = (uint32_t) i; v.part = p; v.page = pg;
                     v.file_offset = bp.file_offset + pg * bp.page_bytes;
@@ -2435,6 +2445,7 @@ bool build_versions(const Loaded& s, const std::vector<EntryData>& data, std::ve
         }
     }
     for (const auto& d : data) {
+        progress_beat();   // one segment's page versions: the 1M page map walk is minutes, not a hang
         if (!d.has_meta) continue;
         const auto& m = d.meta;
         for (size_t i = 0; i < m.layers.size(); ++i) {
@@ -2444,6 +2455,7 @@ bool build_versions(const Loaded& s, const std::vector<EntryData>& data, std::ve
                 if (!sp.page_count || !sp.bytes) continue;
                 const uint64_t pb = sp.bytes / sp.page_count;
                 for (uint64_t j = 0; j < sp.page_count; ++j) {
+                    if ((j & 0xffffu) == 0) progress_beat();   // every 64K page versions
                     PageVersion v;
                     v.layer = (uint32_t) i; v.part = p; v.page = sp.first_page + j;
                     v.file_offset = sp.data_offset + j * pb;
@@ -2478,7 +2490,9 @@ struct PageLookup {
     explicit PageLookup(const std::vector<PageVersion>& versions) {
         by_key.max_load_factor(0.8f);
         by_key.reserve(versions.size());
+        size_t n = 0;
         for (const auto& v : versions) {
+            if ((n++ & 0xffffu) == 0) progress_beat();   // every 64K page versions
             const uint64_t k = key(v.layer, v.part, v.page);
             auto it = by_key.find(k);
             if (it == by_key.end() || v.order >= it->second->order) by_key[k] = &v;
@@ -2499,6 +2513,7 @@ bool read_page_bytes(const std::string& dir, const PageVersion& v, std::vector<u
     ::close(fd);
     if (!ok) return false;
     if (io) io->payload_bytes_read += out.size();
+    progress_beat();   // one page (or boundary row) read
     if (v.hash && session_hash64(out.data(), out.size(), kSeedSegment ^ (v.layer * 5 + v.part)) != v.hash)
         return fail(error, StoreError::invalid, "page checksum mismatch");
     return true;
@@ -2536,6 +2551,7 @@ bool full_chain_from_versions(const std::vector<PageVersion>& versions, const st
     const PageLookup& pages = lookup ? *lookup : *local;
     uint64_t chain = 0;
     for (uint64_t pg = 0; pg < full; ++pg) {
+        if ((pg & 0x3ffu) == 0) progress_beat();   // the full-chain walk (restore planning)
         for (size_t i = 0; i < layers.size(); ++i) {
             for (uint32_t p = 0; p < 4; ++p) {
                 if (!layers[i].page_bytes[p]) continue;
@@ -3131,10 +3147,14 @@ bool verify_prefix_pages(const std::string& dir, const Loaded& s, const std::vec
     // Winning version lookup once: per-page scans over every segment are unacceptable at 512K/1M.
     std::unordered_map<uint64_t, const PageVersion*> winner;
     winner.reserve((size_t) std::min<uint64_t>(versions.size(), pages * 32 + 1024));
-    for (const auto& v : versions) {
-        const uint64_t key = ((uint64_t) v.layer << 56) | ((uint64_t) v.part << 48) | v.page;
-        auto it = winner.find(key);
-        if (it == winner.end() || v.order >= it->second->order) winner[key] = &v;
+    {
+        size_t n = 0;
+        for (const auto& v : versions) {
+            if ((n++ & 0xffffu) == 0) progress_beat();   // every 64K page versions
+            const uint64_t key = ((uint64_t) v.layer << 56) | ((uint64_t) v.part << 48) | v.page;
+            auto it = winner.find(key);
+            if (it == winner.end() || v.order >= it->second->order) winner[key] = &v;
+        }
     }
     uint64_t total = 0;
     for (size_t i = 0; i < s.layers.size(); ++i) {
@@ -3150,6 +3170,7 @@ bool verify_prefix_pages(const std::string& dir, const Loaded& s, const std::vec
     auto report = [&](uint64_t n) {
         done += n;
         bytes_checked += n;
+        progress_beat();   // one 4 MiB exact-prefix chunk
         if (options.progress) options.progress(done, total);
     };
     for (size_t i = 0; i < s.layers.size(); ++i) {
@@ -4849,7 +4870,7 @@ bool plan_open_fd(const std::string& dir, const std::string& name, uint32_t& ind
 }
 bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, uint64_t target_tokens,
                          const SessionReadLimits& limits, RestorePlan& plan, IoStats* io, std::string& error,
-                         StoreId branch, StoreStatus* status, bool allow_cold) {
+                         StoreId branch, StoreStatus* status, bool allow_cold, bool stream = false) {
     plan = {};
     Loaded s;
     if (!load_store(dir, identity, false, s, error, status)) return false;
@@ -4966,8 +4987,16 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
         }
     }
     if (limits.admit) {
+        // C3 streamed restore: no K/V image is assembled; the preflight is the state payload (decoded into the
+        // live checkpoint) plus the 4 MiB read run and its slack.  The full-image preflight would refuse a 13.5 GB
+        // target that fits its live host pools perfectly.
+        // The streamed path holds the state file payload and then decodes it into the live checkpoint: two copies
+        // (~264 MB at 1M), plus the 4 MiB page run.  The full-image path holds the K/V image + decoded state.
+        const uint64_t need = stream
+            ? (chosen ? chosen->sh.file_bytes * 2 : 0) + (8u << 20)
+            : image_bytes + (chosen ? chosen->sh.payload_bytes : 0) + (1u << 20);
         std::string why;
-        if (!limits.admit(image_bytes + (chosen ? chosen->sh.payload_bytes : 0) + (1u << 20), why))
+        if (!limits.admit(need, why))
             return fail(error, StoreError::memory, why.empty() ? "restore RAM preflight refused" : why);
     }
     plan.store_id = s.manifest.store_id;
@@ -5011,16 +5040,21 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
     plan.payload_bytes = 0;
     std::unordered_map<uint64_t, std::vector<const PageVersion*>> by_page;
     by_page.reserve((size_t) std::min<uint64_t>(versions.size(), pages * 32 + 1024));
-    for (const auto& v : versions) {
-        if (v.page >= pages) continue;
-        const uint64_t key = ((uint64_t) v.layer << 56) | ((uint64_t) v.part << 48) | v.page;
-        by_page[key].push_back(&v);
+    {
+        size_t n = 0;
+        for (const auto& v : versions) {
+            if ((n++ & 0xffffu) == 0) progress_beat();   // every 64K page versions
+            if (v.page >= pages) continue;
+            const uint64_t key = ((uint64_t) v.layer << 56) | ((uint64_t) v.part << 48) | v.page;
+            by_page[key].push_back(&v);
+        }
     }
     for (size_t i = 0; i < s.layers.size(); ++i) {
         const auto& l = s.layers[i];
         for (uint32_t p = 0; p < (l.indexed ? 5u : 4u); ++p) {
             if (p < 4 && !l.page_bytes[p]) continue;
             for (uint64_t pg = 0; pg < pages; ++pg) {
+                if ((pg & 0x3ffu) == 0) progress_beat();   // the restore page table walk
                 const uint64_t key = ((uint64_t) i << 56) | ((uint64_t) p << 48) | pg;
                 auto it = by_page.find(key);
                 if (it == by_page.end() || it->second.empty())
@@ -5073,7 +5107,7 @@ bool plan_restore_locked(const std::string& dir, const StoreIdentity& identity, 
 
 bool store_plan_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens,
                         const SessionReadLimits& limits, RestorePlan& plan, std::string& error,
-                        StoreStatus* status, StoreId branch, bool allow_cold) {
+                        StoreStatus* status, StoreId branch, bool allow_cold, bool stream) {
     plan = {};
     error.clear();
     StatusOnError status_guard{status, error};
@@ -5082,7 +5116,7 @@ bool store_plan_restore(const std::string& path, const StoreIdentity& identity, 
     if (!path_dir(dir)) return fail(error, StoreError::invalid, "no store");
     Lock lock;
     if (!lock.acquire(dir, false, error)) return false;
-    return plan_restore_locked(dir, identity, target_tokens, limits, plan, nullptr, error, branch, status, allow_cold);
+    return plan_restore_locked(dir, identity, target_tokens, limits, plan, nullptr, error, branch, status, allow_cold, stream);
 }
 
 ConversationBuffer* kv_buffer(ConversationKv& kv, uint32_t part) {
@@ -5210,6 +5244,7 @@ bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits
         done += run;
         if (io) { io->payload_bytes_read += run; ++io->files_opened; }
         if (limits.progress) limits.progress(done, kv_total + plan.state_bytes);
+        progress_beat();   // one 4 MiB page run read and materialized (full or streamed restore)
         i = j;
     }
     for (size_t i = 0; i < plan.layers.size(); ++i) zero_tail(tmp.kv[i], plan.layers[i], plan.restore_tokens);
@@ -5268,6 +5303,181 @@ bool store_restore_plan(const RestorePlan& plan, const SessionReadLimits& limits
     image = std::move(tmp);
     return true;
 }
+namespace {
+// C3 common: the plan's identity into a fresh meta (no K/V image).
+void plan_meta(const RestorePlan& plan, SavedConversation& meta) {
+    meta = {};
+    meta.geometry = plan.geometry;
+    meta.layer_lo = plan.layer_lo;
+    meta.layer_hi = plan.layer_hi;
+    meta.cvec = plan.cvec;
+#ifdef STRATA_WITH_LOOP
+    meta.loop_key = plan.loop_key;
+#endif
+    meta.live.ids = plan.ids;
+    meta.live.imgs = plan.images;
+}
+
+// C3 common: read and decode the plan's running state into meta.live.  This is the only allocation a streamed
+// restore makes besides the 4 MiB run (a state blob is ~132 MB at 1M), and it is the same code path the full
+// restore uses.  No K/V page is touched here.
+bool plan_state_into(const RestorePlan& plan, const SessionReadLimits& limits, SavedConversation& meta, IoStats* io,
+                     std::string& error, StoreStatus* status) {
+    if (!plan.state_tokens) return true;
+    if (plan.state_fd >= plan.fds.size()) {
+        if (status) status->plan_stale = true;
+        return fail(error, StoreError::invalid, "plan_stale: state fd index is out of range");
+    }
+    StateHeader sh;
+    if (!read_state_header_by_fd(plan.fds[plan.state_fd].get(), sh, error)) {
+        if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+        error = "state_target_failed: state header unreadable";
+        return false;
+    }
+    if (limits.phase) limits.phase("restore-state", plan.state_bytes);
+    std::vector<uint8_t> payload;
+    if (!read_state_payload_fd(plan.fds[plan.state_fd].get(), sh, payload, io, error)) {
+        if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+        error = "state_target_failed: " + error;
+        return false;
+    }
+    if (sh.token_count != plan.restore_tokens || sh.token_chain_hash != plan.token_chain_hash ||
+        sh.kv_chain_id != plan.kv_chain_id) {
+        if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+        return fail(error, StoreError::invalid, "state_target_failed: state does not match the restore plan");
+    }
+    if (!decode_state_payload(payload, sh, meta.live)) {
+        if (status) { status->error = StoreError::invalid; status->corrupt = false; }
+        return fail(error, StoreError::invalid, "state_target_failed: state payload layout mismatch");
+    }
+    meta.live.ids = plan.ids;
+    meta.live.imgs = plan.images;
+    meta.live.used = sh.used;
+    return true;
+}
+}  // namespace
+
+bool store_restore_state(const RestorePlan& plan, const SessionReadLimits& limits, SavedConversation& meta,
+                         IoStats* io, std::string& error, StoreStatus* status) {
+    error.clear();
+    StatusOnError status_guard{status, error};
+    plan_meta(plan, meta);
+    if (!plan_state_into(plan, limits, meta, io, error, status)) return false;
+    if (plan.exact_state && plan.restore_tokens == plan.head_tokens) meta.checkpoints.push_back(meta.live);
+    return true;
+}
+
+bool store_restore_plan_streamed(const RestorePlan& plan, const SessionReadLimits& limits, const RestoreSink& sink,
+                                 SavedConversation& meta, IoStats* io, std::string& error, StoreStatus* status) {
+    error.clear();
+    StatusOnError status_guard{status, error};
+    try {
+    if (plan.plan_stale) {
+        if (status) status->plan_stale = true;
+        return fail(error, StoreError::invalid, "plan_stale: planned fd set is incomplete");
+    }
+    if (!sink.write || !sink.zero) return fail(error, StoreError::invalid, "streamed restore has no sink");
+    // The caller already decoded the branch's lower checkpoints and the store bound; plan_meta resets the rest,
+    // so keep both.  Losing meta.store would clear live_store after the restore and make the next park write a
+    // fresh base instead of appending to the same store (the 1M/16 GB design depends on the append).
+    std::vector<ConversationCheckpoint> lower = std::move(meta.checkpoints);
+    strata::core::StoreProvenance keep_store = std::move(meta.store);
+    const bool keep_trusted = meta.store_trusted;
+    plan_meta(plan, meta);
+    meta.checkpoints = std::move(lower);
+    meta.store = std::move(keep_store);
+    meta.store_trusted = keep_trusted;
+    const uint64_t kv_total = plan.payload_bytes;
+    if (limits.phase) limits.phase("restore-kv", kv_total);
+    if (limits.progress) limits.progress(0, kv_total + plan.state_bytes);
+    uint64_t done = 0;
+    for (size_t i = 0; i < plan.pages.size();) {
+        size_t j = i + 1;
+        uint64_t run = plan.pages[i].bytes;
+        while (j < plan.pages.size()) {
+            const auto& a = plan.pages[j - 1];
+            const auto& b = plan.pages[j];
+            if (a.layer != b.layer || a.part != b.part || a.fd_index != b.fd_index ||
+                b.file_offset != a.file_offset + a.bytes || b.target_offset != a.target_offset + a.bytes ||
+                run + b.bytes > (4u << 20))
+                break;
+            run += b.bytes;
+            ++j;
+        }
+        const auto& first = plan.pages[i];
+        if (first.fd_index >= plan.fds.size()) {
+            if (status) status->plan_stale = true;
+            return fail(error, StoreError::invalid, "plan_stale: page fd index is out of range");
+        }
+        const int fd = plan.fds[first.fd_index].get();
+        if (fd < 0) {
+            if (status) status->plan_stale = true;
+            return fail(error, StoreError::invalid, "plan_stale: page fd is closed");
+        }
+        std::vector<uint8_t> buf((size_t) run);
+        if (!read_at(fd, first.file_offset, buf.data(), buf.size(), error)) return false;
+        uint64_t at = 0;
+        for (size_t k = i; k < j; ++k) {
+            const auto& op = plan.pages[k];
+            if (op.hash64 && session_hash64(buf.data() + at, (size_t) op.bytes,
+                                            kSeedSegment ^ (op.layer * 5 + op.part)) != op.hash64) {
+                if (status) { status->error = StoreError::invalid; status->corrupt = true; }
+                return fail(error, StoreError::invalid, "restored page checksum mismatch");
+            }
+            if (!sink.write(op.layer, op.part, op.target_offset, buf.data() + at, (size_t) op.bytes)) {
+                if (status) status->error = StoreError::invalid;
+                return fail(error, StoreError::invalid, "restored page target out of range");
+            }
+            at += op.bytes;
+        }
+        done += run;
+        if (io) { io->payload_bytes_read += run; ++io->files_opened; }
+        if (limits.progress) limits.progress(done, kv_total + plan.state_bytes);
+        progress_beat();   // one 4 MiB page run read and materialized (full or streamed restore)
+        i = j;
+    }
+    // The cells past the restored tokens in the last page: zeroed through the sink exactly where the full image
+    // would have zeroed them (never left holding the outgoing conversation's bytes).
+    for (size_t i = 0; i < plan.layers.size(); ++i) {
+        const auto& l = plan.layers[i];
+        const uint64_t page = (uint64_t) l.page_size;
+        const uint64_t rem = plan.restore_tokens % page;
+        if (!rem) continue;
+        const uint64_t last_page = plan.restore_tokens / page;
+        for (uint32_t p = 0; p < 4; ++p) {
+            if (!l.page_bytes[p] || !l.heads) continue;
+            const uint64_t per_head_page = l.page_bytes[p] / (uint64_t) l.heads;
+            const uint64_t per_head_cell = l.bytes_per_cell[p] / (uint64_t) l.heads;
+            for (int64_t h = 0; h < l.heads; ++h) {
+                const uint64_t off = last_page * l.page_bytes[p] + (uint64_t) h * per_head_page +
+                                     rem * per_head_cell;
+                if (!sink.zero((uint32_t) i, p, off, (size_t) ((page - rem) * per_head_cell))) {
+                    if (status) status->error = StoreError::invalid;
+                    return fail(error, StoreError::invalid, "restored page target out of range");
+                }
+            }
+        }
+    }
+    if (!plan_state_into(plan, limits, meta, io, error, status)) return false;
+    if (limits.progress) limits.progress(kv_total + plan.state_bytes, kv_total + plan.state_bytes);
+    // The state-backed live checkpoint, at the exact head or at a lower anchor: take_serial() materializes it the
+    // same way (a non-head restore is still an addressable checkpoint for the next prompt).  Dedup by token count
+    // against the lower checkpoints the caller already decoded.
+    if (plan.state_tokens && !meta.live.ids.empty()) {
+        bool have = false;
+        for (const auto& c : meta.checkpoints) if (c.ids.size() == meta.live.ids.size()) { have = true; break; }
+        if (!have) meta.checkpoints.push_back(meta.live);
+    }
+    return true;
+    } catch (const std::bad_alloc&) {
+        // Pages may already have reached the live pools; the caller treats this as FATAL and never decodes.  The
+        // store is read-only and keeps its head.
+        if (status) status->error = StoreError::memory;
+        error = "streamed restore out of memory; a partial restore must not be decoded from";
+        return false;
+    }
+}
+
 bool store_restore(const std::string& path, const StoreIdentity& identity, uint64_t target_tokens, bool exact_only,
                    const SessionReadLimits& limits, SavedConversation& image, RestorePlan* plan_out, IoStats* io,
                    std::string& error, StoreStatus* status, StoreId branch) {

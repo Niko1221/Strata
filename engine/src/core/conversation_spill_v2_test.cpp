@@ -1,5 +1,6 @@
 // B2 CPU/fault tests for the v2-aware spill manager.  No CUDA, no model.
 #include "strata/core/conversation_spill_v2.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <array>
@@ -268,7 +269,9 @@ int main() {
             ConversationSpill v1;
             size_t cleaned = 0, adopted = 0;
             check(v1.open(root, cap, e, &cleaned, &sid, &adopted), e);
+            const uint64_t beats0 = progress().beats.load(std::memory_order_relaxed);
             check(v1.put(v1img, sid, e), e);
+            check(progress().beats.load(std::memory_order_relaxed) > beats0, "progress: v1 spill write beats");
         }
         SavedConversation base = make_image(model, 8, 4, {4});
         delta::StoreIdentity id = identity_for(base);
@@ -281,7 +284,9 @@ int main() {
             auto m = s.best(v1img.live.ids, v1img.live.imgs, true);
             check_eq(m.tokens, 5, "best finds v1 live");
             SavedConversation out;
+            const uint64_t rbeats = progress().beats.load(std::memory_order_relaxed);
             check(take(s, m.serial, id, out, e), e);
+            check(progress().beats.load(std::memory_order_relaxed) > rbeats, "progress: v1 restore read beats");
             check(out.live.ids == v1img.live.ids, "v1 take round-trip");
             check(s.put(base, id, nullptr, e), e);
             check_eq(s.size(), 2, "v1 + v2 coexist");
@@ -1586,6 +1591,273 @@ int main() {
         check(put(s, base, id, nullptr, e), e);
         fs::remove_all(d);
     }
+    // C2 P2: put_streamed (live SessionKvSource, no host K/V image) writes the same head/delta as put, and a
+    // streamed capture with an empty meta.kv is refused by nothing but the source contract.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 81, {4});
+        const delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        delta::AppendOptions ao;
+        ConversationSpillV2::PutResult a, b;
+        check(put(s, base, id, nullptr, e, ao, delta::StatePolicy::exact, &a, false, false, false), e);
+        SavedConversation meta = base;
+        meta.kv.clear();
+        std::vector<SessionKvSource> sources;
+        check(delta::store_image_sources(base, sources, e), e);
+        check(s.put_streamed(meta, sources, id, nullptr, e, ao, delta::StatePolicy::exact, &b, false, false, false), e);
+        check_eq(a.head_tokens, b.head_tokens, "C2 put_streamed: same head tokens");
+        check_eq(a.kv_bytes, b.kv_bytes, "C2 put_streamed: same K/V delta bytes");
+        check_eq(a.state_bytes, b.state_bytes, "C2 put_streamed: same state bytes");
+        SavedConversation full, streamed;
+        check(take(s, a.serial, id, full, e), e);
+        check(take(s, b.serial, id, streamed, e), e);
+        check(full.live.ids == streamed.live.ids, "C2 put_streamed: restored ids");
+        check(full.live.gdn == streamed.live.gdn && full.live.ple == streamed.live.ple &&
+              full.live.tails == streamed.live.tails && full.live.dead == streamed.live.dead &&
+              full.live.block_pos == streamed.live.block_pos, "C2 put_streamed: restored state");
+        check_eq(full.kv.size(), streamed.kv.size(), "C2 put_streamed: restored layers");
+        for (size_t i = 0; i < full.kv.size(); ++i)
+            check(full.kv[i].k == streamed.kv[i].k && full.kv[i].v == streamed.kv[i].v &&
+                  full.kv[i].k_scale == streamed.kv[i].k_scale && full.kv[i].v_scale == streamed.kv[i].v_scale &&
+                  full.kv[i].pooled == streamed.kv[i].pooled, "C2 put_streamed: restored K/V bytes");
+        // The streamed contract refuses a meta that still carries a host image.
+        check(!s.put_streamed(base, sources, id, nullptr, e, ao, delta::StatePolicy::exact, nullptr, false, false, false),
+              "C2 put_streamed: refuses meta.kv");
+        // A streamed append writes only the delta pages and reaches the new head.
+        SavedConversation next = make_image(model, 12, 81, {4});
+        SavedConversation next_meta = next;
+        next_meta.kv.clear();
+        std::vector<SessionKvSource> next_sources;
+        check(delta::store_image_sources(next, next_sources, e), e);
+        const auto ent = s.find(b.serial);
+        check(ent.has_value(), "C2 put_streamed append: entry present");
+        delta::StoreProvenance prov = prov_from(*ent);
+        ConversationSpillV2::PutResult app;
+        check(s.put_streamed(next_meta, next_sources, id, &prov, e, ao, delta::StatePolicy::exact, &app, false, false, false),
+              e);
+        check_eq(app.head_tokens, 12, "C2 put_streamed append: new head");
+        check(app.kv_bytes > 0, "C2 put_streamed append: delta K/V written");
+        SavedConversation after;
+        check(take(s, b.serial, id, after, e), e);
+        check(after.live.ids == next.live.ids, "C2 put_streamed append: restored new ids");
+        fs::remove_all(d);
+    }
+
+    // C2 P1: a pinned entry is never the LRU victim.  With the tier at its cap and every entry pinned, a put is
+    // refused (old heads stay); after unpinning one, the unpinned entry goes instead of the pinned one.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a_img = make_image(model, 6, 91, {});
+        SavedConversation b_img = make_image(model, 7, 92, {});
+        SavedConversation c_img = make_image(model, 5, 93, {});
+        const delta::StoreIdentity id = identity_for(a_img);
+        ConversationSpillV2::PutResult pa, pb;
+        uint64_t used = 0;
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, UINT64_MAX, id, e), e);
+            check(put(s, a_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pa, false, false, false), e);
+            check(put(s, b_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pb, false, false, false), e);
+            used = s.bytes();
+        }
+        ConversationSpillV2 s;
+        size_t adopted = 0;
+        // A little headroom: adopt recomputes e.bytes including the sidecar written after the first put's own
+        // accounting, so an exact-cap reopen would drop one entry for a few hundred bytes.
+        check(s.open(root, used + (64u << 10), id, e, nullptr, &adopted), e);
+        check_eq(adopted, 2, "C2 pin: two entries adopted just under the cap");
+        check(s.find(pa.serial).has_value() && s.find(pb.serial).has_value(), "C2 pin: both entries present");
+        s.pin_serial(pa.serial);
+        s.pin_serial(pb.serial);
+        check(s.is_pinned(pa.serial) && s.is_pinned(pb.serial), "C2 pin: both pinned");
+        ConversationSpillV2::PutResult pc;
+        check(!put(s, c_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pc, false, false, false),
+              "C2 pin: a full cap with every entry pinned refuses the put");
+        check(s.find(pa.serial).has_value() && s.find(pb.serial).has_value(), "C2 pin: pinned entries survive the refusal");
+        s.unpin_serial(pb.serial);
+        check(put(s, c_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pc, false, false, false),
+              "C2 pin: after unpinning one, the put fits");
+        check(s.find(pa.serial).has_value(), "C2 pin: the still-pinned entry survived the eviction");
+        check(!s.find(pb.serial).has_value(), "C2 pin: the unpinned entry was the victim");
+        SavedConversation survived;
+        check(take(s, pa.serial, id, survived, e), e);
+        check(survived.live.ids == a_img.live.ids, "C2 pin: the pinned entry still restores after the eviction");
+        fs::remove_all(d);
+    }
+
+    // C2 P1 regression: an unchosen candidate must not be pinned (a leaked pin would make the outgoing park's
+    // cap eviction fail), and a serial park failure is not fatal even with no pending candidate.
+    {
+        check(!ConversationSpillV2::serial_pin_selected(true, 7, 5, 10), "C2 pin select: shorter candidate is not selected");
+        check(ConversationSpillV2::serial_pin_selected(true, 7, 11, 10), "C2 pin select: longer candidate is selected");
+        check(!ConversationSpillV2::serial_pin_selected(false, 7, 11, 10), "C2 pin select: non-serial never pins");
+        check(!ConversationSpillV2::serial_park_failure_fatal(true), "C2 park fail: serial failure is a soft skip");
+        check(ConversationSpillV2::serial_park_failure_fatal(false), "C2 park fail: non-serial failure stays ERR");
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        // B is large enough that evicting it is what makes room for the next park; C stands in for an entry the
+        // engine deliberately keeps.  If B (an unselected SSD candidate) were left pinned, the put below would fail.
+        SavedConversation a_img = make_image(model, 5, 121, {});
+        SavedConversation b_img = make_image(model, 2048, 122, {});
+        SavedConversation c_img = make_image(model, 5, 123, {});
+        const delta::StoreIdentity id = identity_for(a_img);
+        ConversationSpillV2::PutResult pa, pb, pc;
+        uint64_t used = 0;
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, UINT64_MAX, id, e), e);
+            check(put(s, b_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pb, false, false, false), e);
+            check(put(s, c_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pc, false, false, false), e);
+            used = s.bytes();
+        }
+        ConversationSpillV2 s;
+        size_t adopted = 0;
+        check(s.open(root, used + (64u << 10) - 1, id, e, nullptr, &adopted), e);
+        s.pin_serial(pc.serial);   // (the deliberately kept entry)
+        // The selection helper says no for this candidate: no pin, so the next put may still evict it.
+        check(!ConversationSpillV2::serial_pin_selected(true, pb.serial, 3, 7), "C2 pin leak: unselected candidate stays unpinned");
+        check(!s.is_pinned(pb.serial), "C2 pin leak: manager holds no pin for the unselected entry");
+        check(put(s, a_img, id, nullptr, e, {}, delta::StatePolicy::exact, &pa, false, false, false),
+              "C2 pin leak: an unselected entry does not block the next put");
+        check(s.find(pc.serial).has_value(), "C2 pin leak: the deliberately pinned entry survives");
+        check(!s.find(pb.serial).has_value(), "C2 pin leak: the unselected entry was the victim");
+        fs::remove_all(d);
+    }
+    // C2 regression: v1 takes emit no RestorePlan; the deferred take must use the image's live prefix or the
+    // candidate is discarded as 0 tokens.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation v1img = make_image(model, 5, 131, {2});
+        const SessionFileIdentity sid{0x12345678, 0xABCDEF};
+        {
+            ConversationSpill v1;
+            size_t cleaned = 0, adopted = 0;
+            check(v1.open(root, cap, e, &cleaned, &sid, &adopted), e);
+            check(v1.put(v1img, sid, e), e);
+        }
+        SavedConversation base = make_image(model, 8, 132, {4});
+        const delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        size_t adopted = 0;
+        check(s.open(root, cap, id, e, nullptr, &adopted), e);
+        auto m = s.best(v1img.live.ids, v1img.live.imgs, true);
+        check(m.serial && m.live, "C2 v1 deferred: best finds the v1 live entry");
+        SavedConversation out;
+        delta::RestorePlan empty_plan;
+        delta::StoreStatus st;
+        check(s.take_serial(m.serial, id, {}, out, e, &st, m.tokens, m.branch, 0, &empty_plan), e);
+        check_eq(empty_plan.restore_tokens, 0, "C2 v1 deferred: v1 take emits no plan");
+        check_eq(ConversationSpillV2::serial_take_tokens(empty_plan, out), out.live.ids.size(),
+                 "C2 v1 deferred: tokens fall back to the v1 image");
+        check_eq(ConversationSpillV2::serial_take_tokens(empty_plan, out), 5, "C2 v1 deferred: the v1 prefix is kept");
+        check(ConversationSpillV2::serial_take_live(empty_plan, m.live), "C2 v1 deferred: the v1 live flag is kept");
+        check(ConversationSpillV2::serial_take_branch(empty_plan, m.branch).zero(),
+              "C2 v1 deferred: v1 has no v2 branch");
+        fs::remove_all(d);
+    }
+    // C3: the CPU half of a streamed restore: a plan and the state-only meta (lower checkpoints included) without
+    // building a K/V image.  The delta test covers the page sink itself.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation img = make_image(model, 9, 95, {4});
+        const delta::StoreIdentity id = identity_for(img);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult pr;
+        check(put(s, img, id, nullptr, e, {}, delta::StatePolicy::exact, &pr, false, false, false), e);
+        delta::RestorePlan plan;
+        delta::StoreStatus st;
+        check(s.take_serial_plan(pr.serial, id, 9, {}, plan, e, &st), e);
+        check_eq(plan.restore_tokens, 9, "C3 v2: stream plan reaches the exact target");
+        check(!plan.pages.empty(), "C3 v2: stream plan carries pages");
+        check_eq(plan.layers.size(), img.kv.size(), "C3 v2: stream plan carries every layer");
+        SavedConversation meta;
+        check(s.take_serial_streamed_meta(pr.serial, id, plan, {}, meta, e, &st), e);
+        check(meta.kv.empty(), "C3 v2: streamed meta has no K/V image");
+        check(meta.live.ids == img.live.ids && meta.live.imgs == img.live.imgs, "C3 v2: streamed meta ids/images");
+        check_eq(meta.store.head_tokens, 9, "C3 v2: streamed meta store bound");
+        bool have_ckpt = false;
+        for (const auto& c : meta.checkpoints)
+            if (c.ids.size() == 4 && c.gdn == state_for(model, 4, 95).gdn) have_ckpt = true;
+        check(have_ckpt, "C3 v2: streamed meta carries the lower checkpoint's state");
+        // The full failure path generate uses: a corrupted streamed page reports corrupt, then quarantine_serial
+        // moves the store aside before the request ends FATAL.
+        const auto& fp = plan.pages.front();
+        const fs::path seg = fs::path(delta::store_directory(
+                                 (s.dir() / ("conv-" + std::to_string(pr.serial))).string())) /
+                             plan.fds[fp.fd_index].name;
+        {
+            std::fstream f(seg, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0;
+            f.seekg((std::streamoff) fp.file_offset); f.read(&c, 1);
+            f.clear(); f.seekp((std::streamoff) fp.file_offset);
+            c ^= 0x5a; f.write(&c, 1); f.flush();
+        }
+        delta::RestoreSink accept;
+        accept.write = [](uint32_t, uint32_t, uint64_t, const uint8_t*, size_t) { return true; };
+        accept.zero = [](uint32_t, uint32_t, uint64_t, size_t) { return true; };
+        SavedConversation corrupt_meta = meta;
+        delta::StoreStatus cst;
+        check(!delta::store_restore_plan_streamed(plan, {}, accept, corrupt_meta, nullptr, e, &cst),
+              "C3 v2: a corrupted streamed page fails");
+        check(cst.corrupt, "C3 v2: the streamed failure reports corrupt");
+        check(s.quarantine_serial(pr.serial, "C3 test: corrupt streamed restore"), "C3 v2: quarantine_serial moves the entry");
+        check(!s.find(pr.serial).has_value(), "C3 v2: a quarantined entry is no longer offered");
+        fs::remove_all(d);
+    }
+
+    // CODE-REVIEW blocker: a streamed restore must keep the store bound, so the next park appends to the same
+    // serial/store (not a fresh ~12.6 GiB base).  Emulates the engine: take plan+meta, stream through delta,
+    // attach the live store, then park the longer conversation with that provenance.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation img = make_image(model, 8, 97, {4});
+        const delta::StoreIdentity id = identity_for(img);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult base;
+        check(put(s, img, id, nullptr, e, {}, delta::StatePolicy::exact, &base, false, false, false), e);
+        const auto entry = s.find(base.serial);
+        check(entry.has_value(), "C3 store-bound: entry exists");
+        const uint64_t bytes_before = s.bytes();
+        delta::RestorePlan plan;
+        delta::StoreStatus st;
+        check(s.take_serial_plan(base.serial, id, 8, {}, plan, e, &st), e);
+        SavedConversation meta;
+        check(s.take_serial_streamed_meta(base.serial, id, plan, {}, meta, e, &st), e);
+        check(!meta.store.store_id.zero() && meta.store.head_tokens == 8, "C3 store-bound: meta carries the plan store");
+        delta::RestoreSink sink;
+        sink.write = [](uint32_t, uint32_t, uint64_t, const uint8_t*, size_t) { return true; };
+        sink.zero = [](uint32_t, uint32_t, uint64_t, size_t) { return true; };
+        check(delta::store_restore_plan_streamed(plan, {}, sink, meta, nullptr, e, &st), e);
+        check(meta.store.store_id == entry->store_id, "C3 store-bound: streamed restore keeps store_id");
+        check(meta.store.head_tokens == 8 && meta.store.head_kv_chain_id == plan.kv_chain_id,
+              "C3 store-bound: streamed restore keeps the head/kv chain");
+        check(ConversationSpillV2::incoming_trusts_store(meta, *entry, plan.branch, plan.restore_tokens),
+              "C3 store-bound: the streamed image trusts the store head (engine helper)");
+        check_eq(s.bytes(), bytes_before, "C3 store-bound: streamed restore leaves the store bytes unchanged");
+        delta::StoreProvenance live;
+        bool authority = false;
+        check(ConversationSpillV2::attach_live_store(meta.store, true, 8, false, 0, live, &authority) && authority,
+              "C3 store-bound: the restored store has append authority");
+        SavedConversation next = make_image(model, 12, 97, {4});
+        ConversationSpillV2::PutResult app;
+        check(put(s, next, id, &live, e, {}, delta::StatePolicy::exact, &app, false, false, false), e);
+        check_eq(app.serial, base.serial, "C3 store-bound: next park appends to the same serial");
+        check(app.kind == delta::AppendKind::appended, "C3 store-bound: next park is an append, not a base");
+        check_eq(app.head_tokens, 12, "C3 store-bound: append reaches the new head");
+        check(app.store_id == entry->store_id, "C3 store-bound: append keeps the store id");
+        check_eq(s.size(), 1, "C3 store-bound: no second store was created");
+        fs::remove_all(d);
+    }
+
     std::fprintf(stderr, "B2 tests: %d checks\n", checks);
     std::fprintf(stderr, "PASS\n");
     return 0;

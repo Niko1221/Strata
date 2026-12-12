@@ -1,6 +1,7 @@
 // CPU-only S1 tests for the Route A v2 delta store.  No CUDA, no model.
 #include "strata/core/conversation_delta.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -32,7 +34,7 @@ namespace {
 int checks = 0;
 void check(bool ok, const char* label) {
     ++checks;
-    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
+    if (!ok) { std::fprintf(stderr, "FAIL (check %d): %s\n", checks, label); std::exit(1); }
 }
 void check_eq(uint64_t a, uint64_t b, const char* label) {
     if (a != b) std::fprintf(stderr, "  got %llu expected %llu\n", (unsigned long long) a, (unsigned long long) b);
@@ -2600,6 +2602,280 @@ int main() {
                 reused = c.ids.size();
         check_eq(reused, 96, "content-only next prompt matches only the turn boundary");
         check(reused + 64 >= 100, "turn-boundary reuse is within 64 tokens of the saved head");
+        fs::remove_all(dir);
+    }
+    // C3: a streamed restore through RestoreSink is byte-identical to the full plan image, allocates no K/V image,
+    // and reports plan_stale/checksum failures without touching the store.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/stream.bin";
+        SavedConversation base = make_image(model, 9, 301, {}, true);
+        make_store(path, base, 301);
+        StoreIdentity id = identity_for(base);
+        RestorePlan plan;
+        std::string e;
+        StoreStatus st;
+        check(store_plan_restore(path, id, 9, {}, plan, e, &st), e.c_str());
+        check_eq(plan.restore_tokens, 9, "C3 plan: exact target");
+        SavedConversation full;
+        check(store_restore_plan(plan, {}, full, nullptr, e, &st), e.c_str());
+        const uint64_t page = 4;
+        const uint64_t pages = (plan.restore_tokens + page - 1) / page;
+        std::vector<std::array<std::vector<uint8_t>, 5>> pools(plan.layers.size());
+        for (size_t i = 0; i < plan.layers.size(); ++i) {
+            const auto& l = plan.layers[i];
+            for (int p = 0; p < 4; ++p)
+                pools[i][(size_t) p].assign((size_t) (pages * l.page_bytes[p]), 0xEE);
+            if (l.indexed)
+                pools[i][4].assign((size_t) ((plan.restore_tokens / page + 1) * l.row_bytes), 0xEE);
+        }
+        size_t max_write = 0;
+        RestoreSink sink;
+        sink.write = [&](uint32_t layer, uint32_t part, uint64_t offset, const uint8_t* data, size_t n) {
+            if (layer >= pools.size() || part >= 5) return false;
+            auto& b = pools[layer][part];
+            if (offset > b.size() || n > b.size() - offset) return false;
+            std::memcpy(b.data() + offset, data, n);
+            max_write = std::max(max_write, n);
+            return true;
+        };
+        sink.zero = [&](uint32_t layer, uint32_t part, uint64_t offset, size_t n) {
+            if (layer >= pools.size() || part >= 5) return false;
+            auto& b = pools[layer][part];
+            if (offset > b.size() || n > b.size() - offset) return false;
+            std::memset(b.data() + offset, 0, n);
+            return true;
+        };
+        SavedConversation meta;
+        meta.checkpoints.push_back(state_for(model, {}, 4, 301));   // a lower checkpoint the caller already decoded
+        meta.store.store_id = plan.store_id;
+        meta.store.base_image_id = plan.base_image_id;
+        meta.store.head_tokens = plan.restore_tokens;
+        meta.store.head_kv_chain_id = plan.kv_chain_id;
+        meta.store.first_dirty = plan.restore_tokens;
+        meta.store.chain = plan.chain;
+        check(store_restore_plan_streamed(plan, {}, sink, meta, nullptr, e, &st), e.c_str());
+        check_eq(meta.checkpoints.size(), 2, "C3 stream: lower checkpoints survive and the exact head is added");
+        check_eq(meta.checkpoints.front().ids.size(), 4, "C3 stream: the lower checkpoint is unchanged");
+        check(meta.store.store_id == plan.store_id && meta.store.head_tokens == plan.restore_tokens &&
+              meta.store.head_kv_chain_id == plan.kv_chain_id,
+              "C3 stream: plan_meta keeps the store/head/kv chain");
+        check(meta.kv.empty(), "C3 stream: no K/V image is built");
+        check(meta.live.ids == full.live.ids && meta.live.imgs == full.live.imgs, "C3 stream: live ids/images");
+        check(meta.live.gdn == full.live.gdn && meta.live.ple == full.live.ple &&
+              meta.live.tails == full.live.tails && meta.live.dead == full.live.dead &&
+              meta.live.block_pos == full.live.block_pos, "C3 stream: running state");
+        check(max_write <= (4u << 20), "C3 stream: reads stay within the 4 MiB run");
+        for (size_t i = 0; i < plan.layers.size(); ++i) {
+            const auto& l = plan.layers[i];
+            const auto& got = full.kv[i];
+            const std::array<const ConversationBuffer*, 4> want = {&got.k, &got.v, &got.k_scale, &got.v_scale};
+            for (int p = 0; p < 4; ++p) {
+                const size_t n = (size_t) (pages * l.page_bytes[p]);
+                const std::vector<uint8_t> expect = [&] {
+                    std::vector<uint8_t> v(n);
+                    if (n) want[(size_t) p]->visit(0, n, [&](const uint8_t* q, size_t c, size_t at) {
+                        std::memcpy(v.data() + at, q, c); return true;
+                    });
+                    return v;
+                }();
+                check(std::equal(expect.begin(), expect.end(), pools[i][(size_t) p].begin()),
+                      "C3 stream: K/V part bytes match the full image");
+            }
+            if (l.indexed) {
+                const size_t n = (size_t) ((plan.restore_tokens / page) * l.row_bytes);
+                std::vector<uint8_t> expect(n);
+                if (n) full.kv[i].pooled.visit(0, n, [&](const uint8_t* q, size_t c, size_t at) {
+                    std::memcpy(expect.data() + at, q, c); return true;
+                });
+                check(std::equal(expect.begin(), expect.end(), pools[i][4].begin()),
+                      "C3 stream: index rows match the full image");
+            }
+        }
+        OpenResult open_ok;
+        check(store_open(path, id, false, {}, open_ok, e), e.c_str());
+        check_eq(open_ok.committed_tokens, 9, "C3 stream: store head unchanged after a successful stream");
+        // plan_stale: a plan with a closed page fd must not read or write.
+        RestorePlan stale = plan;
+        for (auto& fd : stale.fds) fd.fd.reset();
+        SavedConversation none;
+        check(!store_restore_plan_streamed(stale, {}, sink, none, nullptr, e, &st), "C3 stream: closed fds refused");
+        check(st.plan_stale, "C3 stream: closed fds set plan_stale");
+        // A payload checksum failure is reported corrupt; the store keeps its head (read-only path).
+        check(!plan.pages.empty(), "C3 stream: plan has pages");
+        const auto& first_page = plan.pages.front();
+        check(first_page.fd_index < plan.fds.size(), "C3 stream: page fd is planned");
+        const fs::path seg = fs::path(store_directory(path)) / plan.fds[first_page.fd_index].name;
+        check(fs::exists(seg), "C3 stream: the page's segment exists");
+        {
+            // Flip one byte inside the first planned page's payload.  The plan needs no K/V read for it (only the
+            // boundary page), so the streamed read itself must catch the checksum.
+            std::fstream f(seg, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0;
+            f.seekg((std::streamoff) first_page.file_offset);
+            f.read(&c, 1);
+            f.clear();
+            f.seekp((std::streamoff) first_page.file_offset);
+            c ^= 0x5a;
+            f.write(&c, 1);
+            f.flush();
+        }
+        RestorePlan after = plan;   // same planned fds; the segment bytes behind them changed
+        st = {};
+        const Snap before_fail = snapshot(store_directory(path), true);
+        SavedConversation bad;
+        check(!store_restore_plan_streamed(after, {}, sink, bad, nullptr, e, &st), "C3 stream: checksum failure refused");
+        check(st.corrupt, "C3 stream: checksum failure sets corrupt");
+        check_snapshot_unchanged(before_fail, store_directory(path), "C3 stream: a failed restore leaves the store unchanged");
+        // The state-only half reads no pages and still yields the exact running state.
+        SavedConversation state_only;
+        check(store_restore_state(after, {}, state_only, nullptr, e, &st), e.c_str());
+        check(state_only.kv.empty(), "C3 state-only: no K/V image");
+        check(state_only.live.ids == full.live.ids && state_only.live.gdn == full.live.gdn,
+              "C3 state-only: running state matches");
+        fs::remove_all(dir);
+    }
+    // C3: a non-head streamed restore still publishes the live state as a checkpoint (as take_serial does), and a
+    // bad_alloc during the stream is contained, reported as memory, and leaves the store untouched.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/lower.bin";
+        SavedConversation img = make_image(model, 9, 302, {}, true, {4});
+        make_store(path, img, 302);
+        StoreIdentity id = identity_for(img);
+        RestorePlan lower;
+        std::string e;
+        StoreStatus st;
+        check(store_plan_restore(path, id, 4, {}, lower, e, &st), e.c_str());
+        check_eq(lower.restore_tokens, 4, "C3 non-head: exact lower target");
+        check_eq(lower.head_tokens, 9, "C3 non-head: branch head is longer than the target");
+        RestoreSink sink;
+        sink.write = [](uint32_t, uint32_t, uint64_t, const uint8_t*, size_t) { return true; };
+        sink.zero = [](uint32_t, uint32_t, uint64_t, size_t) { return true; };
+        SavedConversation meta;
+        check(store_restore_plan_streamed(lower, {}, sink, meta, nullptr, e, &st), e.c_str());
+        check_eq(meta.checkpoints.size(), 1, "C3 non-head: the live state is published as a checkpoint");
+        check_eq(meta.checkpoints.front().ids.size(), 4, "C3 non-head: the checkpoint is at the restored prefix");
+        SavedConversation expect;
+        check(store_restore(path, id, 4, true, {}, expect, nullptr, nullptr, e, &st), e.c_str());
+        check(meta.live.gdn == expect.live.gdn && meta.live.dead == expect.live.dead,
+              "C3 non-head: the live state matches the full restore");
+        RestorePlan full;
+        check(store_plan_restore(path, id, 9, {}, full, e, &st), e.c_str());
+        const Snap before_fail = snapshot(store_directory(path), true);
+        RestoreSink boom;
+        bool threw = false;
+        boom.write = [](uint32_t, uint32_t, uint64_t, const uint8_t*, size_t) -> bool {
+            throw std::bad_alloc();
+        };
+        boom.zero = [](uint32_t, uint32_t, uint64_t, size_t) { return true; };
+        SavedConversation bad;
+        bool ok = true;
+        st = {};
+        try {
+            ok = store_restore_plan_streamed(full, {}, boom, bad, nullptr, e, &st);
+        } catch (...) {
+            threw = true;
+        }
+        check(!threw && !ok, "C3 bad_alloc: the stream fails instead of escaping");
+        check(st.error == StoreError::memory, "C3 bad_alloc: status is memory");
+        check_snapshot_unchanged(before_fail, store_directory(path), "C3 bad_alloc: store unchanged");
+        fs::remove_all(dir);
+    }
+    // C3: the 12-layer (11 K/V layers at this model) plan maps every indexed layer's part-4 rows and the draft
+    // layer without one; the state's dead array carries one row per indexed layer.  This is the CPU-visible half of
+    // the kv_mode=1 idx/dead mapping (the pool pointer half needs a GPU build).
+    {
+        Model model = prod_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/prod.bin";
+        SavedConversation img = make_image(model, 12, 777, {}, true);
+        make_store(path, img, 777);
+        StoreIdentity id = identity_for(img);
+        RestorePlan plan;
+        std::string e;
+        StoreStatus st;
+        check(store_plan_restore(path, id, 12, {}, plan, e, &st), e.c_str());
+        check_eq(plan.layers.size(), model.layers.size(), "C3 12-layer: one planned layer per K/V layer");
+        uint64_t indexed = 0;
+        for (size_t i = 0; i < plan.layers.size(); ++i) {
+            check_eq(plan.layers[i].indexed ? 1 : 0, model.layers[i].indexed ? 1 : 0, "C3 12-layer: indexed flag");
+            if (plan.layers[i].indexed) ++indexed;
+        }
+        check_eq(indexed, 10, "C3 12-layer: ten indexed layers");
+        const uint64_t page = 4;
+        const uint64_t pages = (plan.restore_tokens + page - 1) / page;
+        std::array<std::vector<uint8_t>, 11> pooled;
+        std::array<int, 11> pooled_writes{};
+        std::array<size_t, 5> part_writes{}, part_bytes{};
+        RestoreSink sink;
+        sink.write = [&](uint32_t layer, uint32_t part, uint64_t offset, const uint8_t* data, size_t n) {
+            if (layer >= plan.layers.size() || part >= 5) return false;
+            if (part == 4) {
+                const auto& l = plan.layers[layer];
+                if (!l.indexed || offset > (uint64_t) img.kv[layer].pooled.size() ||
+                    n > (uint64_t) img.kv[layer].pooled.size() - offset) return false;
+                pooled[layer].resize((size_t) img.kv[layer].pooled.size());
+                std::memcpy(pooled[layer].data() + offset, data, n);
+                ++pooled_writes[layer];
+            }
+            ++part_writes[part];
+            part_bytes[part] += n;
+            return true;
+        };
+        sink.zero = [&](uint32_t layer, uint32_t part, uint64_t offset, size_t n) {
+            (void) layer; (void) part; (void) offset; (void) n;
+            return true;
+        };
+        SavedConversation meta;
+        check(store_restore_plan_streamed(plan, {}, sink, meta, nullptr, e, &st), e.c_str());
+        check_eq(meta.live.dead.size(), (size_t) (indexed * (uint64_t) model.layers[0].idx_dim * sizeof(float)),
+                 "C3 12-layer: dead array is one row per indexed layer");
+        check(pooled_writes[10] == 0, "C3 12-layer: the draft layer writes no pooled rows");
+        for (size_t i = 0; i < 10; ++i)
+            check(pooled_writes[i] > 0, "C3 12-layer: every indexed layer writes pooled rows");
+        check(part_writes[4] >= 10, "C3 12-layer: every indexed layer writes a pooled run");
+        check_eq(part_bytes[4], (uint64_t) pages * 10 * plan.layers[0].row_bytes,
+                 "C3 12-layer: one pooled row per page per indexed layer");
+        for (size_t i = 0; i < 10; ++i) {
+            const size_t n = (size_t) ((plan.restore_tokens / page) * plan.layers[i].row_bytes);
+            std::vector<uint8_t> expect(n);
+            if (n) img.kv[i].pooled.visit(0, n, [&](const uint8_t* q, size_t c, size_t at) {
+                std::memcpy(expect.data() + at, q, c); return true;
+            });
+            check(std::equal(expect.begin(), expect.end(), pooled[i].begin()),
+                  "C3 12-layer: pooled rows stay in their layer's pool");
+        }
+        fs::remove_all(dir);
+    }
+    // Watchdog patch A: the store write path beats progress while it streams pages/state (no allow, no timeout
+    // widening).  A 1M park must never look like a hang to the 60 s watchdog.
+    {
+        Model model = tiny_model();
+        std::string dir = mkdtemp_dir();
+        std::string path = dir + "/beats.bin";
+        SavedConversation img = make_image(model, 9, 401, {}, true);
+        const uint64_t before = progress().beats.load(std::memory_order_relaxed);
+        make_store(path, img, 401);
+        const uint64_t after = progress().beats.load(std::memory_order_relaxed);
+        check(after > before, "progress: store write beats the watchdog");
+        RestorePlan plan;
+        std::string e;
+        StoreStatus st;
+        check(store_plan_restore(path, identity_for(img), 9, {}, plan, e, &st), e.c_str());
+        const uint64_t r0 = progress().beats.load(std::memory_order_relaxed);
+        SavedConversation full;
+        check(store_restore_plan(plan, {}, full, nullptr, e, &st), e.c_str());
+        check(progress().beats.load(std::memory_order_relaxed) > r0, "progress: full restore page loop beats");
+        RestoreSink sink;
+        sink.write = [](uint32_t, uint32_t, uint64_t, const uint8_t*, size_t) { return true; };
+        sink.zero = [](uint32_t, uint32_t, uint64_t, size_t) { return true; };
+        SavedConversation meta;
+        const uint64_t s0 = progress().beats.load(std::memory_order_relaxed);
+        check(store_restore_plan_streamed(plan, {}, sink, meta, nullptr, e, &st), e.c_str());
+        check(progress().beats.load(std::memory_order_relaxed) > s0, "progress: streamed restore page loop beats");
         fs::remove_all(dir);
     }
     std::fprintf(stderr, "Gate A + B1 full tests: %d checks\n", checks);

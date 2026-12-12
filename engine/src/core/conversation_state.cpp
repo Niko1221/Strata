@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/progress.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -555,6 +556,27 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     return true;
 }
 
+bool conversation_snapshot_meta_bytes(const ConversationView& view, const SessionState& ss,
+                                      const ModelGeometry& g, const QsaState* draft, size_t& bytes,
+                                      std::string& error) {
+    bytes = 0;
+    size_t total = 0;
+    if (!conversation_snapshot_bytes(view, ss, g, draft, total, error)) return false;
+    size_t kv = 0;
+    const int64_t upto = (int64_t) view.ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const size_t n = conversation_kv_bytes(owned(ss, j), g, upto, true);
+        if (!n || !add(kv, n)) return fail(error, "streamed capture K/V byte count overflow");
+    }
+    if (draft) {
+        const size_t n = conversation_kv_bytes(*draft, g, upto, false);
+        if (!n || !add(kv, n)) return fail(error, "streamed capture draft K/V byte count overflow");
+    }
+    if (kv > total) return fail(error, "streamed capture metadata exceeds the snapshot estimate");
+    bytes = total - kv;
+    return true;
+}
+
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& ss, const ModelGeometry& g,
                                          const QsaState* draft, size_t& bytes, std::string& error) {
@@ -945,11 +967,15 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
-        !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+        progress_beat();   // one K/V layer restored into the live pools
+    }
+    if (draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error))
+        return ConversationRestore::transfer_failed;
+    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    progress_beat();
     return ConversationRestore::restored;
 }
 
@@ -1018,11 +1044,14 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::invalid;
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
-    for (size_t j = 0; j < owned_qsa(ss); ++j)
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
         if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
             return ConversationRestore::transfer_failed;
+        progress_beat();   // one borrowed layer's prefix
+    }
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
         return ConversationRestore::transfer_failed;
+    progress_beat();
     return ConversationRestore::restored;
 }
 } // namespace strata::core

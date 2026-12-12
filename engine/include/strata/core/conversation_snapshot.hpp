@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_delta.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
@@ -127,6 +128,11 @@ struct ConversationView {
 };
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
+// C2: the metadata/state half of an image (live running state, checkpoints, ids/images, directory), without the
+// K/V bytes.  What a streamed capture allocates on the host and what its RAM preflight admits.
+bool conversation_snapshot_meta_bytes(const ConversationView& view, const SessionState& session,
+                                      const ModelGeometry& g, const QsaState* draft, size_t& bytes,
+                                      std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& session, const ModelGeometry& g,
                                          const QsaState& draft, size_t& bytes, std::string& error);
@@ -236,6 +242,17 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+// C3 streamed restore: read the plan's K/V pages straight into the live pools (kv_mode != 0: the authoritative
+// pinned host pools; part 4 and kv_mode 0: VRAM) and the state into the session, with no full SavedConversation
+// image.  `meta` must hold the plan's ids/images and the already-decoded lower checkpoints
+// (ConversationSpillV2::take_serial_streamed_meta); its live state is filled from the plan's state payload.  The
+// caller has parked the outgoing conversation and must treat any failure as FATAL: pages may already be in the
+// live pools.
+ConversationRestore conversation_snapshot_restore_streamed(SavedConversation& meta,
+                                                           const delta::RestorePlan& plan,
+                                                           SessionState& session, const ModelGeometry& g,
+                                                           const QsaState* draft, std::string& error,
+                                                           delta::StoreStatus* status = nullptr);
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
