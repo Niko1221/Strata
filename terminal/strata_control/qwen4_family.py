@@ -1074,6 +1074,9 @@ GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
 MTP_SPEC_CONFIG_KEY = "qwen4_mtp_spec"                       # the run config's K of `--spec K` (an int; setup and the launcher write it from the card, serve uses it, default 3)
+MTP_MIN_P_CONFIG_KEY = "qwen4_mtp_min_p"                     # the run config's `--spec-min-p` with the drafter (a number in [0, 1]; setup writes none, default 0.5)
+MTP_Q4_CONFIG_KEY = "qwen4_mtp_q4"                           # the run config's `--mtp-q4` word for the GGUF build's drafter (head | proj | all; setup writes none, SYCL keeps its measured pair)
+MTP_DRAFT_VOCAB_CONFIG_KEY = "qwen4_draft_vocab"             # the run config's draft-vocabulary subset name for the drafter (en | latin | cjk | fr | cyrillic | arabic: drafting.VOCAB_FILES; setup writes none)
 GGUF_SPLIT_TOOL = "tools/qwen4_split_gguf.py"
 GGUF_MTP_TOOL = "tools/mtp_qwen4_rt.py"
 GGUF_PACK_NAME = "pack-UD-Q4_K_XL"                           # the iq_pack output folder of the default build (data/packs/<tag>), the engine's --pack; gguf_pack_name(build) for the others
@@ -1094,9 +1097,11 @@ GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` wi
 GGUF_SPEC_DEFAULT_K = 3
 
 
-def gguf_spec_args(k=None) -> list[str]:
-    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p 0.5`."""
-    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", GGUF_SPEC_MIN_P]
+def gguf_spec_args(k=None, min_p=None) -> list[str]:
+    """The speculative flags of the GGUF build with the drafter: `--spec K --spec-min-p P` (P the config's qwen4_mtp_min_p when it is a number in [0, 1], else the 0.5 default)."""
+    p = float(min_p) if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None
+    word = f"{p:g}" if p is not None and 0.0 <= p <= 1.0 else GGUF_SPEC_MIN_P
+    return ["--spec", str(int(k) if k else GGUF_SPEC_DEFAULT_K), "--spec-min-p", word]
 GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
 
 
@@ -1931,10 +1936,11 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
 SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False) -> list[str]:
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False, min_p=None, mtp_q4=None) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
-    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2)."""
+    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2).
+    On the GGUF build `mtp_q4` (head | proj | all, the config's qwen4_mtp_q4) adds the drafter's Q4_0 copies; SYCL keeps its measured pair instead."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
@@ -1945,7 +1951,12 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k) + (list(SYCL_GGUF_MTP_ARGS) if sycl else [])
+    out = [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k, min_p)
+    if sycl:
+        out += list(SYCL_GGUF_MTP_ARGS)
+    elif mtp_q4 in ("proj", "head", "all"):
+        out += ["--mtp-q4", mtp_q4]
+    return out
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----
