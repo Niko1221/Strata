@@ -340,11 +340,16 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
-            if "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all") and "--mtp-draft-vocab" not in args:
-                from strata_control import drafting                                 # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
-                vocab = drafting.vocab_path(args)
-                if vocab is not None:
+            if "--mtp-draft-vocab" not in args:
+                from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
+                choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
+                vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
+                if vocab is not None and vocab.is_file():                           # the shipped subset the config names
                     args += ["--mtp-draft-vocab", str(vocab)]
+                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
+                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                    if vocab is not None:
+                        args += ["--mtp-draft-vocab", str(vocab)]
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored

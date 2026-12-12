@@ -125,6 +125,18 @@ class Sidecars(unittest.TestCase):
         with with_info({"arch": "x", "images": "1", "mtp": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args.count("--mtp-q4"), 1)
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "en"                      # the config's subset name: the shipped en file reaches the engine
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertEqual(args.count("--mtp-draft-vocab"), 1)
+        self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
+        cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertNotIn("--mtp-draft-vocab", args)
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_an_engine_that_says_mtp_0_starts_without_it_with_one_line(self):
