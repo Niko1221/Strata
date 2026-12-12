@@ -10,6 +10,11 @@ no shared upstream file is changed. `engine/sycl/setup_intel.py` and `engine/syc
 
 Pictures are on by default ([below](#pictures-on-an-arc)).
 
+For Compact, Balanced and Ultra on the main SYCL engine, `STRATA_SYCL_QWEN4_GDN_C16=1` enables fused GDN
+prefill on a Battlemage AOT build. The mixer uses BF16 matrix products and can change floating-point results.
+See [Qwen4 DFlash2 configuration](QWEN4_35B.md#13-dflash2-through-the-server-opt-in-nvidia-drafting-config-chosen-packs-and-the-qwen4-tap)
+for the explicit pack option.
+
 ## Quick start
 
 On Ubuntu 24.04 or newer, with Intel's GPU driver installed (`ls /dev/dri` shows a `renderD128`; see

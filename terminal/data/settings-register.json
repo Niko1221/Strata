@@ -77430,6 +77430,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_QWEN4_GDN_C16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 3830,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:13"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Use the fused GDN prefill mixer for native Qwen4 Q4S tiers in Battlemage AOT builds with =1. This can change the output.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_ROUTING_AUDIT_FILE",
    "backends": [
     "sycl"

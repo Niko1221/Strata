@@ -78,6 +78,50 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 model,
             )
 
+    def test_sycl_native_tier_explicit_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _write_fake_gguf_exe(Path(tmp))
+            # The SYCL program advertises the file vocabulary with its own help text.
+            exe.write_bytes(exe.read_bytes().replace(
+                b"--mtp-draft-vocab FILE (or --mtp DIR",
+                b"--mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)",
+            ))
+            for tier in qwen4_family.BUILDS:
+                for explicit_width in (None, "4"):
+                    with self.subTest(tier=tier, width=explicit_width):
+                        cfg = {
+                            "arch": qwen4_family.ARCH, "backend": "sycl", "exe": str(exe),
+                            "model_name": qwen4_family.model_key(tier), "drafting": "dflash2",
+                            "args": ["--pack", "pack", "--native", tier + ".gguf", "--kv-grow",
+                                     "--draft-model", "df2.pack", "--mtp-draft-vocab", "vocab.bin",
+                                     "--mtp", "mtp-rt", "--spec", "2", "--draft-conf", "0"],
+                            "user_args": ["--spec", explicit_width, "--draft-conf", "0.45"] if explicit_width else [],
+                        }
+                        decision = drafting.apply(cfg, backend="sycl", archs=["arc_b"], slots=1, engine=exe)
+                        self.assertEqual(decision.drafter, "dflash2")
+                        self.assertNotIn("--mtp", cfg["args"])
+                        self.assertEqual(cfg["args"].count("--spec"), 1)
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--spec"), explicit_width or "6")
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--draft-conf"), "0.45" if explicit_width else "0.35")
+                        self.assertEqual(drafting._flag_value(cfg["args"], "--draft-model"), "df2.pack")
+
+    def test_sycl_native_tier_explicit_pack_checks_engine_and_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_exe = _write_fake_gguf_exe(root)
+            standalone = _write_fake_q4lite_exe(root)
+            for exe, arch, slots in [(main_exe, "arc_a", 1), (main_exe, "arc_b", 2), (standalone, "arc_b", 1)]:
+                with self.subTest(exe=exe.name, arch=arch, slots=slots):
+                    cfg = {
+                        "arch": qwen4_family.ARCH, "backend": "sycl", "exe": str(exe),
+                        "model_name": qwen4_family.model_key("Compact"), "drafting": "dflash2",
+                        "args": ["--pack", "pack", "--native", "Compact.gguf", "--kv-grow",
+                                 "--draft-model", "df2.pack", "--mtp-draft-vocab", "vocab.bin"],
+                    }
+                    decision = drafting.apply(cfg, backend="sycl", archs=[arch], slots=slots, engine=exe)
+                    self.assertNotEqual(decision.drafter, "dflash2")
+                    self.assertNotIn("--draft-model", cfg["args"])
+
     def test_offered_only_on_nvidia_sm75_plus_with_capable_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -318,7 +318,12 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
-AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
+On Intel Battlemage, a single-request `.strata` tier served by the main SYCL engine accepts an explicit DFlash2 pack and
+draft vocabulary. Set `STRATA_QWEN4_ON_MAIN=1` when the engine package does not advertise this route. With the pack
+and vocabulary in the run config, select DFlash2 and leave the width unset to use six positions and confidence 0.35.
+The standalone tier program follows its existing configuration rules.
+
+AMD (`hip`), Mac (`metal`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
 UI and fall back cleanly to MTP if a config requests it.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):
