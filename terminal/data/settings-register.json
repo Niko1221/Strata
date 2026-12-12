@@ -78948,6 +78948,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TOPK_SPLIT_AT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 264,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1372"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "On single-stage sm_89 q4_lite, try split top-k for decode windows of up to 16 rows that reach this context length in cells.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TOPK_SPLIT_TRACE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 285,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1383"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Log adaptive top-k graph switches and split captures to stderr.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TOPK_STREAM",
    "backends": [
     "cuda-hip",
