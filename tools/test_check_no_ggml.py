@@ -61,6 +61,14 @@ class Binaries(unittest.TestCase):
         self.assertIn("llama.cpp", r.stdout)
         self.assertEqual(run("--nm", "", "--strict-mentions", p).returncode, 1)
 
+    # opt-in HIP build option: the dense-MMQ build (-DSTRATA_MMQ=ON) holds the MMQ kernels and ggml-base on purpose
+    def test_dense_mmq_allowed_accepts_the_mmq_and_ggml_names_but_not_the_llama_api(self):
+        data = b"..._Z9mul_mat_qIL9ggml_type23E..ggml_cuda_info..GGML_TYPE_Q4_K..ggml_type_size.."
+        self.assertEqual(self.bin(self.write("a", data)).returncode, 1)                                # a default build: still a hit
+        self.assertEqual(run("--nm", "", "--dense-mmq-allowed", self.write("b", data)).returncode, 0)    # the dense build: accepted
+        self.assertEqual(run("--nm", "", "--dense-mmq-allowed", self.write("c", data + b"..llama_model_load_from_file..")).returncode, 1)
+        self.assertEqual(run("--nm", "", "--dense-mmq-allowed", self.write("d", data + b"..mtmd_tokenize..")).returncode, 1)
+
     def test_a_clean_file_passes(self):
         self.assertEqual(self.bin(self.write("clean", b"strata engine \x00\x01 quant::dequant_row")).returncode, 0)
 
