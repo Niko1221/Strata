@@ -23,6 +23,7 @@
 #include <string>
 
 #include "q4_sealkv_bw.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 namespace strata::q4lite {
 
@@ -64,6 +65,8 @@ struct AttnState {
     void* ix_env = nullptr;
     // STRATA_HALO_Q4: true when KV pools & page_table are owned by StrixRadixPagedArena (non-identity page table)
     bool paged = false;
+    // PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): opt-in semantic Ward clustering state (null/0 bytes when off)
+    strata::kernels::QsaWardState ward;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
@@ -158,7 +161,8 @@ size_t attn_decode_dev_bytes();
 bool attn_decode_dev_assign(void* base, AttnDecodeDev& out);
 void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream);
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
-                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+                     const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err,
+                     int64_t active_blocks_cap = -1);
 // STRATA_HALO_Q4: single-stream batched decode across B <= 64 independent slots (zero OS threads, zero stream forks/joins;
 // exact same arithmetic as per-slot decode in EXACT and FAST modes)
 bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const AttnState* const* sts, AttnScratch& sc,
@@ -201,5 +205,11 @@ bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const
 // tail is restored and the kept tokens' raw keys re-appended
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream,
                    std::string& err, const AttnOptions& opt = AttnOptions());
+
+// PR 3.1 feature switches (off by default when env unset -> 0.2.29 byte-identical):
+//   STRATA_Q4_ELASTIC_IX (exact): allocate/grow ix_pooled in 2 MiB KvElastic VMM chunks.
+//   STRATA_QSA_VERIFY_SHARE (fast mode only; disabled when *_EXACT=1): share anchor QSA block selection across M=2..9 verify rows.
+bool q4_elastic_ix_enabled();
+bool qsa_verify_share_enabled();
 
 }  // namespace strata::q4lite

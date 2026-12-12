@@ -36,6 +36,7 @@ import { useStore } from '../lib/store';
 import { NativePresets } from './NativePresets';
 import { NativeTune } from './NativeTune';
 import { NativeTuneBadge } from './NativeTuneBadge';
+import { V3UpdateCard } from './V3UpdateCard';
 import { commitWarning } from '../lib/commit-warning';
 import { nativeCatalogModels, catalogVersionLabel, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, LING_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 import { QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, qwen4RamReserveHint } from '../lib/qwen4';
@@ -52,7 +53,10 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const manual = useStore(s => s.setup?.choices?.onboarding?.manual ?? false);
     const [expert, setExpert] = useKept('models.expert', manual), [multiple, setMultiple] = useKept('models.multiple', false), [roles, setRoles] = useKept<Roles | null>('models.roles', null), [kv, setKv] = useKept('models.kv', 'int8'), [lowRam, setLowRam] = useKept('models.lowRam', 'auto'), [split, setSplit] = useKept('models.split', 'auto');
     const [resourceProfile, setResourceProfile] = useKept<'work' | 'performance'>('models.profile', 'work');
-    const [drafting, setDrafting] = useState('auto'), [lingMtp, setLingMtp] = useState('auto'), [lingSkip, setLingSkip] = useState('off'), [q4Loop, setQ4Loop] = useState('off');        // Ling-3.2-Air's draft layer: auto (the family default), on, off; its expert skip: off (the default) or medium (--skip-tau 0.05)
+    // Keep both Drafting controls alive as long as the applied settings signature.
+    const [drafting, setDrafting] = useKept('models.drafting', 'auto'), [lingMtp, setLingMtp] = useKept('models.lingMtp', 'auto');
+    // #8350: Loop (Qwen4) and the Ling expert skip are kept the same way, or leaving Models and coming back showed Loop Off again.
+    const [lingSkip, setLingSkip] = useKept('models.lingSkip', 'off'), [q4Loop, setQ4Loop] = useKept('models.q4Loop', 'off');        // Ling-3.2-Air's draft layer: auto (the family default), on, off; its expert skip: off (the default) or medium (--skip-tau 0.05)
     const [pending, setPending] = useState(false), [error, setError] = useState(''), [plan, setPlan] = useState<Record<string, any> | null>(null), [drafterGb, setDrafterGb] = useState<number | null>(null), [loadedError, setLoadedError] = useState(''), [tuneOpen, setTuneOpen] = useState(false), [jobId, setJobId] = useKept('models.job', ''), [manage, setManage] = useState(false);
     const [toastedJob, setToastedJob] = useKept('models.toasted', ''), [appliedSig, setAppliedSig] = useKept('models.applied', '');
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
@@ -299,10 +303,11 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      </> : null)}
      <EngineWarning native={native} family={selectedFamily?.family} onSetup={() => go('setup')}/>
      <EngineUpdateCard native={native} busy={!!active}/>
+     {installed?.update && !selectedSize?.custom ? <V3UpdateCard model={selectedSize!.id} update={installed.update} hint={q4?.update_hint} busy={!!active || pending} job={native?.jobs.filter(j => j.kind === 'update-model' && j.model === selectedSize!.id).at(-1)} onStart={async () => { await perform(async () => { const result = await nativeAction<NativeJob>('operations', { kind: 'update-model', args: { model: selectedSize!.id } }); setJobId(result.id); }); }}/> : null}
      <EngineUpdateDialog open={false} onClose={() => {}}/>
      {tr(active ? <NativeProgress job={active} label={jobLabel(active)}/> : null)}
      {tr((!isQ4Selected || q4Dflash2Ready) && active && drafterGb ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr(nowDrafter === 'mtp' && !(isQ4Selected && lingMtp === 'dflash2') ? (splitCards && drafting === 'auto' ? "Auto uses the all-cards split engine with the MTP draft layer: about {0} GB to download, once." : "Choosing MTP downloads its drafter: about {0} GB, once.") : "Choosing DFlash2 downloads its drafter: about {0} GB, once.", [drafterGb])}</p> : null)}
-     {tr(job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}
+     {tr(job?.state === 'error' && job.kind !== 'update-model' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}
      {tr(plan?.plan?.disk_short ? <ErrorNotice message={plan.plan.disk_short}/> : null)}
      {tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}
      {selectedSize && installed?.ready && !isHy4Selected ? <NativeTuneBadge model={selectedSize.id} resourceProfile={resourceProfile} vision={selectedSize.images ? vision : 'no'}/> : null}

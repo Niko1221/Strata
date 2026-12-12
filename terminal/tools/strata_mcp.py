@@ -960,13 +960,13 @@ class Strata:
         else:
             adv = qwen4_fit.advise(vram_gib, ram_gib, unified=unified, ctx=ctx, build=build, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), backend=backend, kv=kv_eff)
         pick = qwen4_fit.engine_pick(backend, arch)
-        return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": adv["recommended"]["build"] == build,
-                "recommended_build": adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
+        return {"build": adv["build"], "ple": adv["ple"], "mode": adv["mode"], "mode_words": adv["mode_words"], "recommended": (build == qwen4_family.GGUF_BUILD) if backend == "sycl" else adv["recommended"]["build"] == build,       # Intel Arc: UD-Q4_K_XL is the recommendation, the tiers an option
+                "recommended_build": qwen4_family.GGUF_BUILD if backend == "sycl" else adv["recommended"]["build"], "unified": unified, "context": int(ctx or qwen4_fit.DEFAULT_CONTEXT), "warnings": adv["warnings"], "feasible": True,
                 "placement": {"vram_gb": adv["vram_need_gib"], "ram_gb": adv["ram_need_gib"]}, "download_gb": self.qwen4_download_gb(build, ram, usable, adv["download_gb"], vision=vision, loop=loop and qwen4_family.loop_ready(build, backend)), "files": adv["files"],
                 "backend": backend, "engine_exists": bool(pick.get("supported")), "engine": {"key": pick.get("key"), "level": pick.get("level"), "cuda": pick.get("cuda"), "words": pick.get("words")},
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.GGUF_QUANTS[build]["hint"] if qwen4_family.is_gguf_build(build) else None,
-                "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
+                "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "update_hint": qwen4_family.tier_update_hint(build, backend, None if unified else vram_gib, ctx), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name"), backend), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "dflash2_ready": qwen4_family.dflash2_ready(build, backend, [f"sm_{arch}"] if backend == "cuda" and arch else None),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
@@ -974,7 +974,7 @@ class Strata:
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
                 "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
                 "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
-                "notes": self._qwen4_notes(cards, backend, pick)}
+                "notes": [*self._qwen4_notes(cards, backend, pick), *([qwen4_family.INTEL_TIER_NOTE] if qwen4_family.sycl_tier(build, backend) else [])]}
 
     @staticmethod
     def _qwen4_notes(cards, backend, pick) -> list:
@@ -990,6 +990,13 @@ class Strata:
             if level != "tested":
                 return [{"code": "amd_compiled", "card": name}]
         return []
+
+    def note_qwen4_backend(self, hw) -> None:
+        """Remember the engine backend of THIS PC's main card for the Qwen4 size rows (qwen4_size): only an Intel Arc PC changes them (be4 "sycl"); a Mac has its own table, every other PC keeps the default."""
+        try:
+            self._q4_row_backend = None if (hw or {}).get("mac") else self.qwen4_backend(self.engine_gpus(hw))
+        except Exception:                                # noqa: BLE001 - the rows work without it
+            self._q4_row_backend = None
 
     @staticmethod
     def qwen4_backend(usable) -> str:
@@ -1009,7 +1016,7 @@ class Strata:
             return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
                     "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
                     "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.gguf_ple_bytes(model)) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
-        be4 = "metal" if sys.platform == "darwin" else None         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet
+        be4 = "metal" if sys.platform == "darwin" else ("sycl" if getattr(self, "_q4_row_backend", None) == "sycl" else None)         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet; an Intel Arc PC's rows are judged on the SYCL engine (strata-q4-lite reads pictures itself, with `--vision <file>`: asking the CUDA default said "not available for this model yet" on a PC with no engine installed)
         vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model, be4), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model, be4)      # a .strata build: no Vision shard or MTP sidecar where the engine takes none
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
         foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)
@@ -1041,6 +1048,14 @@ class Strata:
             args = [str(a) for a in (json.loads(cfg.read_text(encoding="utf-8-sig")).get("args") or [])] if cfg is not None else []
             arg = lambda k: args[args.index(k) + 1] if k in args[:-1] else None      # noqa: E731
             return inkling_family.has_newer_file(model, arg("--native"), arg("--vision"))
+        except Exception:                                # noqa: BLE001 - the list never fails on this
+            return False
+
+    def qwen4_old_file(self, tag: str) -> bool:
+        """The installed run config of Qwen4-35B-A3B `tag` (Compact or Balanced) runs the earlier .strata v2 file and the v3 file is out (qwen4_update.update_for_config): the list says "Update available"; v2 keeps running."""
+        try:
+            cfg = next((c for c in self.configs() if c.stem == f"strata-{tag}"), None)
+            return cfg is not None and self.tier_update_of(self.read_config(cfg)) is not None
         except Exception:                                # noqa: BLE001 - the list never fails on this
             return False
 
@@ -1298,8 +1313,17 @@ class Strata:
                 "shared_bytes": own_usage["shared_bytes"],
                 # what Delete would remove (files in Strata's own folders that no other model uses); the person's own GGUF folders stay
                 "removable_gb": plan["gb"], "kept_files": len(plan["keep"]),
+                "update": self.tier_update_of(cfg),      # Qwen4-35B-A3B Compact / Balanced still the v2 file: {from, to, old_bytes, new_bytes, ...}; the v3 file is offered, the v2 one stays valid and runs
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+
+    @staticmethod
+    def tier_update_of(cfg: dict) -> dict | None:
+        try:
+            from strata_control import qwen4_update
+            return qwen4_update.update_for_config(cfg)
+        except Exception:                               # noqa: BLE001 - an older strata_control without the module: no update to offer
+            return None
 
     @staticmethod
     def settings_epoch(cfg: dict) -> dict:
@@ -2109,6 +2133,7 @@ class Strata:
             return self._mac_model_table(hw)
         models, families, _ctx, _src = self.tables()
         S = self.setup_module()
+        self.note_qwen4_backend(hw)
         ram = (hw or {}).get("ram_gb")
         usable = self.engine_gpus(hw)
         vram = max((g["vram_gb"] for g in usable), default=0.0)
@@ -2172,7 +2197,7 @@ class Strata:
                               **({"gpu_vendor": d["gpu_vendor"], "label": d["label"]} if d.get("gpu_vendor") else {}),
                               **({"offered": False} if d.get("offered") is False else {}),
                               **({"credit": d["credit"]} if d.get("credit") else {}),
-                              **({"update_available": True} if d.get("inkling") and tag in have and self.inkling_old_file(tag, m) else {}),
+                              **({"update_available": True} if (d.get("inkling") and tag in have and self.inkling_old_file(tag, m)) or (d.get("qwen4") and tag in have and self.qwen4_old_file(tag)) else {}),
                               **((lambda on_disk, rem_gb: {"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {})(*((False, None) if tag in have else self._local_build_status(S, f, m, d, fd)))),
                               "experimental": bool(d.get("experimental")),
                               "images": d.get("vision", fd.get("vision", True)) is not False,
@@ -2370,7 +2395,9 @@ class Strata:
         if not j:
             return None
         res = self.state("install-result")
-        running = proc_alive(j.get("pid"), j.get("ident"))
+        # A finished install has an authoritative result even if the OS has since reused its PID.
+        completed = res.get("job") == j.get("job") and "exit_code" in res
+        running = not completed and proc_alive(j.get("pid"), j.get("ident"))
         log_path = Path(j.get("log", ""))
         tail = read_tail(log_path, 1500) if log_path.name else []   # a step's heading must stay inside it: the pack tools print hundreds of lines
         prog = install_progress(tail)
@@ -2378,7 +2405,7 @@ class Strata:
         out = {"running": running, "started": j.get("started"), "model": j.get("model"), "family": j.get("family"),
                "log": str(log_path), **prog, **({"run_id": j["run_id"]} if j.get("run_id") else {})}
         if not running:
-            if res.get("job") == j.get("job") and "exit_code" in res:
+            if completed:
                 out["exit_code"] = res["exit_code"]
                 out["finished"] = res.get("ended")
                 out["result"] = "installed" if res["exit_code"] == 0 else "failed"
@@ -2393,7 +2420,7 @@ class Strata:
 
 
 SHARD_NAME = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
-TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-(UD-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
+TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-((?:UD|GSQ-RCO)-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
 DEFAULT_MMPROJ_BYTES = 907_543_008          # the Flash-Next picture reader (mmproj BF16), when a family does not pin its size
 
 
@@ -2444,12 +2471,12 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
                 return out
             if names:                                                               # the plan's own list: the PLE table this PC's RAM picks, the sidecar, the picture reader (the same names the download figure sums)
                 for name in names:
-                    out.append({"path": str(folder / name), "bytes": qwen4_family.size_of(name), "role": "vision" if name == qwen4_family.VISION_FILE else "model"})
+                    out.append({"path": str(folder / name), "bytes": qwen4_family.size_in(folder, name), "role": "vision" if name == qwen4_family.VISION_FILE else "model"})
                 return out
             ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
             for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, "metal" if sys.platform == "darwin" else None), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
                 role = "vision" if name == qwen4_family.VISION_FILE else ("ple" if name == qwen4_family.PLE_FILES[ple] else "model")
-                out.append({"path": str(folder / name), "bytes": qwen4_family.size_of(name), "role": role})
+                out.append({"path": str(folder / name), "bytes": qwen4_family.size_in(folder, name), "role": role})
             return out
         if family in (getattr(S, "INKLING_FAMILIES", None) or {}):      # Inkling-2-Mini: the build + optional Vision shard + the DFlash 2 file (the one drafter) in one folder
             from strata_control import inkling_family
@@ -3359,6 +3386,7 @@ class Tools:
             raise ToolError("this Python is too old or 32-bit: Strata's setup needs 64-bit Python 3.10+; run "
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
         hw = s.hardware()
+        s.note_qwen4_backend(hw)
         rec = s.recommend(hw)
         if model is None and family is None:
             if not rec.get("model"):
@@ -3425,17 +3453,15 @@ class Tools:
         if arc:
             from strata_control import intel_app
             ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
-            if md.get("qwen4"):
-                raise ToolError("Qwen4-35B-A3B is not offered on Intel Arc cards in this release")
             if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
-                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
+                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
-                                "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
+                                "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)

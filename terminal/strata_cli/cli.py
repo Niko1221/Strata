@@ -210,6 +210,8 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    from strata_cli import tier_update_cmd
+    tier_update_cmd.add_parser(models_sp)
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
@@ -616,6 +618,9 @@ def _models(a: argparse.Namespace) -> int:
         return _success({"plan": result}, machine=a.output == "json", human=_import_words(result))
     if a.models_command == "move":
         return _models_move(a)
+    if a.models_command == "update":
+        from strata_cli import tier_update_cmd
+        return tier_update_cmd.run(a)
     if a.models_command == "remove":
         return _models_remove(a)
     if a.models_command == "reset":

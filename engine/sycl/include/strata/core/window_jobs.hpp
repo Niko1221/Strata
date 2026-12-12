@@ -63,6 +63,9 @@ private:
         nj.blob = blob;
         nj.nt = 0;
         nj.fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+        nj.q4s = nullptr;
+#endif
         return j;
     }
     std::vector<int16_t>& job_of_;

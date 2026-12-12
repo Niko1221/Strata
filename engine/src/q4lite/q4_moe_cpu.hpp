@@ -54,4 +54,74 @@ void expert_gu(const ExpertSlab& e, int D, int I, const float* x_rot, bool q8, f
 void expert_act(const ExpertSlab& e, int I, const float* gu, float lim, bool post_silu, float* act);
 void expert_dn(const ExpertSlab& e, int D, int I, const float* act, bool q8, float* ye, const uint8_t* e8p = nullptr);
 
+// ---- SpecMoEOff++ portable SIMD + persistent worker pool + mapped-host doorbell ----
+enum class CpuMoeIsa : int {
+    Scalar = 0,
+    Neon   = 1,
+    Avx2   = 2,
+    Avx512 = 3,
+};
+
+CpuMoeIsa detect_cpu_moe_isa();
+const char* cpu_moe_isa_name(CpuMoeIsa isa);
+
+// Mapped pinned host doorbell block for CUDA-Graph-compatible GPU <-> CPU MoE handoff.
+// Pure host struct (no CUDA/HIP headers) allocated via cudaHostAllocMapped by SpecMoEOffEngine.
+struct alignas(64) DoorbellBlock {
+    static constexpr int kMaxTokens = 16;
+    static constexpr int kMaxTopK   = 8;
+    static constexpr int kMaxD      = 2048;
+
+    volatile uint32_t req_seq      = 0;
+    volatile uint32_t ack_seq      = 0;
+    volatile int32_t  layer_idx    = 0;
+    volatile int32_t  N            = 0;
+    volatile int32_t  top_k        = 8;
+    volatile int32_t  D            = 2048;
+    volatile int32_t  I            = 512;
+    volatile int32_t  n_missed_out = 0;
+    volatile int32_t  use_q8       = 0;
+    volatile uint32_t stop_flag    = 0;
+
+    alignas(64) int32_t ridx[kMaxTokens * kMaxTopK];
+    alignas(64) uint8_t pair_computed[kMaxTokens * kMaxTopK];
+    alignas(64) float   xr[kMaxTokens * kMaxD];
+    alignas(64) float   ye_out[kMaxTokens * kMaxTopK * kMaxD];
+};
+
+// Persistent multi-core CPU MoE worker pool (AVX-512 -> AVX2+FMA+F16C -> NEON -> portable scalar fallback).
+// Float-activation path (q8 = false) is 0-ULP bit-identical to GPU q4_moe.cu row_dot<C, false> + k_act<false> across all codes 1..8.
+class SpecMoeCpuPool {
+public:
+    SpecMoeCpuPool();
+    ~SpecMoeCpuPool();
+    SpecMoeCpuPool(const SpecMoeCpuPool&) = delete;
+    SpecMoeCpuPool& operator=(const SpecMoeCpuPool&) = delete;
+
+    bool init(int max_tokens, int top_k, int D, int I, const uint8_t* e8p = nullptr, int force_threads = 0, CpuMoeIsa force_isa = CpuMoeIsa::Avx512);
+    void destroy();
+
+    int num_threads() const { return n_threads_; }
+    CpuMoeIsa active_isa() const { return isa_; }
+
+    // Runs all missed pairs (where host_slabs[ridx[p]].body != nullptr, and optionally expert_mask[ridx[p]] != 0).
+    // Writes ye_out[p * D .. p * D + D - 1] for each missed pair p and records missed pair indices in missed_pairs_out.
+    // Returns number of missed pairs computed.
+    int run_layer(const ExpertSlab* host_slabs, int n_exp, const int* ridx, int N, int top_k, int D, int I,
+                  const float* xr, float* ye_out, int* missed_pairs_out, const uint8_t* expert_mask = nullptr,
+                  float lim = 0.0f, bool post_silu = false, bool use_q8 = false);
+
+    // Arms a background doorbell listener thread that services mapped-host GPU requests on `db` without cudaStreamSynchronize.
+    // `slab_table_ptr` points to a stable host array of [n_layers * n_exp] ExpertSlab entries (host-resident slabs have non-null body).
+    bool arm_doorbell(DoorbellBlock* db, const ExpertSlab* const* slab_table_ptr, int n_layers, int n_exp);
+    void disarm_doorbell();
+    bool doorbell_armed() const;
+
+private:
+    struct Impl;
+    Impl* p_ = nullptr;
+    int n_threads_ = 0;
+    CpuMoeIsa isa_ = CpuMoeIsa::Scalar;
+};
+
 }  // namespace strata::q4lite::cpu

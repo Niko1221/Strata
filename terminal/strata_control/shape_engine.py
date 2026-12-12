@@ -349,6 +349,28 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
     return feedmod.select_engine(mine, hardware)
 
 
+_PLANNED: dict = {}
+
+
+def planned_package(shape: str, components: Path | None = None, hardware: dict | None = None):
+    """The engine package of `shape` that THIS PC would be offered, from the last verified feed it kept (no network): what an install of a model of that shape is about to download, so a decision that depends on what
+    the engine declares (the Qwen4 route, pictures, the Intel Arc tier list) can be taken before the engine is on the disk.  None when no feed is kept, it has no engine of the shape for this PC, or anything fails."""
+    try:
+        from strata_control import feed_models, updater
+        feed = feed_models.cached_feed(components)
+        if feed is None:
+            return None
+        key = (shape, feed.sequence)
+        if hardware is None and key in _PLANNED:
+            return _PLANNED[key]
+        pkg, _reasons = choose(feed, shape, hardware if hardware is not None else updater.detect_hardware())
+        if hardware is None:
+            _PLANNED[key] = pkg
+        return pkg
+    except Exception:                                    # noqa: BLE001 - not judged
+        return None
+
+
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
     from strata_control import folder_use, longpath

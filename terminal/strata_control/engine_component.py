@@ -718,7 +718,12 @@ def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
                 vendor = (card / "device" / "vendor").read_text().strip().lower()
             except OSError:
                 continue
-            cards.setdefault(vendor, []).append(_own_vram(card))
+            drv_link = card / "device" / "driver"
+            drv = os.path.basename(os.path.realpath(drv_link)) if drv_link.exists() else ""
+            # #7264: CUDA cannot run on Linux's nouveau display driver; treat a nouveau-bound NVIDIA card as non-decisive so an
+            # Intel Arc or AMD GPU beside it wins, while a PC whose only card is on nouveau still falls back to cuda below.
+            own = False if (vendor == "0x10de" and drv == "nouveau") else _own_vram(card)
+            cards.setdefault(vendor, []).append(own)
     except OSError:
         return None
     order = (("0x10de", "cuda"), ("0x1002", "hip"), ("0x8086", "sycl"))
