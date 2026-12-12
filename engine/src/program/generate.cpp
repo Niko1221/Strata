@@ -21497,7 +21497,7 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [&floor, &o, &conversations, &spill_writer, &pools_budget](uint64_t need, std::string& w) {
+                        limits.admit = [&floor, &o, &conversations, &spill_writer, &pools_budget, &spill_reclaim](uint64_t need, std::string& w) {
                             auto mem = strata::core::sample_host_memory();
                             auto avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
                             if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
