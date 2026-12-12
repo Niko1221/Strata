@@ -926,6 +926,27 @@ class AccessRules(unittest.TestCase):
             self.assertIn("tailscale up", access.missing_helper("tailscale"))
         self.assertIsNone(access.missing_helper("local"))
 
+    def test_tailscale_lookup_uses_only_native_fallbacks(self):
+        win_path = r"C:\Program Files\Tailscale\tailscale.exe"
+        with mock.patch.object(access.shutil, "which", return_value=None), \
+                mock.patch.object(access, "Path") as path:
+            path.return_value.is_file.return_value = True
+            with mock.patch.object(access, "WINDOWS", True):
+                self.assertEqual(access.find_tailscale(), win_path)
+            path.assert_called_once_with(win_path)
+
+            path.reset_mock()
+            path.return_value.is_file.side_effect = [PermissionError(), True]
+            with mock.patch.object(access, "WINDOWS", False):
+                self.assertEqual(access.find_tailscale(), "/usr/local/bin/tailscale")
+            self.assertEqual(path.call_args_list, [mock.call("/usr/bin/tailscale"), mock.call("/usr/local/bin/tailscale")])
+
+    def test_tailscale_lookup_does_not_probe_fallbacks_if_on_path(self):
+        with mock.patch.object(access.shutil, "which", return_value="tailscale-on-path"), \
+                mock.patch.object(access, "Path") as path:
+            self.assertEqual(access.find_tailscale(), "tailscale-on-path")
+        path.assert_not_called()
+
     def test_options_and_urls(self):
         with mock.patch.object(access, "lan_ips", return_value=["192.168.1.5"]), \
                 mock.patch.object(access, "find_cloudflared", return_value="/bin/cloudflared"), \
