@@ -35,7 +35,7 @@ class Account(unittest.TestCase):
         text = tune_report.build(result(), "IQ3_XXS 128K")
         self.assertEqual(text.splitlines(), [
             "Your settings: answers at 60.0 tok/s, prompts read at 1500.0 tok/s (measured 3 times: 60, 60.04, 59.98)",
-            "To count, a setting had to be at least +3.0% faster; identical runs on this PC differed by 0.1%.",
+            "To count, a setting had to be at least +3.0% faster. The first two baseline runs in this tune differed by 0.1%.",
             "What was tried:",
             "  Keep more of the conversation in graphics memory  faster, +10.0% against your settings, faster in 2 of 2 rounds",
             "  Bigger prompt chunks  not faster by enough: +1.2% against your settings, faster in 1 of 2 rounds",
@@ -44,6 +44,27 @@ class Account(unittest.TestCase):
             "Left out:",
             "  Faster but different answers: it can change the answers; allowed with --allow-small-differences",
             "Next: 'IQ3_XXS 128K' is applied at every start. See it with 'strata presets show', or go back with 'strata presets undo'."])
+
+    def test_one_baseline_cannot_measure_variation_even_with_multiple_decodes(self):
+        _, _, r = run_tuner(speed_with({}), opts=autotune.Options(mode="quick", budget_s=120))
+        self.assertGreater(len(r.base["decode_runs"]), 1)
+        self.assertEqual(len(r.noise["base_runs"]), 1)
+        text = tune_report.build(r.to_dict())
+        self.assertIn("+3.0% faster", text)
+        self.assertIn("This tune ran the baseline once", text)
+        self.assertNotIn("differed by", text)
+
+    def test_two_equal_runs_have_a_measured_zero_gap(self):
+        text = tune_report.build(result(noise={"base_runs": [60.0, 60.0], "aa_gap": 0.0, "threshold_pct": 3.0}))
+        self.assertIn("measured 2 times: 60, 60", text)
+        self.assertIn("in this tune differed by 0.0%", text)
+
+    def test_incomplete_noise_data_does_not_imply_a_measured_zero(self):
+        for data in ({"aa_gap": 0.0}, {"base_runs": [60.0, None, 0.0], "aa_gap": 0.0}, {"base_runs": [60.0, 60.0]}):
+            with self.subTest(data=data):
+                text = tune_report.build(result(noise={"threshold_pct": 4.5, **data}))
+                self.assertIn("+4.5% faster", text)
+                self.assertNotIn("differed by", text)
 
     def test_one_next_step_for_every_way_a_tune_ends(self):
         said = {o: tune_report.build(result(outcome=o, arms=[], skipped=[]), None).splitlines()[-1] for o in
