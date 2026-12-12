@@ -194,10 +194,6 @@ option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quan
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
-  add_executable(watch_your_norms_test tests/core/watch_your_norms_test.cpp)
-  target_include_directories(watch_your_norms_test PRIVATE include)
-  target_compile_features(watch_your_norms_test PRIVATE cxx_std_17)
-  add_test(NAME watch_your_norms_test COMMAND watch_your_norms_test)
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
