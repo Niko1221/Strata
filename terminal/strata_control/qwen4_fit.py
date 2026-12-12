@@ -82,11 +82,33 @@ def clamp_context(build: str | None, ctx: int | None) -> int | None:
 #: k8v4 8,160, q4_0 5,760 (at 32K: 0.67 / 0.35 / 0.27 / 0.19 GB).  ONE table; the 30 GDN layers keep a fixed state (GDN_STATE_BYTES) whatever the format.
 KV_BYTES_PER_TOKEN = {"fp16": 20_480, "int8": 10_560, "fp8": 10_560, "k8v4": 8_160, "q4_0": 5_760}
 DEFAULT_KV = "fp16"                # the format of the .strata builds and of every caller that names none (the GGUF build's default is qwen4_family.KV_DEFAULT["gguf"])
+KVARN_FORMATS = tuple(f"kvarn{bits}" for bits in range(2, 9))
 
 
 def kv_bytes_per_token(kv: str | None = None) -> int:
-    """The K/V bytes per token of a format; an unknown or missing word counts as fp16."""
-    return KV_BYTES_PER_TOKEN.get(str(kv or DEFAULT_KV).lower(), KV_BYTES_PER_TOKEN[DEFAULT_KV])
+    """Body bytes per token. Use kv_cache_bytes for a context including the exact ring."""
+    word = str(kv or DEFAULT_KV).lower()
+    if word in KVARN_FORMATS:
+        # Two planes × ten layers × four 128-channel records per 128 tokens.
+        return 2 * 10 * 4 * (2048 * int(word[-1]) + 768) // 128
+    return KV_BYTES_PER_TOKEN.get(word, KV_BYTES_PER_TOKEN[DEFAULT_KV])
+
+
+def kv_cache_bytes(ctx: int, kv: str | None = None, tail: int | None = None) -> int:
+    """Target K/V body and exact ring. Excludes scratch, drafts and the indexer."""
+    grouped = str(kv).lower() in KVARN_FORMATS
+    if tail is None:
+        tail = 128 if grouped else 0
+    if tail < 0 or tail > ctx or tail % 128:
+        raise ValueError("--kv-tail must be zero or a multiple of 128 within the context.")
+    body = ((ctx - tail) // 128 * 128 if grouped else ctx) * kv_bytes_per_token(kv)
+    if not grouped and not tail:
+        return body
+    # Match kv_ext_ring_capacity, including rewind history and the open group.
+    rows = min(ctx, tail + 128 + (128 if grouped else 0))
+    return body + (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"]
+
+
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4
 INDEXER_BYTES_PER_TOKEN = 1280      # the sparse-attention indexer's cache: 1.25 GiB at 1M tokens (Q4-1M), whatever the K/V format; warn-only like every fit number
 WORK_GIB = 1.5                    # CUDA / HIP / Metal context, activations and the engine's buffers beside the weights
@@ -109,10 +131,10 @@ def gib(nbytes: float) -> float:
     return float(nbytes) / GIB
 
 
-def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None) -> float:
+def kv_gib(ctx: int | None = None, parallel: int = 1, kv: str | None = None, *, tail: int | None = None) -> float:
     """The K/V and state memory of `ctx` tokens (GiB); `parallel` sequences keep their own."""
     c = int(ctx or DEFAULT_CONTEXT)
-    return (c * (kv_bytes_per_token(kv) + INDEXER_BYTES_PER_TOKEN) + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
+    return (kv_cache_bytes(c, kv, tail) + c * INDEXER_BYTES_PER_TOKEN + GDN_STATE_BYTES) * max(1, int(parallel)) / GIB
 
 
 def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool = False) -> float:
