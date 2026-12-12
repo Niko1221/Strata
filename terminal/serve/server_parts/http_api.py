@@ -782,8 +782,8 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
                        "--expert-cache-device3")
 
 
-#: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
-_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
+#: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the three that tune it.
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels", "--vision-tower-device")
 
 
 def _say_line(line: str) -> None:
@@ -791,7 +791,7 @@ def _say_line(line: str) -> None:
 
 
 def strip_vision_flags(args) -> list:
-    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels / --vision-tower-device (and their values)."""
     out, items, i = [], [str(a) for a in args or []], 0
     while i < len(items):
         item = items[i]
