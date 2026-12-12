@@ -174,7 +174,9 @@ class ThePinnedFlowIsUnchanged(Base):
     def test_a_config_without_the_keys_gets_the_pinned_flags_byte_for_byte(self):
         self.put_stock()
         cfg = self.cfg(V31, drafting="dflash2")
-        decision = self.apply(cfg, archs=("sm_70",))
+        # Keep the default vocabulary even when running under unittest without terminal/conftest.py.
+        with mock.patch.object(drafting, "computer_language_signals", return_value={"ui": [], "region": [], "keyboards": []}):
+            decision = self.apply(cfg, archs=("sm_70",))
         self.assertEqual(decision.drafter, "dflash2")
         pack = (self.data / "dflash2" / drafting.PACK_NAME)
         self.assertEqual(cfg["args"],
