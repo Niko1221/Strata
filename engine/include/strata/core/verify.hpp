@@ -224,6 +224,14 @@ public:
     /// or sync and never read a history staged for another position.
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
 
+    /// STRATA_VERIFY_ECAP=<n> (opt-in, changes the output; core/verify_ecap.hpp): the NEXT run's rows 1..T-1 are drafts,
+    /// so the expert pool may skip the CPU experts that only those rows name past the cap.  The decode loop says so per
+    /// window: not for a merged first window (its rows are prompt tokens).  A borrow for that run only: run clears it on
+    /// every path, so a window whose caller says nothing (a prompt read, a batch or pipelined window) is never capped.
+    void set_ecap_window(bool drafts) { ecap_next_ = drafts; if (next_) next_->set_ecap_window(drafts); }
+    /// STRATA_VERIFY_ECAP as init took it: the cap per draft row, -1 off.
+    int ecap() const { return ecap_; }
+
     /// LAYER SPLIT (multi-GPU): this verifier runs layers [layer_begin, layer_end) of every window.  A stage that
     /// does not start at layer 0 takes its residual from `handoff_in` instead of embedding the tokens; a stage that
     /// does not end at the last layer writes its residual to `handoff_out` and has no head.  The hand-off holds,
@@ -669,6 +677,10 @@ private:
     int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
+    // STRATA_VERIFY_ECAP=<n> (opt-in, changes the output): host side only (sink_.ecap around run's pool call); the
+    // captured graphs do not change, so it costs no new capture
+    int ecap_ = -1;                        ///< init: the cap per draft row, -1 off
+    bool ecap_next_ = false;               ///< set_ecap_window: the next run's draft rows may be capped
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
@@ -914,6 +926,26 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    // STRATA_VERIFY_DEFER_CPU=1 (opt-in, LOSSY): a decode window's layer l combines
+    // without the CPU's expert rows and goes on; layer l+1 runs its mixer, then waits for layer l's rows and adds them to the
+    // residual before its FFN-side read (record_window: late_add).  Off: nothing below is allocated, captured or run.
+    bool defer_ = false;                   ///< init: STRATA_VERIFY_DEFER_CPU=1 or =check
+    bool defer_check_ = false;             ///< STRATA_VERIFY_DEFER_CPU=check: the same steps, rows added back in layer l itself (no deferral)
+    bool defer_said_ = false;              ///< the reason a window runs without deferral was printed
+    bool defer_finite_ = false;            ///< STRATA_VERIFY_DEFER_CHECK=1: the late fold scans its inputs and result for non-finite values
+    float* def_parts_ = nullptr;           ///< device: a deferred layer's CPU rows (T * k * n_embd), carved last
+    int32_t* def_fin_ = nullptr;           ///< device: the finite check's record (core/defer_fold.hpp kFinWords words), carved last
+    int32_t* h_dfin_ = nullptr;  int32_t* m_dfin_ = nullptr;   ///< mapped copy of def_fin_ (read by the host after the window)
+    // STRATA_VERIFY_DEFER_CPU_BELOW=<w> (default 0.1 with deferral on; w >= 1: every CPU row joins late, no split): the pool computes the
+    // heavy CPU rows first and raises h_pflag_; post(l) of a deferred layer waits for that and combines those rows, the lighter ones
+    // join late.  Not with a device plan (deferral is off there anyway) nor with a peer / helper cache GPU (pool_gpu_helper).
+    float defer_heavy_ = 0.0f;             ///< the weight in use; 0: no split
+    bool defer_below_given_ = false;       ///< STRATA_VERIFY_DEFER_CPU_BELOW was set (the start-up line says so)
+    uint32_t* h_pflag_ = nullptr; uint32_t* m_pflag_ = nullptr;   ///< the pool has written the heavy CPU rows (partial flag)
+    static void raise_partial(void* ctx);  ///< the pool's partial hook
+    bool heavy_layer(int T, int64_t l) const;   ///< post(l) waits for the partial flag (the host's side of record_window's `heavy && deferred(l)`)
+    bool defer_ok(int T, std::string* why) const;   ///< the T-token window may be captured with deferral
+    void defer_report();                            ///< STRATA_VERIFY_DEFER_CHECK=1: say once where the first non-finite value was
 
     // device
     void* arena_ = nullptr;
