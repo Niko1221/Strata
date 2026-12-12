@@ -574,3 +574,30 @@ The current M>1 CUDA staging route checks the boolean results of both wait_gate_
 - Keep model epoch/source-set identity validation separate from scheduler gen, which is currently a prefetch staleness token rather than a slot ownership epoch.
 
 This is a source-level correction and implementation requirement. It does not claim that these protections or evaluator changes have been implemented. No runtime code, tests, MSI validation or performance measurements were performed.
+
+
+## 22. Audit of the current descriptor-builder implementation branch
+
+The implementation branch now contains a metadata-only descriptor builder and a shard read adapter. A source-level review confirms several useful properties, and one eligibility boundary that must remain explicit.
+
+### Confirmed in the branch
+
+- `make_ink_cold_tensor_slice(const GgufModel&, const TensorInfo&, ...)` resolves the tensor again through `model.find(tensor.name, &shard_index)`, requires pointer identity with the supplied metadata object, checks `model.in_bounds()`, and obtains `data_start()` and `file_size()` from the owning shard. This prevents a caller from accidentally pairing a tensor with another shard's offsets.
+- The builder derives per-expert bytes from `tensor_payload_bytes(tensor) / expected_experts`, requires the last shape dimension to equal the expected expert count, and compares each resulting stride against the loader's recorded `gu_stride`, `up_stride` and `dn_stride`.
+- The GGUF_RAW descriptor builder checks the 32-byte header boundary, contiguous gate/up destination placement, canonical 32-byte down alignment, canonical tail alignment, source/destination bounds and overlap.
+- The adapter's `read_cold_source_chunk()` validates the source ID and file range again at read time, then delegates to the owning shard's `pread_at()`. This is a useful second boundary check in addition to descriptor validation.
+- The adapter remains metadata/read-only infrastructure: it is not called by the resident loader or CUDA runner, and it does not yet change runtime behavior.
+
+### Consumer eligibility must be checked separately
+
+The current CUDA consumer exposes `ink_gguf_has_gpu_kernel(type)` in `engine/src/inkling2/cuda/ink_moe_cuda.cuh`. Its accepted type IDs are 0, 1, 2, 6, 8, 10, 11, 12, 13, 14, 18, 20, 23, 30, 39, 16, 17, 19, 21, 22 and 42.
+
+The current `GgufAdapter::make_cold_source_desc()` verifies that source strides match the loader metadata, but it does not itself call that CUDA consumer gate. This is acceptable while the method is metadata-only and unused, but the eventual runner eligibility predicate must explicitly check both the gate/up type and down type with `ink_gguf_has_gpu_kernel()` before assigning an expert to the cold tier. Do not treat successful descriptor construction as proof that the active CUDA kernel can consume the encoded types.
+
+The loader's `lm.gu_type` and `lm.dn_type` are sourced from the actual GGUF tensor metadata, so those are the values that the runtime gate must check. Keep NVFP4-to-SF4 repack excluded independently; the fact that a raw type has a kernel does not make a conversion-dependent representation directly streamable.
+
+### Remaining test and integration gap
+
+The current host-only `ink_cold_source_test` uses synthetic `TensorInfo` metadata. It tests arithmetic, bounds, separate/fused spans and canonical layout, but it does not open a real single-shard or split-shard GGUF fixture and call `GgufAdapter::make_cold_source_desc()`. Before connecting the descriptor to ColdStore, add at least one real fixture test that verifies the builder's model ownership, shard index, tensor lookup, exact source offsets and synthesized header against the resident loader's output.
+
+No compilation, test execution, MSI validation, CI run or runtime/performance measurement was performed as part of this source review. The implementation branch remains unvalidated until those steps are actually run.
