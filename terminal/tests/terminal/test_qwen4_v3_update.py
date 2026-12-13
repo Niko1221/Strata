@@ -504,6 +504,33 @@ class SetupUpdate(unittest.TestCase):
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertTrue(F.is_main_converted_config(cfg))
 
+    def test_the_main_rebuild_uses_the_raw_tokenizer_beside_the_runtime_copy(self):
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        runtime = self.folder.parent / "packs" / "compact" / "tokenizer"
+        raw = runtime.with_name("tokenizer-hf")
+        runtime.mkdir(parents=True)
+        raw.mkdir()
+        (runtime / "tokenizer.json").write_text("converted tokenizer", encoding="utf-8")
+        cfg["tokenizer"] = str(runtime)
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        pins = {}
+        expected = {}
+        for name in F.TOKENIZER_FILES:
+            data = name.encode("ascii")
+            pins[name] = (len(data), hashlib.sha256(data).hexdigest())
+            expected[name] = raw / name
+            expected[name].write_bytes(data)
+
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.dict(F.TOKENIZER_FILES, pins), mock.patch.object(F, "uses_main_converter", return_value=True), mock.patch.object(setup, "qwen4_main_prepare", return_value=outcome) as prepare:
+            res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
+        self.assertEqual((res["updated"], res["rebuilt"], res["route_changed"]), (True, True, True), res)
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.args[3], expected)
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
     def test_a_conversion_that_fails_keeps_the_q4_lite_config_and_v2(self):
         with mock.patch.object(F, "uses_main_converter", return_value=True), mock.patch.object(setup, "qwen4_main_prepare_if_needed", side_effect=lambda cfg, **kw: cfg):
             res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
