@@ -444,7 +444,8 @@ class RunTests(StandardBase):
             doc, out = bs.run(self.target, None, out_root=self.root / "results", hash_model=True)
         self.assertRegex(out.name, r"^\d{4}-\d\d-\d\d-standard-rtx-3060-[0-9a-f]{8}$")
         self.assertEqual(doc["hardware"]["gpus"][0]["power_limit_w"], 170.0)
-        self.assertEqual(doc["software"]["runtime"], [{"name": "cuda", "version": "12.6"}])
+        # running server with no engine manifest: nvidia-smi reports only the driver's supported CUDA ceiling
+        self.assertEqual(doc["software"]["runtime"], [{"name": "cuda-driver-supports", "version": "12.6"}])
 
     def test_early_eos_and_a_reached_cap_stay_in_the_speed_summaries(self):
         self.server.script["performance-short-r1"] = {"completion_tokens": 5, "predicted_n": 5, "rate": 10.0}
@@ -1167,6 +1168,24 @@ class RealRunFindingsTests(StandardBase):
         block = bench_facts.software(why, {"driver": "580.1", "cuda": "13.0"}, engine_version="0.1.46", build_options=None,
                                      engine_build={"name": "cuda", "version": "12.9"})
         self.assertEqual(block["runtime"], [{"name": "cuda", "version": "12.9"}, {"name": "cuda-driver-supports", "version": "13.0"}])
+
+    @unittest.skipIf(sys.platform == "darwin", 'a Mac adds its Metal runtime to the runtimes list')
+    def test_driver_only_cuda_without_a_manifest_is_not_labeled_as_the_engine_runtime(self):
+        why = bench_facts.Why()
+        block = bench_facts.software(why, {"driver": "580.1", "cuda": "13.0"}, engine_version="0.1.46", build_options=None)
+        self.assertEqual(block["runtime"], [{"name": "cuda-driver-supports", "version": "13.0"}])
+        self.assertEqual(block["drivers"], [{"name": "gpu-driver", "version": "580.1"}])
+        self.assertNotIn("/software/runtime", why)
+        rocm = bench_facts.software(bench_facts.Why(), {"driver": None, "rocm": "6.4"}, engine_version="0.1.46", build_options=None)
+        self.assertEqual(rocm["runtime"], [{"name": "rocm", "version": "6.4"}])
+        sycl = bench_facts.software(bench_facts.Why(), {"driver": "580.1", "cuda": "13.0"}, engine_version="0.1.46",
+                                    build_options=None, engine_build={"name": "sycl", "version": "2025.0"})
+        self.assertEqual(sycl["runtime"], [{"name": "sycl", "version": "2025.0"}])
+        why_none = bench_facts.Why()
+        none_block = bench_facts.software(why_none, {"driver": None, "cuda": None, "rocm": None},
+                                          engine_version="0.1.46", build_options=None)
+        self.assertIsNone(none_block["runtime"])
+        self.assertIn("/software/runtime", why_none)
 
     def test_the_engine_log_comes_from_the_run_configs_log_file(self):
         console = self.root / "engine.log"
