@@ -49,7 +49,7 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
 
 
 def plain_qwen4_repo_file(spec: dict, f: dict) -> bool:
-    """Is this file one of the Qwen4-35B-A3B repo files (a .strata tier, the sidecars, the PLE tables, Loop), which setup.qwen4_download fetches from Hugging Face and ModelScope in the order of the
+    """Is this file one of the Qwen4-35B-A3B repo files (a .strata tier, the sidecars, the PLE tables, Loop), which setup.qwen4_download fetches from its model hosts in the order of the
     Download source setting (a host that fails or serves the wrong bytes hands over to the next, a .part goes on there)?  Not Unsloth's GGUF builds: those have their own two-host plan."""
     parts = str(f.get("key") or "").split("|")
     family, model = (parts[0], parts[1]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"))
