@@ -43,6 +43,12 @@ generated text, user credentials or GGUF bytes are saved in these files.
   the start, middle and end. This is a local cache hint. A deliberate
   edit outside the samples with all metadata preserved can escape it.
   A complete content audit still needs full hashes.
+* On main after 0.11.18 the cache treats the file selected by
+  `--ple-gguf` as one table. A table named `*-00002-of-00002.gguf`
+  can be used without its original first shard. The primary model still
+  needs all its numbered shards. Changing the table fingerprint requests
+  a new solve. Check the table's origin, tokenizer and hash layout
+  separately before using it with a different model.
 * An explicit learning output stays separate. When the input and output
   are the same adaptive file, the first seed is frozen for that key.
   Replacing a separate static seed changes the key. To request a new

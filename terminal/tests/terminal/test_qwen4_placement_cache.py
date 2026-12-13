@@ -157,3 +157,44 @@ def test_all_shards_and_adaptive_seed(pack):
     shard.write_bytes(b"GGUF-other")
     assert cache.prepare(args, env, cwd)[1] == "solved"
     assert len(calls) == 2
+
+
+def test_external_ple_is_one_file_even_with_a_shard_name(pack):
+    cwd, args, env, calls = pack
+    tables = cwd / "external"
+    tables.mkdir()
+    table = tables / "UD-Q6_K_XL-00002-of-00002.gguf"
+    table.write_bytes(b"GGUF-table1")
+    args += ["--ple-gguf", str(table)]
+    first, status = cache.prepare(args, env, cwd)
+    assert status == "solved"
+    assert cache.prepare(args, env, cwd) == (first, "hit")
+    (tables / "UD-Q6_K_XL-00001-of-00002.gguf").write_bytes(b"GGUF-unrelated")
+    assert cache.prepare(args, env, cwd) == (first, "hit")
+    stamp = table.stat()
+    table.write_bytes(b"GGUF-table2")
+    os.utime(table, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    second, status = cache.prepare(args, env, cwd)
+    assert status == "solved" and output(second) != output(first)
+    assert cache.prepare(args, env, cwd) == (second, "hit")
+    table.unlink()
+    assert cache.prepare(args, env, cwd) == (args, "unavailable")
+    assert len(calls) == 2
+
+
+def test_ple_changed_during_solve_leaves_no_cached_profile(pack, monkeypatch):
+    cwd, args, env, calls = pack
+    table = cwd / "table-00002-of-00002.gguf"
+    table.write_bytes(b"GGUF-original")
+    args += ["--ple-gguf", table.name]
+    solve = cache._solve
+
+    def change_table(*params):
+        result = solve(*params)
+        table.write_bytes(b"GGUF-replaced")
+        return result
+
+    monkeypatch.setattr(cache, "_solve", change_table)
+    assert cache.prepare(args, env, cwd) == (args, "unavailable")
+    assert len(calls) == 1
+    assert not list((cwd / "cache").glob("*.bin"))

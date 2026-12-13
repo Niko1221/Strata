@@ -63,6 +63,14 @@ def _shards(path):
             for i in range(1, int(total) + 1)]
 
 
+def _model_identities(native, ple):
+    identities = [_shards(native)]
+    if ple is not None:
+        # --ple-gguf opens only this file, even when it was shard 2 of another model.
+        identities.append([_fingerprint(ple)])
+    return identities
+
+
 @contextmanager
 def _locked(path):
     # One lock per key. The OS releases it on process exit, even on a crash.
@@ -133,10 +141,9 @@ def _prepare(args, env, cwd):
     save = _option(args, "--expert-profile-save")
     adaptive = bool(save and (base / save).resolve() == ranking)
     layout = (base / pack / "native_experts.txt").resolve(strict=True)
-    models = [(base / native).resolve(strict=True)]
+    native_path = (base / native).resolve(strict=True)
     ple = _option(args, "--ple-gguf")
-    if ple:
-        models.append((base / ple).resolve(strict=True))
+    ple_path = (base / ple).resolve(strict=True) if ple else None
     if layout.stat().st_size > 1 << 20 or ranking.stat().st_size != 81944:
         return args, "skipped"
     descriptors = layout.read_bytes()
@@ -152,7 +159,7 @@ def _prepare(args, env, cwd):
         "--kv", "--kv-resident", "--max-context", "--prefill", "--spec",
         "--vram-reserve-mib", "--ram-keep-gib", "--batch")}
     device = [gpu, env.get("CUDA_VISIBLE_DEVICES"), env.get("STRATA_KV_STAGE_OWN")]
-    identities = [_shards(x) for x in models]
+    identities = _model_identities(native_path, ple_path)
     inputs = [SCHEMA, identities, _digest(descriptors), os.path.normcase(str(ranking)),
               "adaptive" if adaptive else _digest(seed), device, settings, vram, ram, file_rate, host_rate]
     key = _digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
@@ -172,7 +179,7 @@ def _prepare(args, env, cwd):
             used = [sum(sizes[i] for i in t) for t in tiers]
             if used[0] > vram or used[1] > ram:
                 raise ValueError("placement exceeds budget")
-            if (identities != [_shards(x) for x in models] or descriptors != layout.read_bytes()
+            if (identities != _model_identities(native_path, ple_path) or descriptors != layout.read_bytes()
                     or (not adaptive and seed != ranking.read_bytes())):
                 raise ValueError("placement input changed during solve")
             output = encode_profile(pairs, tiers)
