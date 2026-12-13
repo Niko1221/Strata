@@ -1,3 +1,11 @@
+## 0.11.17 Windows
+
+The [0.11.17 patch](https://github.com/zapabob/Strata/releases/tag/v0.11.17)
+restores three missing macOS helpers used by the Terminal server. The
+Windows installer includes the shared Terminal sources. The changes do
+not alter the Windows inference path. Control stays at 0.8.0.
+See [scope and checks](../_docs/2026-12-13_v01117-release.md).
+
 ## 0.11.16 Windows
 
 The [0.11.16 release](https://github.com/zapabob/Strata/releases/tag/v0.11.16)

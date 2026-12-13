@@ -1,5 +1,6 @@
 /** Refuse to package a current shell around stale GUI, Control or engine payloads. */
-import {existsSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {dirname,resolve,join,relative} from 'node:path';
 import {files,sha256,verifyHost,verifyTree,verifyEngine,verifyNativeBuild,verifyControlData} from '../../host/scripts/release-integrity.mjs';
@@ -37,6 +38,40 @@ for(const name of ['icon.png','icon.ico'])if(sha256(join(root,'app/desktop/src-t
 const nsis=json(join(root,'app/desktop/src-tauri/tauri.conf.json')).bundle?.windows?.nsis;
 if(nsis?.headerImage||nsis?.sidebarImage)throw new Error('Unqualified supplied installer artwork');
 const shellConfig=json(join(root,'app/desktop/src-tauri/tauri.conf.json'));
+function verifySeparateWindowsRuntimes(release){
+ const assets=[`Strata-v${product}-windows-x64-setup.exe`, `Strata-Dense-v${product}-windows-x64-cuda13.zip`,
+               `Strata-SafeConstellations-v${product}.zip`,'SHA256SUMS'];
+ if(release.product_version!==product||release.tag!=='v'+product||JSON.stringify(release.assets)!==JSON.stringify(assets))
+  throw new Error('Unexpected Windows release assets');
+ const mappings={'../../host/dist':'host/dist','../../host/server':'host/server',
+  '../../host/package.json':'host/package.json','../../host/hakua-chatbot.enabled':'host/hakua-chatbot.enabled',
+  'resources/node':'node','resources/control':'control','resources/harness':'harness','resources/notices':'notices'};
+ const bundled=shellConfig.bundle.resources;
+ if(shellConfig.bundle.externalBin?.length||Object.keys(bundled).length!==Object.keys(mappings).length)
+  throw new Error('Unexpected Windows payload or sidecar');
+ const binaries=[];
+ for(const [src,dst] of Object.entries(mappings)){
+  if(bundled[src]!==dst)throw new Error('Missing or changed Windows resource mapping: '+src);
+  const dir=resolve(resources,'..',src),entry=lstatSync(dir);
+  if(entry.isSymbolicLink())throw new Error('Linked Windows resource: '+src);
+  if(src==='../../host/package.json'||src==='../../host/hakua-chatbot.enabled'){
+   if(!entry.isFile())throw new Error('Missing Windows resource file: '+src);
+   continue;
+  }
+  for(const file of files(dir,()=>false)){
+   const name=dst+'/'+relative(dir,file).replaceAll('\\','/');
+   if(/(^|\/)(engine-bundle|local-backends)(\/|$)/i.test(name))throw new Error('Embedded Windows runtime: '+name);
+   if(/\.(exe|dll|pyd|node|msi|so|lib|dylib|7z|zip|rar|gguf|ggml|bin|wasm|tgz|gz|sys|com|scr)$/i.test(name))
+    binaries.push(name+' '+sha256(file));
+  }
+ }
+ // SHA-256 of LF-joined, sorted "resource/path digest" records from the verified
+ // v0.11.16 installer. Its 178 binaries and archives contain no inference runtime.
+ const digest=createHash('sha256').update(binaries.sort().join('\n')).digest('hex');
+ if(binaries.length!==178||digest!=='6ff6596e30963b1a45d505d65898ae329c8d986b2276997d105dfe7ba2a19d7e')
+  throw new Error('The Windows binary and archive inventory changed');
+ console.log('Verified Windows resource mappings and all 178 binary and archive digests');
+}
 if(process.platform==='win32')for(const name of ['engine-bundle','local-backends'])if(shellConfig.bundle?.resources?.['resources/'+name])throw new Error('The Windows app must distribute GPU runtimes as a separate engine component');
 if(JSON.stringify(shellConfig.plugins?.updater?.endpoints)!==JSON.stringify(['https://github.com/zapabob/Strata/releases/latest/download/latest.json']))throw new Error('The Hakua shell must use the fork update endpoint');
 for(const name of ['app/host/package.json','app/desktop/package.json']) if(json(join(root,name)).version!==product) throw new Error(`Product version mismatch: ${name}`);
@@ -105,6 +140,10 @@ if(process.platform==='win32') {
  if(sha256(node)!=='86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6')throw new Error('Stage the verified Node 24.22.3 Windows runtime');
  const nodeProbe=spawnSync(node,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true});
  if(nodeProbe.status!==0||nodeProbe.stdout.trim()!=='v24.22.3')throw new Error('Bundled Node runtime version mismatch');
+ const release=json(join(root,'docs/data/release.json'));
+ if(product==='0.11.17'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
+  verifySeparateWindowsRuntimes(release);
+ } else {
  const runtimes=Object.keys(LOCAL_BACKENDS).map(choice=>({choice}));
  const dualRoot=process.env.STRATA_PRISM_DUAL_ROOT;
  if(dualRoot)runtimes.push({choice:'PrismML',componentsDir:dualRoot});
@@ -120,6 +159,7 @@ if(process.platform==='win32') {
   if(choice==='TurboQuant' && (JSON.stringify(manifest.cacheTypesK)!==JSON.stringify(['f16','bf16','q8_0','q4_0']) || JSON.stringify(manifest.cacheTypesV)!==JSON.stringify(['f16','bf16','q8_0','q4_0','turbo2','turbo3','turbo4'])))throw new Error('Stage the TurboQuant runtime with independently qualified K/V capabilities');
   const probe=spawnSync(binary.path,['--version'],{encoding:'utf8',timeout:30000,windowsHide:true,env:{...process.env,PATH:join(process.env.SystemRoot??'C:/Windows','System32')}});
   if(probe.error||probe.status!==0||!((probe.stdout+probe.stderr).match(/\b[0-9a-f]{7,40}\b/gi)??[]).some(value=>manifest.source.commit.startsWith(value.toLowerCase())))throw new Error(`Bundled ${choice} executable does not match its source revision`);
+ }
  }
   // The Windows installer does not bundle the GPU engine. For the reviewed
   // portable Q38 preview, verify the exact companion payload.

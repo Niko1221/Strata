@@ -16,8 +16,8 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
-SETUP_NAME = "Strata-v0.11.16-windows-x64-setup.exe"
-DENSE_NAME = "Strata-Dense-v0.11.16-windows-x64-cuda13.zip"
+SETUP_NAME = "Strata-v0.11.17-windows-x64-setup.exe"
+DENSE_NAME = "Strata-Dense-v0.11.17-windows-x64-cuda13.zip"
 DENSE_DLL = "strata_dense.dll"
 DENSE_DLL_SIZE = 686080
 DENSE_DLL_SHA256 = "9cad987f8d18738518bd50246acc757dc9b967b40370879cc9deefa920f02ab1"
@@ -31,7 +31,7 @@ DENSE_SOURCES = {
         "__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md",
     )},
 }
-SC_NAME = "Strata-SafeConstellations-v0.11.16.zip"
+SC_NAME = "Strata-SafeConstellations-v0.11.17.zip"
 SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE",
             "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
 SC_SOURCE = Path(__file__).resolve().parents[1] / "safe_constellations"

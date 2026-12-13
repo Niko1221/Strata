@@ -18,6 +18,17 @@ import package_strata_dense as dense  # noqa: E402
 import verify_hakua_assets as assets  # noqa: E402
 
 
+class ReleaseNames(unittest.TestCase):
+    def test_tag_matches_package_names_and_published_inventory(self):
+        manifest = json.loads((assets.ROOT / "docs/data/release.json").read_bytes())
+        tag = manifest["tag"]
+        self.assertEqual(assets.SETUP_NAME, f"Strata-{tag}-windows-x64-setup.exe")
+        self.assertEqual(assets.DENSE_NAME, f"Strata-Dense-{tag}-windows-x64-cuda13.zip")
+        self.assertEqual(assets.SC_NAME, f"Strata-SafeConstellations-{tag}.zip")
+        self.assertCountEqual(manifest["assets"],
+                              [assets.SETUP_NAME, assets.DENSE_NAME, assets.SC_NAME, "SHA256SUMS"])
+
+
 class IndependentRelease(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

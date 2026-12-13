@@ -1,9 +1,9 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.11.16 on Windows x64
+## Hakua 0.11.17 on Windows x64
 
-Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.16/Strata-v0.11.16-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.16/SHA256SUMS).
-Check the file with PowerShell `Get-FileHash .\Strata-v0.11.16-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
+Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.17/Strata-v0.11.17-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.17/SHA256SUMS).
+Check the file with PowerShell `Get-FileHash .\Strata-v0.11.17-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
 Finish active requests and quit Strata from the tray. Close any servers using
 the bundled Python, then run the installer with the same Windows account.
 
