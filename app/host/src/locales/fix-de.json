@@ -72,5 +72,11 @@
  "fx85": "Unter „Details“ steht der Grund.",
  "fxec1": "Für diesen Computer gibt es eine neuere Engine. Ihre Modelle und Einstellungen bleiben unverändert.",
  "fxec2": "Beenden Sie zuerst Ihre laufenden Modelle.",
-  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat"
+  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat",
+ "fx87": "Im Chat suchen",
+ "fx88": "Treffer hervorheben und zwischen ihnen springen",
+ "fx89": "Vorheriger Treffer",
+ "fx90": "Nächster Treffer",
+ "fx91": "{0} von {1}",
+ "fx92": "Keine Treffer"
 }

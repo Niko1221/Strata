@@ -13,6 +13,8 @@ import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
 import { splitLinks } from '../lib/autolink';
+import { findParts } from '../lib/find-in-chat';
+import { highlightText, useFindQuery } from './FindHighlight';
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
     js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
@@ -79,23 +81,41 @@ function iconForFileBadge(badge: string): 'image' | 'model-file' | 'file' {
     if (badge === 'MDL') return 'model-file';
     return 'file';
 }
-function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: string, title?: string, handlers?: FileClickHandlers): ReactNode {
+function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: string, title?: string, handlers?: FileClickHandlers, query = ''): ReactNode {
     const cleanPath = stripFileLoc(rawPath || `${info.dir}${info.name}`);
     const shownDir = compactDirLabel(info.dir);
     const canOpenFolder = !!(info.dir && handlers?.onOpenFolder);
     const canOpenFile = !!handlers?.onOpenFile;
+    const combined = `${shownDir}${info.name}${info.loc}`;
+    const dirEnd = shownDir.length, nameEnd = dirEnd + info.name.length;
+    let crosses = false;
+    if (query) {
+        let at = 0;
+        for (const part of findParts(combined, query)) {
+            const end = at + part.text.length;
+            if (part.hit && (at < dirEnd && end > dirEnd || at < nameEnd && end > nameEnd))
+                crosses = true;
+            at = end;
+        }
+    }
+    if (crosses) {
+        return (<code key={key} className="md-code md-code--file" title={title || (shownDir !== info.dir ? cleanPath : undefined)}>
+          <Icon name={iconForFileBadge(info.badge)} size={13} className="md-file__icon"/>
+          <span className="md-file__name">{highlightText(combined, query)}</span>
+        </code>);
+    }
     return (<code key={key} className="md-code md-code--file" title={title || (shownDir !== info.dir ? cleanPath : undefined)}>
       <Icon name={iconForFileBadge(info.badge)} size={13} className="md-file__icon"/>
       {info.dir ? (canOpenFolder
-        ? <button type="button" className="md-file__dir md-file__dir--btn" title={`${tr("Show in folder")} (${info.dir})`} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{shownDir}</button>
-        : <span className="md-file__dir" title={info.dir}>{shownDir}</span>) : null}
+        ? <button type="button" className="md-file__dir md-file__dir--btn" title={`${tr("Show in folder")} (${info.dir})`} onClick={() => handlers!.onOpenFolder!(cleanPath, info.dir)}>{highlightText(shownDir, query)}</button>
+        : <span className="md-file__dir" title={info.dir}>{highlightText(shownDir, query)}</span>) : null}
       {canOpenFile
-        ? <button type="button" className="md-file__name md-file__name--btn" title={tr("Open {0} in sidebar", [info.name])} onClick={() => handlers!.onOpenFile!(cleanPath, info.name)}>{info.name}</button>
-        : <span className="md-file__name">{info.name}</span>}
-      {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
+        ? <button type="button" className="md-file__name md-file__name--btn" title={tr("Open {0} in sidebar", [info.name])} onClick={() => handlers!.onOpenFile!(cleanPath, info.name)}>{highlightText(info.name, query)}</button>
+        : <span className="md-file__name">{highlightText(info.name, query)}</span>}
+      {info.loc ? <span className="md-file__loc">{highlightText(info.loc, query)}</span> : null}
     </code>);
 }
-function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
+function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers, query = ''): ReactNode {
     return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
         if (image) {
@@ -106,20 +126,20 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
                 return <a key={i} href={plan.href} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink) {
                     e.preventDefault();
                     onOpenLink(plan.href);
-                } }}>{image[1] || plan.href}</a>;
-            return <Fragment key={i}>{image[1] || part}</Fragment>;
+                } }}>{highlightText(image[1] || plan.href, query)}</a>;
+            return <Fragment key={i}>{highlightText(image[1] || part, query)}</Fragment>;
         }
         if (part.startsWith('`') && part.endsWith('`')) {
             const inner = part.slice(1, -1);
             const fileRef = parseInlineFileRef(inner);
             if (fileRef)
-                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers);
-            return <code key={i} className="md-code">{inner}</code>;
+                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers, query);
+            return <code key={i} className="md-code">{highlightText(inner, query)}</code>;
         }
         if (part.startsWith('**') && part.endsWith('**'))
-            return <strong key={i}>{part.slice(2, -2)}</strong>;
+            return <strong key={i}>{highlightText(part.slice(2, -2), query)}</strong>;
         if (part.startsWith('*') && part.endsWith('*'))
-            return <em key={i}>{part.slice(1, -1)}</em>;
+            return <em key={i}>{highlightText(part.slice(1, -1), query)}</em>;
         const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
         if (link && /^file:\/\/\/?/i.test(link[2])) {
             let decoded = link[2].replace(/^file:\/\/\/?/i, '');
@@ -127,34 +147,34 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
             const labelRef = parseInlineFileRef(link[1]) ?? parseInlineFileRef(decoded);
             if (labelRef) {
                 const shown = parseInlineFileRef(link[1]) ?? { ...labelRef, dir: '', name: link[1] };
-                return renderFileSpan(shown, i, decoded, decoded, handlers);
+                return renderFileSpan(shown, i, decoded, decoded, handlers, query);
             }
-            return <code key={i} className="md-code md-code--file" title={decoded}><Icon name="file" size={13} className="md-file__icon"/><span className="md-file__name">{link[1]}</span></code>;
+            return <code key={i} className="md-code md-code--file" title={decoded}><Icon name="file" size={13} className="md-file__icon"/><span className="md-file__name">{highlightText(link[1], query)}</span></code>;
         }
         if (link && /^(https?:\/\/|mailto:|#)/i.test(link[2]))
             return <a key={i} href={link[2]} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink && /^https?:/i.test(link[2])) {
                 e.preventDefault();
                 onOpenLink(link[2]);
-            } }}>{link[1]}</a>;
+            } }}>{highlightText(link[1], query)}</a>;
         // #6000: a web address written as plain text is a link too (lib/autolink.ts), opened the same way
         return <Fragment key={i}>{splitLinks(part).map((piece, j) => piece.href
             ? <a key={j} href={piece.href} target="_blank" rel="noreferrer" onClick={e => { if (onOpenLink) {
                 e.preventDefault();
                 onOpenLink(piece.href!);
-            } }}>{piece.text}</a>
-            : <Fragment key={j}>{piece.text}</Fragment>)}</Fragment>;
+            } }}>{highlightText(piece.text, query)}</a>
+            : <Fragment key={j}>{highlightText(piece.text, query)}</Fragment>)}</Fragment>;
     });
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
-function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
+function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers, query = ''): ReactNode {
     if (!hasMath(text))
-        return inlineMarks(text, onOpenLink, imageSession, handlers);
+        return inlineMarks(text, onOpenLink, imageSession, handlers, query);
     return text.split(/(`[^`]+`)/g).map((chunk, c) => {
         if (chunk.length > 1 && chunk.startsWith('`') && chunk.endsWith('`'))
-            return <Fragment key={c}>{inlineMarks(chunk, onOpenLink, imageSession, handlers)}</Fragment>;
+            return <Fragment key={c}>{inlineMarks(chunk, onOpenLink, imageSession, handlers, query)}</Fragment>;
         return <Fragment key={c}>{splitMath(chunk).map((part, p) => part.kind === 'math'
             ? <MathView key={p} tex={part.tex} display={part.display}/>
-            : <Fragment key={p}>{inlineMarks(part.text, onOpenLink, imageSession, handlers)}</Fragment>)}</Fragment>;
+            : <Fragment key={p}>{inlineMarks(part.text, onOpenLink, imageSession, handlers, query)}</Fragment>)}</Fragment>;
     });
 }
 /**
@@ -232,7 +252,7 @@ function listIndent(line: string): number {
     }
     return n;
 }
-function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): { node: ReactNode; next: number } | null {
+function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers, query = ''): { node: ReactNode; next: number } | null {
     const first = lines[startAt];
     const baseIndent = listIndent(first);
     const ordered = /^\s*\d+[.)]\s+\S/.test(first);
@@ -254,10 +274,10 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
         if (taskMatch) {
             const checked = taskMatch[1].toLowerCase() === 'x';
             parts.push(<span key="task" className="md-task-box" data-checked={checked ? 'true' : undefined} aria-hidden="true">{checked ? '✓' : ''}</span>);
-            parts.push(<Fragment key="body">{tr(inline(taskMatch[2], onOpenLink, imageSession, handlers))}</Fragment>);
+            parts.push(<Fragment key="body">{tr(inline(taskMatch[2], onOpenLink, imageSession, handlers, query))}</Fragment>);
         }
         else {
-            parts.push(<Fragment key="body">{tr(inline(rawBody, onOpenLink, imageSession, handlers))}</Fragment>);
+            parts.push(<Fragment key="body">{tr(inline(rawBody, onOpenLink, imageSession, handlers, query))}</Fragment>);
         }
         i++;
         while (i < lines.length && lines[i].trim()) {
@@ -265,7 +285,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             if (subIndent < baseIndent + 2)
                 break;
             if (/^\s*([-*+]|\d+[.)])\s+\S/.test(lines[i])) {
-                const sub = parseList(lines, i, onOpenLink, imageSession, handlers);
+                const sub = parseList(lines, i, onOpenLink, imageSession, handlers, query);
                 if (!sub || sub.next <= i)
                     break;
                 parts.push(sub.node);
@@ -275,7 +295,7 @@ function parseList(lines: string[], startAt: number, onOpenLink?: (url: string) 
             if (!continuesParagraph(lines, i))
                 break;
             parts.push(' ');
-            parts.push(<Fragment key={`c${i}`}>{tr(inline(lines[i].trim(), onOpenLink, imageSession, handlers))}</Fragment>);
+            parts.push(<Fragment key={`c${i}`}>{tr(inline(lines[i].trim(), onOpenLink, imageSession, handlers, query))}</Fragment>);
             i++;
         }
         items.push(<li key={itemKey}>{tr(parts)}</li>);
@@ -372,6 +392,7 @@ interface MarkdownProps {
 
 const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder }: MarkdownProps) {
     useStore(s => s.language);
+    const findQuery = useFindQuery();
     const fileHandlers: FileClickHandlers | undefined = useMemo(
         () => (onOpenFile || onOpenFolder ? { onOpenFile, onOpenFolder } : undefined),
         [onOpenFile, onOpenFolder],
@@ -418,12 +439,12 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
             const Tag = heading[1].length <= 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
-            nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers))}</Tag>);
+            nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers, findQuery))}</Tag>);
             i++;
             continue;
         }
         if (/^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line)) {
-            const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers);
+            const parsed = parseList(lines, i, onOpenLink, imageSession, fileHandlers, findQuery);
             if (!parsed) {
                 nodes.push(<p key={i}>{line}</p>);
                 i++;
@@ -442,7 +463,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
                 rows.push(cells(lines[i++]));
-            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
+            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers, findQuery))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers, findQuery))}</td>))}</tr>))}</tbody></table></div>);
             continue;
         }
         if (/^>\s?/.test(line)) {
@@ -451,7 +472,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             while (i < lines.length && /^>\s?/.test(lines[i])) {
                 const qText = lines[i++].replace(/^>\s?/, '');
                 if (quoteLines.length) quoteLines.push(<br key={`qb-${i}`}/>);
-                quoteLines.push(<Fragment key={`qt-${i}`}>{tr(inline(qText, onOpenLink, imageSession, fileHandlers))}</Fragment>);
+                quoteLines.push(<Fragment key={`qt-${i}`}>{tr(inline(qText, onOpenLink, imageSession, fileHandlers, findQuery))}</Fragment>);
             }
             nodes.push(<blockquote key={quoteKey}>{quoteLines}</blockquote>);
             continue;
@@ -462,7 +483,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
         i++;
         while (true) {
             const hard = /( {2,}|\\)$/.test(current);
-            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(/( {2,}|\\)$/, ''), onOpenLink, imageSession, fileHandlers))}</Fragment>);
+            parts.push(<Fragment key={parts.length}>{tr(inline(current.replace(/( {2,}|\\)$/, ''), onOpenLink, imageSession, fileHandlers, findQuery))}</Fragment>);
             if (i >= lines.length || !continuesParagraph(lines, i))
                 break;
             parts.push(hard ? <br key={`b${parts.length}`}/> : ' ');

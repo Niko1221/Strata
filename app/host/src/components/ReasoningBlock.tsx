@@ -4,6 +4,7 @@ import type { ChatMessage } from '../lib/types';
 import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
 import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
 import { Icon } from './ui';
+import { highlightText, useFindQuery } from './FindHighlight';
 
 /**
  * Unified quiet reasoning & progress trace above the assistant's answer (Antigravity style):
@@ -19,6 +20,7 @@ export function ReasoningBlock({
   totalDurationMs?: number;
 }) {
   const text = message.reasoning ?? '';
+  const findQuery = useFindQuery();
   const body = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [stick, setStick] = useState(true);
@@ -68,7 +70,7 @@ export function ReasoningBlock({
       ) : null}
       {open ? (
         <div className="rz__body" ref={body} tabIndex={0} aria-label={tr('Model reasoning')} onScroll={e => setStick(atBottom(e.currentTarget))}>
-          {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{para}</p>) : text}
+          {paragraphs.length > 1 ? paragraphs.map((para, idx) => <p className="rz__para" key={idx}>{highlightText(para, findQuery)}</p>) : highlightText(text, findQuery)}
         </div>
       ) : null}
       {open && thinking && !stick ? <button type="button" className="rz__jump" onClick={() => { setStick(true); }}><Icon name="chevron" size={11}/>{tr('Jump to latest')}</button> : null}

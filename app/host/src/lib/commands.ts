@@ -9,6 +9,7 @@ import {
   toggleFocus, toggleRail, unloadModel,
 } from './store';
 import { recentChats } from './recent-chats';
+import { FIND_EVENT } from './find-in-chat';
 
 export const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 interface AppCommand {
@@ -44,6 +45,7 @@ export const APP_COMMANDS: AppCommand[] = [
   { id: 'sidebar', label: 'Show or hide sidebar', group: 'Session', key: 'b', icon: 'panel', run: () => window.innerWidth < 1280 ? setNavOpen(!getState().navOpen) : toggleRail() },
   { id: 'settings', label: 'Settings', group: 'Session', key: ',', icon: 'settings', palette: false, run: () => go('settings') },
   { id: 'shortcuts', label: 'Keyboard shortcuts', keywords: 'keys bindings help', group: 'Session', key: '/', icon: 'bolt', run: () => setShortcuts(!getState().shortcutsOpen) },
+  { id: 'find', label: 'Find in chat', hint: 'Highlight matches and jump between them', keywords: 'search text message', group: 'Chat', key: 'f', icon: 'search', available: () => { const hash = window.location.hash; return !hash || hash === '#' || hash === '#/' || hash.startsWith('#/chat'); }, unavailable: 'Open a chat first.', run: () => window.dispatchEvent(new Event(FIND_EVENT)) },
   { id: 'dictation', label: 'Start or stop dictation', hint: 'Speak into the message box without sending', keywords: 'speech microphone voice transcribe', group: 'Session', key: 'd', shift: true, icon: 'mic', available: () => window.location.hash.startsWith('#/chat') && !getState().streaming, unavailable: 'Open a chat and wait for the current response to finish.', run: () => window.dispatchEvent(new Event('strata:dictation')) },
   { id: 'restart', label: 'Restart engine', hint: 'Reloads the model into memory', keywords: 'reboot refresh', group: 'Engine', key: 'r', shift: true, icon: 'refresh', danger: true, run: () => void restartEngine() },
   { id: 'unload', label: 'Unload model', hint: 'Frees model memory', keywords: 'eject stop vram', group: 'Engine', key: 'u', shift: true, icon: 'stop', danger: true, available: () => !!getState().library?.loaded, unavailable: 'No model is loaded.', run: () => void unloadModel() },
