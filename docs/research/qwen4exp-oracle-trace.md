@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft implementation on a branch based on upstream main. The capture path and writer have been ported into the fork branch, but this upstream-based port has not yet been compiled or tested.
+Draft implementation on a branch based on upstream main. The capture path and writer have been ported into the fork branch, including the per-invocation reset hook in `Verifier::run()` (added after review found the initial port had not wired it). This upstream-based port has not yet been compiled or tested.
 
 ## Goal
 
