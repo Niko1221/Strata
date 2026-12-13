@@ -52,11 +52,9 @@ void report(const char* what, bool same) {
 // ---- 1. the block scores ----
 void scores_case(int rows) {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t max_blocks = 3000;
+    const int64_t max_blocks = 4096;   // 16 distinct positions through 15655 at four cells per block
     std::mt19937 rng(11 + rows);
     std::normal_distribution<float> nd(0.f, 1.f);
-    k::QsaScoreRows sr;
-    sr.n = rows;
     std::vector<const float*> pooled(rows), dead(rows);
     std::vector<float> q((size_t) rows * s.idx_n_head * s.idx_dim);
     for (auto& x : q) x = nd(rng);
@@ -67,8 +65,6 @@ void scores_case(int rows) {
         for (auto& x : d) x = nd(rng);
         pooled[r] = up(p);
         dead[r] = up(d);
-        sr.pooled[r] = pooled[r];
-        sr.dead[r] = dead[r];
         const int64_t pos = 700 + 997 * r + (r % 3) * 5;   // different lengths, and an incomplete block at the tail
         steps[(size_t) r * k::kStepCount + k::kStepPos] = (int32_t) pos;
         steps[(size_t) r * k::kStepCount + k::kStepNKv] = (int32_t) (pos + 1);
@@ -83,7 +79,8 @@ void scores_case(int rows) {
     ck(cudaMalloc(&d_ref, n * 4), "malloc");
     ck(cudaMemset(d_rows, 0, n * 4), "memset");
     ck(cudaMemset(d_ref, 0, n * 4), "memset");
-    k::qsa_block_scores_rows(sr, d_q, d_steps, rows, max_blocks, s, d_rows, nullptr);
+    k::qsa_block_scores_window(0, rows, [&](int r) { return k::QsaScoreKeys{pooled[r], dead[r]}; },
+                               d_q, d_steps, max_blocks, s, d_rows, nullptr);
     for (int r = 0; r < rows; ++r)
         k::qsa_block_scores(pooled[r], dead[r], d_q + (size_t) r * s.idx_n_head * s.idx_dim, d_steps + (size_t) r * k::kStepCount, 1,
                             max_blocks, s, d_ref + (size_t) r * max_blocks, nullptr);
@@ -99,7 +96,7 @@ void scores_case(int rows) {
     ck(cudaMalloc(&i_ref, (size_t) rows * cap * 4), "malloc");
     ck(cudaMemset(i_rows, 0, (size_t) rows * cap * 4), "memset");
     ck(cudaMemset(i_ref, 0, (size_t) rows * cap * 4), "memset");
-    k::qsa_block_topk(d_ref, d_steps, rows, max_blocks, cap, s, i_rows, nullptr);
+    k::qsa_block_topk(d_rows, d_steps, rows, max_blocks, cap, s, i_rows, nullptr);
     for (int r = 0; r < rows; ++r)
         k::qsa_block_topk(d_ref + (size_t) r * max_blocks, d_steps + (size_t) r * k::kStepCount, 1, max_blocks, cap, s,
                           i_ref + (size_t) r * cap, nullptr);
@@ -475,7 +472,7 @@ int main(int argc, char** argv) {
     (void) argc; (void) argv;
 #endif
     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
-    for (int r : {1, 2, 4, 8}) scores_case(r);
+    for (int r : {1, 2, 4, 8, 9, 16}) scores_case(r);
     for (int r : {1, 3, 8}) {
         attn_case(r, true);
         attn_case(r, false);
