@@ -12316,11 +12316,33 @@ def refresh_drafter_before_start(cfg_path: Path) -> None:
 UPDATE_RESULT_PREFIX = "UPDATE-RESULT "
 
 
-def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=None, vram_gib=None, env: dict | None = None) -> dict:
+QWEN4_ENGINE_STEP_LINE = "Updating the Qwen4 engine, then downloading v3 ..."          # strata_cli/tier_update_cmd.py and the app read this line to name the step
+
+
+def qwen4_engine_refresh(plan: dict) -> dict:
+    """The engine step of the v3 update: the q4_lite engine up to the signed feed's (shape_engine.refresh: nothing is downloaded when it is current).  Progress is printed as "done / total GB" lines, which
+    the Control's update command turns into the progress events of the engine step.  Returns shape_engine.refresh's result."""
+    from strata_cli import update_cmd
+    from strata_control import engine_component as EC, shape_engine
+    source = update_cmd._feed_source(argparse.Namespace(feed=os.environ.get("STRATA_UPDATE_FEED")), EC.components_dir())
+    seen = {"pct": -10}
+
+    def progress(done: int, total: int) -> None:
+        pct = int(done * 100 / total) if total else 0
+        if total > 1 and (pct >= seen["pct"] + 5 or done >= total):
+            seen["pct"] = pct
+            print(f"  {done / 1e9:.2f} / {total / 1e9:.2f} GB", flush=True)
+    return shape_engine.refresh(plan.get("shape") or qwen4_family.SHAPE, source, emit=lambda m: say("  " + str(m)), progress=progress)
+
+
+def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=None, vram_gib=None, env: dict | None = None, engine_plan=None, engine_refresh=None) -> dict:
     """The v2 -> v3 update of the .strata Compact or Balanced a run config names (strata_control/qwen4_update.py has the order and the rollback): free disk first, the new file downloaded under a temporary name
     beside the old one and checked (size and SHA-256), swapped in, the main-route conversion made again for it when the tier runs there (or when v3 does not fit the card and the route rule says main), and only
     then the old file and its conversion deleted.  Any failure leaves the v2 file and its conversion where they were and the config as it was.  `fetch(new_path)`, `free_bytes`, `running(path)` and `vram_gib`
-    are for tests.  Returns {"needed", "updated", "rebuilt", "route_changed", "note", "failed"}."""
+    are for tests.  Returns {"needed", "updated", "rebuilt", "route_changed", "note", "failed"}.
+    W1-13 (owner: "Update brings the engine"): when the q4_lite engine here is older than the feed's or lacks what the route needs (qwen4_update.engine_plan), the same click first installs the newer engine
+    (shape_engine.refresh: the signed feed, the same checks; nothing when it is current), THEN the route of the new file is judged with that engine, THEN the v3 file is downloaded.  When the engine cannot be
+    had the v3 update does not start (result "engine_failed") and the old engine and the v2 file go on.  Starting a model never does any of this.  `engine_plan` / `engine_refresh` are for tests."""
     try:
         cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
@@ -12339,8 +12361,20 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
     except ValueError:
         ctx_n = None
     par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
-    # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card
-    to_main = was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
+    plan = (engine_plan or qwen4_update.engine_plan)(cfg)
+
+    def route_to_main() -> bool:
+        # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card, with the engine that is installed NOW
+        # (asked again after the engine step: a newer engine is what makes the main route possible)
+        return was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
+
+    def prepare() -> None:
+        if plan is None:
+            return
+        say("  " + QWEN4_ENGINE_STEP_LINE)
+        got = (engine_refresh or qwen4_engine_refresh)(plan)
+        if not got.get("ok"):
+            raise RuntimeError(str(got.get("note") or "the engine could not be installed").strip())
     size, sha = qwen4_family.FILES[name]
     path = folder / name
 
@@ -12384,8 +12418,8 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
 
     try:
         res = qwen4_update.apply_update(
-            folder, build, fetch=fetch_v3, rebuild=rebuild if (to_main or was_main) else None, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
-            rebuild_wanted=to_main, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
+            folder, build, fetch=fetch_v3, rebuild=rebuild, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
+            rebuild_wanted=route_to_main, prepare=prepare if plan is not None else None, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
     except acquisition.AcquisitionRefused as e:
         res = {"needed": True, "updated": False, "rebuilt": False, "failed": True, "note": f"The new file could not be downloaded now ({e}). The model keeps running as it is."}
     res["route_changed"] = False

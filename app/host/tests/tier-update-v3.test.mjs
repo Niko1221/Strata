@@ -84,9 +84,48 @@ test('a v2 Compact is listed ready with the v3 update offered, and nothing is as
     await f.native.refresh(true);
     const row = rowOf(f.native);
     assert.equal(row.ready, true, 'the v2 file is a whole, runnable install');
-    assert.deepEqual(row.update, { from: 'v2', to: 'v3', oldBytes: 11_489_329_152, newBytes: 15_262_613_504, converted: false });
+    assert.deepEqual(row.update, { from: 'v2', to: 'v3', oldBytes: 11_489_329_152, newBytes: 15_262_613_504, converted: false, engineBytes: 0, engine: null });
     assert.deepEqual(f.calls.filter(c => c[0] === 'modelUpdate'), [], 'it is never fetched on its own');
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('W1-13: an update that brings the engine says so: the offer carries its size, the job names the engine step first and then the v3 download', async () => {
+  const engine = { shape: 'q4_lite', from: '0.1.77', to: '0.1.79', bytes: 905_000_000, lacks: ['strata_on_main'] };
+  const f = fixture({ update: { from: 'v2', to: 'v3', old_bytes: 11_489_329_152, new_bytes: 15_262_613_504, converted: false, engine },
+    modelUpdate: async (options, { calls, state, native }) => {
+      options.onEvent?.({ event: 'progress', step: 'Updating the Qwen4 engine, then downloading v3…', done: 4.5e8, total: 9.05e8 });
+      calls.push(['panel-engine', native().state().jobs.at(-1).summary, native().state().jobs.at(-1).details]);
+      options.onEvent?.({ event: 'progress', step: 'Updating to the v3 file…', done: 4.4e9, total: 15.26e9 });
+      calls.push(['panel-v3', native().state().jobs.at(-1).summary, native().state().jobs.at(-1).details]);
+      state.update = null;
+      return { ok: true, event: 'result', updated: true, needed: true, failed: false, rebuilt: true, route_changed: true, note: '' };
+    } });
+  try {
+    await f.native.refresh(true);
+    const row = rowOf(f.native);
+    assert.equal(row.update.engineBytes, 905_000_000);
+    assert.deepEqual(row.update.engine, { from: '0.1.77', to: '0.1.79' });
+    assert.deepEqual(f.calls.filter(c => c[0] === 'modelUpdate'), [], 'nothing is downloaded until Update is pressed');
+    const job = await finish(f.native, f.native.operation('update-model', { model: 'qwen4-35b-a3b-compact' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.deepEqual(f.calls.find(c => c[0] === 'panel-engine'), ['panel-engine', 'Updating the Qwen4 engine, then downloading v3…', '0.45 of 0.91 GB']);
+    assert.deepEqual(f.calls.find(c => c[0] === 'panel-v3'), ['panel-v3', 'Updating to the v3 file…', '4.40 of 15.26 GB']);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('W1-13: the engine step is in the card: the size includes the engine, one more sentence says the engine comes first, and it is in all ten languages', async () => {
+  const { readFileSync } = await import('node:fs');
+  const card = readFileSync(new URL('../src/components/V3UpdateCard.tsx', import.meta.url), 'utf8');
+  assert.match(card, /update\.newBytes \+ \(update\.engineBytes \?\? 0\)/);
+  assert.match(card, /update\.engine \? <p className="small">\{tr\("The update first installs the newer Qwen4 engine, then downloads the new file\./);
+  const sentence = 'The update first installs the newer Qwen4 engine, then downloads the new file. If the engine cannot be installed, nothing else changes.';
+  const en = JSON.parse(readFileSync(new URL('../src/locales/gtui-en.json', import.meta.url), 'utf8'));
+  const key = Object.keys(en).find(k => en[k] === sentence);
+  assert.ok(key, 'the English sentence is in the catalog');
+  for (const lang of ['de', 'es', 'fr', 'he', 'ja', 'ko', 'pt', 'ru', 'zh']) {
+    const cat = JSON.parse(readFileSync(new URL(`../src/locales/gtui-${lang}.json`, import.meta.url), 'utf8'));
+    assert.ok(cat[key] && cat[key] !== sentence, lang);
+  }
 });
 
 test('a model that is already v3 has no update row', async () => {

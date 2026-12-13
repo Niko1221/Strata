@@ -1321,7 +1321,10 @@ class Strata:
     def tier_update_of(cfg: dict) -> dict | None:
         try:
             from strata_control import qwen4_update
-            return qwen4_update.update_for_config(cfg)
+            info = qwen4_update.update_for_config(cfg)
+            if info is not None and hasattr(qwen4_update, "engine_plan"):          # W1-13: the engine step of the same Update (None: the engine here is good enough); cheap, no network
+                info = {**info, "engine": qwen4_update.engine_plan(cfg)}
+            return info
         except Exception:                               # noqa: BLE001 - an older strata_control without the module: no update to offer
             return None
 
