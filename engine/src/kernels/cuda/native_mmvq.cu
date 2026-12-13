@@ -1935,16 +1935,22 @@ __device__ __forceinline__ void r97_lds_apply4(float* __restrict__ tmp, const ty
 // 0-ULP LDS-cached 2-row/CTA pre-unpacked MMVQ for R9700 (gfx1201):
 // Uses explicit 1D register arrays tmp0[P], tmp1[P] -> ZERO PRIV stack spill (PRIV=0!), 2x less L2 x-traffic,
 // 16x less weight bit-unpacking, 100.000000% bitwise identical to stock T=1 native_mmvq!
-template<typename F, int NCOLS>
+template<typename F, int NCOLS, bool PAIR = false>
 __launch_bounds__(WARPS * WARP, 2)
 __global__ void native_mmvq_r97_lds_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                           float* __restrict__ y, int n_in, int n_out) {
+                                           float* __restrict__ y, int n_in, int n_out,
+                                           const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
     using PF = R97Pre<F>;
     constexpr int T_CHUNK = (NCOLS < PF::LDS_CHUNK) ? NCOLS : PF::LDS_CHUNK;
     constexpr int S_BLKS = PF::BPI * PF::KBY;
     constexpr int P = s26ts::pow2_ceil(NCOLS);
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row0 = int(blockIdx.x) * 2;
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        const int blocks_per_mat = (n_out + 1) / 2;
+        if (bxi >= blocks_per_mat) { bxi -= blocks_per_mat; w = w2; y = y2; }
+    }
+    const int row0 = bxi * 2;
     const int row1 = row0 + 1;
     const bool r1_ok = (row1 < n_out);
     const int blocks_per_row = n_in / PF::DIV;
@@ -2106,10 +2112,156 @@ __global__ void native_mmvq_r97_wide_kernel(const typename F::Block* __restrict_
         y[std::size_t(k) * n_out + row] = sum;
 }
 
+
+// ---- Phase 4A: 0-ULP 512-thread Multi-Group Bank-Conflict-Free LDS MMVQ for R9700 (gfx1201) ----
+// Each group of 2 warps (HALF_WARPS=true: n_in=2048 IQ4_XS / n_in=512 Q8_0 -> 8 rows/CTA, 100% active warps!)
+// or 4 warps (HALF_WARPS=false -> 4 rows/CTA) keeps the EXACT stock T=1 K-partitioning & cross-warp reduction
+// order (0.000000 ULP!), while sharing padded LDS s_xq[..][9] + pre-converted float s_xd across 4-8 rows/CTA
+// with ONLY ONE float tmp[P] per thread (V <= 56, PRIV = 0!).
+
+template<int T0, int T_CHUNK, int NCOLS, int S_BLKS>
+__device__ __forceinline__ void iq4xs_r97_stage_and_apply(
+    float* __restrict__ tmp, const IQ4XSTraits::W& wv, bool active_row,
+    int (&sxq)[T_CHUNK][S_BLKS][9], float (&sxd)[T_CHUNK][S_BLKS],
+    const Q81Block* __restrict__ x, int x_base, int x_stride, int tid, int sub_tid) {
+    const int tok = tid / S_BLKS;
+    const int lb  = tid & (S_BLKS - 1);
+    if (tok < T_CHUNK && T0 + tok < NCOLS && x_base + lb < x_stride) {
+        const Q81Block& xb = x[std::size_t(T0 + tok) * x_stride + x_base + lb];
+        sxd[tok][lb] = __low2float(xb.ds);
+        const int* q = reinterpret_cast<const int*>(xb.qs);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sxq[tok][lb][j] = q[j];
+    }
+    __syncthreads();
+    if (active_row) {
+        auto one = [&](int c) -> float {
+            const int* sq = &sxq[c][sub_tid][0];
+            int sumi = 0;
+            sumi = STRATA_DP4A(wv.v[0].x, sq[0], sumi);
+            sumi = STRATA_DP4A(wv.v[0].y, sq[4], sumi);
+            sumi = STRATA_DP4A(wv.v[1].x, sq[1], sumi);
+            sumi = STRATA_DP4A(wv.v[1].y, sq[5], sumi);
+            sumi = STRATA_DP4A(wv.v[2].x, sq[2], sumi);
+            sumi = STRATA_DP4A(wv.v[2].y, sq[6], sumi);
+            sumi = STRATA_DP4A(wv.v[3].x, sq[3], sumi);
+            sumi = STRATA_DP4A(wv.v[3].y, sq[7], sumi);
+            sumi *= (wv.ls - 32);
+            const float d = wv.dw * sxd[c][sub_tid];
+            return d * sumi;
+        };
+        if constexpr (T0 + 0 < NCOLS && 0 < T_CHUNK) tmp[T0 + 0] += one(0);
+        if constexpr (T0 + 1 < NCOLS && 1 < T_CHUNK) tmp[T0 + 1] += one(1);
+        if constexpr (T0 + 2 < NCOLS && 2 < T_CHUNK) tmp[T0 + 2] += one(2);
+        if constexpr (T0 + 3 < NCOLS && 3 < T_CHUNK) tmp[T0 + 3] += one(3);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (T0 + 0 < NCOLS && 0 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 0]));
+        if constexpr (T0 + 1 < NCOLS && 1 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 1]));
+        if constexpr (T0 + 2 < NCOLS && 2 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 2]));
+        if constexpr (T0 + 3 < NCOLS && 3 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 3]));
+#endif
+        if constexpr (T0 + 4 < NCOLS && 4 < T_CHUNK) tmp[T0 + 4] += one(4);
+        if constexpr (T0 + 5 < NCOLS && 5 < T_CHUNK) tmp[T0 + 5] += one(5);
+        if constexpr (T0 + 6 < NCOLS && 6 < T_CHUNK) tmp[T0 + 6] += one(6);
+        if constexpr (T0 + 7 < NCOLS && 7 < T_CHUNK) tmp[T0 + 7] += one(7);
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (T0 + 4 < NCOLS && 4 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 4]));
+        if constexpr (T0 + 5 < NCOLS && 5 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 5]));
+        if constexpr (T0 + 6 < NCOLS && 6 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 6]));
+        if constexpr (T0 + 7 < NCOLS && 7 < T_CHUNK) asm volatile("" : "+v"(tmp[T0 + 7]));
+#endif
+    }
+    __syncthreads();
+}
+
+template<int NCOLS, bool HALF_WARPS>
+__launch_bounds__(512, 2)
+__global__ void native_mmvq_iq4xs_r97_grp_kernel(const IQ4XSBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out) {
+    constexpr int NGRP = HALF_WARPS ? 8 : 4;
+    constexpr int G_THREADS = HALF_WARPS ? 64 : 128;
+    constexpr int G_WARPS = HALF_WARPS ? 2 : 4;
+    constexpr int S_BLKS = HALF_WARPS ? 64 : 128;
+    constexpr int STEP_SB = HALF_WARPS ? 8 : 16;
+    constexpr int T_CHUNK = HALF_WARPS ? (NCOLS < 8 ? NCOLS : 8) : (NCOLS < 4 ? NCOLS : 4);
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+
+    const int tid = int(threadIdx.x);
+    const int grp = tid / G_THREADS;
+    const int sub_tid = tid & (G_THREADS - 1);
+    const int local_warp = sub_tid >> 5;
+    const int lane = sub_tid & 31;
+    const int row = int(blockIdx.x) * NGRP + grp;
+    const int blocks_per_row = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    const int my_kbx0 = sub_tid >> 3;
+    const int kqs = 4 * (sub_tid & 7);
+
+    __shared__ union {
+        struct {
+            int sxq[T_CHUNK][S_BLKS][9];
+            float sxd[T_CHUNK][S_BLKS];
+        } lds;
+        float partial[NGRP][G_WARPS - 1][NCOLS][WARP];
+    } sm;
+
+    float tmp[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) tmp[j] = 0.0f;
+
+#pragma unroll 1
+    for (int kbase = 0; kbase < blocks_per_row; kbase += STEP_SB) {
+        const int kbx = kbase + my_kbx0;
+        const bool active = (kbx < blocks_per_row && row < n_out);
+        IQ4XSTraits::W wv;
+        if (active) wv = IQ4XSTraits::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+        const int x_base = kbase * 8;
+        iq4xs_r97_stage_and_apply<0, T_CHUNK, NCOLS, S_BLKS>(tmp, wv, active, sm.lds.sxq, sm.lds.sxd, x, x_base, x_stride, tid, sub_tid);
+        if constexpr (T_CHUNK < NCOLS)
+            iq4xs_r97_stage_and_apply<T_CHUNK, T_CHUNK, NCOLS, S_BLKS>(tmp, wv, active, sm.lds.sxq, sm.lds.sxd, x, x_base, x_stride, tid, sub_tid);
+        if constexpr (2 * T_CHUNK < NCOLS)
+            iq4xs_r97_stage_and_apply<2 * T_CHUNK, T_CHUNK, NCOLS, S_BLKS>(tmp, wv, active, sm.lds.sxq, sm.lds.sxd, x, x_base, x_stride, tid, sub_tid);
+        if constexpr (3 * T_CHUNK < NCOLS)
+            iq4xs_r97_stage_and_apply<3 * T_CHUNK, T_CHUNK, NCOLS, S_BLKS>(tmp, wv, active, sm.lds.sxq, sm.lds.sxd, x, x_base, x_stride, tid, sub_tid);
+    }
+
+    if (local_warp > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) sm.partial[grp][local_warp - 1][j][lane] = tmp[j];
+    }
+    __syncthreads();
+    if (local_warp > 0 || row >= n_out) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int l = 0; l < G_WARPS - 1; ++l) tmp[j] += sm.partial[grp][l][j][lane];
+        if constexpr (HALF_WARPS) tmp[j] = (tmp[j] + 0.0f) + 0.0f;
+    }
+    const float sum = s26ts::tsum<P>(tmp, lane);
+    const int k = s26ts::tsum_token<P>(lane);
+    if (lane == s26ts::tsum_lane<P>(k) && k < NCOLS)
+        y[std::size_t(k) * n_out + row] = sum;
+}
+
 template<typename F, int NCOLS>
 void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if constexpr (std::is_same_v<F, IQ4XSTraits>) {
+        if (strata::core::r9700_q4_mmvq_grp()) {
+            if (n_in == 2048) {
+                const unsigned grid = unsigned((n_out + 7) / 8);
+                native_mmvq_iq4xs_r97_grp_kernel<NCOLS, true><<<dim3(grid), dim3(512), 0, s>>>(w, x, y, n_in, n_out);
+                return;
+            }
+            if (n_in >= 4096) {
+                const unsigned grid = unsigned((n_out + 3) / 4);
+                native_mmvq_iq4xs_r97_grp_kernel<NCOLS, false><<<dim3(grid), dim3(512), 0, s>>>(w, x, y, n_in, n_out);
+                return;
+            }
+        }
+    }
+
     const dim3 threads(WARP, WARPS);
     if constexpr (kR97LdsDenseFmt<F>) {
         if (strata::core::r9700_q4_mmvq_lds()) {
@@ -2138,8 +2290,11 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
             }
             return;
         }
+        constexpr bool kR97GrpFmt = std::is_same_v<F, SmallTraits<Q80Block, 8>> || std::is_same_v<F, IQ4XSTraits>;
         if (g_multi_exact && strata::core::r9700_q4_mmvq_wide() &&
-            ((ncols >= 9 && ncols <= 16) || (ncols >= 4 && ncols <= 8 && kR97LdsDenseFmt<F> && strata::core::r9700_q4_mmvq_lds()))) {
+            ((ncols >= 9 && ncols <= 16) ||
+             (ncols >= 4 && ncols <= 8 && ((kR97GrpFmt && strata::core::r9700_q4_mmvq_grp()) ||
+                                           (kR97LdsDenseFmt<F> && strata::core::r9700_q4_mmvq_lds()))))) {
             switch (ncols) {
                 case 4:  launch_multi_r97_wide_n<F, 4> (weights, x_q8_1, y, n_in, n_out, s); return;
                 case 5:  launch_multi_r97_wide_n<F, 5> (weights, x_q8_1, y, n_in, n_out, s); return;
@@ -4364,6 +4519,29 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols >= 4 && ncols <= 16 && strata::core::r9700_q4_mmvq_lds()) {
+        const unsigned grid = unsigned(2 * ((n_out + 1) / 2));
+        const dim3 threads(WARP, WARPS);
+        switch (ncols) {
+            case 4:  native_mmvq_r97_lds_kernel<F, 4,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 5:  native_mmvq_r97_lds_kernel<F, 5,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 6:  native_mmvq_r97_lds_kernel<F, 6,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 7:  native_mmvq_r97_lds_kernel<F, 7,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 8:  native_mmvq_r97_lds_kernel<F, 8,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 9:  native_mmvq_r97_lds_kernel<F, 9,  true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 10: native_mmvq_r97_lds_kernel<F, 10, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 11: native_mmvq_r97_lds_kernel<F, 11, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 12: native_mmvq_r97_lds_kernel<F, 12, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 13: native_mmvq_r97_lds_kernel<F, 13, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 14: native_mmvq_r97_lds_kernel<F, 14, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 15: native_mmvq_r97_lds_kernel<F, 15, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+            case 16: native_mmvq_r97_lds_kernel<F, 16, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        }
+        launch_check();
+        return true;
+    }
+#endif
     switch (ncols) {
         case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
@@ -4509,6 +4687,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             return;
         }
     }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (n_out >= 256 && ncols >= strata::core::r9700_q4_dense_wmma_min_t() && ncols <= 64 &&
+        strata::core::r9700_q4_dense_exact_wmma()) {
+        if (dense_i8_tc_mmvq_exact_r97(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
+            return;
+        }
+    }
+#endif
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a

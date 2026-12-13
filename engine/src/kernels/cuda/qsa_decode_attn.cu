@@ -603,12 +603,14 @@ template <bool DPP> __device__ __forceinline__ float warp_max_x(float v) {
 // The 12 heads' lane sums (`part[12..15]` zero), reduce-scattered with warp_sum's pairing order (xor 16, 8, 4, 2, 1):
 // every output adds the same two operands at every level, so each sum is bit for bit warp_sum's (float add commutes),
 // for 16 shuffles instead of 12 x 5.  Lane l ends holding head head_of_lane(l); lanes l and l^1 agree.
-template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
+template <bool DPP, int P_SZ> __device__ __forceinline__ float reduce12(const float (&part)[P_SZ], int lane) {
     float r8[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + shfl_x<DPP, 16>(hi ? part[i] : part[i + 8]);
+        const float p_lo = part[i];
+        const float p_hi = (i + 8 < P_SZ) ? part[i + 8] : 0.0f;
+        r8[i] = (hi ? p_hi : p_lo) + shfl_x<DPP, 16>(hi ? p_lo : p_hi);
     }
     float r4[4];
 #pragma unroll
@@ -702,6 +704,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // expression as for a single cell, so the scores are unchanged.
     constexpr int NC = NC_;   // CUDA 2 (4 measured slower on a V100: the registers cost occupancy); HIP gfx103x 8
     const int hd = head_of_lane(lane);
+#pragma unroll 1
     for (int i = 0; i < CHUNK / WARPS; i += NC) {
         int cc[NC];
         bool all_ok = true;
@@ -714,7 +717,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
-            float pp[NC][16];
+            float pp[NC][G];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -726,8 +729,6 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             }
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
-#pragma unroll
-                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
                 const float sj = reduce12<DPP_>(pp[j], lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
@@ -740,7 +741,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 }
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
-                float part[16];
+                float part[G];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -748,8 +749,6 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                     part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }
-#pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
                 const float s = reduce12<DPP_>(part, lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
             }

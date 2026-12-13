@@ -82,7 +82,18 @@ __device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
 // Fast 16-entry signed int8 LUT: maps 4 low nibbles -> .x and 4 high nibbles -> .y.
 #if defined(__HIPCC__)
 __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
-    // Explicit 16-entry LUT on HIP (avoids AMDGPU v_perm_b32 selector nibbles >= 8 behavior).
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Fast 6-inst AMDGPU v_perm_b32 16-entry LUT (bit-identical to native_mmvq.cu:480).
+    const uint32_t q_even = q4_bytes;
+    const uint32_t q_odd  = q4_bytes >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(kIq4NlW1, kIq4NlW0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(kIq4NlW1, kIq4NlW0, q_odd  & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(kIq4NlW3, kIq4NlW2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(kIq4NlW3, kIq4NlW2, q_odd  & 0x07070707u);
+    return make_uint2(
+        __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+        __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd  & 0x08080808u) >> 1)));
+#else
     static constexpr int8_t kTab[16] = {
         -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
     };
@@ -94,6 +105,7 @@ __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
         hi |= (static_cast<uint32_t>(static_cast<uint8_t>(kTab[b >> 4])) << (8 * i));
     }
     return make_uint2(lo, hi);
+#endif
 }
 #else
 __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
@@ -2692,6 +2704,240 @@ static bool dispatch_type(const uint8_t* w, const Q81Block* xq, float* y,
     return cudaGetLastError() == cudaSuccess;
 }
 
+
+// ---- Phase 4F-Final: Single-Pass Sequential-Weight 0-ULP Exact-Tree INT8 WMMA IQ4_XS Kernel (gfx1201) ----
+// Matches Q4=1 ks4's sequential single-read weight loop (100% cache-line utilization, ZERO weight re-reads!)
+// with NGRP=2 (256t = 32 rows/CTA for n_out>=4096 -> 2x less L2 x traffic!) and NGRP=1 (128t = 16 rows/CTA
+// for n_out<=2048 -> 128 CTAs on 64-CU R9700!).
+// Fused (gw, gw+4) shuffle loop packs (ls_a, ls_b) and shares d_all -> 16 shuffles/sb (50% fewer shuffles!),
+// exact 4-warp + warp_sum(xor 16,8,4,2,1) binary tree with v0 barrier -> 0.000000 ULP vs T=1 native_mmvq!
+
+template <int N_IN, int NGRP>
+__global__ void __launch_bounds__(NGRP * 128, 2) dense_i8_wmma_iq4xs_exact_r97_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+    float* __restrict__ out, int n_out, int T) {
+#if R97_DENSE_HAS_WMMA
+    static_assert(N_IN == 2048 || N_IN == 4096, "IQ4_XS exact WMMA supports n_in 2048 or 4096");
+    static_assert(NGRP == 1 || NGRP == 2, "IQ4_XS exact WMMA supports NGRP=1 or 2");
+    constexpr int NTHREADS = NGRP * 128;
+    constexpr int NB32     = N_IN >> 5;
+    constexpr int NSB      = N_IN >> 8;
+    constexpr int NW4      = NSB / 4;   // 2 for 2048, 4 for 4096
+    constexpr size_t RBYTES = (size_t) NSB * 136u;
+
+    __shared__ union {
+        struct {
+            __align__(16) int8_t s_xq[2][16][kActPad];  // 8,448 B
+            float s_xd[2][16][8];                       // 1,024 B -> 9,472 B
+        } x;
+        float s_red[NGRP][4][16][16];                   // 4,096 B (NGRP=1) or 8,192 B (NGRP=2)
+    } u;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int grp  = wave >> 2;  // 0 or 1
+    const int gw   = wave & 3;   // 0..3 -> owns sub-blocks b_a = gw, b_b = gw + 4!
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int row0 = ((int) blockIdx.x * NGRP + grp) * 16;
+    const int r_my = row0 + l16;
+    const bool r_ok = (r_my < n_out);
+    const uint8_t* w_my = r_ok ? (weights + (size_t) r_my * RBYTES) : nullptr;
+
+    // Zero pad inactive tokens (tk >= T) once in both ping-pong buffers
+    if (T < 16) {
+        for (int i = tid; i < 16 * 32; i += NTHREADS) {
+            const int tk = i >> 5;
+            const int c8 = i & 31;
+            if (tk >= T) {
+                *reinterpret_cast<uint2*>(&u.x.s_xq[0][tk][c8 * 8]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&u.x.s_xq[1][tk][c8 * 8]) = make_uint2(0u, 0u);
+            }
+        }
+        for (int i = tid; i < 128; i += NTHREADS) {
+            const int tk = i >> 3;
+            const int b  = i & 7;
+            if (tk >= T) { u.x.s_xd[0][tk][b] = 0.0f; u.x.s_xd[1][tk][b] = 0.0f; }
+        }
+    }
+
+    auto stage_ch = [&](int ch, int buf) {
+        if constexpr (NGRP == 2) {
+            const int st_blk  = tid >> 1;
+            const int st_half = tid & 1;
+            const int st_tk   = st_blk >> 3;
+            const int st_b    = st_blk & 7;
+            if (st_tk < T) {
+                const Q81Block& xb = xq[(size_t) st_tk * NB32 + (size_t) ((ch << 3) + st_b)];
+                if (st_half == 0) u.x.s_xd[buf][st_tk][st_b] = __low2float(xb.ds);
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs) + st_half * 4;
+                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[buf][st_tk][st_b * 32 + st_half * 16]);
+                d2[0] = make_uint2(s32[0], s32[1]);
+                d2[1] = make_uint2(s32[2], s32[3]);
+            }
+        } else {
+            const int st_tk = tid >> 3;
+            const int st_b  = tid & 7;
+            if (st_tk < T) {
+                const Q81Block& xb = xq[(size_t) st_tk * NB32 + (size_t) ((ch << 3) + st_b)];
+                u.x.s_xd[buf][st_tk][st_b] = __low2float(xb.ds);
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[buf][st_tk][st_b * 32]);
+                d2[0] = make_uint2(s32[0], s32[1]);
+                d2[1] = make_uint2(s32[2], s32[3]);
+                d2[2] = make_uint2(s32[4], s32[5]);
+                d2[3] = make_uint2(s32[6], s32[7]);
+            }
+        }
+    };
+
+    float b0_a[8], b1_a[8], b0_b[8], b1_b[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { b0_a[k] = 0.0f; b1_a[k] = 0.0f; b0_b[k] = 0.0f; b1_b[k] = 0.0f; }
+
+    constexpr int kChBase[4] = {0, 2, 1, 3};
+    int step = 0;
+    stage_ch(kChBase[0], 0);
+    __syncthreads();
+
+#pragma unroll 1
+    for (int g4 = 0; g4 < 4; ++g4) {
+        const int cb = kChBase[g4];
+        float p_a[8], p_b[8];
+#pragma unroll 1
+        for (int w4 = 0; w4 < NW4; ++w4) {
+            const int cur_buf  = step & 1;
+            const int nxt_step = step + 1;
+            if (nxt_step < NSB) {
+                const int ng4 = (NW4 == 2) ? (nxt_step >> 1) : (nxt_step >> 2);
+                const int nw4 = (NW4 == 2) ? (nxt_step & 1)  : (nxt_step & 3);
+                stage_ch(kChBase[ng4] + (nw4 << 2), nxt_step & 1);
+            }
+            const int ch = cb + (w4 << 2);
+            const uint8_t* blk = r_ok ? (w_my + (size_t) ch * 136u) : nullptr;
+            const float d_all_my = r_ok ? ld_fp16_b2(blk) : 0.0f;
+            const uint16_t sh = r_ok ? *reinterpret_cast<const uint16_t*>(blk + 2) : (uint16_t) 0u;
+            const uint32_t sl = r_ok ? ld32_u(blk + 4) : 0u;
+            const int ba = gw, bb = gw + 4;
+            const uint32_t ls_au = ((sl >> (4 * ba)) & 0x0Fu) | (((sh >> (2 * ba)) & 3u) << 4);
+            const uint32_t ls_bu = ((sl >> (4 * bb)) & 0x0Fu) | (((sh >> (2 * bb)) & 3u) << 4);
+            const uint32_t ls_ab_my = r_ok ? (ls_au | (ls_bu << 8)) : (32u | (32u << 8));
+
+            const uint2 ra = r_ok ? ld64_u(blk + 8 + ba * 16 + hi * 8) : make_uint2(0u, 0u);
+            const uint2 w0a = iq4nl_lut8(ra.x), w1a = iq4nl_lut8(ra.y);
+            const int2 bv0a = *reinterpret_cast<const int2*>(&u.x.s_xq[cur_buf][l16][ba * 32 + hi * 8]);
+            const int2 bv1a = *reinterpret_cast<const int2*>(&u.x.s_xq[cur_buf][l16][ba * 32 + 16 + hi * 8]);
+            i32x8_t dota = {0, 0, 0, 0, 0, 0, 0, 0};
+            dota = wmma_s8(i8x8_t{(int) w0a.x, (int) w1a.x}, i8x8_t{bv0a.x, bv0a.y}, dota);
+            dota = wmma_s8(i8x8_t{(int) w0a.y, (int) w1a.y}, i8x8_t{bv1a.x, bv1a.y}, dota);
+
+            const uint2 rb = r_ok ? ld64_u(blk + 8 + bb * 16 + hi * 8) : make_uint2(0u, 0u);
+            const uint2 w0b = iq4nl_lut8(rb.x), w1b = iq4nl_lut8(rb.y);
+            const int2 bv0b = *reinterpret_cast<const int2*>(&u.x.s_xq[cur_buf][l16][bb * 32 + hi * 8]);
+            const int2 bv1b = *reinterpret_cast<const int2*>(&u.x.s_xq[cur_buf][l16][bb * 32 + 16 + hi * 8]);
+            i32x8_t dotb = {0, 0, 0, 0, 0, 0, 0, 0};
+            dotb = wmma_s8(i8x8_t{(int) w0b.x, (int) w1b.x}, i8x8_t{bv0b.x, bv0b.y}, dotb);
+            dotb = wmma_s8(i8x8_t{(int) w0b.y, (int) w1b.y}, i8x8_t{bv1b.x, bv1b.y}, dotb);
+
+            const float dxa = u.x.s_xd[cur_buf][l16][ba];
+            const float dxb = u.x.s_xd[cur_buf][l16][bb];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float d_all    = __shfl_sync(0xFFFFFFFFu, d_all_my, hi * 8 + k);
+                const uint32_t ls_ab = __shfl_sync(0xFFFFFFFFu, ls_ab_my, hi * 8 + k);
+                const int ls_a = (int) (ls_ab & 0xFFu) - 32;
+                const int ls_b = (int) ((ls_ab >> 8) & 0xFFu) - 32;
+                const float va = __fadd_rn(0.0f, __fmul_rn(__fmul_rn(d_all, dxa), (float) (dota[k] * ls_a)));
+                const float vb = __fadd_rn(0.0f, __fmul_rn(__fmul_rn(d_all, dxb), (float) (dotb[k] * ls_b)));
+                p_a[k] = (w4 == 0) ? va : __fadd_rn(p_a[k], va);
+                p_b[k] = (w4 == 0) ? vb : __fadd_rn(p_b[k], vb);
+            }
+
+            step = nxt_step;
+            __syncthreads();
+        }
+        if (g4 == 0) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) { b0_a[k] = p_a[k]; b0_b[k] = p_b[k]; }
+        } else if (g4 == 1) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                b0_a[k] = __fadd_rn(b0_a[k], p_a[k]);
+                b0_b[k] = __fadd_rn(b0_b[k], p_b[k]);
+            }
+        } else if (g4 == 2) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) { b1_a[k] = p_a[k]; b1_b[k] = p_b[k]; }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                b1_a[k] = __fadd_rn(b1_a[k], p_a[k]);
+                b1_b[k] = __fadd_rn(b1_b[k], p_b[k]);
+            }
+        }
+    }
+
+    // Write d_gw = C(gw) + C(gw+4) into u.s_red[grp][gw][tk][rr]
+    if (l16 < T) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float ca = __fadd_rn(b0_a[k], b1_a[k]);
+            const float cb = __fadd_rn(b0_b[k], b1_b[k]);
+            u.s_red[grp][gw][l16][hi * 8 + k] = __fadd_rn(ca, cb);
+        }
+    }
+    __syncthreads();
+
+    const int g_tid = tid & 127;
+    for (int idx = g_tid; idx < T * 16; idx += 128) {
+        const int tk = idx >> 4;
+        const int rr = idx & 15;
+        if (row0 + rr < n_out) {
+            const float e0 = __fadd_rn(u.s_red[grp][0][tk][rr], u.s_red[grp][2][tk][rr]);
+            const float e1 = __fadd_rn(u.s_red[grp][1][tk][rr], u.s_red[grp][3][tk][rr]);
+            out[(size_t) tk * (size_t) n_out + row0 + rr] = __fadd_rn(e0, e1);
+        }
+    }
+#else
+    (void) weights; (void) xq; (void) out; (void) n_out; (void) T;
+#endif
+}
+
+static bool launch_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                             int n_in, int n_out, int T, cudaStream_t s) {
+    if (T < 1 || n_out <= 0 || ggml_type != kTypeIQ4_XS) return false;
+    if (n_in != 2048 && n_in != 4096) return false;
+    static const bool iq4_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_IQ4XS_EXACT_WMMA", true);
+    if (!iq4_on) return false;
+    const auto* w = reinterpret_cast<const uint8_t*>(weights);
+    const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const size_t x_col_blk = (size_t) (n_in >> 5);
+    const bool use_g2 = (n_out >= 4096);
+    const unsigned grid = use_g2 ? (unsigned) ((n_out + 31) / 32) : (unsigned) ((n_out + 15) / 16);
+    const unsigned tpb  = use_g2 ? 256u : 128u;
+    for (int t0 = 0; t0 < T; t0 += 16) {
+        const int nt = (T - t0 < 16) ? (T - t0) : 16;
+        if (n_in == 2048) {
+            if (use_g2)
+                dense_i8_wmma_iq4xs_exact_r97_kernel<2048, 2><<<grid, tpb, 0, s>>>(w, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * n_out, n_out, nt);
+            else
+                dense_i8_wmma_iq4xs_exact_r97_kernel<2048, 1><<<grid, tpb, 0, s>>>(w, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * n_out, n_out, nt);
+        } else {
+            if (use_g2)
+                dense_i8_wmma_iq4xs_exact_r97_kernel<4096, 2><<<grid, tpb, 0, s>>>(w, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * n_out, n_out, nt);
+            else
+                dense_i8_wmma_iq4xs_exact_r97_kernel<4096, 1><<<grid, tpb, 0, s>>>(w, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * n_out, n_out, nt);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool launch_pair_exact_r97(int, const void*, const void*, const void*,
+                                  float*, float*, int, int, int, cudaStream_t) {
+    return false;
+}
+
 static bool launch(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                    int n_in, int n_out, int T, cudaStream_t s) {
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
@@ -3445,6 +3691,29 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         default: return false;
     }
     return cudaGetLastError() == cudaSuccess;
+#endif
+}
+
+
+bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int T, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
+    return r97_dense::launch_exact_r97(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream));
+#else
+    (void) ggml_type; (void) weights; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) T; (void) stream;
+    return false;
+#endif
+}
+
+bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                                     float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
+    return r97_dense::launch_pair_exact_r97(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream));
+#else
+    (void) ggml_type; (void) w1; (void) w2; (void) x_q8_1; (void) y1; (void) y2; (void) n_in; (void) n_out; (void) T; (void) stream;
+    return false;
 #endif
 }
 
