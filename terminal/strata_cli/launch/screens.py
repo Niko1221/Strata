@@ -1310,7 +1310,7 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
-        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card()
+        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
         items = [Item(["No pictures"], key="off")]
         if self.supported and self.not_on_card:              # T14: an Intel Arc card starts text-only for now: do not offer what does not work
             items.append(Item([Cell("Yes, read pictures: not available on Intel Arc cards yet", MUTE)], key="on", enabled=False))
