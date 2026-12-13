@@ -24971,30 +24971,40 @@ int main(int argc, char** argv) {
                 int mtp_got = 0;
                 int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
                 float   mtp_p4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                bool hm_skipped_mtp = false;
                 if (srv_hybrid_mtp) {
                     static const int hm_steps = [] {
                         const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_STEPS");
-                        return (e && e[0]) ? std::clamp(std::atoi(e), 1, 7) : 6;
+                        return (e && e[0]) ? std::clamp(std::atoi(e), 1, 7) : 4;
                     }();
                     static const float hm_min_p = [] {
                         const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_MIN_P");
                         return (e && e[0]) ? std::clamp((float) std::atof(e), 0.0f, 0.95f) : 0.22f;
                     }();
-                    static const bool hm_conc = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_CONCURRENT", false);
-                    int32_t mdd[16] = {};
-                    float   mpp[16] = {};
-                    mtp.set_max_drafts(hm_steps);
-                    if (hm_conc) {
-                        if (tp == nullptr || !df2.draft_launch(tp, a_ + 1, p, outv[(size_t) a_], err)) return false;
-                        if (!mtp.draft_long(a_ + 1, outv.data(), p, a_, mdd, err, mpp, hm_min_p, &mtp_got)) return false;
-                        if (!df2.draft_finish(dd, pp, err)) return false;
+                    static const float hm_gate_r1 = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_GATE_R1");
+                        return (e && e[0]) ? std::clamp((float) std::atof(e), 0.0f, 1.01f) : 0.92f;
+                    }();
+                    static const float hm_gate_r3 = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_GATE_R3");
+                        return (e && e[0]) ? std::clamp((float) std::atof(e), 0.0f, 1.01f) : 0.65f;
+                    }();
+                    // Sequential keeps each 55 MiB Q4_0 draft head hot in R9700's 64 MiB L3 Infinity Cache;
+                    // gate skips MTP drafting (only catching up KV via fast prefill) when DFlash2 is already dead-certain.
+                    if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                    const float df2_r1 = pp[0];
+                    const float df2_r3 = pp[0] * pp[1] * pp[2];
+                    if (df2_r1 >= hm_gate_r1 && df2_r3 >= hm_gate_r3) {
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a_ + 1, p, err, true)) return false;
+                        hm_skipped_mtp = true;
                     } else {
-                        // Sequential keeps each 55 MiB Q4_0 draft head hot in R9700's 64 MiB L3 Infinity Cache
-                        if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                        int32_t mdd[16] = {};
+                        float   mpp[16] = {};
+                        mtp.set_max_drafts(hm_steps);
                         if (!mtp.draft_long(a_ + 1, outv.data(), p, a_, mdd, err, mpp, hm_min_p, &mtp_got)) return false;
+                        mtp_got = std::min(mtp_got, strata::core::MtpDrafter::kTop4MaxSteps);
+                        for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
                     }
-                    mtp_got = std::min(mtp_got, strata::core::MtpDrafter::kTop4MaxSteps);
-                    for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
                 } else {
                     if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 }
@@ -25007,12 +25017,43 @@ int main(int argc, char** argv) {
                     strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16);
                     srv_have_tree = (srv_tree16.T >= 2);
                 }
-                if (srv_hybrid_mtp && srv_have_tree && mtp_got > 0) {
-                    strata::core::r9700_merge_mtp_top4_tree32(srv_tree16, mtp_got, mtp_t4, mtp_p4, p > 4096);
+                if (srv_hybrid_mtp && srv_have_tree) {
+                    const int32_t df2_d1_top = (srv_tree16.T > 1) ? srv_tree16.tok[1] : -1;
+                    if (mtp_got > 0) {
+                        strata::core::r9700_merge_mtp_top4_tree32(srv_tree16, mtp_got, mtp_t4, mtp_p4, p > 4096);
+                        // If MTP disagreed with DFlash2 at depth 1 and ran <= 4 steps, extend MTP's fork to d7 via 1 fast DF2 overlap!
+                        if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP_FORK_EXT", true) &&
+                            mtp_got <= 4 && mtp_t4[0] != df2_d1_top && mtp_p4[0] >= 0.25f) {
+                            int32_t fpfx[5];
+                            int fn = 0;
+                            fpfx[fn++] = srv_tree16.tok[0];
+                            int cur_u = 0;
+                            for (int j = 0; j < mtp_got && j < 3; ++j) {
+                                int nxt = -1;
+                                for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
+                                    if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == mtp_t4[j * 4]) { nxt = v; break; }
+                                }
+                                if (nxt < 0) break;
+                                fpfx[fn++] = mtp_t4[j * 4];
+                                cur_u = nxt;
+                            }
+                            if (cur_u > 0 && fn >= 2 && fn <= 4 && srv_tree16.reach[cur_u] >= 0.20f) {
+                                const Clock::time_point tb_f0 = Clock::now();
+                                int32_t fdd[strata::core::Dflash2Drafter::kDrafts];
+                                float   fpp[strata::core::Dflash2Drafter::kDrafts];
+                                int fnout = 0;
+                                if (df2.draft_block_overlap(p + (a_ + 1), fpfx, fn, fdd, fpp, fnout, err) && fnout > 0) {
+                                    ++tr_chain2;
+                                    strata::core::r9700_graft_chain_at_node(srv_tree16, cur_u, fdd, fpp, fnout, 0.80f);
+                                }
+                                tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_f0).count();
+                            }
+                        }
+                    }
                     if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP_DF2_EXT", true)) {
                         static const float ext_min_r = [] {
                             const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_EXT_MIN_R");
-                            return (e && e[0]) ? std::clamp((float) std::atof(e), 0.05f, 0.90f) : 0.22f;
+                            return (e && e[0]) ? std::clamp((float) std::atof(e), 0.05f, 0.90f) : 0.24f;
                         }();
                         static const int ext_max_hops = [] {
                             const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_EXT_HOPS");
@@ -25047,9 +25088,11 @@ int main(int argc, char** argv) {
                             tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb2_m0).count();
                         }
                     }
-                    for (int j = 0; j < mtp_got && j < (int) drafts.size(); ++j) {
-                        drafts[(size_t) j] = mtp_t4[j * 4];
-                        dprob[(size_t) j] = mtp_p4[j * 4];
+                    if (!hm_skipped_mtp && mtp_got > 0) {
+                        for (int j = 0; j < mtp_got && j < (int) drafts.size(); ++j) {
+                            drafts[(size_t) j] = mtp_t4[j * 4];
+                            dprob[(size_t) j] = mtp_p4[j * 4];
+                        }
                     }
                 }
                 if (!srv_hybrid_mtp) {
