@@ -199,14 +199,14 @@ class AppArcPath(unittest.TestCase):
                       port=None, host=None, api_key=None, browser=None, check=False, yes=True, move_data=False, set_default_data_dir=False, prepare_pack=None, feed=None)
         with mock.patch.object(setup, "CONTROL", True), mock.patch.object(setup, "_CONTROL_HOME", home), \
                 mock.patch.object(setup, "data_folder_for", lambda a: (data, [])), mock.patch.object(setup, "prepare_pack_only", fake_pack), \
-                mock.patch.object(setup, "shape_engine_fetch", lambda a: fetched.append(dict(setup.SHAPE_ENGINE))), \
+                mock.patch.object(setup, "shape_engine_fetch", lambda a, *, backend: fetched.append((dict(setup.SHAPE_ENGINE), backend))), \
                 mock.patch.object(setup_config, "neutral_profile_if_other_shape", lambda shipped, first, pack, G, say=print: Path(pack) / "expert-profile-4x256.bin"), \
                 mock.patch.object(intel_app, "arc_cards", lambda root="": [dict(A750)]), \
                 mock.patch("strata_cli.launch.adopt.intel_driver", lambda: "i915"), \
                 mock.patch.object(intel_app, "supported_here", lambda platform=None: True), \
                 mock.patch.object(sys, "platform", "linux"):      # the Linux Arc route (Windows only runs the packs QFN-B70 gated)
             self.assertEqual(setup.intel_control_setup(a), 0)
-        self.assertEqual(fetched, [{"shape": "q4_lite", "title": "Qwen4 Rehearsal"}])
+        self.assertEqual(fetched, [({"shape": "q4_lite", "title": "Qwen4 Rehearsal"}, "sycl")])
         cfg = json.loads((home / "strata-q4rehearsal-b-ud-q4_k_xl-q4rehearsal-b.json").read_text(encoding="utf-8"))
         self.assertEqual((cfg["exe"], cfg["backend"], cfg["drafting"], cfg["mtp"]), ("component:strata-q4-lite", "sycl", "off", False))
         self.assertEqual(cfg["shape_title"], "Qwen4 Rehearsal")

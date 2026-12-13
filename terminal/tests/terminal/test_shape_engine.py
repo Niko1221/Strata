@@ -522,6 +522,84 @@ class Update(Base):
             with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
                 self.assertIsNotNone(self.ensure(), v)
 
+    def hip_hardware(self):
+        return {**self.hw, "backend": "hip", "nvidia_driver": None, "cuda_archs": [], "gfx": ["gfx1201"],
+                "gpu_names": ["AMD Radeon AI PRO R9700"], "makes": ["amd", "nvidia"]}
+
+    def publish_hip(self, version, sequence):
+        shutil.rmtree(self.release, ignore_errors=True)
+        (self.release / "shapes").mkdir(parents=True)
+        parent = self.root / f"hip-{version}"
+        src = stub_source(parent, version, text="HIP fixture")
+        (src / "BUILD.json").write_text(json.dumps({"hipblaslt_version": 100500}))
+        for lib in src.glob("*cudart*"):
+            lib.unlink()
+        folder = package_engine.build(src, "hip", version, host_platform(), parent / "built", entry=EXE,
+                                      archs=("gfx1201",), build_id=f"hip-{version}", variant="rx9070", shape=SHAPE)
+        feed_tool.sign_package(folder, self.key)
+        feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
+        feed_tool.build_feed(self.release, key=self.key, sequence=sequence, shapes_dir=self.release / "shapes")
+
+    def test_setup_installs_the_selected_hip_backend_beside_same_version_cuda(self):
+        import setup
+        from argparse import Namespace
+        self.installed("0.1.78", "0.1.79")
+        shape_root = shape_engine.root(SHAPE, self.comp)
+        cuda = {item.root.name: tree(item.root) for item in shape_engine.installed(SHAPE, self.comp)}
+        self.publish_hip("0.1.79", sequence=3)
+
+        def detect(environ=None):
+            selected = (environ or {}).get(ec.ENV_BACKEND, "cuda")
+            return self.hip_hardware() if selected == "hip" else self.hw
+
+        with mock.patch.object(updater, "detect_hardware", side_effect=detect), \
+             mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
+             mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.79")), \
+             mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
+             mock.patch.dict(setup.SHAPE_ENGINE, {"shape": SHAPE, "title": "Qwen4"}, clear=True), \
+             mock.patch.dict(os.environ):
+            os.environ.pop(ec.ENV_BACKEND, None)
+            args = Namespace(feed=self.url)
+            gpu = {"arch": "gfx1201"}
+            first = setup.qwen4_engine_first(args, {"title": "Qwen4"}, gpu, True, [], None, "hip")
+            _, folder, meta, _, _, _ = first
+            self.assertIs(setup.qwen4_engine_result(args, gpu, True, [], None), first)
+            self.assertNotIn(ec.ENV_BACKEND, os.environ)
+
+        self.assertEqual(meta["backend"], "hip")
+        self.assertEqual(folder.name, f"0.1.79-{host_platform()}-hip-rx9070")
+        self.assertEqual({name: tree(shape_root / "engine" / name) for name in cuda}, cuda)
+
+    def test_update_check_remembers_the_backend_of_the_shape_offer(self):
+        self.installed("0.1.81")
+        self.publish_hip("0.1.78", sequence=2)
+        hardware = self.hip_hardware()
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=hardware)
+        self.assertEqual(updater.check(ctx)["shape_engines"], [])
+        with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
+             mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.78")):
+            self.assertIsNotNone(shape_engine.ensure(SHAPE, self.url, components=self.comp, hardware=hardware, emit=lambda _: None))
+        self.publish_hip("0.1.79", sequence=3)
+        row = updater.check(ctx)["shape_engines"][0]
+        self.assertEqual((row["installed"], row["offered"], row["status"]), ("0.1.78", "0.1.79", "available"))
+        cached = ec.cached_offers(self.comp)["shapes"][SHAPE]
+        self.assertEqual((cached["installed"], cached["version"]), ("0.1.78", "0.1.79"))
+
+    def test_shape_ensure_never_falls_back_to_cuda_for_hip(self):
+        from tests.terminal import net_dead
+        self.installed("0.1.79")
+        with net_dead.dead_feed("refused") as dead, mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]):
+            self.assertIsNone(shape_engine.ensure(SHAPE, dead, components=self.comp, hardware=self.hip_hardware(), emit=lambda _: None))
+        self.publish_hip("0.1.79", sequence=2)
+        with mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
+             mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.79")):
+            hip = shape_engine.ensure(SHAPE, self.url, components=self.comp, hardware=self.hip_hardware(), emit=lambda _: None)
+            with net_dead.dead_feed("refused") as dead:
+                kept = shape_engine.ensure(SHAPE, dead, components=self.comp, hardware=self.hip_hardware(), emit=lambda _: None)
+        self.assertIsNotNone(hip)
+        self.assertTrue(hip.parent.name.endswith("-hip-rx9070"))
+        self.assertEqual(kept, hip)
+
     def test_a_newer_package_goes_next_to_the_old_and_the_oldest_beyond_two_goes(self):
         self.publish("0.1.59")
         with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):

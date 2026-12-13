@@ -10087,7 +10087,7 @@ def intel_control_setup(a) -> int:
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component, fetched from the signed feed (strata_control/shape_engine.py)
         SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = fam["shape"], fam.get("title")
-        shape_engine_fetch(a)
+        shape_engine_fetch(a, backend="sycl")
     step(2, "preparing the model for this graphics card")
     pack = data / "packs" / tag.lower()
     if not ((pack / "experts.bin").exists() or ((pack / "index.txt").exists() and (pack / "tokenizer" / "vocab.json").exists())):
@@ -10175,22 +10175,27 @@ def control_engine_step(gpu, vision):
     return llama, eng, meta, [], gpu, "none"
 
 
-def shape_engine_fetch(a):
+def shape_engine_fetch(a, *, backend: str | None = None):
     """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
     once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
-    from strata_control import engine_component as EC, shape_engine
+    from strata_control import engine_component as EC, shape_engine, updater
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
     from strata_cli import update_cmd
     source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
+    # Use the hardware Setup selected, retaining an explicit STRATA_ENGINE_BACKEND override.
+    env = dict(os.environ)
+    if backend and not env.get(EC.ENV_BACKEND):
+        env[EC.ENV_BACKEND] = backend
+    hardware = updater.detect_hardware(environ=env)
     lines: list[str] = []                                            # #7119: what ensure said; the last one is why it stopped
 
     def emit(m):
         lines.append(str(m))
         say("  " + m)
 
-    exe = shape_engine.ensure(shape, source, emit=emit, title=title)
+    exe = shape_engine.ensure(shape, source, hardware=hardware, emit=emit, title=title)
     if exe is None:
         if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
             warn(shape_engine.WORDS["setup_skip"].format(model=name))
@@ -10206,7 +10211,7 @@ def shape_engine_fetch(a):
             why = f"{why} {hand}".strip()
         fail(shape_engine.WORDS["setup_failed"].format(model=name),
              shape_engine.WORDS["setup_failed_why"].format(why=why) if why else shape_engine.WORDS["setup_failed_hint"])
-    found = shape_engine.find(shape, full=False, title=title)
+    found = shape_engine.find(shape, backend=hardware.get("backend") or "cpu", full=False, title=title)
     ok(shape_engine.WORDS["setup_ok"].format(model=name, version=found.version, folder=found.root))
     return found
 
@@ -10300,7 +10305,8 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
                 lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
                 return llama, eng, meta, lib_dirs, gpu, "none"
-    found = shape_engine_fetch(a)
+    backend = "sycl" if getattr(a, "backend", None) == "sycl" else "hip" if hip else "cuda"
+    found = shape_engine_fetch(a, backend=backend)
     if found is None:
         return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
     eng, meta = Path(found.root), {"version": found.version, "backend": found.backend, "source": "local", "shape": shape}
