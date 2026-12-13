@@ -68,7 +68,7 @@ int main() {
         reinterpret_cast<uintptr_t>(out_mapped)&15u, reinterpret_cast<uintptr_t>(out_device)&15u,
         N&3, strata::kernels::native_moe_combine_hits_supported(mapped,shared,out_mapped,N,K,8));
     if (!strata::kernels::native_moe_combine_hits_supported(mapped,shared,out_mapped,N,K,8)) {
-        std::fprintf(stderr,"compiled geometry does not admit mapped combine: K=%d N=%d\\n",K,N);
+        std::fprintf(stderr,"compiled geometry does not admit mapped combine: K=%d N=%d\n",K,N);
         return 3;
     }
     int cases=0;
