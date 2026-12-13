@@ -65,10 +65,15 @@ int main() {
         const size_t part_bytes=size_t(tokens)*K*N*sizeof(float);
         const size_t out_bytes=size_t(tokens)*N*sizeof(float);
         CK(cudaMemcpyAsync(parts,mapped,part_bytes,cudaMemcpyDeviceToDevice,stream));
-        CK(strata::kernels::native_moe_combine_multi_hits_added(
-            mapped,hits,dst,n_dst,weights,shared,out_mapped,N,K,tokens,stream));
-        CK(strata::kernels::native_moe_combine_multi_hits_added(
-            parts,hits,dst,n_dst,weights,shared,out_device,N,K,tokens,stream));
+        try {
+            strata::kernels::native_moe_combine_multi_hits_added(
+                mapped,hits,dst,n_dst,weights,shared,out_mapped,N,K,tokens,stream);
+            strata::kernels::native_moe_combine_multi_hits_added(
+                parts,hits,dst,n_dst,weights,shared,out_device,N,K,tokens,stream);
+        } catch(const std::exception& e) {
+            std::fprintf(stderr,"native combine: %s\\n",e.what());
+            return 1;
+        }
         std::vector<float> a(size_t(tokens)*N),b(size_t(tokens)*N);
         CK(cudaMemcpyAsync(a.data(),out_mapped,out_bytes,cudaMemcpyDeviceToHost,stream));
         CK(cudaMemcpyAsync(b.data(),out_device,out_bytes,cudaMemcpyDeviceToHost,stream));
