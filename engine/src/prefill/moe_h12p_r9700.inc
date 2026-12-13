@@ -26,7 +26,7 @@ __device__ __forceinline__ nh12_h8 nh12_ld(const _Float16* p) {
 }
 
 // ---- 1. RDNA 4 Phase 9 2-CTA/CU 128x128 FP16 WMMA fused MoE kernel ----
-template <int WT, bool GU, bool D16 = false>
+template <int WT, bool GU, bool D16 = false, bool EXACT_UNPACK = false>
 __global__ void __launch_bounds__(NW_THREADS)
 native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                         const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
@@ -44,7 +44,7 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
     constexpr int NTH = NW_THREADS;
     __shared__ __align__(32) _Float16 wt[NW_ROWS][WT_LD];
     __shared__ __align__(32) _Float16 bt[TP][BT_LD];
-    constexpr bool HG = STRATA_NH_HGRID && grid_bytes(WT) > 0 && grid_bytes(WT) <= 2048;
+    constexpr bool HG = !EXACT_UNPACK && STRATA_NH_HGRID && grid_bytes(WT) > 0 && grid_bytes(WT) <= 2048;
     __shared__ __align__(16) uint8_t sgrid[HG ? 2 * GB : GB];
     constexpr bool SS = HG && sign_entries(WT) == 256;
     constexpr int SGN = SS ? 8 : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
@@ -132,6 +132,29 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
         };
         auto sub = [&](int s) { return GU256 ? 2 * (s & 3) + uj : uj; };
         auto decode_reg = [&](const uint32_t (&raw)[raw_words(WT)], uint32_t (&hw)[16]) {
+            if constexpr (EXACT_UNPACK) {
+                uint32_t q[8];
+                float s0, s1;
+                convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
+                const float mn = has_min(WT) ? s1 : 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float sc = (K16 && k >= 4) ? s1 : s0;
+                    const uint32_t u = q[k];
+                    const float f0 = (float) (int8_t) (u & 0xffu);
+                    const float f1 = (float) (int8_t) ((u >> 8) & 0xffu);
+                    const float f2 = (float) (int8_t) ((u >> 16) & 0xffu);
+                    const float f3 = (float) (int8_t) ((u >> 24) & 0xffu);
+                    if constexpr (has_min(WT)) {
+                        hw[2 * k]     = nh_pack(f0 * sc + mn, f1 * sc + mn);
+                        hw[2 * k + 1] = nh_pack(f2 * sc + mn, f3 * sc + mn);
+                    } else {
+                        hw[2 * k]     = nh_pack(f0 * sc, f1 * sc);
+                        hw[2 * k + 1] = nh_pack(f2 * sc, f3 * sc);
+                    }
+                }
+                return;
+            }
             if constexpr (HG || (STRATA_NH_Q2FAST && WT == T_Q2_0)) {
                 nh_put_fast<WT, SS>(raw, sgrid, ssign, hw);
                 return;
@@ -297,7 +320,7 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 const float gt = acc[mt][nt][2 * j], up = acc[mt][nt][2 * j + 1];
-                                const float v = __fdividef(gt * up, 1.0f + __expf(-gt));
+                                const float v = EXACT_UNPACK ? (gt / (1.0f + __expf(-gt)) * up) : __fdividef(gt * up, 1.0f + __expf(-gt));
                                 hv[j] = fminf(fmaxf(v, -65504.0f), 65504.0f);
                             }
                             const uint2 pk = make_uint2(nh_pack(hv[0], hv[1]), nh_pack(hv[2], hv[3]));

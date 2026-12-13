@@ -9,6 +9,7 @@
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/r9700_q4_pf.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #endif
@@ -6012,8 +6013,111 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+#if defined(__HIPCC__)
+namespace {
+template <int TY>
+__device__ __forceinline__ void dq_one_f16_r9700(const void* __restrict__ vx, int64_t ibs, __half* __restrict__ y,
+                                                 int lane, const uint32_t* __restrict__ s_iq3s) {
+    if constexpr (TY == 21) {
+        const block_iq3_s* x = (const block_iq3_s*) vx;
+        const int il = lane >> 3, ib = lane & 7;
+        const uint8_t* qs = x[ibs].qs + 8 * ib;
+        const uint32_t g1w = s_iq3s[qs[2 * il + 0] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 256)];
+        const uint32_t g2w = s_iq3s[qs[2 * il + 1] | ((x[ibs].qh[ib] << (7 - 2 * il)) & 256)];
+        const float d = (float) x[ibs].d * (1 + 2 * ((x[ibs].scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
+        const uint8_t signs = x[ibs].signs[4 * ib + il];
+        __half out[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t b1 = (uint8_t) ((g1w >> (8 * j)) & 0xffu);
+            const uint8_t b2 = (uint8_t) ((g2w >> (8 * j)) & 0xffu);
+            out[j + 0] = cvt<__half>(d * b1 * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f));
+            out[j + 4] = cvt<__half>(d * b2 * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+        }
+        *reinterpret_cast<uint4*>(y + 32 * ib + 8 * il) = *reinterpret_cast<const uint4*>(out);
+    } else {
+        dq_dispatch<__half>(TY, vx, ibs, y, lane);
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(256)
+dequant_flat_f16_r9700_kernel(const void* __restrict__ vx, __half* __restrict__ y, int64_t n_sb) {
+    __shared__ uint32_t s_iq3s[TY == 21 ? 512 : 1];
+    if constexpr (TY == 21) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
+    const int64_t ibs = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (ibs >= n_sb) return;
+    dq_one_f16_r9700<TY>(vx, ibs, y + ibs * QK_K, threadIdx.x & 31, s_iq3s);
+}
+
+template <int TY>
+__global__ void __launch_bounds__(256)
+dequant_gu_f16_r9700_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                            int64_t per_row, int64_t n_sb, __half* __restrict__ y) {
+    __shared__ uint32_t s_iq3s[TY == 21 ? 512 : 1];
+    if constexpr (TY == 21) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
+    const int64_t i = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (i >= n_sb) return;
+    const int parity = blockIdx.y;
+    const int64_t r = i / per_row, c = i % per_row;
+    __half* dst = y + ((2 * r + parity) * per_row + c) * QK_K;
+    dq_one_f16_r9700<TY>(parity ? up : gate, i, dst, threadIdx.x & 31, s_iq3s);
+}
+
+bool launch_dequant_flat_f16_r9700(int t, const void* src, int64_t n_sb, __half* dst, cudaStream_t st) {
+    const unsigned grid = (unsigned) ((n_sb + 7) / 8);
+    switch (t) {
+        case 16: dequant_flat_f16_r9700_kernel<16><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 17: dequant_flat_f16_r9700_kernel<17><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 18: dequant_flat_f16_r9700_kernel<18><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 21: dequant_flat_f16_r9700_kernel<21><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 22: dequant_flat_f16_r9700_kernel<22><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 29: dequant_flat_f16_r9700_kernel<29><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 12: dequant_flat_f16_r9700_kernel<12><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 13: dequant_flat_f16_r9700_kernel<13><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 14: dequant_flat_f16_r9700_kernel<14><<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        case 8:  dequant_flat_f16_r9700_kernel<8> <<<grid, 256, 0, st>>>(src, dst, n_sb); return true;
+        default: return false;
+    }
+}
+
+bool launch_dequant_gu_f16_r9700(int t, const void* gate, const void* up, int64_t per_row, int64_t n_sb, __half* dst, cudaStream_t st) {
+    const dim3 grid((unsigned) ((n_sb + 7) / 8), 2);
+    switch (t) {
+        case 16: dequant_gu_f16_r9700_kernel<16><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 17: dequant_gu_f16_r9700_kernel<17><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 18: dequant_gu_f16_r9700_kernel<18><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 21: dequant_gu_f16_r9700_kernel<21><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 22: dequant_gu_f16_r9700_kernel<22><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 29: dequant_gu_f16_r9700_kernel<29><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 12: dequant_gu_f16_r9700_kernel<12><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 13: dequant_gu_f16_r9700_kernel<13><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 14: dequant_gu_f16_r9700_kernel<14><<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        case 8:  dequant_gu_f16_r9700_kernel<8> <<<grid, 256, 0, st>>>(gate, up, per_row, n_sb, dst); return true;
+        default: return false;
+    }
+}
+}  // namespace
+#endif
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+#if defined(__HIPCC__)
+    static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
+    if (scale == nullptr && r97_dq && strata::core::r9700_pf_active() &&
+        launch_dequant_flat_f16_r9700(t, src, n / 256, (__half*) dst, (cudaStream_t) stream)) {
+        check("iq_dequant_f16");
+        return;
+    }
+#endif
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -6048,6 +6152,14 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
+#if defined(__HIPCC__)
+    static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
+    if (tail == nullptr && r97_dq && strata::core::r9700_pf_active() &&
+        launch_dequant_gu_f16_r9700(t, gate, up, per_row, n_ff * per_row, (__half*) dst, (cudaStream_t) stream)) {
+        check("iq_dequant_gu_f16");
+        return;
+    }
+#endif
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");

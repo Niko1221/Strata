@@ -3826,8 +3826,12 @@ bool tq_hip_requested();   // (STRATA_PF_FUSED_TQ on HIP: below)
 bool tq_hip_device(const DevInfo& d);   // (the trellis instances on this device: gfx12, gfx1151 by its own rule; below)
 bool q8gu_hip_requested();   // (STRATA_PF_FUSED_Q8GU on HIP: below)
 bool q6k_hip_requested();    // (STRATA_PF_FUSED_Q6K on HIP: below)
+bool r9700_exact_moe_on() {
+    return strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MOE", false);
+}
 bool r9700_fused_moe_on() {
-    return strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_MOE", true);
+    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_MOE", true)) ||
+           r9700_exact_moe_on();
 }
 bool r9700_w12p_wanted() {
     return r9700_fused_moe_on() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W12P", false);
@@ -4635,7 +4639,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
+            const bool exact_moe = r9700_exact_moe_on() ||
+                (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UNPACK", false));
+            const bool d16_h = g_dm16_want && !exact_moe;
             g_dm16_used = d16_h;
             static const bool bk32_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_BK32", true);
             static const bool t64_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_T64", false);
@@ -4643,9 +4649,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t t64_gu_items = tiles * (GU_ROWS_N / NW_ROWS);
             const int64_t t64_d_items = tiles * (D_ROWS_N / NW_ROWS);
 #define STRATA_NH12_GU(T) do { \
-    if (dirb_on) native_h12p_dirb_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    if (exact_moe) native_h12p_bk32_kernel<T, true, false, true><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (dirb_on) native_h12p_dirb_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
     else if (t64_on && grid_bytes(T) <= 4096) native_h12p_t64_kernel<T, true, false><<<(unsigned) std::min<int64_t>(t64_gu_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
-    else if (bk32_on) native_h12p_bk32_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    else if (bk32_on) native_h12p_bk32_kernel<T, true, false, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
     else native_h12p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
 } while (0)
             switch (g.gu_type) {
@@ -4664,15 +4671,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #undef STRATA_NH12_GU
 #define STRATA_NH12_D(T) do { \
-    if (dirb_on) { \
+    if (exact_moe) { \
+        native_h12p_bk32_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    } else if (dirb_on) { \
         if (d16_h) native_h12p_dirb_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
         else native_h12p_dirb_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
     } else if (t64_on && grid_bytes(T) <= 4096) { \
         if (d16_h) native_h12p_t64_kernel<T, false, true><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
         else native_h12p_t64_kernel<T, false, false><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
     } else if (bk32_on) { \
-        if (d16_h) native_h12p_bk32_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h12p_bk32_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (d16_h) native_h12p_bk32_kernel<T, false, true, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        else native_h12p_bk32_kernel<T, false, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
     } else { \
         if (d16_h) native_h12p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
         else native_h12p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \

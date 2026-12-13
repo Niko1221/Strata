@@ -1332,7 +1332,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if ((K <= 2048 || std::getenv("STRATA_HIPBLASLT_TUNING") != nullptr || strata::core::r9700_pf_fast()) &&
+    if ((K <= 2048 || std::getenv("STRATA_HIPBLASLT_TUNING") != nullptr || (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true))) &&
         try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
@@ -1665,7 +1665,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             // (largest attn_q, 31.5 M) fits it, so cached and uncached are the same GEMM on the same FP16 values (gemm_w16_parity: the engine's scratch,
             // shapes and types, bitwise).  Round0212 item 7: on when the engine says so (set_w16_auto_default: Linux CUDA with batch slots), else off
             // as in v0.2.9.  It takes only VRAM beyond kW16AutoReserve, so a card whose expert cache fills it caches nothing.  =0 turns it off.
+#if defined(__HIPCC__)
+            const bool r97_w16 = strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
+            w16_budget_ = (w16_auto_default_().load() || r97_w16) ? (16ll << 30) : 0;
+#else
             w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+#endif
             w16_reserve_ = kW16AutoReserve;
         }
     }

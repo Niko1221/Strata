@@ -3730,7 +3730,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             const char* e = std::getenv("STRATA_R9700_Q4_PF_SEL_F16");
             return (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
         }();
-        const int sel_f16 = r97_on ? (sel_f16_env >= 0 ? sel_f16_env : (strata::core::r9700_pf_fast(dev) ? 1 : 2)) : 0;
+        const int sel_f16 = r97_on ? (sel_f16_env >= 0 ? sel_f16_env : (strata::core::r9700_pf_fast(dev) ? 1 : 0)) : 0;
         if (sel_f16 == 1) {
             static _Float16* s_pf16 = nullptr;
             static int64_t s_pf16_cap = 0;

@@ -4262,7 +4262,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         check("gr_upmix");
         return true;
     }
-    if (strata::core::r9700_pf_fast(dev) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) {
+    if ((strata::core::r9700_pf_fast(dev) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact(dev) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false))) {
         static const bool upmix_d64 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX_D64", false);
         if (upmix_d64) {
             const dim3 gd64(N / 64, (unsigned) ((T + 63) / 64));
@@ -4319,7 +4319,7 @@ bool pf_fuse_combine_write_on() {
     }();
 #if defined(__HIPCC__)
     if (env >= 0) return env != 0;
-    return strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_COMB_WR", true);
+    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_COMB_WR", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC", false));
 #else
     return env >= 0 ? (env != 0) : is_desktop_sm120();
 #endif
@@ -4542,7 +4542,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 #endif
         }
 #if defined(__HIPCC__)
-        if (env_mode != 0 && strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_CONVW", true)) {
+        if (env_mode != 0 && strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_CONVW", true)) {
             fused_mode = 2;
         }
 #endif
