@@ -811,6 +811,9 @@ def main():
     exit_with_parent()
     lock = lock_folder(a.out) if a.cmd == "fetch" else None
     try:
+        # Falling back to main changes the download URL, not the expected tensor hashes.
+        if table is None:
+            table = pins()
         resolve_repo()
         inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only, table)
     except netpolicy.NetFailure as e:                # the server did not answer, or no connection: one plain sentence, not a traceback
