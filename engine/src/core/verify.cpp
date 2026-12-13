@@ -3784,6 +3784,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+        bool zero_copy_combine_used = false;
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -3933,6 +3934,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            zero_copy_combine_used = zc_here;
             if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
@@ -3957,7 +3959,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_moe_combine_multi_hits_added(parts_out, hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                                     shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
-                if (zc_here) strata::core::pr9539_diag::note_zero_copy_combine((uint64_t)n);
+                if (zero_copy_combine_used) strata::core::pr9539_diag::note_zero_copy_combine((uint64_t)n);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
