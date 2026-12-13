@@ -12758,10 +12758,10 @@ def qwen4_draft_fresh(paths: dict, output: Path, strata: Path) -> bool:
 
 
 def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
-    """Keep the runtime and its source marker together until the replacement is complete."""
+    """Convert away from the live draft. Publish only generated files, with the marker last."""
     live = paths["mtp_dir"]
     stage = Path(tempfile.mkdtemp(prefix=".mtp-", dir=live.parent))
-    previous = stage.with_suffix(".old")
+    keep_stage = False
     try:
         rt = stage / paths["mtp_rt"].name
         if main:
@@ -12776,18 +12776,38 @@ def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
         run([sys.executable, str(tool), "--strata", str(strata), "--out", str(out)])
         if not all(p.is_file() and p.stat().st_size for p in required):
             raise OSError("incomplete draft conversion")
-        atomic.write_text(stage / qwen4_family.METAL_MTP_SOURCE_FILE, str(strata.resolve()))
-        if live.exists():
-            os.replace(live, previous)
-        try:
+        marker = stage / qwen4_family.METAL_MTP_SOURCE_FILE
+        atomic.write_text(marker, str(strata.resolve()))
+        if not live.exists():
             os.replace(stage, live)
+            return
+
+        # The caller may own other files inside mtp/ or rt/, including the source
+        # of the expert weights. Never replace or recursively remove those folders.
+        paths["mtp_rt"].mkdir(exist_ok=True)
+        undo = []
+        try:
+            for src in [*required, marker]:
+                dst = live / src.relative_to(stage)
+                if dst.is_symlink() or (dst.exists() and not dst.is_file()):
+                    raise OSError(f"not a regular draft output: {dst}")
+                backup = stage / f"old-{len(undo)}" if dst.exists() else None
+                if backup is not None:
+                    os.replace(dst, backup)
+                undo.append((dst, backup))
+                os.replace(src, dst)
         except OSError:
-            if previous.exists():
-                os.replace(previous, live)
+            keep_stage = True  # retain backups if the filesystem also refuses rollback
+            for dst, backup in reversed(undo):
+                if backup is None:
+                    dst.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, dst)
+            keep_stage = False
             raise
-        shutil.rmtree(previous, ignore_errors=True)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if not keep_stage:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:

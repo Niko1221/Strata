@@ -1597,6 +1597,44 @@ class StandaloneMtpSidecar(unittest.TestCase):
                 self.assertEqual(prepare(a), mdir / "rt")
                 self.assertEqual(run.call_count, 4)
 
+    def test_metal_gguf_keeps_inputs_and_unrelated_files_inside_mtp(self):
+        with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd"), \
+             mock.patch.object(setup, "qwen4_metal_tool", return_value="convert.py"):
+            root = Path(sd)
+            mdir = root / "mtp"
+            rt = mdir / "rt"
+            rt.mkdir(parents=True)
+            source = mdir / "my.strata"
+            source.write_bytes(b"experts")
+            (mdir / "notes").write_bytes(b"notes")
+            (rt / "keep").write_bytes(b"keep")
+            def convert(cmd):
+                Path(cmd[cmd.index("--out") + 1]).write_bytes(b"gguf")
+            # Fail publishing the marker after the GGUF replacement, not during conversion.
+            gguf = mdir / qwen4_family.METAL_MTP_GGUF
+            gguf.write_bytes(b"old")
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+            marker.write_bytes(b"previous")
+            replace = os.replace
+            def fail_marker(src, dst):
+                if Path(dst) == marker and Path(src).read_text() != "previous":
+                    raise OSError(errno.ENOSPC, "disk full")
+                replace(src, dst)
+            with mock.patch.object(setup, "run", side_effect=convert), \
+                 mock.patch.object(setup.os, "replace", side_effect=fail_marker):
+                with self.assertRaises(SystemExit):
+                    setup.qwen4_gguf_metal_mtp(ns(), root, root, False, None, [], False, strata_override=source)
+            self.assertEqual(gguf.read_bytes(), b"old")
+            self.assertEqual(marker.read_bytes(), b"previous")
+            with mock.patch.object(setup, "run", side_effect=convert):
+                self.assertEqual(setup.qwen4_gguf_metal_mtp(
+                    ns(), root, root, False, None, [], False, strata_override=source), rt)
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+            self.assertEqual(Path(marker.read_text()), source.resolve())
+            self.assertEqual(source.read_bytes(), b"experts")
+            self.assertEqual((mdir / "notes").read_bytes(), b"notes")
+            self.assertEqual((rt / "keep").read_bytes(), b"keep")
+
     def test_metal_gguf_sidecar_conversion_failure(self):
         with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd", side_effect=OSError("conversion failed")), \
                 mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
