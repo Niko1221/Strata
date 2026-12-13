@@ -3767,21 +3767,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
+                bool gate_quantized = false;
                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                                  (int) (n * NH), (int) HD, cs);
-                    else
-                    for (int t = tb; t < te; ++t) {
-                        if (native_qsa_enabled())
-                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                                  (int) NH, (int) HD, cs);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                    // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
+                    static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
+                    if (!explicit_qil && native_qsa_enabled()
+#ifdef STRATA_WITH_LOOP
+                        && !has_qsa_l
+#endif
+                    ) gate_quantized = strata::kernels::ad102_qsa_gate_quantize(
+                        attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, xq_, n, NH, HD, cs);
+#endif
+                    if (!gate_quantized) {
+                        if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                      (int) (n * NH), (int) HD, cs);
                         else
-                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                        for (int t = tb; t < te; ++t) {
+                            if (native_qsa_enabled())
+                                native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                      (int) NH, (int) HD, cs);
+                            else
+                                qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                        }
                     }
                 }
                 stamp(l, 14, grp);
-                if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (gate_quantized) il_ready = false;
+                else if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)

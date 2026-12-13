@@ -49,6 +49,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "ad102_qsa.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -187,6 +188,22 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// Same expf/fast-math and reduction order as native QSA gate + q8_1.
+// No intermediate FP32 store/reload; each warp still owns one q8_1 block.
+__global__ void ad102_qsa_gate_quant_kernel(const float* a, const float* q, Q81Block* y, int length) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= length) return;
+    const float raw = q[(i / 256) * 512 + 256 + (i % 256)];
+    const float xi = a[i] * (1.0f / (1.0f + expf(-raw)));
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    y[i / Q8K].qs[i % Q8K] = q8_1_quant(xi, d, amax);
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+#endif
 
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
@@ -4459,6 +4476,19 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+bool ad102_qsa_gate_quantize(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream) {
+    if (nh != 16 || hd != 256 || rows < 1 || rows > 6 || rows > STRATA_VERIFY_MAX_T ||
+        !ad102_qsa_enabled()) return false;
+    validate_pointer(a); validate_pointer(q); validate_pointer(dst); validate_stream(stream);
+    const int length = rows * nh * hd;
+    ad102_qsa_gate_quant_kernel<<<(length + QUANT_THREADS - 1) / QUANT_THREADS, QUANT_THREADS, 0,
+                                   static_cast<cudaStream_t>(stream)>>>(a, q, static_cast<Q81Block*>(dst), length);
+    launch_check();
+    return true;
+}
+#endif
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T);
