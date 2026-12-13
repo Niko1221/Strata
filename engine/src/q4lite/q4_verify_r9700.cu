@@ -301,7 +301,7 @@ __global__ void __launch_bounds__(128) k_r97_ver_dense_qp(
 
         const int wrow_base = wave * 16;
         const int a_row = wrow_base + l16;
-#pragma unroll
+#pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int goff = g * 64 + hi * 8;
             r97_i32x8_t d0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -426,7 +426,7 @@ __global__ void __launch_bounds__(128) k_r97_ver_dense_wire(
         __syncwarp();
         const uint8_t* pl = blk + 6;
 
-#pragma unroll
+#pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int goff = g * 64 + hi * 8;
             r97_i32x8_t d0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -653,7 +653,7 @@ __global__ void __launch_bounds__(128) k_r97_ver_moe(
         __syncwarp();
         const uint8_t* pl = blk + 6;
 
-#pragma unroll
+#pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int goff = g * 64 + hi * 8;
             r97_i32x8_t d0 = {0, 0, 0, 0, 0, 0, 0, 0};

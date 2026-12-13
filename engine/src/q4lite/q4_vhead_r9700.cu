@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(128) k_r97_bp_stage1_tc(
         const int a_row_l = wrow_base + l16;
         const uint8_t* pA = &s_hi[a_row_l < lim ? a_row_l : 0][0];
 
-#pragma unroll
+#pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int goff = g * 64 + hi * 8;
             const int hoff = g * 32 + hi * 4;
@@ -610,7 +610,7 @@ __global__ void __launch_bounds__(128) k_r97_bp_draft_scan_tc(
             const int wrow_base = wave * 16;
             const int a_row_l = wrow_base + l16;
             const uint8_t* pA = &s_hi[a_row_l < lim ? a_row_l : 0][0];
-#pragma unroll
+#pragma unroll 1
             for (int g = 0; g < 4; ++g) {
                 const int goff = g * 64 + hi * 8;
                 const int hoff = g * 32 + hi * 4;
