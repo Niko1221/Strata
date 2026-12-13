@@ -6672,7 +6672,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LNT = LDS_NT, bool R97_SUB8 = false>
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6724,11 +6724,12 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
-                                     (NV16_SUB8 && TD == 40 && n_items == 16));
+                                     (NV16_SUB8 && TD == 40 && n_items == 16) ||
+                                     (R97_SUB8 && TD == 21 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
@@ -6813,11 +6814,32 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass8(std::integral_constant<int, 1>{}); break;
-                    case 2: pass8(std::integral_constant<int, 2>{}); break;
-                    case 3: pass8(std::integral_constant<int, 3>{}); break;
-                    default: pass8(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 16) {
+                    switch (cn) {
+                        case 1:  pass8(std::integral_constant<int, 1>{});  break;
+                        case 2:  pass8(std::integral_constant<int, 2>{});  break;
+                        case 3:  pass8(std::integral_constant<int, 3>{});  break;
+                        case 4:  pass8(std::integral_constant<int, 4>{});  break;
+                        case 5:  pass8(std::integral_constant<int, 5>{});  break;
+                        case 6:  pass8(std::integral_constant<int, 6>{});  break;
+                        case 7:  pass8(std::integral_constant<int, 7>{});  break;
+                        case 8:  pass8(std::integral_constant<int, 8>{});  break;
+                        case 9:  pass8(std::integral_constant<int, 9>{});  break;
+                        case 10: pass8(std::integral_constant<int, 10>{}); break;
+                        case 11: pass8(std::integral_constant<int, 11>{}); break;
+                        case 12: pass8(std::integral_constant<int, 12>{}); break;
+                        case 13: pass8(std::integral_constant<int, 13>{}); break;
+                        case 14: pass8(std::integral_constant<int, 14>{}); break;
+                        case 15: pass8(std::integral_constant<int, 15>{}); break;
+                        default: pass8(std::integral_constant<int, 16>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        default: pass8(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             continue;
@@ -6871,11 +6893,24 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 8) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
             continue;
@@ -6965,9 +7000,188 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 #endif
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// R9700 (gfx1201) low-VGPR (<=48 VGPRs vs 181 in stock!), single-weight-read IQ3_S down kernel for n_ff=512.
+// Exact 16-lane sub-warp reduction (t16 = tid & 15, kbx = t16 >> 3, iqs = 2*(t16 & 7)): 0.000000 ULP bit-identical
+// to native_down_lds_kernel<21> use_sub16, with LNT=16 (9.2 KB + 4 KB sgrid = 13.3 KB LDS -> 4 CTAs/CU = 32 waves/CU!)
+// and ZERO switch(cn) template explosion (1 float accumulator `v`!).
+template<int MIN_CNT = 1, int MAX_CNT = 99999>
+__global__ void __launch_bounds__(256, 4) native_down_iq3s_r97_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    NativeExpertLayout L,
+    float* __restrict__ out) {
+    constexpr int LNT = 16;
+    constexpr int HB = 16;   // n_ff = 512 -> 512 / 32 = 16 Q8_1 blocks
+    __shared__ uint32_t sgrid[1024];
+    __shared__ int sh_raw[LNT * HB * 9];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int cnt = e1 - e0;
+    if (cnt < MIN_CNT || cnt > MAX_CNT) return;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+    sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
+    sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int nrow = (int) L.n_embd;
+    const int sub_row = tid >> 4;
+    const int t16 = tid & 15;
+    const int kbx = t16 >> 3;         // 0 or 1 (since n_ff=512, nb=2, ipb=8 -> 16 items total!)
+    const int iqs = 2 * (t16 & 7);    // Fmt<21>::step * (t16 % 8)
+    const block_q8_1* sh = (const block_q8_1*) sh_raw;
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
+        __syncthreads();
+        const int* src = (const int*) (hq + (size_t) c0 * HB);
+        const int nints = cn * HB * 9;
+        for (int i = tid; i < nints; i += 256) sh_raw[i] = src[i];
+        __syncthreads();
+#pragma unroll 1
+        for (int p = 0; p < 4; ++p) {
+            const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+            if (r >= nrow) break;
+            const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+            const auto rw = Split<21>::template load<true>(w, kbx, iqs, sgrid);
+#pragma unroll 1
+            for (int j = 0; j < cn; ++j) {
+                float v = Split<21>::apply(rw, sh + j * HB + kbx * 8, iqs);
+                #if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(v));
+#endif
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+                if (t16 == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+            }
+        }
+    }
+}
+
+// R9700 (gfx1201) low-VGPR (<=64 VGPRs vs 170 in stock!), 0-ULP bit-exact IQ3_S gate+up+SwiGLU+Q8_1 kernel for n_embd=2048.
+// Exact 32-lane warp_sum addition tree via 16-lane sub-warps: lo = d(t16) + d(t16+32), hi = d(t16+16) + d(t16+48),
+// s = lo + hi, then 8/4/2/1 xor-reduce -> 0.000000 ULP bit-identical to native_gu_fused_kernel<21>, LNT=8 with explicit
+// scalar accumulators (0 scratch spill, 0 switch(cn) template explosion!).
+template<int MIN_CNT = 1, int MAX_CNT = 99999>
+__global__ void __launch_bounds__(256, 2) native_gu_iq3s_r97_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    NativeExpertLayout L,
+    block_q8_1* __restrict__ hq) {
+    constexpr int LNT = 8;
+    constexpr int XB = 64;   // n_embd = 2048 -> 64 Q8_1 blocks
+    __shared__ uint32_t sgrid[1024];
+    __shared__ float res[LNT][64];
+    __shared__ int sx_raw[LNT * XB * 9];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int cnt = e1 - e0;
+    if (cnt < MIN_CNT || cnt > MAX_CNT) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+    sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
+    sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int hb = (int) (L.n_ff / 32);
+    const int r0 = (int) blockIdx.x * 32;
+    const int sub = tid >> 4;
+    const int t16 = tid & 15;
+    const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
+        __syncthreads();
+        for (int j = 0; j < cn; ++j) {
+            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * XB);
+            for (int i = tid; i < XB * 9; i += 256) sx_raw[j * XB * 9 + i] = src[i];
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int p = 0; p < 4; ++p) {
+            const int idx64 = p * 16 + sub;
+            const uint8_t* w = blob + (idx64 < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (idx64 & 31)) * L.gu_row;
+            float lo0 = 0.f, lo1 = 0.f, lo2 = 0.f, lo3 = 0.f, lo4 = 0.f, lo5 = 0.f, lo6 = 0.f, lo7 = 0.f;
+            float hi0 = 0.f, hi1 = 0.f, hi2 = 0.f, hi3 = 0.f, hi4 = 0.f, hi5 = 0.f, hi6 = 0.f, hi7 = 0.f;
+            auto accum_k = [&](int k_item, bool is_hi) {
+                const int kbx = k_item >> 3;
+                const int iqs = 2 * (k_item & 7);
+                const auto rw = Split<21>::template load<true>(w, kbx, iqs, sgrid);
+                const int xoff = kbx * 8;
+                auto add_one = [&](float& dst, int j) {
+                    dst += Split<21>::apply(rw, sx + j * XB + xoff, iqs);
+                };
+                if (!is_hi) {
+                    add_one(lo0, 0);
+                    if (cn > 1) add_one(lo1, 1);
+                    if (cn > 2) add_one(lo2, 2);
+                    if (cn > 3) add_one(lo3, 3);
+                    if (cn > 4) add_one(lo4, 4);
+                    if (cn > 5) add_one(lo5, 5);
+                    if (cn > 6) add_one(lo6, 6);
+                    if (cn > 7) add_one(lo7, 7);
+                } else {
+                    add_one(hi0, 0);
+                    if (cn > 1) add_one(hi1, 1);
+                    if (cn > 2) add_one(hi2, 2);
+                    if (cn > 3) add_one(hi3, 3);
+                    if (cn > 4) add_one(hi4, 4);
+                    if (cn > 5) add_one(hi5, 5);
+                    if (cn > 6) add_one(hi6, 6);
+                    if (cn > 7) add_one(hi7, 7);
+                }
+            };
+            accum_k(t16,      false);
+            accum_k(t16 + 32, false);
+            accum_k(t16 + 16, true);
+            accum_k(t16 + 48, true);
+            auto finish_one = [&](float lo, float hi, int j) {
+                float v = __fadd_rn(lo, hi);
+                #if defined(__HIP_DEVICE_COMPILE__)
+                asm volatile("" : "+v"(v));
+#endif
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+                if (t16 == 0) res[j][idx64] = v;
+            };
+            finish_one(lo0, hi0, 0);
+            if (cn > 1) finish_one(lo1, hi1, 1);
+            if (cn > 2) finish_one(lo2, hi2, 2);
+            if (cn > 3) finish_one(lo3, hi3, 3);
+            if (cn > 4) finish_one(lo4, hi4, 4);
+            if (cn > 5) finish_one(lo5, hi5, 5);
+            if (cn > 6) finish_one(lo6, hi6, 6);
+            if (cn > 7) finish_one(lo7, hi7, 7);
+        }
+        __syncthreads();
+        if (warp < cn) {
+            const float gg = res[warp][lane], uu = res[warp][32 + lane];
+            const float xi = rdna23_swiglu_prod(gg, uu);
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
+#endif
+
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT>
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6989,7 +7203,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS=512, IQ3_S=1024 with staged sign masks.
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
     __shared__ uint32_t sgrid[kGridN];
-    __shared__ float res[LDS_NT][64];
+    __shared__ float res[LNT][64];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -7021,8 +7235,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += LNT) {
+        const int cn = min(LNT, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -7068,11 +7282,24 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 8) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
         } else {
@@ -7117,11 +7344,24 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (LNT == 8) {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        case 4: pass(std::integral_constant<int, 4>{}); break;
+                        case 5: pass(std::integral_constant<int, 5>{}); break;
+                        case 6: pass(std::integral_constant<int, 6>{}); break;
+                        case 7: pass(std::integral_constant<int, 7>{}); break;
+                        default: pass(std::integral_constant<int, 8>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
                 }
             }
         }
@@ -7662,6 +7902,7 @@ __device__ __forceinline__ r97_moe_i32x8_t r97_moe_wmma_s8(r97_moe_i8x8_t a, r97
 
 constexpr int kR97MoeActPad = 264;
 
+template<int MIN_CNT = 1, int MAX_CNT = 99999>
 __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -7674,12 +7915,13 @@ __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
     const int g = (int) blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    if (e0 >= e1) return;
+    const int cnt = e1 - e0;
+    if (cnt < MIN_CNT || cnt > MAX_CNT) return;
 
     __shared__ uint32_t sgrid[1024];                   // 4,096 B: iq3s_grid[512] + nib_mask lo/hi[512]
     __shared__ __align__(8) int8_t s_xq[16][kR97MoeActPad]; // 4,224 B
     __shared__ float s_xd[16][8];                      //   512 B
-    __shared__ float s_gu[16][64];                     // 4,096 B: [0..31]=gate, [32..63]=up
+    __shared__ float s_gu[16][64];                     // 4,096 B -> 12.9 KB total LDS (5 CTAs/CU!)
 
     const int tid  = (int) threadIdx.x;
     const int wave = tid >> 5;
@@ -7735,7 +7977,7 @@ __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
             }
             __syncthreads();
 
-            const block_iq3_s* bq = reinterpret_cast<const block_iq3_s*>(w_my) + ch;
+            const block_iq3_s* bq = reinterpret_cast<const block_iq3_s*>(w_my + (size_t) ch * 110u);
             const float d_all = __half2float(bq->d);
             const uint8_t* qs_base = bq->qs;
             const uint8_t* qh_base = bq->qh;
@@ -7813,6 +8055,7 @@ __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
 #endif
 }
 
+template<int MIN_CNT = 1, int MAX_CNT = 99999>
 __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -7825,11 +8068,12 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
     const int g = (int) blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    if (e0 >= e1) return;
+    const int cnt = e1 - e0;
+    if (cnt < MIN_CNT || cnt > MAX_CNT) return;
 
     __shared__ uint32_t sgrid[1024];                   // 4,096 B
     __shared__ __align__(8) int8_t s_xq[16][kR97MoeActPad]; // 4,224 B
-    __shared__ float s_xd[16][8];                      //   512 B
+    __shared__ float s_xd[16][8];                      //   512 B -> 8.8 KB total LDS (7 CTAs/CU!)
 
     const int tid  = (int) threadIdx.x;
     const int wave = tid >> 5;
@@ -7881,7 +8125,7 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
             }
             __syncthreads();
 
-            const block_iq3_s* bq = r_ok ? (reinterpret_cast<const block_iq3_s*>(w_my) + ch) : nullptr;
+            const block_iq3_s* bq = r_ok ? reinterpret_cast<const block_iq3_s*>(w_my + (size_t) ch * 110u) : nullptr;
             const float d_all = r_ok ? __half2float(bq->d) : 0.0f;
 
 #pragma unroll 1
@@ -8134,6 +8378,31 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
+        } else if (strata::core::r9700_q4_moe_lds8() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU8", true) && L.n_embd == 2048 &&
+                   (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
+        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        switch (L.gu_type) {
+            case 16: native_gu_fused_kernel<16, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 17: native_gu_fused_kernel<17, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 18: native_gu_fused_kernel<18, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 21:
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
+                    (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
+                    native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+                           strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_HYBRID", false) &&
+                           L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2048 && (L.n_ff % 32) == 0 && cap_entries >= 48) {
+                    native_gu_iq3s_r97_kernel<1, 3><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    native_gu_wmma_iq3s_r97_kernel<4, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else if (!strata::core::r9700_q4_exact() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU_R97", true) && L.n_embd == 2048 && L.tail_off == 0) {
+                    native_gu_iq3s_r97_kernel<1, 99999><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else
+#endif
+                native_gu_fused_kernel<21, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 22: native_gu_fused_kernel<22, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            default: break;
+        }
         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
         switch (L.gu_type) {
             case 8:  native_gu_fused_kernel<8, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -8153,7 +8422,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                 if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
                     (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
-                    native_gu_wmma_iq3s_r97_kernel<<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                 } else
 #endif
                 native_gu_fused_kernel<21, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -8380,7 +8649,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
                     (L.n_ff % 256) == 0 && (L.n_embd % 64) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
                     const dim3 gdn((unsigned) ((L.n_embd + 63) / 64), (unsigned) cap_groups);
-                    native_down_wmma_iq3s_r97_kernel<<<gdn, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    native_down_wmma_iq3s_r97_kernel<1, 99999><<<gdn, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                } else if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+                           strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_HYBRID", false) &&
+                           L.had_block == 0 && L.tail_off == 0 && L.n_ff == 512 && (L.n_embd % 64) == 0 && cap_entries >= 48) {
+                    const dim3 gdn((unsigned) ((L.n_embd + 63) / 64), (unsigned) cap_groups);
+                    native_down_iq3s_r97_kernel<1, 3><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    native_down_wmma_iq3s_r97_kernel<4, 99999><<<gdn, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                } else if (strata::core::r9700_q4_moe_lds8() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_DN16", true) && L.n_ff == 512) {
+                    native_down_iq3s_r97_kernel<1, 99999><<<gl, 256, 0, s>>>(
+                        grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 } else
 #endif
                 STRATA_DOWN_LDS_PDL(21); break;

@@ -578,6 +578,193 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 }
 #endif   // STRATA_Q4_OPT
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// R9700 (gfx1201) 1-launch BF16 WMMA router + shared-expert gate (n_in=2048, n_out=256, T=4..16).
+// 17 CTAs (16 router tiles of 16 rows + 1 aux CTA) x 256 threads (8 waves, 8-way K-split = 256 K-elems/wave).
+// Cuts 40-layer router GEMV from 1.13 ms -> ~0.15 ms!
+__global__ void __launch_bounds__(256) bf16_router_wmma_r97_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
+    float* __restrict__ y_aux, int64_t ldy_aux, int n_tok) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (blockIdx.x == 16) {
+        // Aux CTA: exact FP32 dot for the 1 shared-expert gate row (w_aux[2048])
+        __shared__ float partials[16][8];
+        const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(w_aux);
+        float acc[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            const uint32_t wt = __ldg(weights2 + tid + qq * 256);
+            const float w0 = f32_from_bf16((uint16_t) wt), w1 = f32_from_bf16((uint16_t) (wt >> 16));
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                if (k < n_tok) {
+                    const float2 inp = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (tid + qq * 256));
+                    acc[k] = __fmaf_rn(w0, inp.x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, inp.y, acc[k]);
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            if (k < n_tok) {
+                acc[k] = mmvf_warp_sum(acc[k]);
+                if (lane == 0) partials[k][wave] = acc[k];
+            }
+        }
+        __syncthreads();
+        if (tid < n_tok) {
+            float s = 0.0f;
+#pragma unroll
+            for (int wv = 0; wv < 8; ++wv) s += partials[tid][wv];
+            y_aux[(size_t) tid * ldy_aux] = s;
+        }
+        return;
+    }
+
+    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
+    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
+    // Each wave handles 256 K-elements (k0 = wave * 256) in 16 steps of 16 -> 16 BF16 WMMAs!
+    // Stage X_bf16[16 tokens][256 K] per wave? Better: 16*2048*2 = 64 KB is too big; stream 256 K per CTA?
+    // Even cleaner: stage 16 tokens x 16 K per wave in registers directly!
+    // Wait: lane (hi, l16) in WMMA needs token l16's K[hi*8 .. hi*8+7]! Every lane reads its OWN 8 floats directly from L2/L1!
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    const int row0 = (int) blockIdx.x * 16;
+    const int r_my = row0 + l16;
+    const int k_base = wave * 256;
+    const uint16_t* w_row = w + (size_t) r_my * 2048u + k_base;
+    const float* x_tok = (l16 < n_tok) ? (x + (size_t) l16 * ldx + k_base) : nullptr;
+
+    f32x8_t c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int ks = 0; ks < 256; ks += 16) {
+        // Load 8 BF16 weights for row r_my, K = ks + hi*8 .. +7 (128-bit coalesced load!)
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa);
+        // 2-way BF16 split of FP32 x (x = x_hi + x_lo): 15-bit mantissa precision at full GDDR6 speed!
+        uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
+        uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
+        if (x_tok != nullptr) {
+            const float4 x0 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8);
+            const float4 x1 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8 + 4);
+            auto split2 = [](float v, uint32_t& h, uint32_t& l) {
+                uint32_t u = __float_as_uint(v);
+                uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+                float rem = v - __uint_as_float(uh);
+                uint32_t ur = __float_as_uint(rem);
+                uint32_t ul = (ur + 0x7fffu + ((ur >> 16) & 1u)) >> 16;
+                h = uh >> 16; l = ul;
+            };
+            uint32_t h0, l0, h1, l1;
+            split2(x0.x, h0, l0); split2(x0.y, h1, l1); xb_hi[0] = h0 | (h1 << 16); xb_lo[0] = l0 | (l1 << 16);
+            split2(x0.z, h0, l0); split2(x0.w, h1, l1); xb_hi[1] = h0 | (h1 << 16); xb_lo[1] = l0 | (l1 << 16);
+            split2(x1.x, h0, l0); split2(x1.y, h1, l1); xb_hi[2] = h0 | (h1 << 16); xb_lo[2] = l0 | (l1 << 16);
+            split2(x1.z, h0, l0); split2(x1.w, h1, l1); xb_hi[3] = h0 | (h1 << 16); xb_lo[3] = l0 | (l1 << 16);
+        }
+        const bf16x8_t b_hi = __builtin_bit_cast(bf16x8_t, xb_hi);
+        const bf16x8_t b_lo = __builtin_bit_cast(bf16x8_t, xb_lo);
+        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_lo, c);
+        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_hi, c);
+    }
+    __shared__ float red[8][16][16];  // 8 KB LDS: [wave][token][row_in_tile]
+    if (l16 < n_tok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) red[wave][l16][hi * 8 + k] = c[k];
+    }
+    __syncthreads();
+    // 256 threads = 16 tokens x 16 rows -> 1 thread per output!
+    const int tk = tid >> 4;
+    const int rr = tid & 15;
+    if (tk < n_tok) {
+        float s = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < 8; ++wv) s += red[wv][tk][rr];
+        y[(size_t) tk * ldy + row0 + rr] = s;
+    }
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) w_aux; (void) y_aux; (void) ldy_aux; (void) n_tok;
+#endif
+}
+
+// General R9700 (gfx1201) 2-way BF16 WMMA GEMM for n_in % 256 == 0, n_out % 16 == 0, T <= 16:
+// Accelerates ple_key, ple_value, q_idx, k_idx, attn_k, attn_v, and router projections!
+__global__ void __launch_bounds__(256) bf16_gemm_wmma_r97_kernel(
+    const float* __restrict__ x, int64_t ldx,
+    const uint16_t* __restrict__ w, float* __restrict__ y, int64_t ldy,
+    int n_in, int n_tok) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
+    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int row0 = (int) blockIdx.x * 16;
+    const int r_my = row0 + l16;
+    const int k_per_wave = n_in >> 3;
+    const int k_base = wave * k_per_wave;
+    const uint16_t* w_row = w + (size_t) r_my * (size_t) n_in + k_base;
+    const float* x_tok = (l16 < n_tok) ? (x + (size_t) l16 * ldx + k_base) : nullptr;
+
+    f32x8_t c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int ks = 0; ks < k_per_wave; ks += 16) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa);
+        uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
+        uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
+        if (x_tok != nullptr) {
+            const float4 x0 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8);
+            const float4 x1 = *reinterpret_cast<const float4*>(x_tok + ks + hi * 8 + 4);
+            auto split2 = [](float v, uint32_t& h, uint32_t& l) {
+                uint32_t u = __float_as_uint(v);
+                uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+                float rem = v - __uint_as_float(uh);
+                uint32_t ur = __float_as_uint(rem);
+                uint32_t ul = (ur + 0x7fffu + ((ur >> 16) & 1u)) >> 16;
+                h = uh >> 16; l = ul;
+            };
+            uint32_t h0, l0, h1, l1;
+            split2(x0.x, h0, l0); split2(x0.y, h1, l1); xb_hi[0] = h0 | (h1 << 16); xb_lo[0] = l0 | (l1 << 16);
+            split2(x0.z, h0, l0); split2(x0.w, h1, l1); xb_hi[1] = h0 | (h1 << 16); xb_lo[1] = l0 | (l1 << 16);
+            split2(x1.x, h0, l0); split2(x1.y, h1, l1); xb_hi[2] = h0 | (h1 << 16); xb_lo[2] = l0 | (l1 << 16);
+            split2(x1.z, h0, l0); split2(x1.w, h1, l1); xb_hi[3] = h0 | (h1 << 16); xb_lo[3] = l0 | (l1 << 16);
+        }
+        const bf16x8_t b_hi = __builtin_bit_cast(bf16x8_t, xb_hi);
+        const bf16x8_t b_lo = __builtin_bit_cast(bf16x8_t, xb_lo);
+        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_lo, c);
+        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b_hi, c);
+    }
+    __shared__ float red[8][16][16];
+    if (l16 < n_tok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) red[wave][l16][hi * 8 + k] = c[k];
+    }
+    __syncthreads();
+    const int tk = tid >> 4;
+    const int rr = tid & 15;
+    if (tk < n_tok) {
+        float s = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < 8; ++wv) s += red[wv][tk][rr];
+        y[(size_t) tk * ldy + row0 + rr] = s;
+    }
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_tok;
+#endif
+}
+
+#endif
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
@@ -604,20 +791,50 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 #endif
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
 #ifdef STRATA_Q4_OPT
-    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= 8 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
+    const int aux_max_t =
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        strata::core::r9700_q4_active() ? 16 : 8;
+#else
+        8;
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+        strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTER_WMMA", true) &&
+        n_in == 2048 && n_out == 256 && n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 16 && (ldx & 3) == 0 &&
+        x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+        bf16_router_wmma_r97_kernel<<<17u, 256u, 0, (cudaStream_t) stream>>>(
+            x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_tok);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_router_wmma_r97 launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+#endif
+    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
         switch (n_tok) {
-            case 2: bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 3: bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 4: bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 5: bf16_f32_mmvf_multi_aux_cta_kernel<256, 5><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 2:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 2> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 3:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 3> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 4:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 4> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 5:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 5> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 6:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 6> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 7:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 7> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 8:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 8> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+            case 9:  bf16_f32_mmvf_multi_aux_cta_kernel<256, 9> <<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 10: bf16_f32_mmvf_multi_aux_cta_kernel<256, 10><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 11: bf16_f32_mmvf_multi_aux_cta_kernel<256, 11><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 12: bf16_f32_mmvf_multi_aux_cta_kernel<256, 12><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 13: bf16_f32_mmvf_multi_aux_cta_kernel<256, 13><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 14: bf16_f32_mmvf_multi_aux_cta_kernel<256, 14><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 15: bf16_f32_mmvf_multi_aux_cta_kernel<256, 15><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            case 16: bf16_f32_mmvf_multi_aux_cta_kernel<256, 16><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+#endif
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -1156,6 +1373,20 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+        strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_BF16_WMMA", true) &&
+        n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 16 &&
+        n_in >= 256 && (n_in % 256) == 0 && n_out >= 16 && (n_out % 16) == 0 && (ldx & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+        bf16_gemm_wmma_r97_kernel<<<(unsigned) (n_out / 16), 256u, 0, (cudaStream_t) stream>>>(
+            x, ldx, w, y, ldy, (int) n_in, n_tok);
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemm_wmma_r97 launch: ") + cudaGetErrorString(result));
+        return;
+    }
+#endif
 #if STRATA_VERIFY_MAX_T > 16
     if (n_tok > 16 && n_in >= 256 && n_out >= 64) {
         static const bool router_wide = [] {

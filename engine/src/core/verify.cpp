@@ -3663,6 +3663,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
                 strata::kernels::shared_expert_w64_tc_enabled();
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                strata::core::r9700_q4_active() && q8_ffn && n >= 1 &&
+                strata::kernels::cpu::expert_layout().native &&
+                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
 #else
                 false;
 #endif

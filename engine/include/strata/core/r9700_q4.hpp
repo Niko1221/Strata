@@ -174,5 +174,17 @@ inline bool r9700_q4_tree_exact() {
     static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_TREE_EXACT", true);
     return v && r9700_q4_active();
 }
+inline bool r9700_q4_hc_r97() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_HC_R97", true);
+    return v && r9700_q4_active() && !r9700_q4_exact();
+}
+inline bool r9700_q4_mmvq_wide() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_MMVQ_WIDE", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_moe_lds8() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_MOE_LDS8", true);
+    return v && r9700_q4_active();
+}
 
 }  // namespace strata::core

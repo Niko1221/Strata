@@ -34,6 +34,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <atomic>
 
@@ -691,6 +692,221 @@ bool shared_expert_w64_tc_enabled() {
 #endif
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace sh_r97_wmma {
+
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define R97_SH_HAS_WMMA 1
+using i8x8_t  = int __attribute__((ext_vector_type(2)));
+using i32x8_t = int __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ i32x8_t wmma_s8(i8x8_t a, i8x8_t b, i32x8_t c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
+#else
+#define R97_SH_HAS_WMMA 0
+#endif
+
+struct ShQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(ShQ81Block) == 36);
+
+__device__ __forceinline__ uint2 sh_ld64_u(const uint8_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+__device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
+    uint16_t h = *reinterpret_cast<const uint16_t*>(p);
+    return __half2float(__ushort_as_half(h));
+}
+
+// 64 CTAs = dim3(512/16, 2) x 256 threads (8 waves = 512 waves = 8 waves/CU!).
+// All 8 waves share ONE 4.7 KB s_xq[16][264] and split the 8 Q8_0 blocks (b = wave) -> 8x L0 cache-line sharing!
+__global__ void __launch_bounds__(256) shared_gu_wmma_r97_kernel(
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_up,
+    const ShQ81Block* __restrict__ xq, float* __restrict__ out_gate, float* __restrict__ out_up, int n_tok) {
+#if R97_SH_HAS_WMMA
+    constexpr int kPad = 264;
+    __shared__ union {
+        struct {
+            __align__(8) int8_t s_xq[16][kPad];        // 4,224 B
+            float s_xd[16][8];                         //   512 B
+        } x;
+        float s_red[8][16][16];                        // 8,192 B -> 8.2 KB total LDS!
+    } u_sh;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;   // 0..7: b = wave!
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const bool is_up = (blockIdx.y != 0);
+    const int row0 = (int) blockIdx.x * 16;
+    const int r_my = row0 + l16;
+    const uint8_t* w_my = (is_up ? w_up : w_gate) + (size_t) r_my * 64u * 34u;
+    float* dst = is_up ? out_up : out_gate;
+
+    if (tid < 128) {
+        const int tk = tid >> 3;
+        const int b  = tid & 7;
+        if (tk >= n_tok) {
+            u_sh.x.s_xd[tk][b] = 0.0f;
+            uint2* d2 = reinterpret_cast<uint2*>(&u_sh.x.s_xq[tk][b * 32]);
+            d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
+            d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
+        }
+    }
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int ch = 0; ch < 8; ++ch) {
+        const int kb0 = ch * 8;
+        if (tid < n_tok * 8) {
+            const int tk = tid >> 3;
+            const int b  = tid & 7;
+            const ShQ81Block& xb = xq[(size_t) tk * 64u + (kb0 + b)];
+            u_sh.x.s_xd[tk][b] = __low2float(xb.ds);
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+            uint2* d2 = reinterpret_cast<uint2*>(&u_sh.x.s_xq[tk][b * 32]);
+            d2[0] = make_uint2(s32[0], s32[1]); d2[1] = make_uint2(s32[2], s32[3]);
+            d2[2] = make_uint2(s32[4], s32[5]); d2[3] = make_uint2(s32[6], s32[7]);
+        }
+        __syncthreads();
+        const uint8_t* blk = w_my + (size_t) (kb0 + wave) * 34u;
+        const float dw_my = ld_fp16_b2(blk);
+        const uint2 a0 = sh_ld64_u(blk + 2 + hi * 8);
+        const uint2 a1 = sh_ld64_u(blk + 18 + hi * 8);
+        const int2 bv0 = *reinterpret_cast<const int2*>(&u_sh.x.s_xq[l16][wave * 32 + hi * 8]);
+        const int2 bv1 = *reinterpret_cast<const int2*>(&u_sh.x.s_xq[l16][wave * 32 + 16 + hi * 8]);
+        i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+        dot = wmma_s8(i8x8_t{(int) a0.x, (int) a0.y}, i8x8_t{bv0.x, bv0.y}, dot);
+        dot = wmma_s8(i8x8_t{(int) a1.x, (int) a1.y}, i8x8_t{bv1.x, bv1.y}, dot);
+        const float dx = u_sh.x.s_xd[l16][wave];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float dw = __shfl_sync(0xFFFFFFFFu, dw_my, hi * 8 + k);
+            acc[k] = fmaf(dw * dx, (float) dot[k], acc[k]);
+        }
+        __syncthreads();
+    }
+    if (l16 < n_tok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) u_sh.s_red[wave][l16][hi * 8 + k] = acc[k];
+    }
+    __syncthreads();
+    if (tid < n_tok * 16) {
+        const int tk = tid >> 4;
+        const int rr = tid & 15;
+        dst[(size_t) tk * 512u + row0 + rr] =
+            ((u_sh.s_red[0][tk][rr] + u_sh.s_red[1][tk][rr]) + (u_sh.s_red[2][tk][rr] + u_sh.s_red[3][tk][rr])) +
+            ((u_sh.s_red[4][tk][rr] + u_sh.s_red[5][tk][rr]) + (u_sh.s_red[6][tk][rr] + u_sh.s_red[7][tk][rr]));
+    }
+#else
+    (void) w_gate; (void) w_up; (void) xq; (void) out_gate; (void) out_up; (void) n_tok;
+#endif
+}
+
+// 128 CTAs = 2048/16 (2 CTAs/CU!) x 128 threads (4 waves = 512 waves = 8 waves/CU!).
+// All 4 waves share ONE 4.7 KB s_xq[16][264] and split b=2*wave, 2*wave+1 -> 4x L0 cache-line sharing!
+__global__ void __launch_bounds__(128) shared_down_wmma_r97_kernel(
+    const uint8_t* __restrict__ w_down, const ShQ81Block* __restrict__ hq,
+    float* __restrict__ out, int n_tok) {
+#if R97_SH_HAS_WMMA
+    constexpr int kPad = 264;
+    __shared__ union {
+        struct {
+            __align__(8) int8_t s_xq[16][kPad];        // 4,224 B
+            float s_xd[16][8];                         //   512 B
+        } x;
+        float s_red[4][16][16];                        // 4,096 B -> 4.7 KB total LDS!
+    } u_dn;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int row0 = (int) blockIdx.x * 16;
+    const uint8_t* w_my = w_down + (size_t) (row0 + l16) * 16u * 34u;
+
+    const int tk = tid >> 3;
+    const int b_ld = tid & 7;
+    if (tk >= n_tok) {
+        u_dn.x.s_xd[tk][b_ld] = 0.0f;
+        uint2* d2 = reinterpret_cast<uint2*>(&u_dn.x.s_xq[tk][b_ld * 32]);
+        d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
+        d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
+    }
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int ch = 0; ch < 2; ++ch) {
+        const int kb0 = ch * 8;
+        if (tk < n_tok) {
+            const ShQ81Block& xb = hq[(size_t) tk * 16u + (kb0 + b_ld)];
+            u_dn.x.s_xd[tk][b_ld] = __low2float(xb.ds);
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+            uint2* d2 = reinterpret_cast<uint2*>(&u_dn.x.s_xq[tk][b_ld * 32]);
+            d2[0] = make_uint2(s32[0], s32[1]); d2[1] = make_uint2(s32[2], s32[3]);
+            d2[2] = make_uint2(s32[4], s32[5]); d2[3] = make_uint2(s32[6], s32[7]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int bi = 0; bi < 2; ++bi) {
+            const int b = wave * 2 + bi;
+            const uint8_t* blk = w_my + (size_t) (kb0 + b) * 34u;
+            const float dw_my = ld_fp16_b2(blk);
+            const uint2 a0 = sh_ld64_u(blk + 2 + hi * 8);
+            const uint2 a1 = sh_ld64_u(blk + 18 + hi * 8);
+            const int2 bv0 = *reinterpret_cast<const int2*>(&u_dn.x.s_xq[l16][b * 32 + hi * 8]);
+            const int2 bv1 = *reinterpret_cast<const int2*>(&u_dn.x.s_xq[l16][b * 32 + 16 + hi * 8]);
+            i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+            dot = wmma_s8(i8x8_t{(int) a0.x, (int) a0.y}, i8x8_t{bv0.x, bv0.y}, dot);
+            dot = wmma_s8(i8x8_t{(int) a1.x, (int) a1.y}, i8x8_t{bv1.x, bv1.y}, dot);
+            const float dx = u_dn.x.s_xd[l16][b];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float dw = __shfl_sync(0xFFFFFFFFu, dw_my, hi * 8 + k);
+                acc[k] = fmaf(dw * dx, (float) dot[k], acc[k]);
+            }
+        }
+        __syncthreads();
+    }
+    if (l16 < n_tok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) u_dn.s_red[wave][l16][hi * 8 + k] = acc[k];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n_tok * 16; idx += 128) {
+        const int tk_o = idx >> 4;
+        const int rr = idx & 15;
+        out[(size_t) tk_o * 2048u + row0 + rr] =
+            (u_dn.s_red[0][tk_o][rr] + u_dn.s_red[1][tk_o][rr]) +
+            (u_dn.s_red[2][tk_o][rr] + u_dn.s_red[3][tk_o][rr]);
+    }
+#else
+    (void) w_down; (void) hq; (void) out; (void) n_tok;
+#endif
+}
+
+static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
+                   float* gate, float* up, float* out, int64_t n_embd, int64_t n_ff, cudaStream_t cs) {
+    if (!strata::core::r9700_q4_active() || strata::core::r9700_q4_exact()) return false;
+    if (!strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_SH_WMMA", true)) return false;
+    if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 16 || n_embd != 2048 || n_ff != 512) return false;
+    if (nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
+    shared_gu_wmma_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
+        static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+        static_cast<const ShQ81Block*>(x_q8_1), gate, up, n_tok);
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, 512, n_tok, cs);
+    shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
+        static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), out, n_tok);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace sh_r97_wmma
+#endif
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
 #ifdef STRATA_WITH_LOOP
@@ -734,6 +950,14 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#ifdef STRATA_WITH_LOOP
+    const bool r97_sh_ran = !has_sh_lora && sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
+#else
+    const bool r97_sh_ran = sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
+#endif
+    if (!r97_sh_ran) {
+#endif
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
                            (native_mmvq_il_supported(nw.gate_type, n_tok, (int) n_ff) ||
                             native_mmvq_il_supported(nw.up_type, n_tok, (int) n_ff));
@@ -778,6 +1002,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
 #endif
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+    }
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     }
 #endif
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine

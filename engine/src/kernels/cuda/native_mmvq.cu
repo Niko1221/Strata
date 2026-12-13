@@ -1604,7 +1604,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         return false;
     } else {
         if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-            if (!strata::core::rdna23_active()) return false;
+            if (!strata::core::rdna23_active() && !strata::core::r9700_q4_active()) return false;
         }
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
@@ -1613,7 +1613,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         const dim3 threads(WARP, WARPS);
         if (rows == 2) {
 #if defined(__HIPCC__)
-            if (strata::core::rdna23_active())
+            if (strata::core::rdna23_active() || strata::core::r9700_q4_active())
                 b6_mmvq_rows_hip_occ_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
             else
                 b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -1768,10 +1768,88 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+template<typename F>
+constexpr bool kR97WideDenseFmt =
+    std::is_same_v<F, SmallTraits<Q80Block, 8>> ||
+    std::is_same_v<F, Q4KTraits> ||
+    std::is_same_v<F, Q5KTraits> ||
+    std::is_same_v<F, Q6KTraits> ||
+    std::is_same_v<F, IQ4XSTraits>;
+
+template<typename F, int NCOLS, bool PAIR = false>
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void native_mmvq_r97_wide_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                            float* __restrict__ y, int n_in, int n_out,
+                                            const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        if (bxi >= n_out) { bxi -= n_out; w = w2; y = y2; }
+    }
+    const int row = bxi;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(tid);
+    float tmp[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) tmp[j] = 0.0f;
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+        const int kby = kbx * F::KBY;
+        const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll 1
+        for (int j = 0; j < NCOLS; ++j)
+            tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll 1
+        for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll 1
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
+    }
+    const float sum = s26ts::tsum<P>(tmp, int(threadIdx.x));
+    const int k = s26ts::tsum_token<P>(int(threadIdx.x));
+    if (int(threadIdx.x) == s26ts::tsum_lane<P>(k) && k < NCOLS && row < n_out)
+        y[std::size_t(k) * n_out + row] = sum;
+}
+
+template<typename F, int NCOLS>
+void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 threads(WARP, WARPS);
+    native_mmvq_r97_wide_kernel<F, NCOLS, false><<<dim3(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
+}
+#endif
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (kR97WideDenseFmt<F>) {
+        if (ncols >= 9 && ncols <= 16 && g_multi_exact && strata::core::r9700_q4_mmvq_wide()) {
+            switch (ncols) {
+                case 9:  launch_multi_r97_wide_n<F, 9> (weights, x_q8_1, y, n_in, n_out, s); return;
+                case 10: launch_multi_r97_wide_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 11: launch_multi_r97_wide_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 12: launch_multi_r97_wide_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 13: launch_multi_r97_wide_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 14: launch_multi_r97_wide_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 15: launch_multi_r97_wide_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); return;
+                case 16: launch_multi_r97_wide_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); return;
+                default: break;
+            }
+        }
+    }
+#endif
     // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
     // Supported dense formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) already run single-pass ncols=9..16 in dense_i8_tc_mmvq;
     // any remaining fallback splits ncols > 8 into <= 8-column chunks (2..8 here, or single-column if rem == 1).
@@ -3740,7 +3818,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+    const int max_pair =
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        strata::core::r9700_q4_mmvq_wide() ? 16 : 8;
+#else
+        8;
+#endif
+    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > max_pair || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
@@ -3756,6 +3840,17 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, s); break;
         case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, s); break;
+        case 8: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        case 9:  native_mmvq_r97_wide_kernel<F, 9,  true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 10: native_mmvq_r97_wide_kernel<F, 10, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 11: native_mmvq_r97_wide_kernel<F, 11, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 12: native_mmvq_r97_wide_kernel<F, 12, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 13: native_mmvq_r97_wide_kernel<F, 13, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 14: native_mmvq_r97_wide_kernel<F, 14, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 15: native_mmvq_r97_wide_kernel<F, 15, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+        case 16: native_mmvq_r97_wide_kernel<F, 16, true><<<unsigned(2 * n_out), dim3(WARP, WARPS), 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
+#endif
         default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
     }
     launch_check();
