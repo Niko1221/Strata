@@ -5119,10 +5119,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_beat();
     return true;
 #endif
-#if !defined(STRATA_GPU_METAL)
-    // Reset on every invocation, including recursive retry after a megakernel stall.
-    oracle_trace_reset(T, pos0);
-#endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
