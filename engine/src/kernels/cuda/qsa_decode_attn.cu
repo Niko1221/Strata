@@ -841,6 +841,173 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #endif  // STRATA_ATTN_PRE75_BUILT
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// gfx1201 Wave32 16x16x16 FP16->FP32 WMMA QSA decode attention chunk kernel (4 waves = 128 threads, ~56 VGPRs, 0 spills).
+// Computes exact selected-cell Q@K^T (FP16->FP32 WMMA), exact FP32 softmax, and P@V (FP16->FP32 WMMA).
+template <int KV_MODE>
+__global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_chunks, int cap = 0, long long scratch_stride = 0) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+    using f32x8_t = float __attribute__((ext_vector_type(8)));
+
+    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) blockIdx.z * (size_t) cap;
+    step += (size_t) blockIdx.z * kStepCount;
+    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+
+    const int n_ids = __ldg(step + kStepWidth);
+    const int chunk = (int) blockIdx.x;
+    const int kvh   = (int) blockIdx.y;
+    const int tid   = (int) threadIdx.x;
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+    const int l16   = lane & 15;
+    const int hi    = lane >> 4;
+    const int c0_blk = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0_blk);
+    const int slot   = kvh * n_chunks + chunk;
+
+    if (n_here <= 0) {
+        if (tid < G) { part_m[slot * G + tid] = -FLT_MAX; part_l[slot * G + tid] = 0.0f; }
+        return;
+    }
+
+    __shared__ __align__(16) _Float16 s_qv[16][HD + 8];   // 8,448 B: Q[16][256] then V_tile[16][256]
+    __shared__ float sp[G][CHUNK];                         // 3,072 B: FP32 scores
+    __shared__ __align__(16) _Float16 s_p[16][CHUNK + 8];  // 2,304 B: FP16 probs
+    __shared__ long long srow[CHUNK];                      //   512 B: pool rows
+
+    // 1. Stage Q[G][HD] as FP16 + zero padding rows G..15
+    const float* q_base = q + (size_t) (kvh * G) * HD;
+    for (int i = tid; i < G * HD; i += 128) {
+        s_qv[i / HD][i % HD] = (_Float16) q_base[i];
+    }
+    for (int i = tid; i < (16 - G) * (HD / 8); i += 128) {
+        const int hr = G + i / (HD / 8);
+        const int d8 = (i % (HD / 8)) * 8;
+        *reinterpret_cast<uint4*>(&s_qv[hr][d8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < CHUNK) {
+        long long r = -1;
+        if (tid < n_here) {
+            const int cell = ids[c0_blk + tid];
+            const long long page = (long long) p.page_table[cell / page_size];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        }
+        srow[tid] = r;
+    }
+    __syncthreads();
+
+    // 2. Scores S[G, CHUNK] = Q[G, HD] @ K[CHUNK, HD]^T via 16x16x16 FP16->FP32 WMMA
+    {
+        const int c_my = wave * 16 + l16;
+        const long long r_my = (c_my < n_here) ? srow[c_my] : -1LL;
+        f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int d0 = 0; d0 < HD; d0 += 16) {
+            const uint4 qa_u = *reinterpret_cast<const uint4*>(&s_qv[l16][d0 + hi * 8]);
+            const uint32_t qa_w[4] = {qa_u.x, qa_u.y, qa_u.z, qa_u.w};
+            const f16x8_t a = __builtin_bit_cast(f16x8_t, qa_w);
+            f16x8_t b;
+            if (r_my >= 0) {
+                float k8[8];
+                load8<KV_MODE>(p, false, r_my, d0 + hi * 8, k8);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) b[j] = (_Float16) k8[j];
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) b[j] = (_Float16) 0;
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+        }
+        const bool ok = (c_my < n_here && r_my >= 0);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = hi * 8 + i;
+            if (h < G) sp[h][c_my] = ok ? (acc[i] * scale) : -FLT_MAX;
+        }
+    }
+    __syncthreads();
+
+    // 3. Exact FP32 softmax -> s_p[16][CHUNK]
+    for (int h = wave; h < G; h += 4) {
+        const float a = sp[h][lane], b = sp[h][lane + 32];
+        const float m = warp_max_x<true>(fmaxf(a, b));
+        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
+        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
+        s_p[h][lane] = (_Float16) ea;
+        s_p[h][lane + 32] = (_Float16) eb;
+        const float l = warp_sum_x<true>(ea + eb);
+        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+    }
+    for (int i = tid; i < (16 - G) * (CHUNK / 8); i += 128) {
+        const int hr = G + i / (CHUNK / 8);
+        const int c8 = (i % (CHUNK / 8)) * 8;
+        *reinterpret_cast<uint4*>(&s_p[hr][c8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    // 4. Value sum O[G, HD] = P[G, CHUNK] @ V[CHUNK, HD] via 16x16x16 FP16->FP32 WMMA
+    //    Each wave owns 64 output dims (4 tiles of 16 dims): d_base = wave*64 + dt*16.
+    f32x8_t o_acc[4];
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) o_acc[dt] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int c0 = 0; c0 < n_here; c0 += 16) {
+        // Cooperatively stage 16 cells x 256 dims of V into s_qv[16][HD+8]
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            const int lc = idx >> 5;
+            const int d8 = (idx & 31) * 8;
+            const int c = c0 + lc;
+            const long long r = (c < n_here) ? srow[c] : -1LL;
+            if (r >= 0) {
+                float v8[8];
+                load8<KV_MODE>(p, true, r, d8, v8);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s_qv[lc][d8 + j] = (_Float16) v8[j];
+            } else {
+                *reinterpret_cast<uint4*>(&s_qv[lc][d8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        const uint4 pa_u = *reinterpret_cast<const uint4*>(&s_p[l16][c0 + hi * 8]);
+        const uint32_t pa_w[4] = {pa_u.x, pa_u.y, pa_u.z, pa_u.w};
+        const f16x8_t ap = __builtin_bit_cast(f16x8_t, pa_w);
+
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const int d_col = wave * 64 + dt * 16 + l16;
+            f16x8_t bv;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) bv[j] = s_qv[hi * 8 + j][d_col];
+            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, bv, o_acc[dt]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int dt = 0; dt < 4; ++dt) {
+        const int d_col = wave * 64 + dt * 16 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = hi * 8 + i;
+            if (h < G) part_acc[((size_t) slot * G + h) * HD + d_col] = o_acc[dt][i];
+        }
+    }
+#else
+    (void)q; (void)p; (void)ids; (void)step; (void)n_kv_heads; (void)page_size; (void)scale;
+    (void)part_acc; (void)part_m; (void)part_l; (void)n_chunks; (void)cap; (void)scratch_stride;
+#endif
+}
+#endif
+
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* part_acc_,
                                                         const float* part_m_,
@@ -1188,6 +1355,22 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
             launch_pdl(attn_chunk_kernel<1, false, true>, grid, dim3(THREADS), 0, st, q, pools, ids, steps,
                        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
+    } else
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (kernel < 0 && !lane_cell && strata::core::r9700_q4_attn_wmma()) {
+        if (kv_mode == 3)
+            launch_pdl(attn_chunk_wmma_r97_kernel<3>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                       (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 2)
+            launch_pdl(attn_chunk_wmma_r97_kernel<2>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                       (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 1)
+            launch_pdl(attn_chunk_wmma_r97_kernel<1>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                       (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            launch_pdl(attn_chunk_wmma_r97_kernel<0>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                       (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     } else
 #endif
 #if !defined(__HIPCC__)

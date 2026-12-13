@@ -2204,7 +2204,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (ok) I.win_state[N] = 2;
             }
             ok = ok && cu_ok(cudaGraphLaunch(I.gwin_fused[N], s), "fused window+commit graph launch", err);
-        } else if (I.halo) {
+        } else if (I.halo || r9700::enabled(opt.device)) {
             if (ple_spec_active && !ple_collected) {
                 if (!I.spec_off.ple_collect_upload_dequant(I.ple, I.ple_emb, N, c.ple_dim, s, err)) ok = false;
                 ple_collected = true;

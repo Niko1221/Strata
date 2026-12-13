@@ -3861,9 +3861,14 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 static int dense_i8_tc_min_t() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+        if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+        return -1;
     }();
-    return v;
+    if (v > 0) return v;
+#if defined(__HIPCC__)
+    if (strata::core::r9700_q4_dense_wmma()) return strata::core::r9700_q4_dense_wmma_min_t();
+#endif
+    return 9;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

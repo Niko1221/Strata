@@ -13,6 +13,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -5334,7 +5335,6 @@ void fused_gr_v3_print_resources() {
 // Avoids 2x-4x repeated reads of w_down & w_up at T=16..32 by running 1 norm+quant pass, 1 dense_i8_tc_mmvq(Q8_0)
 // pass for w_down, 1 dense_i8_tc_mmvq(Q8_0) pass for w_up, and 1 fused mix+Q8_1 pass! (STRATA_HC_WIDE=0 disables.)
 namespace {
-#if !defined(__HIPCC__)
 struct WideGrQ81Block {
     __half2 ds;
     int8_t qs[32];
@@ -5705,6 +5705,7 @@ __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
     }
 }
 
+#if !defined(__HIPCC__)
 #if STRATA_VERIFY_MAX_T >= 16
 // ================================ Spec K11-A: Fused Wide-64 HC Pipeline (T = 9..64) ================================
 // 1. gr_wide_norm_q8_smem_kernel: stages R_post*w_norm in SMEM (8 KiB for N=2048), eliminating 336 MB xnp DRAM bounce,
@@ -6499,14 +6500,14 @@ static int hc_wide_fused_mode() {
 static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                              unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
 #if defined(__HIPCC__)
-    (void) a; (void) n_tok; (void) xn_scratch; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
-    return false;
+    if (!strata::core::r9700_q4_hc_wide() || n_tok < strata::core::r9700_q4_hc_wide_min_t() || n_tok > 64) return false;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_HC_WIDE");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
     if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
+#endif
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
         (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
     const bool apply = a[0].apply;
@@ -6541,6 +6542,10 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         const char* v = std::getenv("STRATA_HC_WIDE_DOWN_KS");
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
+#if defined(__HIPCC__)
+    (void) down_ks_env;
+    const bool use_down_ks = false;
+#else
     static const bool down_ks_sm80_bin = [] {
         cudaFuncAttributes fa{};
         const bool ok = cudaFuncGetAttributes(&fa, gr_wide_down_q8_ksplit_kernel<8, 1, 2>) == cudaSuccess && fa.binaryVersion >= 80;
@@ -6553,10 +6558,11 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
                              ((D / 32) % (kWideDownKS * 8) == 0) &&
                              cudaDeviceGetAttribute(&dev_cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                              strata::cc_major_of(dev_cc_maj) >= 8;
+#endif
 
     auto* xn_q8 = reinterpret_cast<WideGrQ81Block*>(scr.xn_q8);
     auto* lo_q8 = reinterpret_cast<WideGrQ81Block*>(scr.lo_q8);
-#if STRATA_VERIFY_MAX_T >= 16
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
     if constexpr (LR == 256 && HC == 4 && (N % 32) == 0) {
         const bool inj_align_ok = !has_inj ||
             (a[0].q8_inject != nullptr ? (((uintptr_t) a[0].q8_inject & 15u) == 0)
@@ -6610,13 +6616,16 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         a[0].R, a[0].R_out, a[0].bo_prev, a[0].inj_prev, apply, a[0].w_norm, a[0].eps,
         a[0].rs, xn_scratch, xn_q8);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+#if !defined(__HIPCC__)
     if (use_down_ks) {
         const dim3 gd((unsigned) ((LR + 15) / 16), (unsigned) kWideDownKS);
         if (n_tok <= 16) gr_wide_down_q8_ksplit_kernel<8, 1, 2><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else if (n_tok <= 24) gr_wide_down_q8_ksplit_kernel<8, 1, 3><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else if (n_tok <= 32) gr_wide_down_q8_ksplit_kernel<8, 1, 4><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
         else gr_wide_down_q8_ksplit_kernel<4, 2, 4><<<gd, 256, 0, st>>>(a[0].q8_down, xn_q8, scr.down_part, n_tok);
-    } else {
+    } else
+#endif
+    {
         if (!dense_i8_tc_mmvq(8, a[0].q8_down, scr.xn_q8, a[0].lo, D, LR, n_tok, stream))
             throw std::runtime_error("fused_gr_q8_wide: dense_i8_tc_mmvq(q8_down) failed after residual update");
     }
@@ -6632,12 +6641,18 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
         xn_scratch, scr.u_buf, a[0].mixed, want_q8 ? reinterpret_cast<WideGrQ81Block*>(a[0].q8_mixed) : nullptr);
     if (out_q8) *out_q8 = want_q8;
     return true;
-#endif
 }
 }  // namespace
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
+#if defined(__HIPCC__)
+    if (n_tok >= strata::core::r9700_q4_hc_wide_min_t() && n_tok <= kFusedGrWideT &&
+        a != nullptr && xn_scratch != nullptr && strata::core::r9700_q4_hc_wide()) {
+        bool q8_r97 = false;
+        if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
+    }
+#endif
     if (n_tok <= kFusedGrMaxT) return fused_gr_read_multi_slice(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     if (n_tok > kFusedGrWideT || a == nullptr || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
@@ -7080,12 +7095,10 @@ int fused_gr_variant() {
 }
 
 void fused_gr_check() {
-#if !defined(__HIPCC__)
     if (kFusedGrWideT > kFusedGrMaxT && dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) {
         int _d = 0;
         if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
     }
-#endif
     int dev = 0;
     cudaGetDevice(&dev);
     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
