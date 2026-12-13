@@ -559,6 +559,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "strata",
             "custom": bool(candidate and candidate.get("custom")),
+            # Qwen4 setup needs the checked filename to use a .strata file with an alternate name.
+            **({"setup_path": str(shards[0])} if candidate and family == "qwen4-35b-a3b" else {}),
             "metadata": {"architecture": arch, "tokenizer_model": "gpt2", "tokenizer_tokens_present": True,
                          "tokenizer_merges_present": True, "strata_layout": identity.get("layout"),
                          "manifest_read": identity.get("manifest_read", False)} if arch else None,
@@ -910,15 +912,14 @@ def absolute(picked: str) -> str:
 
 
 def import_target(picked: str, plan: dict) -> str:
-    """What to hand on as the person's model files: the file when they picked a file (a folder of several sizes needs the name), else the
-    folder the model files are really in (they may have picked the folder above it)."""
+    """What to hand on as the person's model files: the picked file, the file the plan names for setup, or the model folder."""
     picked = absolute(picked)
     try:
         if Path(picked).is_file():
             return picked
     except OSError:
         pass
-    return plan.get("model_dir") or picked
+    return plan.get("setup_path") or plan.get("model_dir") or picked
 
 
 def own_path_problem(picked: str) -> tuple[str, str] | None:
