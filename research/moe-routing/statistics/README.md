@@ -65,7 +65,8 @@ Only a complete, ordered set of 54 distinct scheduled trials is admissible.
 A missing or duplicate row stops the analysis before any test. An explicit
 error, timeout, truncation, or empty or whitespace-only response counts as
 incorrect. Even one such row suppresses all six timing tests. Their entries
-have `tested=false` and use 1 only to keep the Holm family size fixed. The
+have `tested=false`, a null observed p-value (NA) and `p_for_holm="1"`.
+The initial family size stays nine. The
 three success tests still run. The independent calculator checks wins,
 losses, ties and exact and adjusted probabilities against the original scorer.
 It cannot turn a partial run into a complete one.
@@ -88,14 +89,65 @@ The supplementary `order_sensitivity` analysis holds the third arm's slot
 fixed for each task in each pairwise comparison. Within each of its three
 possible positions, exactly three of six tasks put the challenger first
 among the remaining two arms. Enumerate all C(6,3)³ = 8,000 conditional
-assignments with their multiplicities. Hold the two slot outcomes fixed,
+assignments with their multiplicities. The second check, `block_sensitivity`,
+replays the initial task shuffle from the recorded seed and conditions on
+those three blocks as well. Within each block and third-arm position,
+two tasks receive opposite orders. This leaves nine binary choices,
+or 512 assignments. Using consecutive groups of six in the final execution
+order would condition on the wrong blocks. Hold the two slot outcomes fixed,
 swap the labels, and compare the absolute signed win count |wins − losses|
 with the observed value, including equality in the tail. This tests a
-pairwise sharp null with no carryover or interference and uniform assignment
-given the constraints. Ties retain their slots. Holm is reported separately
-for the same nine contrasts and outcomes. This sensitivity analysis does
-not replace the frozen decision rule. No choice between analyses is made
-after observing outcomes.
+pairwise sharp null with uniform assignment given the constraints. Ties
+retain their slots. For each assignment, exchanging the two labels everywhere
+negates the signed count and leaves its absolute value unchanged. No assignment
+is its own complement. The inclusive tail is therefore even and contains at
+least two assignments. The minimum attainable two-sided p-values are
+2/8,000 = 1/4,000 and 2/512 = 1/256. Both occur for a sweep with no ties.
+With all ties, both p-values equal one.
+
+The relevant null requires slot outcomes to remain fixed under every
+allowed relabeling. A fixed period effect or a common effect of a preceding
+third arm can satisfy it. If A followed by B heats the device differently
+from B followed by A, the same slot may no longer have the same outcome.
+As a counterexample, suppose both treatments take one second in isolation,
+but a preceding A adds a second to the following slot and a preceding B
+does not. Swapping the order changes the second slot even with no direct
+effect. Cross-task effects can break the same requirement. Dropping tasks
+after observing failures would change the assignment space and can bias the
+test. The two sensitivity reports each show Holm within their nine entries.
+Only the frozen primary procedure determines the decision. Searching the
+three reports for the smallest adjusted p-value is outside the protocol.
+
+## Why the number of hypotheses stays fixed
+
+The first Holm cutoff is 0.05/9. If the first step rejects, subsequent
+cutoffs increase as usual. For an untested outcome, 1 is a bookkeeping
+value. It cannot show equivalence or repair invalid tests. If the original
+null p-value is valid on the complete probability space, replacing it by
+1 on any event can only reduce its probability of falling below a threshold.
+When timing is undefined on failure, a validity argument for the reported
+test on the observed outcomes is still required.
+
+The offline command above exhausts 180 equiprobable points under a global
+null. Number the points 0 through 179. Success test j takes p = 3/180
+on its own triple 3j through 3j + 2 for j = 0, 1, 2. Timing test j takes
+p = 1/180 at point 9 + j for j = 0 through 5. Every other value is 1.
+On points 0 through 8 suppress all six timing tests. Each marginal p-value
+is super-uniform. The program checks every jump of its distribution.
+Under this global null, a familywise error occurs exactly when the first
+Holm step rejects.
+
+| Procedure at nominal 5% | Points with a false rejection | Probability |
+| --- | ---: | ---: |
+| Keep nine slots and use 1 for NA | 6 | 1/30 |
+| Reduce to three tests whenever timing is unavailable | 15 | 1/12 |
+| Run families of three and six each at 5% | 15 | 1/12 |
+
+This finite example disproves a general guarantee. It does not estimate
+the error rate of the Qwen4 pilot. Predeclaring a data-dependent reduction
+alone does not fix it. Two separate families could share a total error
+budget of 5% or use a justified gatekeeping procedure. Treating each as a
+fresh 5% budget gives only a 10% union bound without further assumptions.
 
 ## 日本語要約
 
@@ -105,4 +157,7 @@ after observing outcomes.
 K8が13問以上正解した場合は、残り全問を改善しても正答率の差は補正前の5%水準に届きません。
 この計画だけで16位単独の寄与、一般的な推論力の向上、実用上の同等性を主張することはできません。
 欠測と重複は検定を止めます。54件が揃っていても明示的な失敗があれば不正解とし、時間の検定は実施しません。
-試行順の影響は第3群の位置を固定した8,000通りの条件付き割付でも調べます。主解析の判定規則は維持します。
+試行順の影響は第3群の位置を固定した8,000通りと、初回のブロック分けも固定した512通りで調べます。
+両側p値の下限はそれぞれ1/4,000と1/256です。主解析の判定規則は維持します。
+時間の未検定は報告上NAとし、補正用の値だけを1にします。180点の反例で、失敗時に検定数を3へ
+減らす手順では、帰無仮説がすべて真でも15点で誤棄却が起きます。

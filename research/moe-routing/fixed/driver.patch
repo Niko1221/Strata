@@ -1,0 +1,51 @@
+--- a/stream_driver.py
++++ b/stream_driver.py
+@@ -74,6 +74,11 @@
+             return
+         if tag in (b"T", b"DONE"):
+             raise _Fault("unexpected_before_ready")
++
++
++def counters(fields):
++    if len(fields)<13:return {}
++    return dict(zip(('hits','lookups','ram_reads','file_reads'),map(int,fields[9:13])))
+ 
+ 
+ def _request(child, ids, limit, timeout_ns, stage):
+@@ -125,7 +130,8 @@
+     return dict(prompt_tokens=prompt_tokens, prompt_ms=float(prompt_ms), decode_ms=float(decode_ms),
+                 finish=finish, draft_accepted=accepted, draft_offered=offered, resume=resume,
+                 decode_ns=int(ticks), wall_ns=wall_ns, generated_tokens=generated,
+-                decode_steps=len(produced), produced_toks=produced, step_basis="emitted_tokens_including_eos")
++                decode_steps=len(produced), produced_toks=produced, step_basis="emitted_tokens_including_eos",
++                cache_counters=counters(f))
+ 
+ 
+ def _validate(ids):
+@@ -135,7 +141,8 @@
+ 
+ def run_trial(trial, *, plan_sha256, engine_sha256, gguf_sha256, exe, args, env,
+               token_ids, warmup_ids, decode, max_new, timeout_ns,
+-              ready_timeout_s=120, warmup_tokens=2, cwd=None, quit_timeout_s=5):
++              ready_timeout_s=120, warmup_tokens=2, cwd=None, quit_timeout_s=5,
++              stderr=subprocess.DEVNULL, ready_hook=None):
+     """Pass a path for exe. A sequence is allowed for the local Python fixture.
+ 
+     The caller verifies the binary and GGUFs. All child failures yield one
+@@ -157,12 +164,15 @@
+     stage = "launch"
+     try:
+         child = subprocess.Popen([*command, "--serve", *args], cwd=cwd, env={**os.environ, **env},
+-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                  bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+         try:
+             stage = "ready"
+             with _deadline(child, stage, ready_timeout_s):
+                 _ready(child)
++            if ready_hook is not None:
++                stage = "startup"
++                ready_hook()
+             stage = "warmup"
+             _request(child, warmup_ids, warmup_tokens, timeout_ns, stage)
+             stage = "gen"

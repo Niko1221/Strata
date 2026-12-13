@@ -1,0 +1,24 @@
+{
+  "arms": [
+    "k8",
+    "k16",
+    "k16_alpha"
+  ],
+  "source": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+  "cap": 96,
+  "seed": 2026121308,
+  "repeats": 1,
+  "timeout_ns": 120000000000,
+  "ready_seconds": 300,
+  "quit_seconds": 25,
+  "warmup_tokens": 2,
+  "sha256": {
+    "tasks.json": "d08f0abf3184be52e647b35550037a2b2d49f0e0afff7e56f87ca8a687ed56a4",
+    "prompt_ids.json": "aa17134ac67df09379aeded9d634b488a455aba580d58135f3f71bf98165f3b9",
+    "tokenizer_hashes.json": "edb95aed50583549c1e56d064b635b46d981dd7e41f7b5217a8acc2a40922f78",
+    "driver.patch": "8229ef89392b341bfdac2619726ad842af701aaed9c21e54c5354e1c8de5c9ce",
+    "driver": "912d540aa2e1d067a3fd60cc6bc275386644843be4c88a0adf588dd1e925d4bf",
+    "patched_driver": "be0e84b24941b367832310e5a8af7c4bdb253941dc955afe1911683d6a4ec2a9",
+    "evaluator": "08ae1487a6fd3b61683b1892a5fc7408de79cf06f576d4f1491b083a6a62d04f"
+  }
+}

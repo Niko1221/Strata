@@ -1,0 +1,24 @@
+{
+  "device": {
+    "index": 0,
+    "name": "<exact GPU model>",
+    "cc": "<major.minor>"
+  },
+  "hardware": "<machine description>",
+  "terminal": "<absolute path>",
+  "pack": "<absolute path>",
+  "trunk": "<absolute path>",
+  "ple": "<absolute path>",
+  "profile": "<absolute path>",
+  "k8": "<absolute path>",
+  "k16": "<absolute path>",
+  "k16_alpha": "<absolute path>",
+  "cuda_bin": "<absolute path>",
+  "idle_ports": [],
+  "environment": {
+    "STRATA_HC_Q8": "<local benchmark value>",
+    "STRATA_VRAM_FREE": "<local benchmark value>",
+    "STRATA_PIN_RESERVE_MIB": "<local benchmark value>",
+    "STRATA_ARENA_RAM_WAIT_S": "<local benchmark value>"
+  }
+}

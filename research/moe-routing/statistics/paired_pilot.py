@@ -6,6 +6,7 @@ from itertools import combinations, product
 import json
 from math import comb
 from pathlib import Path
+from random import Random
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,37 @@ def adjust(tests):
     return result
 
 
+def family_size_example():
+    """Exhaust a global null. Holm rejects anything iff the first step passes."""
+    n = 180
+    marginal = [[] for _ in range(FAMILY)]
+    totals = dict(fixed_9=0, shrink_on_failure=0, two_families_at_5_percent=0)
+
+    def any_rejection(p):
+        return min(p) <= ALPHA / len(p)
+
+    for point in range(n):
+        success = [F(3, n) if point // 3 == j else F(1) for j in range(3)]
+        times = [F(1, n) if point == 9 + j else F(1) for j in range(6)]
+        unavailable = point < 9
+        if unavailable:
+            times = [F(1)] * 6
+        family = success + times
+        for column, p in zip(marginal, family, strict=True):
+            column.append(p)
+        reject = min(adjust(dict(enumerate(family))).values()) <= ALPHA
+        require(reject == any_rejection(family), "first Holm threshold")
+        totals["fixed_9"] += reject
+        totals["shrink_on_failure"] += any_rejection(success if unavailable else family)
+        totals["two_families_at_5_percent"] += any_rejection(success) or any_rejection(times)
+    # The CDF jumps only at the observed values. Check the right endpoint
+    # of every tied run via the sorted order statistics.
+    valid = all(F(i, n) <= p for col in marginal for i, p in enumerate(sorted(col), 1))
+    require(valid, "a marginal p-value is anticonservative")
+    return {"points": n, "all_marginals_superuniform": valid,
+            **{key: {"any_rejection": count, "fwer": str(F(count, n))} for key, count in totals.items()}}
+
+
 def min_wins(n, rank):
     require(1 <= rank <= FAMILY and n >= 0, "invalid family rank or sample size")
     cutoff = ALPHA / (FAMILY + 1 - rank)
@@ -73,6 +105,7 @@ def evidence():
     combine = sum(r["probe"] == "combine" for r in receipt["runs"])
     return {
         "scope": "synthetic CUDA checks and exact limits, no paired model results",
+        "global_null_example": family_size_example(),
         "synthetic_checks": {
             "sha256": PROBE_SHA, "combine_processes": combine, "router_processes": len(receipt["runs"]) - combine,
             "numeric_cases_per_combine_process": 34, "k17_rejections_per_combine_process": 5,
@@ -119,7 +152,7 @@ def compare(tasks, rows):
             if metric != "success" and not timings:
                 # Keep all nine slots without inventing an observed time or a test.
                 p_values[key] = F(1)
-                results[key] = {"tested": False, "p_for_holm": "1"}
+                results[key] = {"tested": False, "p_exact": None, "p_for_holm": "1"}
                 continue
             deltas = sorted(measure(by_key[new, t], metric, tasks) - measure(by_key[old, t], metric, tasks)
                             for t in tasks)
@@ -151,30 +184,45 @@ def cross_check(tests, original):
                     and result["p_exact"] == expected["p"], "score mismatch: " + key)
 
 
-def conditional_tests(tasks, rows, tests):
+def initial_blocks(spec):
+    """Replay the first shuffle in moe_eval.plan, before the execution shuffle."""
+    ids = [t["id"] for t in spec["tasks"]]
+    require(len(set(ids)) == len(ids) == 18, "expected 18 distinct tasks")
+    Random(spec["seed"]).shuffle(ids)
+    return {task: i // 6 for i, task in enumerate(ids)}
+
+
+def conditional_tests(tasks, rows, tests, *, blocks=None):
     """Sensitivity to balanced order under a pairwise sharp null and no carryover.
 
     Rows must follow the validated plan. Hold the third arm's position fixed.
     For each of its three positions, six tasks split 3:3 between the two
-    possible orders of the remaining pair. Keep responses attached to slots.
+    possible orders of the remaining pair. Conditioning on the initial
+    blocks further splits each group into three pairs. Keep outcomes in slots.
     """
     slots = {t: [] for t in tasks}
     for row in rows:
         slots[row["task"]].append(row)
     require(all(len(block) == 3 and {r["arm"] for r in block} == set(ARMS)
                 for block in slots.values()), "invalid three-arm schedule")
+    if blocks is not None:
+        require(set(blocks) == set(tasks) and set(blocks.values()) == {0, 1, 2}, "invalid block map")
+    size, count = (6, 3) if blocks is None else (2, 9)
+    subsets = list(combinations(range(size), size // 2))
+    total = len(subsets)**count
     out, p_values = {}, {}
     for old, new in combinations(ARMS, 2):
-        groups = [[], [], []]
-        for block in slots.values():
+        groups = [[] for _ in range(count)]
+        for task, block in slots.items():
             third = next(i for i, row in enumerate(block) if row["arm"] not in (old, new))
-            groups[third].append([row for i, row in enumerate(block) if i != third])
-        require(all(len(g) == 6 and sum(a["arm"] == old for a, b in g) == 3 for g in groups),
-                "expected each of the six orders three times")
+            group = third if blocks is None else 3 * blocks[task] + third
+            groups[group].append([row for i, row in enumerate(block) if i != third])
+        require(all(len(g) == size and sum(a["arm"] == old for a, b in g) == size // 2 for g in groups),
+                "unbalanced assignment within conditioning groups")
         for metric in ("success", "wall_ns", "step_ns"):
             key = f"{new}_vs_{old}.{metric}"
             if not tests[key]["tested"]:
-                out[key] = {"tested": False, "p_for_holm": "1"}
+                out[key] = {"tested": False, "p_conditional": None, "p_for_holm": "1"}
                 p_values[key] = F(1)
                 continue
             observed = abs(tests[key]["wins"] - tests[key]["losses"])
@@ -182,10 +230,11 @@ def conditional_tests(tasks, rows, tests):
             for group in groups:
                 changes = [measure(b, metric, tasks) - measure(a, metric, tasks) for a, b in group]
                 signs = [(x > 0) - (x < 0) for x in changes]
-                sums.append([2 * sum(signs[j] for j in subset) - sum(signs)
-                             for subset in combinations(range(6), 3)])
-            total = comb(6, 3)**3
+                sums.append([2 * sum(signs[j] for j in subset) - sum(signs) for subset in subsets])
             extreme = sum(abs(sum(parts)) >= observed for parts in product(*sums))
+            # Complement every chosen subset. This involution has no fixed
+            # assignment and preserves |wins - losses|, even in the presence of ties.
+            require(extreme >= 2 and extreme % 2 == 0, "broken two-sided assignment symmetry")
             p_values[key] = F(extreme, total)
             out[key] = {"tested": True, "assignments": total, "extreme": extreme,
                         "p_conditional": str(p_values[key])}
@@ -210,6 +259,7 @@ def pilot(plan_path, runs_path):
     return {"plan_sha256": plan["plan_sha256"], "official_pr_condition": original["official_pr_condition"],
             "failed_attempts": original["failed_attempts"],
             "order_sensitivity": conditional_tests(tasks, rows, tests),
+            "block_sensitivity": conditional_tests(tasks, rows, tests, blocks=initial_blocks(spec)),
             "runs_sha256": sha256(runs_path.read_bytes()).hexdigest(), "tests": tests}
 
 
