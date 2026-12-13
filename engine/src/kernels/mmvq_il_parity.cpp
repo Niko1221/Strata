@@ -460,6 +460,23 @@ int check_tables() {
             std::printf("FAIL table: the sm_80 table is not the CMP 170HX's\n");
         }
     }
+    // sm_121 (GB10, DGX Spark) has its own 2-4 and 5-8 column tables (kIlRows_121 / kIlRows58_121); the key 1210 is
+    // what STRATA_MMVQ_IL_121=0 / STRATA_SM121_PERF=0 / STRATA_DEFAULTS=026 gives it (shared table, no 5-8 column table).
+    {
+        bool differs = false;
+        for (int type : {23, 12, 13, 14, 11})
+            for (int nc = 1; nc <= 8; ++nc)
+                for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
+                    const int a = native_mmvq_il_rows_for(121, type, nc, n_out), b = native_mmvq_il_rows_for(1210, type, nc, n_out);
+                    if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: sm_121 rows %d\n", a); }
+                    differs = differs || a != b;
+                }
+        if (!differs) { ++bad; std::printf("FAIL table: sm_121 answers like the shared table\n"); }
+        if (native_mmvq_il_rows_for(121, 14, 6, 248320) != 1 || native_mmvq_il_rows_for(1210, 14, 6, 248320) != 0) {
+            ++bad;
+            std::printf("FAIL table: sm_121 5-8 column table mismatch\n");
+        }
+    }
     if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
         native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;

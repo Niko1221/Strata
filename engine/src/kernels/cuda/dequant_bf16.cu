@@ -297,9 +297,11 @@ bool dequant_wide_on() {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-        // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had
+        // sm_80 is the 0.2.7 addition (#3779); sm_121 (GB10) measured ~72 ms faster on 4K IQ3_S dense projections,
+        // bitwise (dequant_wide_parity: 360/360 OK).  STRATA_DEFAULTS=026 / STRATA_SM121_PERF=0 / STRATA_DEQUANT_WIDE=0 turn it off.
         per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
-                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+                       (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ||
+                       (strata::is_sm121(major, minor) && strata::sm121_series() && !strata::qwen_defaults_026()) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }

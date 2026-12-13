@@ -7152,6 +7152,343 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     }
 }
 
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+// GB10 (sm_121) double-buffered 16-byte cp.async.cg 8-row slab fused gate/up kernel for IQ3_XXS (18), IQ3_S (21),
+// IQ2_S (22) at n_embd=2560 (8 rows = 7840/8800/6560 B, exact multiples of 16 B).  Stages 8 contiguous weight rows per
+// cp.async.cg pipeline step into shared memory and computes each row with 1 warp (k = lane; k < 80; k += 32) using
+// ALU iq2_swar_neg + L1-cached codebooks/activations, hitting 217-224 GB/s vs 180-188 GB/s on native_gu_fused_kernel,
+// bitwise identical to mode 0 and native_gu_fused_kernel.
+__device__ __forceinline__ void iq_cp_async16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
+}
+__device__ __forceinline__ void iq_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void iq_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void iq_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+template<int TG>
+__global__ void __launch_bounds__(256) native_gu_fused_pipe8_kernel(const unsigned long long* grp_ptr_,
+                                                                    const int32_t* grp_start_,
+                                                                    const int32_t* n_groups_,
+                                                                    const int32_t* ent_tok_,
+                                                                    const block_q8_1* xq_, NativeExpertLayout L,
+                                                                    block_q8_1* hq_) {
+    static_assert(TG == 18 || TG == 21 || TG == 22, "native_gu_fused_pipe8_kernel: IQ3_XXS/IQ3_S/IQ2_S only");
+    pdl_trigger();
+    pdl_wait();
+    const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
+    const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
+    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+    const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
+    const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
+    block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+    constexpr int kRowB = (TG == 22) ? 820 : (TG == 18) ? 980 : 1100;   // 10 blocks x 82/98/110 B (n_embd=2560)
+    constexpr int kSlabB = 8 * kRowB;                                    // 6560/7840/8800 B (exact multiples of 16)
+    constexpr int kSlabF4 = kSlabB / 16;
+    __shared__ __align__(16) uint8_t slab[2][kSlabB];
+    __shared__ float res[LDS_NT][64];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const int xb = 80;   // 2560 / 32
+    const int hb = (int) (L.n_ff / 32);
+    const int r0 = blockIdx.x * 32;
+
+    auto stage_slab = [&](int s_idx, int buf) {
+        const bool is_up = s_idx >= 4;
+        const int row_base = r0 + (s_idx & 3) * 8;
+        const uint8_t* src = blob + (is_up ? L.up_off : (size_t) 0) + (size_t) row_base * kRowB;
+        uint8_t* dst = slab[buf];
+        for (int i = tid; i < kSlabF4; i += 256) iq_cp_async16(dst + i * 16, src + i * 16);
+        iq_cp_async_commit();
+    };
+
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        int toks[LDS_NT];
+#pragma unroll
+        for (int j = 0; j < LDS_NT; ++j) toks[j] = (j < cn) ? ent_tok[c0 + j] : 0;
+        stage_slab(0, 0);
+        stage_slab(1, 1);
+#pragma unroll 1
+        for (int s_idx = 0; s_idx < 8; ++s_idx) {
+            if (s_idx + 1 < 8) iq_cp_async_wait1();
+            else iq_cp_async_wait0();
+            __syncthreads();
+            const uint8_t* rb = slab[s_idx & 1] + warp * kRowB;
+            auto run_cn = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float acc[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) acc[j] = 0.0f;
+                for (int k = lane; k < 80; k += 32) {
+                    const int kbx = k >> 3, iqs = 2 * (k & 7);
+                    int wg[8];
+                    int ls0 = 0, ls1 = 0;
+                    (void) ls1;
+                    float dw = 0.0f;
+                    if constexpr (TG == 18) {
+                        const block_iq3_xxs* b = (const block_iq3_xxs*) rb + kbx;
+                        const int q0 = get_int_b2(b->qs, iqs), q1 = get_int_b2(b->qs, iqs + 1);
+                        const uint32_t aux = (uint32_t) get_int_b2(b->qs, 16 + iqs / 2);
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            const uint32_t b0 = (l < 2) ? ((uint32_t) q0 >> (16 * l)) : ((uint32_t) q1 >> (16 * (l - 2)));
+                            const uint32_t g0 = __ldg(iq3xxs_grid + (b0 & 0xFFu));
+                            const uint32_t g1 = __ldg(iq3xxs_grid + ((b0 >> 8) & 0xFFu));
+                            const uint32_t v = (aux >> (7 * l)) & 0x7Fu;
+                            const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+                            wg[2 * l + 0] = iq2_swar_neg(g0, sg);
+                            wg[2 * l + 1] = iq2_swar_neg(g1, sg >> 4);
+                        }
+                        ls0 = (int) (aux >> 28);
+                        dw = __half2float(b->d);
+                    } else if constexpr (TG == 21) {
+                        const block_iq3_s* b = (const block_iq3_s*) rb + kbx;
+                        const int q0 = get_int_b2(b->qs, iqs), q1 = get_int_b2(b->qs, iqs + 1);
+                        const int qh = b->qh[iqs / 2];
+                        const uint32_t sp = (uint32_t) get_int_b2(b->signs, iqs / 2);
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            const uint32_t b0 = (l < 2) ? ((uint32_t) q0 >> (16 * l)) : ((uint32_t) q1 >> (16 * (l - 2)));
+                            const uint32_t i0 = (b0 & 0xFFu) | (((uint32_t) qh << (8 - 2 * l)) & 0x100u);
+                            const uint32_t i1 = ((b0 >> 8) & 0xFFu) | (((uint32_t) qh << (7 - 2 * l)) & 0x100u);
+                            const uint32_t g0 = __ldg(iq3s_grid + i0);
+                            const uint32_t g1 = __ldg(iq3s_grid + i1);
+                            const uint32_t sb = (sp >> (8 * l)) & 0xFFu;
+                            wg[2 * l + 0] = iq2_swar_neg(g0, sb);
+                            wg[2 * l + 1] = iq2_swar_neg(g1, sb >> 4);
+                        }
+                        ls0 = 1 + 2 * ((b->scales[iqs / 4] >> ((iqs << 1) & 4)) & 0x0F);
+                        dw = __half2float(b->d);
+                    } else {
+                        const block_iq2_s* b = (const block_iq2_s*) rb + kbx;
+                        const uint32_t qsp = (uint32_t) get_int_b2(b->qs, iqs / 2);
+                        const int qh = b->qh[iqs / 2];
+                        const uint32_t sp = (uint32_t) get_int_b2(b->qs, 8 + iqs / 2);
+                        const uint2* gl = (const uint2*) iq2s_grid;
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            const uint32_t idx = ((qsp >> (8 * l)) & 0xFFu) | (((uint32_t) qh << (8 - 2 * l)) & 0x300u);
+                            const uint32_t sb = (sp >> (8 * l)) & 0xFFu;
+                            const uint2 gp = __ldg(gl + idx);
+                            wg[2 * l + 0] = iq2_swar_neg(gp.x, sb);
+                            wg[2 * l + 1] = iq2_swar_neg(gp.y, sb >> 4);
+                        }
+                        ls0 = b->scales[iqs / 2] & 0x0F;
+                        ls1 = b->scales[iqs / 2] >> 4;
+                        dw = __half2float(b->d);
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = xq + (size_t) toks[j] * xb + kbx * 8 + (iqs >> 1);
+                        const int* qp = reinterpret_cast<const int*>(xk->qs);
+                        const float d8 = __low2float(__ldg(&xk->ds));
+                        if constexpr (TG == 18) {
+                            int sumi = 0;
+#pragma unroll
+                            for (int q = 0; q < 8; ++q) sumi = ggml_cuda_dp4a(wg[q], __ldg(qp + q), sumi);
+                            sumi = (ls0 * sumi + sumi / 2) / 2;
+                            acc[j] += (dw * d8) * sumi;
+                        } else if constexpr (TG == 21) {
+                            int sumi = 0;
+#pragma unroll
+                            for (int q = 0; q < 8; ++q) sumi = ggml_cuda_dp4a(wg[q], __ldg(qp + q), sumi);
+                            sumi *= ls0;
+                            acc[j] += (dw * d8) * sumi;
+                        } else {
+                            int s0 = 0, s1 = 0;
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) s0 = ggml_cuda_dp4a(wg[q], __ldg(qp + q), s0);
+#pragma unroll
+                            for (int q = 4; q < 8; ++q) s1 = ggml_cuda_dp4a(wg[q], __ldg(qp + q), s1);
+                            const int sumi = (s0 * ls0 + s1 * ls1 + (s0 + s1) / 2) / 4;
+                            acc[j] += (dw * d8) * sumi;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(acc[j]);
+                    if (lane == 0) res[j][s_idx * 8 + warp] = a;
+                }
+            };
+            switch (cn) {
+                case 1: run_cn(std::integral_constant<int, 1>{}); break;
+                case 2: run_cn(std::integral_constant<int, 2>{}); break;
+                case 3: run_cn(std::integral_constant<int, 3>{}); break;
+                default: run_cn(std::integral_constant<int, 4>{}); break;
+            }
+            __syncthreads();
+            if (s_idx + 2 < 8) stage_slab(s_idx + 2, s_idx & 1);
+        }
+        if (warp < cn) {
+            const float gg = res[warp][lane], uu = res[warp][32 + lane];
+            const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+        if (c0 + LDS_NT < e1) __syncthreads();
+    }
+}
+
+bool gb10_gu_pipe8_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GB10_GU_PIPE8");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        per_dev[dev] = strata::is_sm121(maj, mnr) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
+// GB10 (sm_121) double-buffered 16-byte cp.async.cg 16-row slab MoE down kernel for IQ4_NL (20) and Q2_0 (42) at
+// n_ff == 640 (L.d_row == 360 B or 180 B -> 16-row slab is 5760 B or 2880 B, exact multiple of 16 B).  Each 128-thread
+// block (4 warps = 16 8-lane sub-warps) processes 64 output rows (4 slabs of 16 rows) per expert group, staging hq in
+// shared memory once per 4-token chunk and reusing every staged weight slab across all tokens in the chunk (0 DRAM
+// weight re-reads).  Calls row_dot_40_sub8 / row_dot_20_sub8 on the staged slab -> bitwise identical to mode 0 / mode 8.
+template<int TD>
+__global__ void __launch_bounds__(128) native_down_pipe16_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    NativeExpertLayout L,
+    float* __restrict__ out) {
+    static_assert(TD == 20 || TD == 42, "native_down_pipe16_kernel: IQ4_NL (20) or Q2_0 (42) only");
+    constexpr int kRowB = (TD == 20) ? 360 : 180;
+    constexpr int kSlabRows = 16;
+    constexpr int kSlabs = 4;            // 64 output rows per block
+    constexpr int kSlabB = kSlabRows * kRowB;
+    constexpr int kSlabU4 = kSlabB / 16; // 360 (IQ4_NL) or 180 (Q2_0)
+    constexpr int kHb = 20;              // n_ff / 32 = 640 / 32
+    __shared__ alignas(16) uint8_t slab[2][kSlabB];
+    __shared__ alignas(16) int sh_raw[LDS_NT * kHb * 9];
+
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    if (e0 >= e1) return;
+
+    const int tid = threadIdx.x;
+    const int sub_row = tid >> 3;   // 0..15 within slab
+    const int slane = tid & 7;      // 0..7 within sub-warp
+    const int r_blk = blockIdx.x * (kSlabRows * kSlabs);
+    const uint8_t* w_base = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r_blk * kRowB;
+    const block_q8_1* sh = (const block_q8_1*) sh_raw;
+
+    auto issue_slab = [&](int s_idx) {
+        const uint8_t* src = w_base + (size_t) s_idx * kSlabB;
+        uint8_t* dst = slab[s_idx & 1];
+#pragma unroll
+        for (int i = tid; i < kSlabU4; i += 128)
+            iq_cp_async16(dst + i * 16, src + i * 16);
+    };
+
+    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+        const int cn = min(LDS_NT, e1 - c0);
+        const int* src_h = (const int*) (hq + (size_t) c0 * kHb);
+        for (int i = tid; i < cn * kHb * 9; i += 128) sh_raw[i] = src_h[i];
+        issue_slab(0);
+        iq_cp_async_commit();
+
+        for (int s_idx = 0; s_idx < kSlabs; ++s_idx) {
+            if (s_idx + 1 < kSlabs) {
+                issue_slab(s_idx + 1);
+                iq_cp_async_commit();
+                iq_cp_async_wait1();
+            } else {
+                iq_cp_async_wait0();
+            }
+            __syncthreads();
+            const uint8_t* row_ptr = slab[s_idx & 1] + sub_row * kRowB;
+            const int r = r_blk + s_idx * kSlabRows + sub_row;
+            auto run_cn = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                int off[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) off[j] = j * kHb;
+                float s[NTC];
+                if constexpr (TD == 20) row_dot_40_sub8<20, NTC, true, false>(row_ptr, sh, off, NTC, slane, s, nullptr);
+                else row_dot_20_sub8<42, NTC, true>(row_ptr, sh, off, NTC, slane, s);
+                if (slane == 0) {
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j)
+                        out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = s[j];
+                }
+            };
+            if (cn == 1) run_cn(std::integral_constant<int, 1>{});
+            else if (cn == 2) run_cn(std::integral_constant<int, 2>{});
+            else if (cn == 3) run_cn(std::integral_constant<int, 3>{});
+            else run_cn(std::integral_constant<int, 4>{});
+            if (s_idx + 1 < kSlabs) __syncthreads();
+        }
+        if (c0 + LDS_NT < e1) __syncthreads();
+    }
+}
+
+bool gb10_down_pipe_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GB10_DOWN_PIPE");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    if (env == 1) return true;
+    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
+    static int per_dev[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        per_dev[dev] = strata::is_sm121(maj, mnr) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+#endif
+
 // dflash2-kern: Strix Halo (gfx1151) & discrete RDNA3 (gfx1100..gfx1102) take mode 8 (gate/up + SwiGLU + q8_1 in one launch,
 // the group's activations + codebook grid in LDS) for the IQ/NVFP4 packs' gate/up:
 //   - gfx1151 IQ3_S: gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.
@@ -7220,8 +7557,28 @@ int sm75_down_em(int em0, int64_t cap_groups) {
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     return strata::is_sm75(major, minor) ? 0 : em0;
 }
+// GB10 (DGX Spark, sm_121): for IQ4_NL down (d_type == 20) in multi-token verify windows (cap_groups >= 30),
+// mode 2 (native_down_amd_kernel<20, 2>) measured 14.5-17.7% faster than mode 8 (native_down_lds_kernel<20>) on
+// real IQ3_S layers (native_expert_bench G=45 T=1: 247.0 -> 203.3 us L0, 227.2 -> 194.3 us L40, bitwise equal),
+// while keeping mode 8's fused SwiGLU+q8_1 gate/up and mode 8 on Q2_0 / small windows.  STRATA_GB10_DOWN_AMD=0 disables.
+int gb10_down_em(int em0, int d_type, int64_t cap_groups) {
+    if (em0 != 8 || d_type != 20 || cap_groups < 30 || g_exp_mode >= 0 || std::getenv("STRATA_EXP_MODE") != nullptr) return em0;
+    static const bool off = [] { const char* v = std::getenv("STRATA_GB10_DOWN_AMD"); return v != nullptr && v[0] == '0'; }();
+    if (off || strata::qwen_defaults_026() || !strata::sm121_series()) return em0;
+    static int is121[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return em0;
+    if (!is121[dev]) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        is121[dev] = strata::is_sm121(major, minor) ? 2 : 1;
+    }
+    return is121[dev] == 2 ? 2 : em0;
+}
 #else
 int sm75_down_em(int em0, int64_t) { return em0; }
+int gb10_down_em(int em0, int, int64_t) { return em0; }
 #endif
 
 void native_expert_set_mode(int mode, int phase) {
@@ -7858,6 +8215,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
         } else
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if (gb10_gu_pipe8_on() && L.n_embd == 2560 && (L.up_off & 15) == 0 &&
+            (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
+            switch (L.gu_type) {
+                case 18: launch_pdl(native_gu_fused_pipe8_kernel<18>, gl, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 21: launch_pdl(native_gu_fused_pipe8_kernel<21>, gl, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                default: launch_pdl(native_gu_fused_pipe8_kernel<22>, gl, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            }
+        } else
+#endif
         switch (L.gu_type) {
             case 8:  STRATA_GU_FUSED_PDL(8); break;
             case 10: STRATA_GU_FUSED_PDL(10); break;
@@ -8008,7 +8375,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
 #if STRATA_EXP_LAYOUTS
-    const int em0d = sm75_down_em(em0, cap_groups);
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    if (em0 == 8 && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
+        gb10_down_pipe_on() && L.n_ff == 640 && (L.n_embd % 64) == 0 && (L.down_off & 15) == 0 &&
+        (L.d_type == 20 || L.d_type == 42)) {
+        const dim3 gp((unsigned) (L.n_embd / 64), (unsigned) cap_groups);
+        if (L.d_type == 20)
+            native_down_pipe16_kernel<20><<<gp, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            native_down_pipe16_kernel<42><<<gp, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/down pipe16");
+        return;
+    }
+#endif
+    const int em0d = gb10_down_em(sm75_down_em(em0, cap_groups), L.d_type, cap_groups);
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)

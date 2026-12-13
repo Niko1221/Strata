@@ -2895,6 +2895,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 }
 
 
+
 // ============================ STRATA_Q6_PACKED=1: the packed Q6_K head layout (opt-in) ============================
 //
 // The output heads (the main head, 248320 rows, and the MTP draft head's row subset) are Q6_K matrices of 2560-wide
@@ -2985,12 +2986,493 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
 
 bool g_q6_bypass = false;   // the load-time self-test times the GGUF-layout kernels with the copy registered
 
-// the packed planes of one Q6_K matrix (owned: allocated by native_q6_k_pack, freed by native_q6_k_unpack)
+// the packed planes of one Q6_K matrix (base != nullptr: owned by native_q6_k_pack, freed by native_q6_k_unpack;
+// base == nullptr: caller-owned via native_q6_k_packed_register, only erased by native_q6_k_packed_unregister)
 struct Q6Packed { void* base; const int* ql; const int* qh; const int8_t* sc; const half* d; int n_in, n_out; };
 std::unordered_map<const void*, Q6Packed>& q6_packed_registry() {
     static std::unordered_map<const void*, Q6Packed> registry;
     return registry;
 }
+
+#if !defined(__HIPCC__)
+__device__ __forceinline__ int ld_cs_s32(const void* p) {
+    int r;
+    asm("ld.global.cs.s32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ int ld_cs_s8(const void* p) {
+    int r;
+    asm("ld.global.cs.s8 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ int ld_cs_u16(const void* p) {
+    int r;
+    asm("ld.global.cs.u16 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ uint2 ld_cs_u2(const void* p) {
+    uint2 v;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// 1-warp-per-row packed Q6_K interleaved kernel (H2 2-block hoist + ld.global.cs streaming weight loads):
+// 0 __syncthreads, 0 shared memory, 100% coalesced 128B ql / 64B qh loads, vectorized x_il (NC=2..8) or plain x_q8_1 (NC=1).
+// Same 4-lane virtual-warp accumulation tree ((acc[0]+acc[1])+acc[2])+acc[3] + warp_sum -> bitwise identical to IlQ6K and
+// native_q6_k_mmvq_kernel. Measured 224-231.5 GB/s across T=1..6 on GB10 (sm_121).
+template<int NC>
+__launch_bounds__(4 * WARP, 4)
+__global__ void native_q6_k_packed_w1_il_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
+                                                const int8_t* __restrict__ sc, const half* __restrict__ dpl,
+                                                const int* __restrict__ xq, const float* __restrict__ xd,
+                                                float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= n_out) return;
+    const auto x = q8_1_cols<NC, false>(xq, xd, n_in / Q8K);
+    const int bpr = n_in / 256;
+    const std::size_t blk0 = std::size_t(row) * std::size_t(bpr);
+    const int scale_offset = 8 * (lane / 16) + (lane % 16) / 4;
+    const int qh_word = 8 * (lane / 16) + lane % 8;
+    const int vh_shift = 2 * ((lane % 16) / 8);
+    const int xb = 4 * (lane / 16) + (lane % 16) / 8;
+    const int xp = lane % 8;
+    float acc[4][NC];
+#pragma unroll
+    for (int v = 0; v < 4; ++v)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[v][c] = 0.0f;
+    for (int k0 = 0; k0 < bpr; k0 += 4) {
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            int vl[2], vh[2], sc0[2], sc1[2], du[2];
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int kbx = min(k0 + pair * 2 + q, bpr - 1);
+                const std::size_t blk = blk0 + std::size_t(kbx);
+                vl[q] = ld_cs_s32(ql + blk * 32 + lane);
+                vh[q] = ld_cs_s32(qh + blk * 16 + qh_word) >> vh_shift;
+                sc0[q] = ld_cs_s8(sc + blk * 16 + scale_offset);
+                sc1[q] = ld_cs_s8(sc + blk * 16 + scale_offset + 4);
+                du[q] = ld_cs_u16(dpl + blk);
+            }
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int v = pair * 2 + q;
+                const int kbx = k0 + v;
+                if (kbx < bpr) {
+                    const float d = __half2float(__ushort_as_half((unsigned short) du[q]));
+                    const int b0 = kbx * 8 + xb;
+                    int u0[NC], u1[NC];
+                    float d0[NC], d1[NC];
+                    x.qat(x.qbase(b0, xp), u0);
+                    x.qat(x.qbase(b0 + 2, xp), u1);
+                    x.dat(x.dbase(b0), d0);
+                    x.dat(x.dbase(b0 + 2), d1);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const int uc[2] = {u0[c], u1[c]};
+                        const float dc[2] = {d0[c], d1[c]};
+                        acc[v][c] += q6_q8_dot_fast(vl[q], vh[q], uc, sc0[q], sc1[q], d, dc);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float s = ((acc[0][c] + acc[1][c]) + acc[2][c]) + acc[3][c];
+        s = warp_sum(s);
+        if (lane == 0) y[std::size_t(c) * std::size_t(n_out) + row] = s;
+    }
+}
+
+bool q6_packed_w1_on() {
+    static int per_dev[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        per_dev[dev] = strata::is_sm121(maj, mnr) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+}
+
+template<int NC>
+void q6_packed_w1_launch(const Q6Packed& w, const int* xq, const float* xd, float* y, cudaStream_t s) {
+    const unsigned grid = unsigned((w.n_out + 3) / 4);
+    native_q6_k_packed_w1_il_kernel<NC><<<grid, 4 * WARP, 0, s>>>(w.ql, w.qh, w.sc, w.d, xq, xd, y, w.n_in, w.n_out);
+}
+
+bool q6_packed_mmvq_il(const void* weights, const void* x_q8_1, const void* x_il, float* y,
+                       int n_in, int n_out, int ncols, void* stream) {
+    auto& registry = q6_packed_registry();
+    if (registry.empty() || g_q6_bypass || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
+    const auto found = registry.find(weights);
+    if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    validate_shape(n_in, ncols, 256);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols == 1) {
+        validate_pointer(x_q8_1);
+        q6_packed_w1_launch<1>(found->second, static_cast<const int*>(x_q8_1), nullptr, y, s);
+        launch_check();
+        return true;
+    }
+    validate_pointer(x_il);
+    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    switch (ncols) {
+        case 2: q6_packed_w1_launch<2>(found->second, parts.bm, parts.d, y, s); break;
+        case 3: q6_packed_w1_launch<3>(found->second, parts.bm, parts.d, y, s); break;
+        case 4: q6_packed_w1_launch<4>(found->second, parts.bm, parts.d, y, s); break;
+        case 5: q6_packed_w1_launch<5>(found->second, parts.bm, parts.d, y, s); break;
+        case 6: q6_packed_w1_launch<6>(found->second, parts.bm, parts.d, y, s); break;
+        case 7: q6_packed_w1_launch<7>(found->second, parts.bm, parts.d, y, s); break;
+        case 8: q6_packed_w1_launch<8>(found->second, parts.bm, parts.d, y, s); break;
+        default: return false;
+    }
+    launch_check();
+    return true;
+}
+
+// ============================ STRATA_Q45_PACKED=1: planar Q4_K / Q5_K decode layout ============================
+// Planar per-block layout (exact same byte count as GGUF: 144 B/block Q4_K, 176 B/block Q5_K, each plane 256-byte
+// aligned):
+//   qs_u2: [nb_total][16] uint2, indexed by l16 = lane & 15 -> 16 consecutive lanes read 128 contiguous bytes via
+//          ld.global.cs.v2.u32 (100% coalesced).
+//   qh   : [nb_total][8] uint32_t (Q5_K only; nullptr for Q4_K).
+//   sc   : [nb_total][3] uint32_t (12-byte scales).
+//   dm   : [nb_total] uint32_t (half2 dm).
+// 1-warp-per-row kernel with 4 virtual warps (acc[4][NC], ((acc[0]+acc[1])+acc[2])+acc[3] + warp_sum) and H2 2-block
+// hoist -> bitwise identical to native_q4_k_mmvq_kernel / native_q5_k_mmvq_kernel / native_mmvq_multi_kernel / IlQ4K / IlQ5K.
+struct Q45Packed {
+    int type;
+    const uint2* qs;
+    const uint32_t* qh;
+    const uint32_t* sc;
+    const uint32_t* dm;
+    int n_in, n_out;
+};
+std::unordered_map<const void*, Q45Packed>& q45_packed_registry() {
+    static std::unordered_map<const void*, Q45Packed> registry;
+    return registry;
+}
+
+template<bool IS_Q5, int NC, bool PLAIN_X>
+__launch_bounds__(4 * WARP, 4)
+__global__ void native_q45_k_packed_w1_il_kernel(const uint2* __restrict__ qs, const uint32_t* __restrict__ qh,
+                                                 const uint32_t* __restrict__ sc, const uint32_t* __restrict__ dm,
+                                                 const void* __restrict__ xq_or_plain, const float* __restrict__ xd,
+                                                 float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= n_out) return;
+    const int bpr = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    const std::size_t blk0 = std::size_t(row) * std::size_t(bpr);
+    const int l16 = lane & 15;
+    const int half_w = lane >> 4;        // 0 or 1
+    const int bq8_off = 2 * (l16 >> 2);  // 0, 2, 4, 6
+    const int qp = l16 & 3;              // 0..3
+    const int j = bq8_off >> 1;          // 0..3
+    const uint32_t hi_mask = uint32_t(-int32_t(j >= 2));
+
+    float acc[4][NC];
+#pragma unroll
+    for (int v = 0; v < 4; ++v)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[v][c] = 0.0f;
+
+    const auto x_il_acc = q8_1_cols<NC, false>(PLAIN_X ? nullptr : static_cast<const int*>(xq_or_plain), xd, x_stride);
+    const auto* x_plain = static_cast<const Q81Block*>(xq_or_plain);
+
+    for (int k0 = 0; k0 < bpr; k0 += 8) {
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            uint2 vl[2];
+            int vh0[2], vh1[2];
+            uint32_t w0[2], w1[2], w2[2], dmi[2];
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int v = pair * 2 + q;
+                const int kbx = min(k0 + 2 * v + half_w, bpr - 1);
+                const std::size_t blk = blk0 + std::size_t(kbx);
+                vl[q] = ld_cs_u2(qs + blk * 16 + l16);
+                if constexpr (IS_Q5) {
+                    vh0[q] = int(ld_cs_s32(qh + blk * 8 + qp)) >> bq8_off;
+                    vh1[q] = int(ld_cs_s32(qh + blk * 8 + qp + 4)) >> bq8_off;
+                }
+                w0[q] = uint32_t(ld_cs_s32(sc + blk * 3 + 0));
+                w1[q] = uint32_t(ld_cs_s32(sc + blk * 3 + 1));
+                w2[q] = uint32_t(ld_cs_s32(sc + blk * 3 + 2));
+                dmi[q] = uint32_t(ld_cs_s32(dm + blk));
+            }
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const int v = pair * 2 + q;
+                const int kbx = k0 + 2 * v + half_w;
+                if (kbx < bpr) {
+                    const uint32_t s0 = (j & 1) ? (w0[q] >> 16) : (w0[q] & 0xFFFFu);
+                    const uint32_t s2 = (j & 1) ? (w1[q] >> 16) : (w1[q] & 0xFFFFu);
+                    const uint32_t s4 = (j & 1) ? (w2[q] >> 16) : (w2[q] & 0xFFFFu);
+                    uint16_t aux[2];
+                    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi_mask) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi_mask));
+                    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi_mask) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi_mask));
+                    const uint8_t* scb = reinterpret_cast<const uint8_t*>(aux);
+                    half2 hdm;
+                    std::memcpy(&hdm, &dmi[q], 4);
+                    const int v_arr[2] = {int(vl[q].x), int(vl[q].y)};
+                    const int vh_arr[2] = {IS_Q5 ? vh0[q] : 0, IS_Q5 ? vh1[q] : 0};
+                    const int kby = kbx * 8 + bq8_off;
+                    if constexpr (PLAIN_X) {
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            int uc[4];
+                            float dc[2];
+#pragma unroll
+                            for (int i = 0; i < 2; ++i) {
+                                const Q81Block* xb = x_plain + std::size_t(c) * std::size_t(x_stride) + kby + i;
+                                dc[i] = __low2float(__ldg(&xb->ds));
+                                const int* q8 = reinterpret_cast<const int*>(xb->qs) + qp;
+                                uc[2 * i + 0] = __ldg(q8 + 0);
+                                uc[2 * i + 1] = __ldg(q8 + 4);
+                            }
+                            if constexpr (IS_Q5) acc[v][c] += q5_q8_dot_impl(v_arr, vh_arr, uc, scb, scb + 2, hdm, dc);
+                            else acc[v][c] += q4_q8_dot_impl(v_arr, uc, scb, scb + 2, hdm, dc);
+                        }
+                    } else {
+                        int u0[2][NC], u1[2][NC];
+                        float d8[2][NC];
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            x_il_acc.qat(x_il_acc.qbase(kby + i, qp), u0[i]);
+                            x_il_acc.qat(x_il_acc.qbase(kby + i, qp + 4), u1[i]);
+                            x_il_acc.dat(x_il_acc.dbase(kby + i), d8[i]);
+                        }
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const int uc[4] = {u0[0][c], u1[0][c], u0[1][c], u1[1][c]};
+                            const float dc[2] = {d8[0][c], d8[1][c]};
+                            if constexpr (IS_Q5) acc[v][c] += q5_q8_dot_impl(v_arr, vh_arr, uc, scb, scb + 2, hdm, dc);
+                            else acc[v][c] += q4_q8_dot_impl(v_arr, uc, scb, scb + 2, hdm, dc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float s = ((acc[0][c] + acc[1][c]) + acc[2][c]) + acc[3][c];
+        s = warp_sum(s);
+        if (lane == 0) y[std::size_t(c) * std::size_t(n_out) + row] = s;
+    }
+}
+
+template<bool IS_Q5, int NC, bool PLAIN_X>
+void q45_packed_w1_launch(const Q45Packed& w, const void* xq, const float* xd, float* y, cudaStream_t s) {
+    const unsigned grid = unsigned((w.n_out + 3) / 4);
+    native_q45_k_packed_w1_il_kernel<IS_Q5, NC, PLAIN_X><<<grid, 4 * WARP, 0, s>>>(
+        w.qs, w.qh, w.sc, w.dm, xq, xd, y, w.n_in, w.n_out);
+}
+
+template<bool IS_Q5>
+bool q45_packed_mmvq_dispatch(const void* weights, const void* x_q8_1, const void* x_il, float* y,
+                              int n_in, int n_out, int ncols, void* stream) {
+    auto& registry = q45_packed_registry();
+    if (registry.empty() || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
+    const auto found = registry.find(weights);
+    const int want_type = IS_Q5 ? 13 : 12;
+    if (found == registry.end() || found->second.type != want_type ||
+        found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    validate_shape(n_in, ncols, 256);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols == 1 || x_il == nullptr) {
+        validate_pointer(x_q8_1);
+        switch (ncols) {
+            case 1: q45_packed_w1_launch<IS_Q5, 1, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 2: q45_packed_w1_launch<IS_Q5, 2, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 3: q45_packed_w1_launch<IS_Q5, 3, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 4: q45_packed_w1_launch<IS_Q5, 4, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 5: q45_packed_w1_launch<IS_Q5, 5, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 6: q45_packed_w1_launch<IS_Q5, 6, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 7: q45_packed_w1_launch<IS_Q5, 7, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 8: q45_packed_w1_launch<IS_Q5, 8, true>(found->second, x_q8_1, nullptr, y, s); break;
+            default: return false;
+        }
+        launch_check();
+        return true;
+    }
+    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    switch (ncols) {
+        case 2: q45_packed_w1_launch<IS_Q5, 2, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 3: q45_packed_w1_launch<IS_Q5, 3, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 4: q45_packed_w1_launch<IS_Q5, 4, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 5: q45_packed_w1_launch<IS_Q5, 5, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 6: q45_packed_w1_launch<IS_Q5, 6, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 7: q45_packed_w1_launch<IS_Q5, 7, false>(found->second, parts.bm, parts.d, y, s); break;
+        case 8: q45_packed_w1_launch<IS_Q5, 8, false>(found->second, parts.bm, parts.d, y, s); break;
+        default: return false;
+    }
+    launch_check();
+    return true;
+}
+
+// Planar IQ4_XS: qs_u4 [nb][8] (128 B/block, 256-B aligned -> 32 lanes read 512 contiguous bytes via ld.global.cs.v4.u32),
+// meta_u2 [nb] ({half d, uint16_t scales_h, uint8_t scales_l[4]} = 8 B/block via ld.global.cs.v2.u32).
+// Exact 4 virtual warps (step 16 blocks) + warp_sum -> bitwise identical to native_iq4_xs_mmvq_kernel / IQ4XSTraits / IlIQ4XS.
+template<int NC, bool PLAIN_X>
+__launch_bounds__(4 * WARP, 4)
+__global__ void native_iq4_xs_packed_w1_il_kernel(const uint4* __restrict__ qs, const uint2* __restrict__ meta,
+                                                  const void* __restrict__ xq_or_plain, const float* __restrict__ xd,
+                                                  float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= n_out) return;
+    const int bpr = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    const std::size_t blk0 = std::size_t(row) * std::size_t(bpr);
+    const int sb = lane & 7;      // 0..7 (32-elem subblock)
+    const int grp = lane >> 3;    // 0..3 (block within 4-block group)
+
+    float acc[4][NC];
+#pragma unroll
+    for (int v = 0; v < 4; ++v)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[v][c] = 0.0f;
+
+    const auto x_il_acc = q8_1_cols<NC, true>(PLAIN_X ? nullptr : static_cast<const int*>(xq_or_plain), xd, x_stride);
+    const auto* x_plain = static_cast<const Q81Block*>(xq_or_plain);
+
+    for (int k0 = 0; k0 < bpr; k0 += 16) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int kbx = k0 + 4 * v + grp;
+            if (kbx < bpr) {
+                const std::size_t blk = blk0 + std::size_t(kbx);
+                const uint4 qv = ld_cs_u4(qs + blk * 8 + sb);
+                const uint2 mv = ld_cs_u2(meta + blk);
+                half dh;
+                const uint16_t dh_u = uint16_t(mv.x & 0xffffu);
+                std::memcpy(&dh, &dh_u, 2);
+                const float dw = __half2float(dh);
+                const uint32_t sh = mv.x >> 16;
+                const int ls = int((mv.y >> (4 * sb)) & 0x0fu) | int(((sh >> (2 * sb)) & 0x03u) << 4);
+                const int scale_i = ls - 32;
+                const int2 v_arr[4] = {
+                    iq4_table_lookup(int(qv.x)),
+                    iq4_table_lookup(int(qv.y)),
+                    iq4_table_lookup(int(qv.z)),
+                    iq4_table_lookup(int(qv.w)),
+                };
+                const int kby = kbx * 8 + sb;
+                if constexpr (PLAIN_X) {
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const Q81Block* xb = x_plain + std::size_t(c) * std::size_t(x_stride) + kby;
+                        const int* q8 = reinterpret_cast<const int*>(xb->qs);
+                        int sumi = 0;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            sumi = STRATA_DP4A(v_arr[j].x, __ldg(q8 + j), sumi);
+                            sumi = STRATA_DP4A(v_arr[j].y, __ldg(q8 + j + 4), sumi);
+                        }
+                        sumi *= scale_i;
+                        acc[v][c] += (dw * __low2float(__ldg(&xb->ds))) * sumi;
+                    }
+                } else {
+                    int sumi[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) sumi[c] = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int u0[NC], u1[NC];
+                        x_il_acc.u(kby, j, u0);
+                        x_il_acc.u(kby, j + 4, u1);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            sumi[c] = STRATA_DP4A(v_arr[j].x, u0[c], sumi[c]);
+                            sumi[c] = STRATA_DP4A(v_arr[j].y, u1[c], sumi[c]);
+                        }
+                    }
+                    float d8[NC];
+                    x_il_acc.scales(kby, d8);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        sumi[c] *= scale_i;
+                        acc[v][c] += (dw * d8[c]) * sumi[c];
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float s = ((acc[0][c] + acc[1][c]) + acc[2][c]) + acc[3][c];
+        s = warp_sum(s);
+        if (lane == 0) y[std::size_t(c) * std::size_t(n_out) + row] = s;
+    }
+}
+
+template<int NC, bool PLAIN_X>
+void iq4_xs_packed_w1_launch(const Q45Packed& w, const void* xq, const float* xd, float* y, cudaStream_t s) {
+    const unsigned grid = unsigned((w.n_out + 3) / 4);
+    native_iq4_xs_packed_w1_il_kernel<NC, PLAIN_X><<<grid, 4 * WARP, 0, s>>>(
+        reinterpret_cast<const uint4*>(w.qs), reinterpret_cast<const uint2*>(w.sc), xq, xd, y, w.n_in, w.n_out);
+}
+
+bool iq4_xs_packed_mmvq_dispatch(const void* weights, const void* x_q8_1, const void* x_il, float* y,
+                                 int n_in, int n_out, int ncols, void* stream) {
+    auto& registry = q45_packed_registry();
+    if (registry.empty() || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
+    const auto found = registry.find(weights);
+    if (found == registry.end() || found->second.type != 23 ||
+        found->second.n_in != n_in || found->second.n_out != n_out) return false;
+    validate_shape(n_in, ncols, 256);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols == 1 || x_il == nullptr) {
+        validate_pointer(x_q8_1);
+        switch (ncols) {
+            case 1: iq4_xs_packed_w1_launch<1, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 2: iq4_xs_packed_w1_launch<2, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 3: iq4_xs_packed_w1_launch<3, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 4: iq4_xs_packed_w1_launch<4, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 5: iq4_xs_packed_w1_launch<5, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 6: iq4_xs_packed_w1_launch<6, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 7: iq4_xs_packed_w1_launch<7, true>(found->second, x_q8_1, nullptr, y, s); break;
+            case 8: iq4_xs_packed_w1_launch<8, true>(found->second, x_q8_1, nullptr, y, s); break;
+            default: return false;
+        }
+        launch_check();
+        return true;
+    }
+    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    switch (ncols) {
+        case 2: iq4_xs_packed_w1_launch<2, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 3: iq4_xs_packed_w1_launch<3, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 4: iq4_xs_packed_w1_launch<4, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 5: iq4_xs_packed_w1_launch<5, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 6: iq4_xs_packed_w1_launch<6, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 7: iq4_xs_packed_w1_launch<7, false>(found->second, parts.pm, parts.d, y, s); break;
+        case 8: iq4_xs_packed_w1_launch<8, false>(found->second, parts.pm, parts.d, y, s); break;
+        default: return false;
+    }
+    launch_check();
+    return true;
+}
+#endif
 
 template<int NCOLS>
 void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
@@ -3014,6 +3496,13 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     validate_stream(stream);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    if (ncols == 1 && q6_packed_w1_on()) {
+        q6_packed_w1_launch<1>(found->second, static_cast<const int*>(x_q8_1), nullptr, y, s);
+        launch_check();
+        return true;
+    }
+#endif
     switch (ncols) {
         case 1: q6_packed_launch<1>(found->second, x, y, s); break;
         case 2: q6_packed_launch<2>(found->second, x, y, s); break;
@@ -3040,6 +3529,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     launch_check();
     return true;
 }
+
 } // namespace
 
 bool native_q8_0_packed_enabled() {
@@ -3207,9 +3697,69 @@ bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const ch
 bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_Q6_PACKED");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+#if !defined(__HIPCC__)
+        if (!strata::qwen_defaults_026() && strata::sm121_series()) {
+            int dev = 0, maj = 0, mnr = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                strata::is_sm121(maj, mnr)) {
+                return true;
+            }
+            cudaGetLastError();
+        }
+#endif
+        return false;
     }();
     return enabled;
+}
+
+std::size_t native_q6_k_packed_bytes(int n_in, int n_out) {
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + nb * 64 + 255) & ~std::size_t(255);
+    const std::size_t o_d = (o_sc + nb * 16 + 255) & ~std::size_t(255);
+    return o_d + nb * 2;
+}
+
+void native_q6_k_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + nb * 64 + 255) & ~std::size_t(255);
+    const std::size_t o_d = (o_sc + nb * 16 + 255) & ~std::size_t(255);
+    const auto* src = static_cast<const Q6KBlock*>(gguf_blocks);
+    auto* dst = static_cast<uint8_t*>(out);
+    std::memset(dst + nb * 128, 0, o_qh - nb * 128);
+    std::memset(dst + o_qh + nb * 64, 0, o_sc - (o_qh + nb * 64));
+    std::memset(dst + o_sc + nb * 16, 0, o_d - (o_sc + nb * 16));
+    for (std::size_t b = 0; b < nb; ++b) {
+        std::memcpy(dst + b * 128, src[b].ql, 128);
+        std::memcpy(dst + o_qh + b * 64, src[b].qh, 64);
+        std::memcpy(dst + o_sc + b * 16, src[b].scales, 16);
+        std::memcpy(dst + o_d + b * 2, &src[b].d, 2);
+    }
+}
+
+void native_q6_k_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out) {
+    if (!gguf_weights || !packed || n_in <= 0 || n_in % 256 != 0 || n_out <= 0) return;
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + nb * 64 + 255) & ~std::size_t(255);
+    const std::size_t o_d = (o_sc + nb * 16 + 255) & ~std::size_t(255);
+    const auto* base = static_cast<const uint8_t*>(packed);
+    q6_packed_registry()[gguf_weights] = Q6Packed{nullptr, reinterpret_cast<const int*>(base),
+                                                  reinterpret_cast<const int*>(base + o_qh),
+                                                  reinterpret_cast<const int8_t*>(base + o_sc),
+                                                  reinterpret_cast<const half*>(base + o_d), n_in, n_out};
+}
+
+void native_q6_k_packed_unregister(const void* gguf_weights) {
+    auto& registry = q6_packed_registry();
+    const auto found = registry.find(gguf_weights);
+    if (found == registry.end()) return;
+    if (found->second.base != nullptr) cudaFree(found->second.base);
+    registry.erase(found);
 }
 
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what) {
@@ -3327,8 +3877,129 @@ void native_q6_k_unpack(const void* weights) {
     auto& registry = q6_packed_registry();
     const auto found = registry.find(weights);
     if (found == registry.end()) return;
-    cudaFree(found->second.base);
+    if (found->second.base != nullptr) cudaFree(found->second.base);
     registry.erase(found);
+}
+
+bool native_q45_k_packed_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q45_PACKED");
+        if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+#if !defined(__HIPCC__)
+        if (!strata::qwen_defaults_026() && strata::sm121_series()) {
+            int dev = 0, maj = 0, mnr = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                strata::is_sm121(maj, mnr)) {
+                return true;
+            }
+            cudaGetLastError();
+        }
+#endif
+        return false;
+    }();
+    return enabled;
+}
+
+std::size_t native_q45_k_packed_bytes(int ggml_type, int n_in, int n_out) {
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    if (ggml_type == 23) {
+        const std::size_t o_meta = (nb * 128 + 255) & ~std::size_t(255);
+        return o_meta + nb * 8;
+    }
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + (ggml_type == 13 ? nb * 32 : 0) + 255) & ~std::size_t(255);
+    const std::size_t o_dm = (o_sc + nb * 12 + 255) & ~std::size_t(255);
+    return o_dm + nb * 4;
+}
+
+void native_q45_k_pack_host(int ggml_type, const void* gguf_blocks, void* out, int n_in, int n_out) {
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    auto* dst = static_cast<uint8_t*>(out);
+    if (ggml_type == 23) {
+        const std::size_t o_meta = (nb * 128 + 255) & ~std::size_t(255);
+        std::memset(dst, 0, o_meta + nb * 8);
+        auto* qs_out = reinterpret_cast<uint4*>(dst);
+        auto* meta_out = reinterpret_cast<uint2*>(dst + o_meta);
+        const auto* src = static_cast<const IQ4XSBlock*>(gguf_blocks);
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::memcpy(qs_out + b * 8, src[b].qs, 128);
+            std::memcpy(meta_out + b, &src[b], 8);   // {half d, uint16_t scales_h, uint8_t scales_l[4]}
+        }
+        return;
+    }
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + (ggml_type == 13 ? nb * 32 : 0) + 255) & ~std::size_t(255);
+    const std::size_t o_dm = (o_sc + nb * 12 + 255) & ~std::size_t(255);
+    std::memset(dst, 0, o_dm + nb * 4);
+    auto* qs_out = reinterpret_cast<uint2*>(dst);
+    auto* qh_out = reinterpret_cast<uint32_t*>(dst + o_qh);
+    auto* sc_out = reinterpret_cast<uint32_t*>(dst + o_sc);
+    auto* dm_out = reinterpret_cast<uint32_t*>(dst + o_dm);
+    if (ggml_type == 13) {
+        const auto* src = static_cast<const Q5KBlock*>(gguf_blocks);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const auto* ql = reinterpret_cast<const uint32_t*>(src[b].qs);
+            for (int l16 = 0; l16 < 16; ++l16) {
+                const int bq8_off = 2 * (l16 >> 2), qp = l16 & 3;
+                qs_out[b * 16 + l16] = make_uint2(ql[4 * bq8_off + qp], ql[4 * bq8_off + qp + 4]);
+            }
+            std::memcpy(qh_out + b * 8, src[b].qh, 32);
+            std::memcpy(sc_out + b * 3, src[b].scales, 12);
+            std::memcpy(dm_out + b, &src[b].dm, 4);
+        }
+    } else if (ggml_type == 12) {
+        const auto* src = static_cast<const Q4KBlock*>(gguf_blocks);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const auto* ql = reinterpret_cast<const uint32_t*>(src[b].qs);
+            for (int l16 = 0; l16 < 16; ++l16) {
+                const int bq8_off = 2 * (l16 >> 2), qp = l16 & 3;
+                qs_out[b * 16 + l16] = make_uint2(ql[4 * bq8_off + qp], ql[4 * bq8_off + qp + 4]);
+            }
+            std::memcpy(sc_out + b * 3, src[b].scales, 12);
+            std::memcpy(dm_out + b, &src[b].dm, 4);
+        }
+    }
+}
+
+void native_q45_k_packed_register(int ggml_type, const void* gguf_weights, const void* packed, int n_in, int n_out) {
+#if !defined(__HIPCC__)
+    if (!gguf_weights || !packed || (ggml_type != 12 && ggml_type != 13 && ggml_type != 23) || n_in <= 0 || n_in % 256 != 0 || n_out <= 0) return;
+    const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
+    const auto* base = static_cast<const uint8_t*>(packed);
+    if (ggml_type == 23) {
+        const std::size_t o_meta = (nb * 128 + 255) & ~std::size_t(255);
+        q45_packed_registry()[gguf_weights] = Q45Packed{
+            23,
+            reinterpret_cast<const uint2*>(base),
+            nullptr,
+            reinterpret_cast<const uint32_t*>(base + o_meta),
+            nullptr,
+            n_in, n_out};
+        return;
+    }
+    const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
+    const std::size_t o_sc = (o_qh + (ggml_type == 13 ? nb * 32 : 0) + 255) & ~std::size_t(255);
+    const std::size_t o_dm = (o_sc + nb * 12 + 255) & ~std::size_t(255);
+    q45_packed_registry()[gguf_weights] = Q45Packed{
+        ggml_type,
+        reinterpret_cast<const uint2*>(base),
+        ggml_type == 13 ? reinterpret_cast<const uint32_t*>(base + o_qh) : nullptr,
+        reinterpret_cast<const uint32_t*>(base + o_sc),
+        reinterpret_cast<const uint32_t*>(base + o_dm),
+        n_in, n_out};
+#else
+    (void) ggml_type; (void) gguf_weights; (void) packed; (void) n_in; (void) n_out;
+#endif
+}
+
+void native_q45_k_packed_unregister(const void* gguf_weights) {
+#if !defined(__HIPCC__)
+    q45_packed_registry().erase(gguf_weights);
+#else
+    (void) gguf_weights;
+#endif
 }
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
@@ -3372,6 +4043,9 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    if (q45_packed_mmvq_dispatch<true>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#endif
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3585,6 +4259,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if !defined(__HIPCC__)
+    if (iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#endif
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(IQ4XSTraits)
     if (ncols > 1) {
@@ -3620,6 +4297,9 @@ void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__)
+    if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
+#endif
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3760,6 +4440,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     launch_check();
     return true;
 }
+
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
@@ -4063,6 +4744,31 @@ constexpr IlPf kIlPf_120[] = {
 constexpr IlPf58 kIlPf58_120[] = {
     {14, {{0x00, 0x31, 0x00, 0x00, 0x00}, {0x00, 0x31, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x01, 0x00, 0x00, 0x00}}},   // Q6_K
 };
+// GB10 (DGX Spark, sm_121): read off mmvq_il_parity --bench --emit-table --pf 0,3,6 --rounds 3 on this part (bitwise
+// identical to native_mmvq across T=1..8).  Every cell where kIlPf_121 / kIlPf58_121 won carries its winning row count
+// in kIlRows_121 / kIlRows58_121 so native_mmvq_il_supported() dispatches the prefetched interleaved kernel; STRATA_MMVQ_IL_121=0,
+// STRATA_SM121_PERF=0, or STRATA_DEFAULTS=026 falls back to the shared table and disables 5-8 / pf.
+constexpr IlRows kIlRows_121[] = {
+    {23, {{0, 0, 1, 1, 0}, {1, 0, 1, 1, 2}, {1, 1, 1, 2, 2}}},   // IQ4_XS
+    {12, {{0, 0, 0, 0, 0}, {0, 0, 0, 1, 1}, {0, 0, 4, 0, 0}}},   // Q4_K
+    {13, {{0, 0, 0, 1, 1}, {0, 0, 0, 0, 0}, {1, 0, 0, 1, 0}}},   // Q5_K
+    {14, {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 1, 1, 1, 1}}},   // Q6_K
+    {11, {{0, 0, 2, 2, 2}, {0, 0, 1, 1, 1}, {1, 0, 4, 1, 1}}},   // Q3_K
+};
+constexpr IlPf kIlPf_121[] = {
+    {23, {{0x00, 0x00, 0x31, 0x31, 0x00}, {0x31, 0x00, 0x31, 0x61, 0x31}, {0x61, 0x61, 0x61, 0x31, 0x61}}},   // IQ4_XS
+    {12, {{0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x61, 0x61}, {0x00, 0x00, 0x04, 0x00, 0x00}}},   // Q4_K
+    {13, {{0x00, 0x00, 0x00, 0x31, 0x31}, {0x00, 0x00, 0x00, 0x00, 0x00}, {0x31, 0x00, 0x00, 0x61, 0x00}}},   // Q5_K
+    {14, {{0x61, 0x61, 0x61, 0x61, 0x61}, {0x61, 0x31, 0x31, 0x61, 0x31}, {0x31, 0x31, 0x31, 0x31, 0x31}}},   // Q6_K
+    {11, {{0x00, 0x00, 0x62, 0x02, 0x62}, {0x00, 0x00, 0x31, 0x61, 0x01}, {0x61, 0x00, 0x31, 0x61, 0x61}}},   // Q3_K
+};
+constexpr IlPf58 kIlPf58_121[] = {
+    {23, {{0x34, 0x02, 0x02, 0x62, 0x64}, {0x02, 0x31, 0x04, 0x04, 0x02}, {0x00, 0x04, 0x04, 0x02, 0x02}, {0x61, 0x31, 0x02, 0x04, 0x04}}},   // IQ4_XS
+    {12, {{0x04, 0x01, 0x01, 0x01, 0x01}, {0x04, 0x00, 0x04, 0x01, 0x01}, {0x01, 0x00, 0x01, 0x04, 0x04}, {0x04, 0x01, 0x01, 0x01, 0x01}}},   // Q4_K
+    {13, {{0x61, 0x00, 0x61, 0x61, 0x00}, {0x61, 0x00, 0x61, 0x31, 0x61}, {0x01, 0x00, 0x01, 0x01, 0x61}, {0x61, 0x61, 0x61, 0x01, 0x01}}},   // Q5_K
+    {14, {{0x31, 0x31, 0x61, 0x31, 0x31}, {0x31, 0x31, 0x61, 0x61, 0x61}, {0x61, 0x61, 0x61, 0x01, 0x01}, {0x31, 0x31, 0x31, 0x31, 0x31}}},   // Q6_K
+    {11, {{0x34, 0x32, 0x34, 0x34, 0x02}, {0x32, 0x64, 0x34, 0x02, 0x61}, {0x32, 0x62, 0x62, 0x34, 0x32}, {0x31, 0x61, 0x32, 0x62, 0x62}}},   // Q3_K
+};
 // Turing (sm_75): read off mmvq_il_parity --bench --emit-table on an RTX 2080 Ti 22 GB (SM 1650 MHz), the same 3% rule.
 // The plain multi-column kernels are bound by dp4a throughput on Turing from 2 columns on (IQ4_XS 2560x10240 at 4
 // columns 81.1 -> 37.4 us, the Q5_K head 1671 -> 1045 us); bitwise equal to native_mmvq.  No one-column table here:
@@ -4100,12 +4806,20 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_121[] = {   // GB10 (DGX Spark, sm_121), mmvq_il_parity --bench --emit-table --pf 0,3,6
+    {23, {{4, 2, 2, 4, 4}, {2, 4, 4, 4, 2}, {0, 4, 4, 2, 2}, {1, 1, 2, 4, 4}}},   // IQ4_XS
+    {12, {{4, 1, 1, 1, 1}, {4, 0, 4, 1, 1}, {1, 0, 1, 4, 4}, {4, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{2, 0, 2, 4, 0}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}, {2, 1, 2, 1, 1}}},   // Q5_K
+    {14, {{1, 1, 1, 2, 1}, {1, 1, 1, 1, 1}, {1, 4, 2, 1, 1}, {1, 1, 1, 1, 2}}},   // Q6_K
+    {11, {{4, 2, 4, 4, 2}, {2, 4, 4, 2, 1}, {2, 4, 2, 4, 4}, {1, 1, 2, 4, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {121, kIlRows58_121, sizeof(kIlRows58_121) / sizeof(IlRows58)},   // GB10 (DGX Spark, sm_121)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
@@ -4168,6 +4882,7 @@ constexpr IlArch kIlArch[] = {
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
+    {121, kIlRows_121, sizeof(kIlRows_121) / sizeof(IlRows)},         // GB10 (DGX Spark, sm_121)
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
@@ -4253,6 +4968,8 @@ int il_cc() {
             cc[dev] = 1201;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
+        // STRATA_MMVQ_IL_121=0 / STRATA_SM121_PERF=0 / STRATA_DEFAULTS=026: GB10 falls back to the shared table
+        if (cc[dev] == 121 && (!strata::sm121_series() || strata::qwen_defaults_026() || !il_env_on("STRATA_MMVQ_IL_121"))) cc[dev] = 1210;
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables
         cudaGetLastError();
     }
@@ -4261,16 +4978,18 @@ int il_cc() {
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
-    if ((cc != 80 && cc != 70 && cc != 1201) || ncols < 2 || ncols > 8) return 0;
+    if ((cc != 80 && cc != 70 && cc != 1201 && cc != 121) || ncols < 2 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols <= 4) {
-        const IlPf* tbl = cc == 70 ? kIlPf_70 : cc == 1201 ? kIlPf_120 : kIlPf_80;
-        const size_t n = cc == 70 ? sizeof(kIlPf_70) / sizeof(IlPf) : cc == 1201 ? sizeof(kIlPf_120) / sizeof(IlPf) : sizeof(kIlPf_80) / sizeof(IlPf);
+        const IlPf* tbl = cc == 70 ? kIlPf_70 : cc == 1201 ? kIlPf_120 : cc == 121 ? kIlPf_121 : kIlPf_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf_70) / sizeof(IlPf) : cc == 1201 ? sizeof(kIlPf_120) / sizeof(IlPf)
+                       : cc == 121 ? sizeof(kIlPf_121) / sizeof(IlPf) : sizeof(kIlPf_80) / sizeof(IlPf);
         for (size_t i = 0; i < n; ++i)
             if (tbl[i].type == type) return tbl[i].v[ncols - 2][cls];
     } else {
-        const IlPf58* tbl = cc == 70 ? kIlPf58_70 : cc == 1201 ? kIlPf58_120 : kIlPf58_80;
-        const size_t n = cc == 70 ? sizeof(kIlPf58_70) / sizeof(IlPf58) : cc == 1201 ? sizeof(kIlPf58_120) / sizeof(IlPf58) : sizeof(kIlPf58_80) / sizeof(IlPf58);
+        const IlPf58* tbl = cc == 70 ? kIlPf58_70 : cc == 1201 ? kIlPf58_120 : cc == 121 ? kIlPf58_121 : kIlPf58_80;
+        const size_t n = cc == 70 ? sizeof(kIlPf58_70) / sizeof(IlPf58) : cc == 1201 ? sizeof(kIlPf58_120) / sizeof(IlPf58)
+                       : cc == 121 ? sizeof(kIlPf58_121) / sizeof(IlPf58) : sizeof(kIlPf58_80) / sizeof(IlPf58);
         for (size_t i = 0; i < n; ++i)
             if (tbl[i].type == type) return tbl[i].v[ncols - 5][cls];
     }
@@ -4278,7 +4997,14 @@ int il_pf_table(int type, int ncols, int n_out) {
 }
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 bool il_pf_default_on(int type, int ncols) {
-    if (g_tune_rows != 0 || il_cc() != 1201 || strata::qwen_defaults_026() || !strata::sm120_series() || !strata::nv8211_current()) return false;
+    if (g_tune_rows != 0 || strata::qwen_defaults_026()) return false;
+    const int cc = il_cc();
+    if (cc == 121) {
+        for (const IlEnvRow& e : il_env_rows())
+            if (e.type == type && e.ncols == ncols) return false;
+        return true;
+    }
+    if (cc != 1201 || !strata::sm120_series() || !strata::nv8211_current()) return false;
     static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");
     if (!own120) return false;
     for (const IlEnvRow& e : il_env_rows())
@@ -4332,6 +5058,22 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
+    if (ggml_type == 14 && q6_packed_mmvq_il(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+    if (ggml_type == 13 && q45_packed_mmvq_dispatch<true>(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+    if (ggml_type == 12 && q45_packed_mmvq_dispatch<false>(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+    if (ggml_type == 23 && iq4_xs_packed_mmvq_dispatch(weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 19, ggml_type, n_in, n_out, ncols);
+        return;
+    }
     if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;

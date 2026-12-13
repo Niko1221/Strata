@@ -135,7 +135,49 @@ bool is_desktop_sm120() {
     });
     return ok;
 }
+bool is_gb10_sm121() {
+    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
+    static strata::core::PerDeviceFlag<> sm121_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    const bool ok = sm121_dev.get(dev, [](int d) {
+        int mj = 0, mn = 0;
+        const bool good = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+                          strata::is_sm121(mj, mn);
+        cudaGetLastError();
+        return good;
+    });
+    return ok;
+}
 #endif
+
+static __device__ __forceinline__ float4 pf_ld_cs_f4(const float4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+static __device__ __forceinline__ void pf_st_cs_f4(float4* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
+    *p = v;
+#endif
+}
+static __device__ __forceinline__ void pf_st_cs_u2(uint2* p, uint2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                 :: "l"(p), "r"(v.x), "r"(v.y));
+#else
+    *p = v;
+#endif
+}
 
 // ---------------------------------------------------------------- hyper-connection
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
@@ -259,7 +301,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
                 const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
                 const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2;
                 const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
-                x4[d4] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+                pf_st_cs_u2(x4 + d4, make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16)));
                 if (xlo4) {
                     const uint16_t l0 = bf_lo(y0, h0), l1 = bf_lo(y1, h1), l2 = bf_lo(y2, h2), l3 = bf_lo(y3, h3);
                     xlo4[d4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
@@ -353,7 +395,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
             for (int k = 0; k < GRW_PER4; ++k) {
                 const int d4 = tid + k * 256;
                 if (d4 < N4) {
-                    const float4 v = __ldg(dm4 + d4);
+                    const float4 v = pf_ld_cs_f4(dm4 + d4);
                     bo_v[k].x = fmaf(we, v.x, bo_v[k].x);
                     bo_v[k].y = fmaf(we, v.y, bo_v[k].y);
                     bo_v[k].z = fmaf(we, v.z, bo_v[k].z);
@@ -374,7 +416,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         for (int k = 0; k < GRW_PER4; ++k) {
             const int d4 = tid + k * 256;
             if (d4 < N4) {
-                const float4 shv = __ldg(sh4 + d4);
+                const float4 shv = pf_ld_cs_f4(sh4 + d4);
                 bo_v[k] = make_float4(bo_v[k].x + shv.x * g, bo_v[k].y + shv.y * g,
                                       bo_v[k].z + shv.z * g, bo_v[k].w + shv.w * g);
             }
@@ -407,10 +449,10 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         for (int k = 0; k < GRW_PER4; ++k) {
             const int d4 = tid + k * 256;
             if (d4 < N4) {
-                const float4 rv = r4[d4];
+                const float4 rv = pf_ld_cs_f4(r4 + d4);
                 const float4 xv = make_float4(fmaf(bo_v[k].x, sc, rv.x), fmaf(bo_v[k].y, sc, rv.y),
                                               fmaf(bo_v[k].z, sc, rv.z), fmaf(bo_v[k].w, sc, rv.w));
-                r4[d4] = xv;
+                pf_st_cs_f4(r4 + d4, xv);
                 reinterpret_cast<float4*>(xs)[d4] = xv;
             }
         }
@@ -433,7 +475,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                 const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
                 const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2;
                 const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
-                x4[d4] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+                pf_st_cs_u2(x4 + d4, make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16)));
                 if (xlo4) {
                     const uint16_t l0 = bf_lo(y0, h0), l1 = bf_lo(y1, h1), l2 = bf_lo(y2, h2), l3 = bf_lo(y3, h3);
                     xlo4[d4] = make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
@@ -3617,7 +3659,7 @@ bool pf_fuse_combine_write_on() {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
-    return env >= 0 ? (env != 0) : is_desktop_sm120();
+    return env >= 0 ? (env != 0) : (is_desktop_sm120() || is_gb10_sm121());
 #endif
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
