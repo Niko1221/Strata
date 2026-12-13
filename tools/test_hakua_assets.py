@@ -1,4 +1,5 @@
-"""Tests for the Hakua release inventory, current Dense ZIP, and historical pins."""
+"""Tests for the Hakua release inventory, separate runtimes and historical pins."""
+
 import contextlib
 import hashlib
 import io
@@ -19,14 +20,37 @@ import verify_hakua_assets as assets  # noqa: E402
 
 
 class ReleaseNames(unittest.TestCase):
+    def test_q4_rejects_lookalike_manifest_before_reading_payloads(self):
+        with tempfile.TemporaryDirectory() as work:
+            file = Path(work) / assets.Q4_NAME
+            manifest = dict(
+                version="0.11.18", shape="q4_lite", backend="cuda", variant="cuda13", platform="windows-x86_64", entrypoint="strata.exe", archs=["sm_86", "sm_120"], files=[dict(path="strata.exe", sha256=assets.Q4_EXE_SHA256, bytes=1)]
+            )
+            with ZipFile(file, "w") as zf:
+                zf.writestr(assets.engine_component.MANIFEST, json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                assets.verify_q4_lite(file)
+
+    def test_q4_refuses_missing_manifest_and_wrong_architecture(self):
+        with tempfile.TemporaryDirectory() as work:
+            file = Path(work) / assets.Q4_NAME
+            with ZipFile(file, "w") as zf:
+                zf.writestr("strata.exe", b"x")
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                assets.verify_q4_lite(file)
+            with ZipFile(file, "a") as zf:
+                zf.writestr(assets.engine_component.MANIFEST, '{"archs":["sm_86"]}')
+            with self.assertRaisesRegex(ValueError, "build"):
+                assets.verify_q4_lite(file)
+
     def test_tag_matches_package_names_and_published_inventory(self):
         manifest = json.loads((assets.ROOT / "docs/data/release.json").read_bytes())
         tag = manifest["tag"]
         self.assertEqual(assets.SETUP_NAME, f"Strata-{tag}-windows-x64-setup.exe")
         self.assertEqual(assets.DENSE_NAME, f"Strata-Dense-{tag}-windows-x64-cuda13.zip")
+        self.assertEqual(assets.Q4_NAME, f"Strata-Q4-Lite-{tag}-windows-x64-cuda13.zip")
         self.assertEqual(assets.SC_NAME, f"Strata-SafeConstellations-{tag}.zip")
-        self.assertCountEqual(manifest["assets"],
-                              [assets.SETUP_NAME, assets.DENSE_NAME, assets.SC_NAME, "SHA256SUMS"])
+        self.assertEqual(manifest["assets"], [assets.SETUP_NAME, assets.DENSE_NAME, assets.Q4_NAME, assets.SC_NAME, "SHA256SUMS"])
 
 
 class IndependentRelease(unittest.TestCase):
@@ -50,10 +74,8 @@ class IndependentRelease(unittest.TestCase):
         again = dense.package(self.root / "second", self.library)
         self.assertEqual(again.read_bytes(), self.archive.read_bytes())
         with ZipFile(self.archive) as zf:
-            names = {"LICENSE", "NVIDIA-LICENSE.txt", "strata_dense.dll",
-                     "tools/gguf_reader.py", "tools/strata_tokenizer.py"}
-            names.update("tools/strata_dense/" + f for f in (
-                "__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md"))
+            names = {"LICENSE", "NVIDIA-LICENSE.txt", "strata_dense.dll", "tools/gguf_reader.py", "tools/strata_tokenizer.py"}
+            names.update("tools/strata_dense/" + f for f in ("__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md"))
             self.assertCountEqual(zf.namelist(), names)
             self.assertEqual(zf.read(assets.DENSE_DLL), self.library.read_bytes())
             for name in names - {assets.DENSE_DLL}:
@@ -67,8 +89,7 @@ class IndependentRelease(unittest.TestCase):
     def test_reject_extra_duplicate_missing_symlink_and_substitutions(self):
         with ZipFile(self.archive) as original:
             members = [(name, original.read(name)) for name in original.namelist()]
-        for altered in ("extra", "duplicate", "missing", "link", "LICENSE", "NVIDIA-LICENSE.txt",
-                        "tools/strata_dense/model.py", assets.DENSE_DLL):
+        for altered in ("extra", "duplicate", "missing", "link", "LICENSE", "NVIDIA-LICENSE.txt", "tools/strata_dense/model.py", assets.DENSE_DLL):
             with self.subTest(altered=altered):
                 rows = list(members)
                 if altered == "extra":
@@ -87,11 +108,18 @@ class IndependentRelease(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     assets.verify_strata_dense(self.archive)
 
-    def test_four_file_freeze_and_independent_readback(self):
+    def test_five_file_freeze_and_independent_readback(self):
         setup = self.release / assets.SETUP_NAME
         installer = self.root / "original.exe"
         installer.write_bytes(b"test-setup")
         setup.write_bytes(installer.read_bytes())
+        # This test exercises the outer inventory. The Q4 archive has its own
+        # content checks, so it only needs a unique byte sequence here.
+        q4 = self.release / assets.Q4_NAME
+        q4.write_bytes(b"test-q4-lite")
+        check = patch.object(assets, "verify_q4_lite")
+        verifier = check.start()
+        self.addCleanup(check.stop)
         addon = sc.package(self.release)
         sums = self.release / "SHA256SUMS"
         receipt = self.root / "frozen.txt"
@@ -99,12 +127,21 @@ class IndependentRelease(unittest.TestCase):
             assets.verify(self.release, setup, None)
         with contextlib.redirect_stdout(io.StringIO()):
             assets.verify(self.release, installer, None)
+            verifier.assert_called_once_with(q4)
+            verifier.reset_mock()
             receipt.write_bytes(sums.read_bytes())
             assets.verify(self.release, None, receipt)
-        self.assertEqual(sums.read_bytes(), "".join(
-            f"{assets.sha(f)}  {f.name}\n" for f in (setup, self.archive, addon)).encode("ascii"))
+            verifier.assert_called_once_with(q4)
+        self.assertEqual(sums.read_bytes(), "".join(f"{assets.sha(f)}  {f.name}\n" for f in (setup, self.archive, q4, addon)).encode("ascii"))
         with self.assertRaisesRegex(ValueError, "receipt"):
             assets.verify(self.release, None, sums)
+        q4.unlink()
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            assets.verify(self.release, None, receipt)
+        q4.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            assets.verify(self.release, None, receipt)
+        q4.write_bytes(b"test-q4-lite")
         setup.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "receipt"):
             assets.verify(self.release, None, receipt)
@@ -138,8 +175,7 @@ class PrismRelease(unittest.TestCase):
             return prism.check_flags(self.root, self.root, self.root)
 
         self.assertEqual(check(), len(entries))
-        for altered in (flags, flags.replace("sm_120", "sm_120a") + prism.CUDA_FLAGS,
-                        flags.replace("GGML_CUDA_STANDARD_SM120", "UNKNOWN") + prism.CUDA_FLAGS):
+        for altered in (flags, flags.replace("sm_120", "sm_120a") + prism.CUDA_FLAGS, flags.replace("GGML_CUDA_STANDARD_SM120", "UNKNOWN") + prism.CUDA_FLAGS):
             entries[-1]["command"] = altered
             with self.assertRaises(ValueError):
                 check()

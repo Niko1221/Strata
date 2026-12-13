@@ -1,13 +1,15 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.11.17 on Windows x64
+## Hakua 0.11.18 on Windows x64
 
-Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.17/Strata-v0.11.17-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.17/SHA256SUMS).
-Check the file with PowerShell `Get-FileHash .\Strata-v0.11.17-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
+Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.18/Strata-v0.11.18-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.18/SHA256SUMS).
+Check the file with PowerShell `Get-FileHash .\Strata-v0.11.18-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
 Finish active requests and quit Strata from the tray. Close any servers using
 the bundled Python, then run the installer with the same Windows account.
 
-Keep the Q4 Lite engine for Qwen4. The separate Strata Dense ZIP runs Qwen3
+For Qwen4, download the separate [Q4 Lite CUDA 13 ZIP](https://github.com/zapabob/Strata/releases/download/v0.11.18/Strata-Q4-Lite-v0.11.18-windows-x64-cuda13.zip).
+Compare the ZIP's SHA-256 with the matching line in `SHA256SUMS` and follow the
+[0.11.18 instructions](../_docs/2026-12-13_v01118-release.md). The Strata Dense ZIP runs Qwen3
 dense text models from Python. Follow the [Strata Dense guide](../tools/strata_dense/README.md).
 For local speech, supply your own TTS model
 and reference voice. See [the setup example and test limits](../_docs/2026-12-13_v01116-release.md).

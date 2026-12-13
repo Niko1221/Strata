@@ -1,4 +1,5 @@
 """Freeze a verified Hakua Windows release, or compare a public download to the local receipt."""
+
 from __future__ import annotations
 
 import argparse
@@ -16,8 +17,12 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
-SETUP_NAME = "Strata-v0.11.17-windows-x64-setup.exe"
-DENSE_NAME = "Strata-Dense-v0.11.17-windows-x64-cuda13.zip"
+SETUP_NAME = "Strata-v0.11.18-windows-x64-setup.exe"
+DENSE_NAME = "Strata-Dense-v0.11.18-windows-x64-cuda13.zip"
+Q4_NAME = "Strata-Q4-Lite-v0.11.18-windows-x64-cuda13.zip"
+Q4_KEY = "1daf8588d50b1049"
+Q4_PAYLOAD_SHA256 = "b5001e46ca6a15ee1fcd527e9ecf46759c8aa966a56f4d8438d5621f642166cf"
+Q4_EXE_SHA256 = "28ee5b6fe54fcab21d98dc25c1a6042dbb41fcb96e5c3aa44997b9d7c1443996"
 DENSE_DLL = "strata_dense.dll"
 DENSE_DLL_SIZE = 686080
 DENSE_DLL_SHA256 = "9cad987f8d18738518bd50246acc757dc9b967b40370879cc9deefa920f02ab1"
@@ -27,13 +32,21 @@ DENSE_SOURCES = {
     "NVIDIA-LICENSE.txt": ROOT / "app/desktop/src-tauri/resources/notices/NVIDIA-LICENSE.txt",
     "tools/gguf_reader.py": ROOT / "tools/gguf_reader.py",
     "tools/strata_tokenizer.py": ROOT / "tools/strata_tokenizer.py",
-    **{f"tools/strata_dense/{name}": ROOT / "tools/strata_dense" / name for name in (
-        "__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md",
-    )},
+    **{
+        f"tools/strata_dense/{name}": ROOT / "tools/strata_dense" / name
+        for name in (
+            "__init__.py",
+            "__main__.py",
+            "model.py",
+            "runtime.py",
+            "tokenizer.py",
+            "test_dense.py",
+            "README.md",
+        )
+    },
 }
-SC_NAME = "Strata-SafeConstellations-v0.11.17.zip"
-SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE",
-            "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
+SC_NAME = "Strata-SafeConstellations-v0.11.18.zip"
+SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE", "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
 SC_SOURCE = Path(__file__).resolve().parents[1] / "safe_constellations"
 
 
@@ -76,6 +89,30 @@ def verify_strata_dense(path: Path) -> None:
                 expected = dense_source(name)
                 if entry.file_size != len(expected) or archive.read(entry) != expected:
                     raise ValueError(f"Strata Dense source mismatch: {name}")
+
+
+def verify_q4_lite(path: Path) -> None:
+    """Authenticate the shape component before using any of its member names."""
+    keys = json.loads((ROOT / "terminal/strata_control/update_keys.json").read_bytes())["keys"]
+    public = dict(signing.parse_public(k) for k in keys if k["key_id"] == Q4_KEY)
+    with ZipFile(path) as zf:
+        name = engine_component.MANIFEST
+        if zf.namelist().count(name) != 1 or zf.getinfo(name).file_size > 1048576:
+            raise ValueError("Expected one Q4 Lite component manifest")
+        if any(f.orig_filename != f.filename or f.flag_bits & 1 or stat.S_ISLNK(f.external_attr >> 16) for f in zf.infolist()):
+            raise ValueError("Invalid Q4 Lite ZIP entry")
+        manifest = json.loads(zf.read(name))
+        expected = {"version": "0.11.18", "shape": "q4_lite", "backend": "cuda", "variant": "cuda13", "platform": "windows-x86_64", "entrypoint": "strata.exe", "archs": ["sm_86", "sm_120"]}
+        if any(manifest.get(k) != value for k, value in expected.items()):
+            raise ValueError("Unexpected Q4 Lite build")
+        payload = engine_component.signing_payload(manifest)
+        if hashlib.sha256(payload).hexdigest() != Q4_PAYLOAD_SHA256:
+            raise ValueError("Unexpected Q4 Lite component inventory")
+        signing.verify_bytes(public, payload, manifest["signature"])
+        rows = manifest["files"]
+        if [row["sha256"] for row in rows if row["path"] == "strata.exe"] != [Q4_EXE_SHA256]:
+            raise ValueError("Unexpected Q4 Lite executable")
+        verify_files(zf, name, rows)
 
 
 def verify_dense(path: Path) -> None:
@@ -138,9 +175,7 @@ def verify_desktop(setup: Path, extracted: Path, public_dist: Path | None, nsis_
                     expected[destination + "/" + f.relative_to(path).as_posix()] = f
         else:
             raise ValueError(f"Missing staging path {path}")
-    bootstrap = {"$PLUGINSDIR/" + s for s in (
-        "NSISdl.dll", "StartMenu.dll", "System.dll", "modern-wizard.bmp",
-        "nsDialogs.dll", "nsExec.dll", "nsis_tauri_utils.dll")}
+    bootstrap = {"$PLUGINSDIR/" + s for s in ("NSISdl.dll", "StartMenu.dll", "System.dll", "modern-wizard.bmp", "nsDialogs.dll", "nsExec.dll", "nsis_tauri_utils.dll")}
     bootstrap.update({"uninstall.exe", "strata-desktop.exe"})
     files = {f.relative_to(extracted).as_posix() for f in extracted.rglob("*") if f.is_file()}
     if files != set(expected) | bootstrap:
@@ -164,8 +199,7 @@ def verify_desktop_binary(original: bytes, packaged: bytes, nsis_input: str | No
     if nsis_input:
         # On an interrupted bundle Tauri can leave the patched NSIS input in place.
         # A separate makensis run must keep that exact input, including both markers.
-        if (hashlib.sha256(original).hexdigest() != nsis_input or packaged != original
-                or marker in original or original.count(b"TAURI_BUNDLE_TYPE_VAR_NSS") != 2):
+        if hashlib.sha256(original).hexdigest() != nsis_input or packaged != original or marker in original or original.count(b"TAURI_BUNDLE_TYPE_VAR_NSS") != 2:
             raise ValueError("Desktop binary differs from the recorded NSIS input")
         print(f"Exact match for recorded NSIS input {nsis_input}")
         return
@@ -178,9 +212,10 @@ def verify(directory: Path, installer: Path | None, receipt: Path | None) -> Non
         raise ValueError("Supply either a verified installer or a separate frozen receipt")
     setup = directory / SETUP_NAME
     dense = directory / DENSE_NAME
+    q4 = directory / Q4_NAME
     constellation = directory / SC_NAME
     sums = directory / "SHA256SUMS"
-    files = (setup, dense, constellation)
+    files = (setup, dense, q4, constellation)
     allowed = {p.name for p in files}
     if receipt is not None:
         allowed.add(sums.name)
@@ -190,6 +225,7 @@ def verify(directory: Path, installer: Path | None, receipt: Path | None) -> Non
     if installer is not None and (installer.samefile(setup) or sha(installer) != sha(setup)):
         raise ValueError("Supply the original, separately verified NSIS build output")
     verify_strata_dense(dense)
+    verify_q4_lite(q4)
     verify_constellations(constellation)
     expected = "".join(f"{sha(p)}  {p.name}\n" for p in files).encode("ascii")
     if installer is not None:

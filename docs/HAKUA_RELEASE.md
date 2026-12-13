@@ -1,3 +1,11 @@
+## 0.11.18 Windows
+
+[Hakua 0.11.18](https://github.com/zapabob/Strata/releases/tag/v0.11.18) pairs the
+Windows app and Terminal with Control 0.8.1. The Q4 Lite CUDA 13 engine for Qwen4
+has its own ZIP. Strata Dense and SafeConstellations remain separate downloads.
+See the [installation guide](HAKUA_INSTALL.md) and
+[0.11.18 changes and checks](../_docs/2026-12-13_v01118-release.md).
+
 ## 0.11.17 Windows
 
 The [0.11.17 patch](https://github.com/zapabob/Strata/releases/tag/v0.11.17)

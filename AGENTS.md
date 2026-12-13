@@ -2,7 +2,7 @@
 
 Version 0.2.30, engine 0.1.74. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
-Hakua app and Terminal 0.11.17 use Control 0.8.0. The Q38 Dense component remains at 0.11.15. See the [Hakua release record](docs/HAKUA_RELEASE.md) and [0.11.17 patch notes](_docs/2026-12-13_v01117-release.md). The following measurements are historical. See [the 0.8.5 release notes](_docs/2026-11-27_v085-release-notes.md) for measurements and limits.
+Hakua app and Terminal 0.11.18 use Control 0.8.1. The Q38 Dense component remains at 0.11.15. Q4 Lite for Windows is a separate CUDA 13 ZIP. See the [Hakua release record](docs/HAKUA_RELEASE.md) and [0.11.18 patch notes](_docs/2026-12-13_v01118-release.md). The following measurements are historical. See [the 0.8.5 release notes](_docs/2026-11-27_v085-release-notes.md) for measurements and limits.
 Previous 0.8.3 release notes: `_docs/2026-11-26_v083-release-notes.md`. Historical 0.8.1: Hakua product version 0.8.1; app 0.8.1, Control 0.6.3, native engine 0.7.0 (upstream v0.2.21 / 0.1.67 3-way merged + Gen-K Ryzen 5 4500 / RTX 5060 Ti optimizations: Sakura 98K median tg 20.25 -> 33.54 t/s [+65.6%], warm load 62.84s -> 11.87s [5.3x], UD 16K median tg 16.23 -> 35.99 t/s [+121.7%], warm load 72.69s -> 3.86s [18.8x], 32/32 bit-exact parity; unsigned local build, `releaseQualified=false`). See `_docs/2026-11-24_v081-upstream-0221-genk-release_Antigravity.md`.
 Formal v0.6.3 is published as GitHub Latest (unsigned local candidate; see the release notes). See `_docs/2026-11-17_stable-062-release_Antigravity.md` for 0.6.2 details.
 ## Historical 0.6.1 records
@@ -160,7 +160,7 @@ existing executable defaults may differ, so inspect the plan and choose the fami
 
 ## Installing this Hakua fork
 
-For Hakua on Windows, use [the installation guide](docs/HAKUA_INSTALL.md) and the per-user installer from [the Hakua release](https://github.com/zapabob/Strata/releases/tag/v0.11.17). See [the verification record](docs/HAKUA_RELEASE.md) for measured behavior.
+For Hakua on Windows, use [the installation guide](docs/HAKUA_INSTALL.md) and the per-user installer from [the Hakua release](https://github.com/zapabob/Strata/releases/tag/v0.11.18). See [the verification record](docs/HAKUA_RELEASE.md) for measured behavior.
 
 The model-family overview above is upstream reference. This fork Windows release has no native image input or separate native DeepSeek engine. See docs/HAKUA_RELEASE.md for the measured paths and limits.
 
