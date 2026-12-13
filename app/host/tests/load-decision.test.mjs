@@ -19,13 +19,14 @@ const bundle = async entry => {
 };
 const { loadsAsIs } = await bundle('./src/lib/load-decision');
 
-/** The installed row of a 0.2.29-shaped Compact as the host builds it from Control's list: context_tokens 131072 (Control reads --max-ctx), K/V int8, pictures off (installed with --vision no). */
-const installed = (extra = {}) => ({ ready: true, settings_epoch: { stale: false, refresh: false }, context: 131072, images: 'off', kv: 'int8', lowRamMode: 'auto', draftLayer: undefined, q4Loop: 'off', ...extra });
+/** The installed row of a 0.2.29-shaped Compact as the host builds it from Control's list: context_tokens 131072 (Control reads --max-ctx), K/V int8, pictures on (a vision section / --vision; `images: 'off'` is a config with no picture setting). */
+const installed = (extra = {}) => ({ ready: true, settings_epoch: { stale: false, refresh: false }, context: 131072, images: 'gpu', kv: 'int8', lowRamMode: 'auto', draftLayer: undefined, q4Loop: 'off', ...extra });
 /** What the page shows for it: its own saved values (the page copies them from the row), pictures ON for a model prepared without them (shownVision), packaged app. */
 const choices = (extra = {}) => ({ context: 131072, vision: 'yes', kv: 'int8', lowRam: 'auto', lingMtp: 'auto', q4Loop: 'off', imagesOffered: true, picturesByLoad: true, isLingSelected: false, isQ4Selected: true, q4Own: true, ...extra });
 
 test('an installed, unchanged Qwen4 Compact just loads (no setup run, no config rewrite, no engine download)', () => {
   assert.equal(loadsAsIs(installed(), choices()), true);
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ vision: 'no' })), true, 'a tier prepared without pictures, pictures unticked');
 });
 
 test('with no context from Control (the 0.2.30 reading of a --max-ctx config) the same tier took the install: this is what was fixed', () => {
@@ -46,11 +47,27 @@ test('a real change of a choice still prepares again: context, K/V, low RAM, the
   assert.equal(loadsAsIs(undefined, choices()), false, 'not installed');
 });
 
-test('pictures: a model without them is loaded as it is when the Load fetches the files itself (packaged), else asking for pictures prepares again', () => {
-  assert.equal(loadsAsIs(installed(), choices({ picturesByLoad: false })), false);
-  assert.equal(loadsAsIs(installed(), choices({ picturesByLoad: false, vision: 'no' })), true);
-  assert.equal(loadsAsIs(installed({ images: 'on' }), choices({ picturesByLoad: false })), true);
-  assert.equal(loadsAsIs(installed(), choices({ picturesByLoad: false, imagesOffered: false })), true);
+test('pictures: a family whose Load fetches the picture files itself (packaged) is loaded as it is; without that, asking for pictures prepares again', () => {
+  const other = { isQ4Selected: false, q4Own: false };          // a Flash-Next / Hy4 / Ling / Inkling model
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: true })), true);
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: false })), false);
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: false, vision: 'no' })), true);
+  assert.equal(loadsAsIs(installed({ images: 'on' }), choices({ ...other, picturesByLoad: false })), true);
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ ...other, picturesByLoad: false, imagesOffered: false })), true);
+});
+
+test('defect D: a Qwen4 model with no picture setting is not loaded as it is when the page wants pictures: its Load cannot add the reader, so it prepares again with Read pictures on', () => {
+  // a. pictures wanted (the page opens ON for a config prepared without them), the config has none -> install, whatever picturesByLoad says
+  for (const picturesByLoad of [true, false]) assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ picturesByLoad })), false, `picturesByLoad ${picturesByLoad}`);
+  assert.equal(loadsAsIs(installed({ images: null }), choices()), false, 'no picture setting at all');
+  // b. the config has a picture setting (a vision section: gpu / cpu; or --vision: on) -> load
+  for (const images of ['gpu', 'cpu', 'on']) assert.equal(loadsAsIs(installed({ images }), choices()), true, images);
+  // c. the person unticked Read pictures -> load, no pictures (nothing to prepare)
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ vision: 'no' })), true);
+  // d. an unchanged tier with pictures -> load
+  assert.equal(loadsAsIs(installed(), choices()), true);
+  // a version that reads no pictures at all never asks for them
+  assert.equal(loadsAsIs(installed({ images: 'off' }), choices({ imagesOffered: false })), true);
 });
 
 test('the page decides with loadsAsIs and the condition is not repeated there; Control reports the context from --max-ctx', () => {
