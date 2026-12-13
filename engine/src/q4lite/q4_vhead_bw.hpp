@@ -55,10 +55,17 @@ struct BwVheadScratch {
     float* draft_xbias = nullptr;     // [8][32]
     float* draft_cval = nullptr;      // [8][128 * 32]
     int32_t* draft_cidx = nullptr;    // [8][128 * 32]
+    // Opt-in lossless Top-64 verifier scratch (STRATA_BW_Q4_VHEAD_TOPK=1; null when disabled -> 0 extra VRAM)
+    float* topk_blk_v = nullptr;      // [max_n][kStage2Blocks * 64]
+    int32_t* topk_blk_i = nullptr;    // [max_n][kStage2Blocks * 64]
+    float* topk_out_v = nullptr;      // [max_n][64]
+    int32_t* topk_out_i = nullptr;    // [max_n][64]
     int max_n = 0;
     int V = 0;
     void* arena = nullptr;
     size_t arena_bytes = 0;
+
+    bool topk_ready() const { return arena != nullptr && topk_blk_v != nullptr && topk_out_v != nullptr; }
 };
 
 // Build the upper-4-bit plane on GPU from resident S8_K head weights (fast ~1 ms GPU kernel).
@@ -67,13 +74,19 @@ bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* 
                     int V, int K, uint64_t keep_free, int device, std::string& err);
 void bw_vhead_release(BwVheadBitplane& bp);
 
-bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err);
+bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err, bool alloc_topk = false);
 void bw_vhead_scratch_free(BwVheadScratch& sc);
 
 // 100% CUDA-Graph capturable lossless greedy argmax for N in [1, 16] tokens (x [N][2048] in FWHT-128 domain).
 // Writes greedy token IDs to d_argmax[0..N-1], bit-identical to gemv_s8_split/gemv_s8f + argmax_rows_q4.
 void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N,
                      int* d_argmax, cudaStream_t s);
+
+// 100% CUDA-Graph capturable lossless Top-K (1 <= K <= 64) for N in [1, 16] tokens (x [N][2048] in FWHT-128 domain).
+// Writes exact descending Top-K logits & token IDs (tie-broken by smaller token ID) with stride 64 per token to
+// out_val[N][64], out_idx[N][64], bit-identical (0 ULP) to gemv_s8_split/gemv_s8f + full-vocab Top-K.
+void bw_vhead_topk64(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N, int K,
+                     float* out_val, int32_t* out_idx, cudaStream_t s);
 
 // 100% CUDA-Graph capturable DFlash2 draft head top-16 reusing resident BwVheadBitplane (0 MiB extra head VRAM!).
 // x_rot [ndraft][2048] MUST be in the FWHT-128 domain (caller runs fwht128 first).

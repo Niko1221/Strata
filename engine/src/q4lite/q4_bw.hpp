@@ -440,6 +440,7 @@ inline bool sub_fast_on(int dev, const char* env_name, bool default_in_fast = tr
 // Stage 1 switches
 inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true); }
 inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", false); }
+inline bool vhead_topk_on(int dev = -1){ return vhead_on(dev) && sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD_TOPK", false); }
 inline bool pdl_on(int dev = -1)       { return device_profile(dev).has_pdl_sm90 && sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
 inline bool l2_on(int dev = -1)        { return device_profile(dev).l2_persist_pin_bytes > 0 && sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
 inline bool elastic_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_ELASTIC", true); }

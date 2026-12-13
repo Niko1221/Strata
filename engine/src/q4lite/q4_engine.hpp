@@ -119,10 +119,15 @@ public:
     // sample = true: the verify graph WITHOUT the device accept and without the commit (the window logits are left in the device buffer for spec_logits; the host decides the accepted
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
+    // Opt-in lossless bit-plane Top-K (1 <= top_k <= 64, N <= 16) sampling window: skips full [N][V] head GEMV and writes exact Top-K to topk_val_dev()/topk_idx_dev() (stride 64).
+    bool vhead_topk_ok(int N) const;
+    bool spec_launch_topk(const int* ids, int N, int top_k, std::string& err);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     bool spec_commit_dev(std::string& err);                                // commit graph when d_keep and d_argmax[keep - 1] were already written on device
     const float* logits_dev() const;                                       // device [N][V] logits of the open window
+    const float* topk_val_dev() const;                                     // device [N][64] exact Top-K logits of the open topk window
+    const int32_t* topk_idx_dev() const;                                   // device [N][64] exact Top-K token ids of the open topk window
     int* keep_dev();
     int* argmax_dev();
     void spec_finish(int keep);

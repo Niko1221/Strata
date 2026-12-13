@@ -280,9 +280,13 @@ struct Q4Engine::Impl {
     int win_start_ctx[2] = {0, 0};
     // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
     bool win_sample = false;
+    int win_topk = 0;
     int win_n = 0;
     int win_stateS[65] = {0}, win_stateCS[65] = {0};
     cudaGraphExec_t gwinS[65] = {nullptr}, gcomS[65] = {nullptr};
+    // Opt-in lossless bit-plane Top-K sampling window graphs, keyed by (N << 8) | top_k (never collide with gwinS or gwin)
+    std::map<uint32_t, int> win_stateT;
+    std::map<uint32_t, cudaGraphExec_t> gwinT;
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
@@ -608,7 +612,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if (!dalloc(&I.xr_q8, q8_m * (D / 64), "bw xr_q8", err) || !dalloc(&I.act_q8, q8_m * c.top_k * (c.I_moe / 64), "bw act_q8", err)) return false;
     }
     if (bw::vhead_on(opt.device)) {
-        if (!gpu::bw_vhead_scratch_alloc(I.vhead_sc, 16, c.V, err)) return false;
+        if (!gpu::bw_vhead_scratch_alloc(I.vhead_sc, 16, c.V, err, bw::vhead_topk_on(opt.device))) return false;
     }
 #endif
     if (I.halo) {
@@ -773,6 +777,9 @@ void Q4Engine::destroy() {
         if (I.gwin_post[n]) { cudaGraphExecDestroy(I.gwin_post[n]); I.gwin_post[n] = nullptr; }
         I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = I.win_state_ple[n] = 0;
     }
+    for (auto& kv : I.gwinT) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gwinT.clear();
+    I.win_stateT.clear();
     for (auto& kv : I.gbatch) if (kv.second) cudaGraphExecDestroy(kv.second);
     I.gbatch.clear();
     I.gbatch_state.clear();
@@ -1687,6 +1694,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
                               (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
+    const bool use_vhead_topk = m_->vhead_bp.valid() && I.vhead_sc.topk_ready() && n_logits > 0 && n_logits <= 16 && !I.seg && logits == nullptr &&
+                                I.win_req && I.win_sample && I.win_topk > 0 && I.win_topk <= 64;
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
@@ -1698,6 +1707,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             L::fwht128(xl, I.xlast, n_logits, D, st);
             if (use_vhead_bp) {
                 gpu::bw_vhead_argmax(m_->vhead_bp, I.vhead_sc, I.xlast, n_logits, I.d_argmax, st);
+            } else if (use_vhead_topk) {
+                gpu::bw_vhead_topk64(m_->vhead_bp, I.vhead_sc, I.xlast, n_logits, I.win_topk,
+                                     I.vhead_sc.topk_out_v, I.vhead_sc.topk_out_i, st);
             } else {
                 gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
             }
@@ -2129,7 +2141,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!I.spec_off.ple_collect_upload_dequant(I.ple, I.ple_emb, N, c.ple_dim, s, err)) ok = false;
                 ple_collected = true;
             }
-            if (ok && (I.win_stateS[N] == 0 || !use_win_graphs)) {
+            if (use_vhead_topk) {
+                const uint32_t tkey = (static_cast<uint32_t>(N) << 8) | static_cast<uint32_t>(I.win_topk);
+                int& st_t = I.win_stateT[tkey];
+                if (ok && (st_t == 0 || !use_win_graphs)) {
+                    ok = body_verify(s);
+                    if (ok && use_win_graphs) st_t = 1;
+                } else if (ok) {
+                    if (st_t == 1) {
+                        ok = capture_graph(I.gwinT[tkey], body_verify);
+                        if (ok) st_t = 2;
+                    }
+                    ok = ok && cu_ok(cudaGraphLaunch(I.gwinT[tkey], s), "window topk graph launch", err);
+                }
+            } else if (ok && (I.win_stateS[N] == 0 || !use_win_graphs)) {
                 ok = body_verify(s);
                 if (ok && use_win_graphs) I.win_stateS[N] = 1;
             } else if (ok) {
@@ -2716,6 +2741,26 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
     return ok;
 }
 
+bool Q4Engine::vhead_topk_ok(int N) const {
+    return m_ && p_ && N >= 2 && N <= 16 && window_ok(N) && m_->vhead_bp.valid() && p_->vhead_sc.topk_ready();
+}
+
+bool Q4Engine::spec_launch_topk(const int* ids, int N, int top_k, std::string& err) {
+    Impl& I = *p_;
+    if (!vhead_topk_ok(N) || top_k < 1 || top_k > 64) { err = "spec_launch_topk: unsupported N/top_k"; return false; }
+    if (I.spec_open) { err = "spec_launch_topk: the eager window was not committed"; return false; }
+    I.spec_pos0 = pos_;
+    I.spec_ids.assign(ids, ids + N);
+    I.win_req = true;
+    I.win_sample = true;
+    I.win_topk = top_k;
+    const bool ok = forward(ids, N, N, nullptr, err, nullptr);
+    I.win_sample = false;
+    I.win_topk = 0;
+    I.win_n = N;
+    return ok;
+}
+
 bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     Impl& I = *p_;
     return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
@@ -2763,6 +2808,8 @@ bool Q4Engine::spec_commit_dev(std::string& err) {
 }
 
 const float* Q4Engine::logits_dev() const { return p_->lg; }
+const float* Q4Engine::topk_val_dev() const { return p_->vhead_sc.topk_out_v; }
+const int32_t* Q4Engine::topk_idx_dev() const { return p_->vhead_sc.topk_out_i; }
 int* Q4Engine::keep_dev() { return p_->d_keep; }
 int* Q4Engine::argmax_dev() { return p_->d_argmax; }
 

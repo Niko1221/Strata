@@ -21,6 +21,11 @@ constexpr int kGroups = 32;      // 2048 / 64
 constexpr int kSbBytes = 262;    // S8_K superblock bytes
 constexpr int kMaxSurv = 65536;  // upper bound on survivors stored per token (safe overflow fallback)
 constexpr int kStage2Blocks = 64;
+constexpr int kTopKMax = 64;
+
+__device__ __forceinline__ bool vhead_better(float av, int32_t ai, float bv, int32_t bi) {
+    return av > bv || (av == bv && ai < bi);
+}
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     const uint32_t u = __float_as_uint(f + 0.0f);
@@ -93,7 +98,8 @@ __global__ void __launch_bounds__(256) k_bp_prep(
     unsigned long long* __restrict__ seed_pack,
     unsigned int* __restrict__ max_lb,
     int* __restrict__ surv_cnt,
-    unsigned int* __restrict__ part_ctr) {
+    unsigned int* __restrict__ part_ctr,
+    float eps_scale = 0.0f) {
     const int tok = blockIdx.x;
     if (tok >= N) return;
     const int warp = threadIdx.x >> 5;
@@ -110,8 +116,9 @@ __global__ void __launch_bounds__(256) k_bp_prep(
             sn += __shfl_xor_sync(0xFFFFFFFFu, sn, o);
         }
         if (lane == 0) {
-            p_pos[tok * kGroups + g] = 15.0f * sp;
-            p_neg[tok * kGroups + g] = 15.0f * sn;
+            const float margin = (eps_scale > 0.0f) ? eps_scale * (sp + sn) : 0.0f;
+            p_pos[tok * kGroups + g] = 15.0f * sp + margin;
+            p_neg[tok * kGroups + g] = 15.0f * sn + margin;
         }
     }
     if (threadIdx.x == 0) {
@@ -1076,6 +1083,421 @@ __global__ void __launch_bounds__(256) k_bp_draft_merge_exact(
     }
 }
 
+// =====================================================================================================================
+// Opt-in Lossless Top-K (1 <= K <= 64) Cauchy-Schwarz Verifier (STRATA_BW_Q4_VHEAD_TOPK=1)
+// Reuses Stage-1 ub[N][V] + resident 4-bit hi_nibbles (0 MiB extra head VRAM) and exact_s8_half_dot (0 ULP).
+// =====================================================================================================================
+
+// Stage 1.5a: Grid (kStage2Blocks=64, N), Block 256. Each block extracts exact Top-M (M <= 64) of ub over its disjoint
+// vocab slice using 1-thread-refresh (only the 1 winning thread rescans its <=16 local elements per iteration).
+__global__ void __launch_bounds__(256) k_bp_ub_blk_topk(
+    const float* __restrict__ ub,
+    int V,
+    int M,
+    float* __restrict__ out_v,
+    int32_t* __restrict__ out_i) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    __shared__ int32_t s_win_i;
+
+    const int b = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int per_blk = (V + kStage2Blocks - 1) / kStage2Blocks;
+    const int lo = b * per_blk;
+    const int hi = min(V, lo + per_blk);
+    const float* urow = ub + static_cast<size_t>(tok) * V;
+    const size_t base = (static_cast<size_t>(tok) * kStage2Blocks + b) * kTopKMax;
+
+    constexpr int kMaxPerThr = 16;
+    const bool fits_reg = (hi - lo) <= 256 * kMaxPerThr;
+    float lv[kMaxPerThr];
+    int32_t li[kMaxPerThr];
+
+    float tv = -3.402823466e+38f;
+    int32_t ti = 0x7fffffff;
+#pragma unroll
+    for (int m = 0; m < kMaxPerThr; ++m) {
+        const int idx = lo + tid + 256 * m;
+        if (fits_reg && idx < hi) {
+            const float v = urow[idx];
+            lv[m] = v;
+            li[m] = idx;
+            if (vhead_better(v, idx, tv, ti)) { tv = v; ti = idx; }
+        } else {
+            lv[m] = -3.402823466e+38f;
+            li[m] = -1;
+        }
+    }
+
+    for (int k = 0; k < M; ++k) {
+        float wv = tv;
+        int32_t wi = ti;
+        if (!fits_reg) {
+            wv = -3.402823466e+38f;
+            wi = 0x7fffffff;
+            for (int idx = lo + tid; idx < hi; idx += 256) {
+                bool used = false;
+                for (int prev = 0; prev < k; ++prev) {
+                    if (out_i[base + prev] == idx) { used = true; break; }
+                }
+                if (!used) {
+                    const float v = urow[idx];
+                    if (vhead_better(v, idx, wv, wi)) { wv = v; wi = idx; }
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (vhead_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
+        __syncthreads();
+        if (tid < 32) {
+            float gv = (tid < 8) ? s_v[tid] : -3.402823466e+38f;
+            int32_t gi = (tid < 8) ? s_i[tid] : 0x7fffffff;
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
+                if (vhead_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
+            }
+            if (tid == 0) {
+                s_win_i = gi;
+                out_v[base + k] = (gi < V) ? gv : -3.402823466e+38f;
+                out_i[base + k] = (gi < V) ? gi : -1;
+            }
+        }
+        __syncthreads();
+        if (fits_reg && ti == s_win_i) {
+            tv = -3.402823466e+38f;
+            ti = 0x7fffffff;
+#pragma unroll
+            for (int m = 0; m < kMaxPerThr; ++m) {
+                if (li[m] == s_win_i) li[m] = -1;
+                else if (li[m] >= 0 && vhead_better(lv[m], li[m], tv, ti)) { tv = lv[m]; ti = li[m]; }
+            }
+        }
+    }
+}
+
+// Stage 1.5b: Grid (N), Block 256. Merge 64*M disjoint block winners -> Top-M distinct seed rows -> evaluate exact S8_K
+// dot (4 rows x WPR=2 per pass) -> certified K-th largest exact score sets thresh[tok] (0 false negatives by pigeonhole).
+__global__ void __launch_bounds__(256) k_bp_seed_topk_exact(
+    const uint8_t* __restrict__ wire_s8k,
+    const int8_t* __restrict__ qp,
+    const float* __restrict__ ep,
+    const float* __restrict__ x,
+    const float* __restrict__ blk_v,
+    const int32_t* __restrict__ blk_i,
+    int V,
+    int K,
+    int M,
+    float* __restrict__ thresh) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    __shared__ int32_t s_win_i;
+    __shared__ int32_t seed_i[kTopKMax];
+    __shared__ float seed_v[kTopKMax];
+    __shared__ float s_half[4][2];
+
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int kCandPerThr = (kStage2Blocks * kTopKMax + 255) / 256;  // 16
+    const size_t rbase = static_cast<size_t>(tok) * kStage2Blocks * kTopKMax;
+
+    float cv[kCandPerThr];
+    int32_t ci[kCandPerThr];
+    float tv = -3.402823466e+38f;
+    int32_t ti = 0x7fffffff;
+#pragma unroll
+    for (int m = 0; m < kCandPerThr; ++m) {
+        const int c = tid + 256 * m;
+        const int rem = c & (kTopKMax - 1);
+        if (rem < M) {
+            const int32_t ix = blk_i[rbase + c];
+            const float v = blk_v[rbase + c];
+            cv[m] = v;
+            ci[m] = ix;
+            if (ix >= 0 && vhead_better(v, ix, tv, ti)) { tv = v; ti = ix; }
+        } else {
+            cv[m] = -3.402823466e+38f;
+            ci[m] = -1;
+        }
+    }
+
+    for (int k = 0; k < M; ++k) {
+        float wv = tv;
+        int32_t wi = ti;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (vhead_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
+        __syncthreads();
+        if (tid < 32) {
+            float gv = (tid < 8) ? s_v[tid] : -3.402823466e+38f;
+            int32_t gi = (tid < 8) ? s_i[tid] : 0x7fffffff;
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
+                if (vhead_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
+            }
+            if (tid == 0) {
+                s_win_i = gi;
+                seed_i[k] = (gi < V) ? gi : -1;
+            }
+        }
+        __syncthreads();
+        if (ti == s_win_i) {
+            tv = -3.402823466e+38f;
+            ti = 0x7fffffff;
+#pragma unroll
+            for (int m = 0; m < kCandPerThr; ++m) {
+                if (ci[m] == s_win_i) ci[m] = -1;
+                else if (ci[m] >= 0 && vhead_better(cv[m], ci[m], tv, ti)) { tv = cv[m]; ti = ci[m]; }
+            }
+        }
+    }
+
+    // Evaluate exact S8_K dot on all M distinct seed rows (8 warps = 4 rows x WPR=2 per pass)
+    const int rslot = warp >> 1;
+    const int part = warp & 1;
+    const float* x_tok = x + static_cast<size_t>(tok) * kK;
+    for (int c0 = 0; c0 < M; c0 += 4) {
+        const int slot = c0 + rslot;
+        const int32_t r = (slot < M) ? seed_i[slot] : -1;
+        const bool active = (r >= 0 && r < V);
+        if (active) {
+            const float hacc = exact_s8_half_dot(wire_s8k, qp, ep, r, x_tok, part, lane);
+            if (lane == 0) s_half[rslot][part] = hacc;
+        }
+        __syncthreads();
+        if (slot < M && part == 0 && lane == 0) {
+            seed_v[slot] = active ? (s_half[rslot][0] + s_half[rslot][1]) : -3.402823466e+38f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int nvalid = 0;
+        for (int j = 0; j < M; ++j) {
+            if (seed_i[j] >= 0 && isfinite(seed_v[j])) {
+                seed_v[nvalid++] = seed_v[j];
+            }
+        }
+        if (nvalid < K) {
+            thresh[tok] = -3.402823466e+38f;
+        } else {
+            for (int k = 0; k < K; ++k) {
+                int bj = k;
+                float bv = seed_v[k];
+                for (int j = k + 1; j < nvalid; ++j) {
+                    if (seed_v[j] > bv) { bv = seed_v[j]; bj = j; }
+                }
+                if (bj != k) {
+                    seed_v[bj] = seed_v[k];
+                    seed_v[k] = bv;
+                }
+            }
+            const float kth = seed_v[K - 1];
+            const float guard = 1e-4f * fabsf(kth) + 1e-4f;
+            thresh[tok] = kth - guard;
+        }
+    }
+}
+
+// Stage 2b: Fixed-grid persistent exact S8_K Top-K over survivors (constant grid -> CUDA-Graph safe!).
+// Grid: (kStage2Blocks, N), Block: 128 (2 rows x WPR=2). Automatic full-vocab fallback if surv_cnt > kMaxSurv or < K.
+__global__ void __launch_bounds__(128) k_bp_stage2_exact_topk(
+    const uint8_t* __restrict__ wire_s8k,
+    const int8_t* __restrict__ qp,
+    const float* __restrict__ ep,
+    const float* __restrict__ x,
+    const int* __restrict__ surv_idx,
+    const int* __restrict__ surv_cnt,
+    int V,
+    int K,
+    float* __restrict__ blk_v,
+    int32_t* __restrict__ blk_i) {
+    const int tok = blockIdx.y;
+    const int b = blockIdx.x;
+    const int nb = gridDim.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rslot = warp >> 1;
+    const int part = warp & 1;
+
+    const int raw_cnt = surv_cnt[tok];
+    const bool overflow = (raw_cnt > kMaxSurv) || (raw_cnt < K);
+    const int total = overflow ? V : raw_cnt;
+    const int* sidx = surv_idx + static_cast<size_t>(tok) * kMaxSurv;
+    const float* x_tok = x + static_cast<size_t>(tok) * kK;
+
+    __shared__ float s_part[2][2];
+    __shared__ float s_topv[kTopKMax];
+    __shared__ int32_t s_topi[kTopKMax];
+    __shared__ float s_minv;
+    __shared__ int32_t s_mini;
+    __shared__ int s_minp;
+
+    if (threadIdx.x < kTopKMax) {
+        s_topv[threadIdx.x] = -3.402823466e+38f;
+        s_topi[threadIdx.x] = 0x7fffffff;
+    }
+    if (threadIdx.x == 0) {
+        s_minv = -3.402823466e+38f;
+        s_mini = 0x7fffffff;
+        s_minp = 0;
+    }
+    __syncthreads();
+
+    const int stride = nb * 2;
+    for (int base = b * 2; base < total; base += stride) {
+        const int idx = base + rslot;
+        const bool active = (idx < total);
+        const int r = active ? (overflow ? idx : sidx[idx]) : 0;
+        if (active) {
+            const float hacc = exact_s8_half_dot(wire_s8k, qp, ep, r, x_tok, part, lane);
+            if (lane == 0) s_part[rslot][part] = hacc;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int rs = 0; rs < 2; ++rs) {
+                const int idx_rs = base + rs;
+                if (idx_rs >= total) break;
+                const int32_t r_rs = overflow ? idx_rs : sidx[idx_rs];
+                const float val = s_part[rs][0] + s_part[rs][1];
+                if (vhead_better(val, r_rs, s_minv, s_mini)) {
+                    s_topv[s_minp] = val;
+                    s_topi[s_minp] = r_rs;
+                    float mv = s_topv[0];
+                    int32_t mi = s_topi[0];
+                    int mp = 0;
+                    for (int j = 1; j < K; ++j) {
+                        if (vhead_better(mv, mi, s_topv[j], s_topi[j])) {
+                            mv = s_topv[j];
+                            mi = s_topi[j];
+                            mp = j;
+                        }
+                    }
+                    s_minv = mv;
+                    s_mini = mi;
+                    s_minp = mp;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const size_t dst = (static_cast<size_t>(tok) * kStage2Blocks + b) * kTopKMax;
+    if (threadIdx.x < kTopKMax) {
+        const int k = threadIdx.x;
+        if (k < K && s_topi[k] < V) {
+            blk_v[dst + k] = s_topv[k];
+            blk_i[dst + k] = s_topi[k];
+        } else {
+            blk_v[dst + k] = -3.402823466e+38f;
+            blk_i[dst + k] = -1;
+        }
+    }
+}
+
+// Stage 2c: Grid (N), Block 256. Merge 64*K exact block winners into exact descending Top-K [N][64].
+__global__ void __launch_bounds__(256) k_bp_stage2_merge_topk(
+    const float* __restrict__ blk_v,
+    const int32_t* __restrict__ blk_i,
+    int V,
+    int K,
+    float* __restrict__ out_val,
+    int32_t* __restrict__ out_idx) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    __shared__ int32_t s_win_i;
+
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    constexpr int kCandPerThr = (kStage2Blocks * kTopKMax + 255) / 256;  // 16
+    const size_t rbase = static_cast<size_t>(tok) * kStage2Blocks * kTopKMax;
+
+    float cv[kCandPerThr];
+    int32_t ci[kCandPerThr];
+    float tv = -3.402823466e+38f;
+    int32_t ti = 0x7fffffff;
+#pragma unroll
+    for (int m = 0; m < kCandPerThr; ++m) {
+        const int c = tid + 256 * m;
+        const int rem = c & (kTopKMax - 1);
+        if (rem < K) {
+            const int32_t ix = blk_i[rbase + c];
+            const float v = blk_v[rbase + c];
+            cv[m] = v;
+            ci[m] = ix;
+            if (ix >= 0 && vhead_better(v, ix, tv, ti)) { tv = v; ti = ix; }
+        } else {
+            cv[m] = -3.402823466e+38f;
+            ci[m] = -1;
+        }
+    }
+
+    const size_t obase = static_cast<size_t>(tok) * kTopKMax;
+    for (int k = 0; k < K; ++k) {
+        float wv = tv;
+        int32_t wi = ti;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (vhead_better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { s_v[warp] = wv; s_i[warp] = wi; }
+        __syncthreads();
+        if (tid < 32) {
+            float gv = (tid < 8) ? s_v[tid] : -3.402823466e+38f;
+            int32_t gi = (tid < 8) ? s_i[tid] : 0x7fffffff;
+#pragma unroll
+            for (int off = 4; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, gi, off);
+                if (vhead_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
+            }
+            if (tid == 0) {
+                s_win_i = gi;
+                out_val[obase + k] = (gi < V) ? gv : -3.402823466e+38f;
+                out_idx[obase + k] = (gi < V) ? gi : -1;
+            }
+        }
+        __syncthreads();
+        if (ti == s_win_i) {
+            tv = -3.402823466e+38f;
+            ti = 0x7fffffff;
+#pragma unroll
+            for (int m = 0; m < kCandPerThr; ++m) {
+                if (ci[m] == s_win_i) ci[m] = -1;
+                else if (ci[m] >= 0 && vhead_better(cv[m], ci[m], tv, ti)) { tv = cv[m]; ti = ci[m]; }
+            }
+        }
+    }
+    if (tid >= K && tid < kTopKMax) {
+        out_val[obase + tid] = -3.402823466e+38f;
+        out_idx[obase + tid] = -1;
+    }
+}
+
 }  // namespace
 #endif  // !defined(STRATA_USE_HIP)
 
@@ -1144,10 +1566,10 @@ void bw_vhead_release(BwVheadBitplane& bp) {
     bp = BwVheadBitplane{};
 }
 
-bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err) {
+bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& err, bool alloc_topk) {
     bw_vhead_scratch_free(sc);
 #if defined(STRATA_USE_HIP)
-    (void)max_n; (void)V; (void)err;
+    (void)max_n; (void)V; (void)err; (void)alloc_topk;
     return true;
 #else
     if (max_n <= 0 || V <= 0) return true;
@@ -1168,8 +1590,13 @@ bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& e
     const size_t b_dxd = al(8ull * kGroups * sizeof(float));
     const size_t b_dcv = al(8ull * kDraftBlocks * kDraftCandK * sizeof(float));
     const size_t b_dci = al(8ull * kDraftBlocks * kDraftCandK * sizeof(int32_t));
+    const size_t b_tkbv = alloc_topk ? al(static_cast<size_t>(mn) * kStage2Blocks * kTopKMax * sizeof(float)) : 0;
+    const size_t b_tkbi = alloc_topk ? al(static_cast<size_t>(mn) * kStage2Blocks * kTopKMax * sizeof(int32_t)) : 0;
+    const size_t b_tkov = alloc_topk ? al(static_cast<size_t>(mn) * kTopKMax * sizeof(float)) : 0;
+    const size_t b_tkoi = alloc_topk ? al(static_cast<size_t>(mn) * kTopKMax * sizeof(int32_t)) : 0;
     const size_t total = 2 * b_p + b_ub + b_sp + b_sm + 2 * b_su + b_sf + b_si + b_pv + b_pi +
-                         2 * b_txq + b_txs + b_dxq + 2 * b_dxd + b_dcv + b_dci;
+                         2 * b_txq + b_txs + b_dxq + 2 * b_dxd + b_dcv + b_dci +
+                         b_tkbv + b_tkbi + b_tkov + b_tkoi;
 
     cudaError_t e = cudaMalloc(&sc.arena, total);
     if (e != cudaSuccess) {
@@ -1200,6 +1627,12 @@ bool bw_vhead_scratch_alloc(BwVheadScratch& sc, int max_n, int V, std::string& e
     sc.draft_xbias = static_cast<float*>(take(b_dxd));
     sc.draft_cval  = static_cast<float*>(take(b_dcv));
     sc.draft_cidx  = static_cast<int32_t*>(take(b_dci));
+    if (alloc_topk) {
+        sc.topk_blk_v = static_cast<float*>(take(b_tkbv));
+        sc.topk_blk_i = static_cast<int32_t*>(take(b_tkbi));
+        sc.topk_out_v = static_cast<float*>(take(b_tkov));
+        sc.topk_out_i = static_cast<int32_t*>(take(b_tkoi));
+    }
     return true;
 #endif
 }
@@ -1247,6 +1680,54 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
         k_bp_stage2_exact<<<dim3(kStage2Blocks, nb), 128, 0, s>>>(
             bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.surv_idx, sc.surv_cnt, sc.seed_pack,
             bp.V, sc.part_v, sc.part_i, sc.part_ctr, am_sub);
+    }
+#endif
+}
+
+void bw_vhead_topk64(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N, int K,
+                     float* out_val, int32_t* out_idx, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)bp; (void)sc; (void)x; (void)N; (void)K; (void)out_val; (void)out_idx; (void)s;
+#else
+    if (!bp.valid() || !sc.topk_ready() || N < 1 || sc.max_n < 1 || !out_val || !out_idx) return;
+    const int k_eff = std::min(std::max(1, K), std::min(kTopKMax, bp.V));
+    const int m_seed = std::min(bp.V, std::min(kTopKMax, std::max(k_eff + 16, 32)));
+    int dev = 0;
+    const bool has_tc80 = (cudaGetDevice(&dev) == cudaSuccess) && bw::device_profile(dev).has_tc_sm80;
+    const unsigned grid_tc = static_cast<unsigned>((bp.V + 63) / 64);
+    for (int off = 0; off < N; off += sc.max_n) {
+        const int nb = std::min(sc.max_n, N - off);
+        const float* x_sub = x + static_cast<size_t>(off) * kK;
+        float* ov_sub = out_val + static_cast<size_t>(off) * kTopKMax;
+        int32_t* oi_sub = out_idx + static_cast<size_t>(off) * kTopKMax;
+        if (nb == 1 || !has_tc80) {
+            k_bp_prep<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr, 1e-4f);
+            if (nb == 1) launch_bp_stage1<1>(bp, sc, x_sub, 1, s);
+            else if (nb == 2) launch_bp_stage1<2>(bp, sc, x_sub, 2, s);
+            else if (nb == 3) launch_bp_stage1<3>(bp, sc, x_sub, 3, s);
+            else if (nb == 4) launch_bp_stage1<4>(bp, sc, x_sub, 4, s);
+            else if (nb <= 8) launch_bp_stage1<8>(bp, sc, x_sub, nb, s);
+            else if (nb <= 12) launch_bp_stage1<12>(bp, sc, x_sub, nb, s);
+            else launch_bp_stage1<16>(bp, sc, x_sub, nb, s);
+        } else {
+            k_bp_prep_tc<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                            sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
+            if (nb <= 8) {
+                k_bp_stage1_tc<8><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                                          sc.p_pos, sc.p_neg, bp.V, nb, sc.ub, sc.seed_pack, sc.max_lb);
+            } else {
+                k_bp_stage1_tc<16><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                                           sc.p_pos, sc.p_neg, bp.V, nb, sc.ub, sc.seed_pack, sc.max_lb);
+            }
+        }
+        k_bp_ub_blk_topk<<<dim3(kStage2Blocks, nb), 256, 0, s>>>(sc.ub, bp.V, m_seed, sc.topk_blk_v, sc.topk_blk_i);
+        k_bp_seed_topk_exact<<<nb, 256, 0, s>>>(
+            bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.topk_blk_v, sc.topk_blk_i, bp.V, k_eff, m_seed, sc.thresh);
+        k_bp_filter<<<dim3(static_cast<unsigned>((bp.V + 255) / 256), nb), 256, 0, s>>>(
+            sc.ub, sc.thresh, bp.V, sc.surv_idx, sc.surv_cnt);
+        k_bp_stage2_exact_topk<<<dim3(kStage2Blocks, nb), 128, 0, s>>>(
+            bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.surv_idx, sc.surv_cnt, bp.V, k_eff, sc.topk_blk_v, sc.topk_blk_i);
+        k_bp_stage2_merge_topk<<<nb, 256, 0, s>>>(sc.topk_blk_v, sc.topk_blk_i, bp.V, k_eff, ov_sub, oi_sub);
     }
 #endif
 }
