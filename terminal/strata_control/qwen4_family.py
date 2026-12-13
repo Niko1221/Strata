@@ -2296,7 +2296,8 @@ def urls_for(name: str, source: dict) -> list[str]:
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
-    return [f"{base}/{REMOTE_NAMES.get(name, name)}"] if base else []
+    remote = f"{TOKENIZER_DIR}/{name}" if name in TOKENIZER_FILES else REMOTE_NAMES.get(name, name)
+    return [f"{base}/{remote}"] if base else []
 
 
 def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:

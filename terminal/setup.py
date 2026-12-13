@@ -239,7 +239,7 @@ def source_home() -> Path:
 def source_setting() -> tuple[str, str]:
     """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
     (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
-    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
+    Qwen4 Strata packs, Unsloth GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
     return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
 
 
@@ -11596,6 +11596,47 @@ def qwen4_verify(dst: Path, name: str, own: bool) -> None:
     verify_sha256(dst, size, sha, own=own)
 
 
+def qwen4_pack_plan(name: str, src: dict) -> tuple[list, tuple, float | None]:
+    """Apply Download source only to pinned files of the official Qwen4 pack. Keep custom sources and explicit file URLs as written."""
+    urls = qwen4_family.urls_for(name, src)
+    pin = qwen4_family.FILES.get(name) or qwen4_family.TOKENIZER_FILES.get(name)
+    repo = qwen4_family.HF_REPO
+    if not pin or src.get("base") != f"{HF_DEFAULT}/{repo}/resolve/main" or (src.get("files") or {}).get(name):
+        return urls, (), None
+    remote = urls[0].removeprefix(src["base"] + "/")     # the published name (Compact-v3, the dated MTP sidecar, tokenizer/...)
+    hf = f"{hf_endpoint()}/{repo}/resolve/main/{remote}"
+    ms = ms_url(repo, remote)
+    choice, _ = source_setting()
+    if choice == "modelscope":
+        return [ms, hf], (hf, ms), None
+    if choice == "huggingface" or (os.environ.get("HF_ENDPOINT") or "").strip():
+        return [hf], (), None
+    return qwen4_measured_plan([hf], ms, pin[0])
+
+
+def qwen4_pack_download(name: str, dst: Path, what: str | None = None) -> bool:
+    """Try each configured source in turn. Only measure the public mirrors if we actually need them. False means no source lists this file."""
+    pin = qwen4_family.FILES.get(name) or qwen4_family.TOKENIZER_FILES[name]
+    last = None
+    for src in qwen4_family.sources():
+        urls, mirrors, switch = qwen4_pack_plan(name, src)
+        for i, url in enumerate(urls):
+            if last is not None:
+                warn(f"{name}: that source did not work; trying the next one")
+            try:
+                download(url, dst, what or name, mirrors=mirrors, expect=pin, switch_below=switch if i == 0 else None)
+                verify_sha256(dst, *pin)
+                return True
+            except SourceTooSlow as e:
+                warn(f"{name}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]}")
+                last = None
+            except SystemExit as e:
+                last = e
+    if last is not None:
+        raise last
+    return False
+
+
 def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     """One Qwen4-35B-A3B file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  The
     file is checked against its pinned size and SHA-256 (qwen4_family.FILES)."""
@@ -11606,26 +11647,9 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     if own:
         fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
-    srcs = qwen4_family.sources()
-    if not srcs:
+    if not qwen4_pack_download(name, dst):
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
-    last = None
-    for i, src in enumerate(srcs):
-        urls = qwen4_family.urls_for(name, src)
-        if not urls:
-            continue
-        try:
-            download(urls[0], dst, name)
-            qwen4_verify(dst, name, own)
-            return dst
-        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
-            last = e
-            if i + 1 >= len(srcs):
-                raise
-            warn(f"{name}: that source did not work; trying the next one")
-    if last is not None:
-        raise last
-    fail(f"no source lists {name}")
+    return dst
 
 
 def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
@@ -11788,7 +11812,12 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     hf = urls[-1]
     if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/") or not qwen4_gguf_on_modelscope(build, role):
         return urls, (), None                                    # (a file that is not on ModelScope, ISTA-DASLab's, has no second source to measure)
-    ms = qwen4_ms_url(role, build)
+    return qwen4_measured_plan(urls, qwen4_ms_url(role, build), size)
+
+
+def qwen4_measured_plan(urls: list, ms: str, size: int | None) -> tuple[list, tuple, float | None]:
+    """Order the two mirrors of a pinned Qwen4 file, keeping any sources that came before them."""
+    hf = urls[-1]
     pick = qwen4_pick_source(hf, ms, size)
     head = urls[:-1]
     if pick["choice"] == "modelscope":
@@ -12221,19 +12250,7 @@ def qwen4_refresh_sidecar(a, path: Path) -> Path:
         for bad in stage.glob("*.bad"):                                                       # a wrong file an earlier try kept: not worth keeping
             bad.unlink()
         say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, name)                                                  # resumes a .part an earlier try left
-                    verify_sha256(new, size, sha)
-                    last = None
-                    break
-                except SystemExit as e:                                                       # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed above)
-                    last = e
-            if last is None and new.is_file():
-                break
-        if not new.is_file() or last is not None:
+        if not qwen4_pack_download(name, new):
             raise OSError("no source had the new file")
         os.replace(new, path)                                                                 # atomic: the old file is replaced in one step
         mark(path, f"sha256 {sha}")
@@ -12332,25 +12349,14 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
     par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
     # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card
     to_main = was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
-    size, sha = qwen4_family.FILES[name]
     path = folder / name
 
     def fetch_v3(new: Path) -> None:
         if fetch is not None:
             fetch(new)
             return
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, f"{name} (v3)", expect=(size, sha))
-                    verify_sha256(new, size, sha)
-                    return
-                except SystemExit as e:                                        # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed with the stage)
-                    last = e
-        if last is not None:
-            raise last
-        raise OSError("no download source lists the new file")
+        if not qwen4_pack_download(name, new, f"{name} (v3)"):
+            raise OSError("no download source lists the new file")
 
     result_cfg: dict = {}
 
@@ -12730,21 +12736,11 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
     for name in qwen4_family.TOKENIZER_FILES:
         p = qwen4_tokenizer_find(name, near)
         if p is None and not own:
-            for src in qwen4_family.sources():
-                listed = (src.get("files") or {}).get(name)
-                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
-                for url in urls:
-                    try:
-                        raw.mkdir(parents=True, exist_ok=True)
-                        download(url, raw / name, name)
-                        size, sha = qwen4_family.TOKENIZER_FILES[name]
-                        verify_sha256(raw / name, size, sha)
-                        p = raw / name
-                        break
-                    except SystemExit:
-                        warn(f"{name}: that source did not work")
-                if p is not None:
-                    break
+            try:
+                if qwen4_pack_download(name, raw / name):
+                    p = raw / name
+            except SystemExit:
+                warn(f"{name}: that source did not work")
         if p is None and name != qwen4_family.TOKENIZER_FILE:
             p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
             if p is not None:

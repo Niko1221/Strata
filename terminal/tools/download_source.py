@@ -2,7 +2,7 @@
 
 Setting (owner 2026-12-04: only files pinned identical by SHA-256 may come from either host, and the choice is the person's):
 
-* ``auto`` (the default): at the start of a download of a file that both Hugging Face and ModelScope hold (Unsloth's Qwen4 GGUFs and the Qwen4
+* ``auto`` (the default): at the start of a download of a file that both Hugging Face and ModelScope hold (Qwen4 Strata packs, Unsloth's GGUFs and the Qwen4
   draft layer: the files Strata pins by SHA-256, so a copy from either is checked against the same hash) the two are measured for a few seconds
   and the faster one is used, wherever the PC is (Hugging Face from the US or Spain, ModelScope where it measures faster); the other is the
   fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its reason are said.
@@ -82,8 +82,9 @@ def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_
     """Bytes per second the source gives for `url`: `conns` ranges of `per` bytes read side by side from places spread over the file (not its
     start: that is what everybody reads and what a CDN has warm), stopped after `cap` seconds.  None when nothing came (no answer, an error,
     no ranges).  `opener(request, timeout=...)` is setup's ``_urlopen``."""
-    span = size if size and size > per * conns * 2 else None
-    offsets = [(span - per) * (i + 1) // (conns + 1) for i in range(conns)] if span else [(256 << 20) * (i + 1) for i in range(conns)]
+    if size and size <= per * conns * 2:              # a tokenizer can be the only file missing: never probe beyond its end
+        conns, per = 1, min(size, per)
+    offsets = [(size - per) * (i + 1) // (conns + 1) for i in range(conns)] if size else [(256 << 20) * (i + 1) for i in range(conns)]
     got = [0] * conns
     first = [None] * conns                                # (time, bytes) of the first block of each connection: the wait for it is the host's latency, not its speed
     last = [None] * conns                                 # (time, bytes) of the latest block

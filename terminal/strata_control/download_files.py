@@ -18,20 +18,21 @@ import sys
 from pathlib import Path
 
 
+def file_key(spec: dict, f: dict):
+    parts = str(f.get("key") or "").split("|")
+    return (parts[0], parts[1], parts[2]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"), f.get("role"))
+
+
 def urls_for(setup, spec: dict, f: dict) -> list[str]:
     """Where one file of a scan comes from, from its key "family|model|role|name" (the sources are the product's own tables, never in the scan's output)."""
-    parts = str(f.get("key") or "").split("|")
-    family, model, role = (parts[0], parts[1], parts[2]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"), f.get("role"))
+    family, model, role = file_key(spec, f)
     name = f["name"]
     try:
         from strata_control import qwen4_family
         if family == qwen4_family.FAMILY:
             if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
                 return list(setup.qwen4_gguf_urls(role, model))
-            out: list[str] = []
-            for src in qwen4_family.sources():
-                out += qwen4_family.urls_for(name, src)
-            return out
+            return []
         own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
@@ -51,6 +52,22 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     return []
 
 
+def download_one(setup, spec: dict, f: dict, dest: Path) -> bool:
+    """Use setup's pack downloader so queued files get the same source choice, resume and hash checks as an install."""
+    from strata_control import qwen4_family
+    if file_key(spec, f)[0] == qwen4_family.FAMILY and f["name"] in qwen4_family.FILES:
+        return setup.qwen4_pack_download(f["name"], dest)
+    urls = urls_for(setup, spec, f)
+    for i, url in enumerate(urls):
+        try:
+            setup.download(url, dest, f["name"])
+            return True
+        except SystemExit:
+            if i + 1 == len(urls):
+                raise
+    return False
+
+
 def main(spec_path: str) -> int:
     from strata_control import model_scan
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
@@ -65,25 +82,14 @@ def main(spec_path: str) -> int:
             setup.event("file", name=f["name"], state="done")
             continue
         setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
-        urls = urls_for(setup, spec, f)
-        if not urls:
-            setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
-            return 2
         setup.event("file", name=f["name"], state="downloading")
-        last = None
-        for i, url in enumerate(urls):
-            try:
-                setup.download(url, dest, f["name"])
-                last = None
-                break
-            except SystemExit as exc:                     # fail() ended this source: the next one gets its turn
-                last = exc
-        if last is not None:
-            return 1
-        if f.get("sha256") and f.get("bytes"):
-            try:
+        try:
+            if not download_one(setup, spec, f, dest):
+                setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
+                return 2
+            if f.get("sha256") and f.get("bytes"):
                 setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False)
-            except SystemExit:
-                return 1
+        except SystemExit:
+            return 1
         setup.event("file", name=f["name"], state="done")
     return 0
