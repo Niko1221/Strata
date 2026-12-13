@@ -18991,6 +18991,8 @@ int main(int argc, char** argv) {
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             uint64_t cached_tick = 0;      ///< monotonic LRU tick (set on activation and finish/cache)
+            bool commit_pending = false;   ///< pmtp: deferred batch_commit_rows queued on vk.stream() until pmtp_settle()
+            bool shared_kv_release_pending = false; ///< pmtp: release shared KV pages after pmtp_settle() syncs vk.stream()
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
@@ -19609,6 +19611,23 @@ int main(int argc, char** argv) {
                     m = std::min<int64_t>(m, stages[i]->ss.shared_kv->arena->free_pages());
             return m;
         };
+        auto shared_kv_main_fits = [&](int64_t pos0, int64_t count, int64_t& worst_need) -> bool {
+            worst_need = 0;
+            if (ss.shared_kv && ss.shared_kv->arena) {
+                const int64_t nk = strata::core::shared_kv_estimate_write_pages(ss, pos0, count);
+                if (nk < 0) { worst_need = -1; return false; }
+                if (nk > worst_need) worst_need = nk;
+                if (nk > 0 && ss.shared_kv->arena->free_pages() < nk) return false;
+            }
+            for (size_t i = 0; i < stages.size(); ++i) {
+                if (!stages[i]->ss.shared_kv || !stages[i]->ss.shared_kv->arena) continue;
+                const int64_t nk = strata::core::shared_kv_estimate_write_pages(stages[i]->ss, pos0, count);
+                if (nk < 0) { worst_need = -1; return false; }
+                if (nk > worst_need) worst_need = nk;
+                if (nk > 0 && stages[i]->ss.shared_kv->arena->free_pages() < nk) return false;
+            }
+            return true;
+        };
         auto shared_kv_format_oom = [&](int64_t need_pages) -> std::string {
             if (!ss.shared_kv || !ss.shared_kv->arena) return "shared_kv_pool: out of physical pages";
             const auto st = ss.shared_kv->arena->stats();
@@ -19619,22 +19638,28 @@ int main(int argc, char** argv) {
         // Reclaim physical SharedKvArena pages under pressure: O(1) no-op when enough free pages already exist.
         // Evicts uncached held slots -> `prefer_slot` (typically admit_slot) -> LRU idle cached slots via best-effort
         // `park_slot(b)` before `release_slot_shared_kv(b)`. Optionally parks/truncates idle `main_ss` when active
-        // batch slots need pages outside a prompt read.
+        // batch slots need pages outside a prompt read. Callers with GPU pipeline graphs in flight or concurrent
+        // prompt readers must pass `allow_sync=false` (or drain first) so cudaDeviceSynchronize() cannot deadlock.
         auto evict_idle_shared_kv = [&](int64_t need_pages, int skip_slot, int prefer_slot,
-                                        bool ignore_in_main, bool allow_evict_main) -> bool {
+                                        bool ignore_in_main, bool allow_evict_main,
+                                        bool allow_sync = true,
+                                        const std::function<bool(int)>& extra_protect = nullptr) -> bool {
             if (!ss.shared_kv || !ss.shared_kv->arena || need_pages <= 0) return true;
             if (shared_kv_min_free_pages() >= need_pages) return true;
+            const bool do_sync = allow_sync && !in_conc_prompt_read;
             std::vector<strata::core::SharedKvSlotEvictCandidate> cands;
             cands.reserve(bs.size());
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 const int64_t hp = (!bslot_ss.empty() && bslot_ss[0][b] && bslot_ss[0][b]->shared_kv)
                                        ? bslot_ss[0][b]->shared_kv->active_pages : 0;
-                const bool prot = ((int) b == skip_slot) || co_held((int) b) || sl.partial;
-                cands.push_back({(int) b, sl.active, sl.cached, prot, sl.cached_tick, hp});
+                const bool prot = ((int) b == skip_slot) || co_held((int) b) || sl.partial ||
+                                  (!do_sync && (sl.commit_pending || sl.shared_kv_release_pending)) ||
+                                  (extra_protect && extra_protect((int) b));
+                cands.push_back({(int) b, sl.active, sl.cached, prot, sl.cached_tick, hp, 0, 0});
             }
             const std::vector<int> order = strata::core::shared_kv_pick_evict_order(cands, prefer_slot);
-            if (!order.empty() && !in_conc_prompt_read) {
+            if (!order.empty() && do_sync) {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                     (void) cudaDeviceSynchronize();
@@ -19643,7 +19668,7 @@ int main(int argc, char** argv) {
             for (const int b : order) {
                 if (shared_kv_min_free_pages() >= need_pages) break;
                 BSlot& sl = bs[(size_t) b];
-                if (sl.cached && !in_conc_prompt_read) {
+                if (sl.cached && do_sync) {
                     const bool prev_live_ok = live_ok;
                     std::string saved_err = std::move(err);
                     err.clear();
@@ -19654,6 +19679,8 @@ int main(int argc, char** argv) {
                 }
                 sl.cached = false;
                 sl.partial = false;
+                sl.commit_pending = false;
+                sl.shared_kv_release_pending = false;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
@@ -19665,7 +19692,7 @@ int main(int argc, char** argv) {
                              b, (long long) freed, (long long) ss.shared_kv->arena->free_pages(),
                              (long long) ss.shared_kv->arena->total_pages);
             }
-            if (allow_evict_main && !in_conc_prompt_read && shared_kv_min_free_pages() < need_pages &&
+            if (allow_evict_main && do_sync && shared_kv_min_free_pages() < need_pages &&
                 ss.shared_kv->active_pages > 0) {
                 if (live_ok && !live.empty()) {
                     std::string saved_err = std::move(err);
@@ -19716,6 +19743,8 @@ int main(int argc, char** argv) {
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
             int skv_retries = 0;
+            bool allow_fixed = true;
+            bool skv_no_drafts = false;
         retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -19743,7 +19772,7 @@ int main(int argc, char** argv) {
                 df2_backoff = strata::program::batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
                 if (df2_backoff) {
                     ++bt_df2_backoff_windows;
-                } else {
+                } else if (!skv_no_drafts) {
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
@@ -19874,7 +19903,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            bool fixed = fixed_graph && !slot_kv_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
+            bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) {
@@ -19883,6 +19912,41 @@ int main(int argc, char** argv) {
                                        (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
                         fixed = false;
                         break;
+                    }
+                }
+            }
+            // Under STRATA_SHARED_KV_POOL, fall back to unpadded execution before allowing dummy fixed_graph
+            // padding rows to trigger active-slot victim termination.
+            if (fixed && ss.shared_kv && ss.shared_kv->arena) {
+                auto fixed_fits = [&](int64_t& worst_need) -> bool {
+                    worst_need = 0;
+                    bool ok = true;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        if (!bslot_ss[k][0] || !bslot_ss[k][0]->shared_kv || !bslot_ss[k][0]->shared_kv->arena) continue;
+                        int64_t need_k = 0;
+                        for (int a = 0; a < A; ++a) {
+                            const int b = active[a];
+                            const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                *bslot_ss[k][(size_t) b], pos[first[a]], nrow[a]);
+                            if (est > 0) need_k += est;
+                        }
+                        for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                            const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[k][b], 0, 1);
+                            if (est > 0) need_k += est;
+                        }
+                        if (need_k > worst_need) worst_need = need_k;
+                        if (bslot_ss[k][0]->shared_kv->arena->free_pages() < need_k) ok = false;
+                    }
+                    return ok;
+                };
+                int64_t need_fixed = 0;
+                if (!fixed_fits(need_fixed)) {
+                    (void) evict_idle_shared_kv(need_fixed, -1, -1, /*ignore_in_main=*/false,
+                                                /*allow_evict_main=*/!in_prompt_read, /*allow_sync=*/!in_conc_prompt_read);
+                    int64_t need_after = 0;
+                    if (!fixed_fits(need_after)) {
+                        fixed = false;
+                        allow_fixed = false;
                     }
                 }
             }
@@ -19958,31 +20022,60 @@ int main(int argc, char** argv) {
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
             auto batch_evict_or_drop_victim = [&](bool force_victim) -> bool {
-                const int64_t free0 = shared_kv_min_free_pages();
-                evict_idle_shared_kv((int64_t) S, -1, -1, /*ignore_in_main=*/false, /*allow_evict_main=*/!in_prompt_read);
-                const int64_t free1 = shared_kv_min_free_pages();
-                int64_t exact_need = 0;
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    int64_t need_k = 0;
-                    for (int a = 0; a < A; ++a) {
-                        const int b = active[a];
-                        const int64_t est = strata::core::shared_kv_estimate_write_pages(
-                            *bslot_ss[k][(size_t) b], pos[first[a]], nrow[a]);
-                        if (est > 0) need_k += est;
-                    }
-                    if (fixed) {
-                        for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
-                            const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[k][b], 0, 1);
-                            if (est > 0) need_k += est;
-                        }
-                    }
-                    if (need_k > exact_need) exact_need = need_k;
+                // Non-destructive fallbacks first: drop dummy fixed_graph padding rows or DFlash2 speculative drafts
+                // before ever terminating a healthy active request.
+                if (fixed && allow_fixed) {
+                    allow_fixed = false;
+                    return true;
                 }
-                if (free1 >= exact_need) {
-                    // On a post-OOM retry (e.g. concurrent prefill race), idle eviction making progress is enough to retry;
-                    // otherwise only fall through to dropping a victim if force_victim was requested.
+                if (batch_df2 && !skv_no_drafts && S > A) {
+                    skv_no_drafts = true;
+                    return true;
+                }
+                auto compute_demand = [&](int64_t& exact_need_out, int64_t& deficit_out,
+                                          std::vector<int64_t>* slot_need_out) {
+                    exact_need_out = 0;
+                    deficit_out = 0;
+                    if (slot_need_out) slot_need_out->assign((size_t) A, 0);
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        if (!bslot_ss[k][0] || !bslot_ss[k][0]->shared_kv || !bslot_ss[k][0]->shared_kv->arena) continue;
+                        int64_t need_k = 0;
+                        for (int a = 0; a < A; ++a) {
+                            const int b = active[a];
+                            const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                *bslot_ss[k][(size_t) b], pos[first[a]], nrow[a]);
+                            if (est > 0) {
+                                need_k += est;
+                                if (slot_need_out && est > (*slot_need_out)[(size_t) a])
+                                    (*slot_need_out)[(size_t) a] = est;
+                            }
+                        }
+                        if (fixed) {
+                            for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                                const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[k][b], 0, 1);
+                                if (est > 0) need_k += est;
+                            }
+                        }
+                        if (need_k > exact_need_out) exact_need_out = need_k;
+                        const int64_t def_k = need_k - bslot_ss[k][0]->shared_kv->arena->free_pages();
+                        if (def_k > deficit_out) deficit_out = def_k;
+                    }
+                };
+                int64_t exact_need_before = 0, deficit_before = 0;
+                compute_demand(exact_need_before, deficit_before, nullptr);
+                const int64_t free0 = shared_kv_min_free_pages();
+                evict_idle_shared_kv(std::max<int64_t>(exact_need_before, (int64_t) S), -1, -1,
+                                     /*ignore_in_main=*/false, /*allow_evict_main=*/!in_prompt_read,
+                                     /*allow_sync=*/!in_conc_prompt_read);
+                const int64_t free1 = shared_kv_min_free_pages();
+                int64_t exact_need = 0, deficit = 0;
+                std::vector<int64_t> slot_need;
+                compute_demand(exact_need, deficit, &slot_need);
+                if (deficit <= 0) {
+                    // On a post-OOM retry (e.g. concurrent prefill race), idle eviction freeing pages or unsharing
+                    // a CoW page (lowering exact_need) is enough to retry without dropping any active victim.
                     if (!force_victim) return false;
-                    if (free1 > free0) return true;
+                    if (free1 > free0 || exact_need < exact_need_before) return true;
                 }
                 std::vector<strata::core::SharedKvSlotEvictCandidate> acands;
                 acands.reserve((size_t) A);
@@ -19990,9 +20083,14 @@ int main(int argc, char** argv) {
                     const int b = active[a];
                     const int64_t hp = (!bslot_ss.empty() && bslot_ss[0][(size_t) b] && bslot_ss[0][(size_t) b]->shared_kv)
                                            ? bslot_ss[0][(size_t) b]->shared_kv->active_pages : 0;
-                    acands.push_back({b, true, false, false, bs[(size_t) b].cached_tick, hp});
+                    int64_t excl = INT64_MAX;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k)
+                        if (bslot_ss[k][(size_t) b] && bslot_ss[k][(size_t) b]->shared_kv)
+                            excl = std::min<int64_t>(excl, strata::core::shared_kv_exclusive_pages(*bslot_ss[k][(size_t) b]));
+                    if (excl == INT64_MAX) excl = 0;
+                    acands.push_back({b, true, false, false, bs[(size_t) b].cached_tick, hp, slot_need[(size_t) a], excl});
                 }
-                const int victim = strata::core::shared_kv_pick_active_victim(acands);
+                const int victim = strata::core::shared_kv_pick_active_victim(acands, std::max<int64_t>(deficit, 1));
                 if (victim < 0) return false;
                 BSlot& vsl = bs[(size_t) victim];
                 const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
@@ -20005,6 +20103,8 @@ int main(int argc, char** argv) {
                 vsl.active = false;
                 vsl.cached = false;
                 vsl.partial = false;
+                vsl.commit_pending = false;
+                vsl.shared_kv_release_pending = false;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
                 vsl.checks.clear();
@@ -20012,7 +20112,7 @@ int main(int argc, char** argv) {
                 return true;
             };
             if (ss.shared_kv && ss.shared_kv->arena && shared_kv_min_free_pages() < (int64_t) S) {
-                if (skv_retries < (int) bs.size() + 2 && batch_evict_or_drop_victim(/*force_victim=*/false)) {
+                if (skv_retries < (int) bs.size() + 4 && batch_evict_or_drop_victim(/*force_victim=*/false)) {
                     ++skv_retries;
                     next_slot = saved_next_slot;
                     strata::core::progress().busy.store(was_busy);
@@ -20023,7 +20123,7 @@ int main(int argc, char** argv) {
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
-                    cudaPeekAtLastError() == cudaSuccess && skv_retries < (int) bs.size() + 2 &&
+                    cudaPeekAtLastError() == cudaSuccess && skv_retries < (int) bs.size() + 4 &&
                     batch_evict_or_drop_victim(/*force_victim=*/true)) {
                     ++skv_retries;
                     err.clear();
@@ -20490,7 +20590,22 @@ int main(int argc, char** argv) {
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
+        bool pipe_skv_drain = false;
+        int64_t pipe_skv_need = 0;
         auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
+        auto pipe_stages_busy = [&] { for (int s = 0; s < n_pipe; ++s) if (stage_group[(size_t) s] >= 0) return true; return false; };
+        auto pipe_slot_in_inflight_group = [&](int b) -> bool {
+            for (int gi = 0; gi < (int) pg.size(); ++gi) {
+                const PGroup& G = pg[(size_t) gi];
+                if (!G.inflight) continue;
+                if (pmtp) {
+                    for (int t = 0; t < G.S; ++t) if (G.rows[t] == b) return true;
+                } else {
+                    if (b >= gi * GS && b < gi * GS + G.S) return true;
+                }
+            }
+            return false;
+        };
         auto group_active = [&](int gi) {
             for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
             return false;
@@ -20739,6 +20854,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
+            for (const Blk& blk : blks) bs[(size_t) blk.b].commit_pending = true;
             // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
             for (int t = 0; t < G.S; ++t)
                 if (vk.nonfinite_in(t)) {
@@ -20754,7 +20870,8 @@ int main(int argc, char** argv) {
                     sl.cached = false;
                     sl.draft_ready = false;
                     sl.checks.clear();
-                    release_slot_shared_kv(b);
+                    // Deferred until pmtp_settle() syncs vk.stream() so async batch_commit_rows cannot UAF released pages.
+                    sl.shared_kv_release_pending = true;
                     nan_flush = true;
                 }
             for (Blk& blk : blks) {
@@ -20771,7 +20888,7 @@ int main(int argc, char** argv) {
                     // (pmtp_settle, before anything reads the slot's sessions)
                     sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                     if (sl.cached) sl.cached_tick = ++slot_cache_clock;
-                    else release_slot_shared_kv(blk.b);
+                    else sl.shared_kv_release_pending = true;
                     blk.ended = true;
                 };
                 if (blk.rd) {
@@ -20891,6 +21008,13 @@ int main(int argc, char** argv) {
                 if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
                     std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
                     return false;
+                }
+            }
+            for (int b = 0; b < (int) bs.size(); ++b) {
+                bs[(size_t) b].commit_pending = false;
+                if (bs[(size_t) b].shared_kv_release_pending) {
+                    bs[(size_t) b].shared_kv_release_pending = false;
+                    release_slot_shared_kv(b);
                 }
             }
             return true;
@@ -21055,11 +21179,225 @@ int main(int argc, char** argv) {
                     G.stage = -1;  // still inflight, but not waiting to relaunch
                 } else if (!finish_group(gi, false)) return false;
             }
+            // Pipelined SharedKvArena helpers: compute exact per-stage page demand, drain outstanding
+            // pipeline stages before any synchronous eviction (avoiding host-GPU doorbell deadlocks),
+            // and handle active-slot exhaustion cleanly via BDONE length without terminating the engine.
+            auto pipe_group_need_on_stage = [&](int gi, const PGroup& G, int stage_k, bool include_pad) -> int64_t {
+                if ((size_t) stage_k >= bslot_ss.size() || bslot_ss[(size_t) stage_k].empty() ||
+                    !bslot_ss[(size_t) stage_k][0] || !bslot_ss[(size_t) stage_k][0]->shared_kv)
+                    return 0;
+                int64_t need = 0;
+                if (pmtp) {
+                    for (int t = 0; t < G.S;) {
+                        const int b = G.rows[t];
+                        const int64_t p0 = G.pos[t];
+                        int end = t + 1;
+                        while (end < G.S && G.rows[end] == b && G.pos[end] == p0 + (end - t)) ++end;
+                        const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                            *bslot_ss[(size_t) stage_k][(size_t) b], p0, end - t);
+                        if (est > 0) need += est;
+                        t = end;
+                    }
+                } else {
+                    for (int t = 0; t < G.S; ++t) {
+                        const int b = gi * GS + t;
+                        if (bs[(size_t) b].active) {
+                            const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                *bslot_ss[(size_t) stage_k][(size_t) b], G.pos[t], 1);
+                            if (est > 0) need += est;
+                        } else if (include_pad) {
+                            const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                *bslot_ss[(size_t) stage_k][(size_t) b], 0, 1);
+                            if (est > 0) need += est;
+                        }
+                    }
+                }
+                return need;
+            };
+            auto pipe_end_slot_oom = [&](int victim) {
+                BSlot& vsl = bs[(size_t) victim];
+                const double vms = std::chrono::duration<double, std::milli>(Clock::now() - vsl.t0).count();
+                int n_act = 0;
+                for (const BSlot& s0 : bs) if (s0.active) ++n_act;
+                std::fprintf(stderr, "strata batch (pipelined): shared_kv_pool exhausted with %d active slot(s): "
+                                     "ending slot %d (%lld tokens generated) cleanly to free pages for surviving slots\n",
+                             n_act, victim, (long long) vsl.produced);
+                std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
+                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
+                std::fflush(stdout);
+                if (vsl.rd_ck_due && rd_ck_pending > 0) --rd_ck_pending;
+                vsl.active = false;
+                vsl.cached = false;
+                vsl.partial = false;
+                vsl.draft_ready = false;
+                vsl.rd_on = false;
+                vsl.rd.clear();
+                vsl.rd_ck_due = false;
+                vsl.rd_ck = -1;
+                vsl.fly = 0;
+                vsl.commit_pending = false;
+                vsl.shared_kv_release_pending = false;
+                if (ckpt_pool.on())
+                    for (ConvCheckpoint& c : vsl.checks) ckpt_pool.give(std::move(c));
+                vsl.checks.clear();
+                release_slot_shared_kv(victim);
+            };
+            auto pipe_pick_victim = [&](int64_t deficit) -> int {
+                std::vector<strata::core::SharedKvSlotEvictCandidate> acands;
+                acands.reserve(bs.size());
+                for (int b = 0; b < (int) bs.size(); ++b) {
+                    const BSlot& sl = bs[(size_t) b];
+                    if (!sl.active || pipe_slot_in_inflight_group(b)) continue;
+                    const int64_t hp = (!bslot_ss.empty() && bslot_ss[0][(size_t) b] && bslot_ss[0][(size_t) b]->shared_kv)
+                                           ? bslot_ss[0][(size_t) b]->shared_kv->active_pages : 0;
+                    int64_t slot_need = 0;
+                    int64_t excl = INT64_MAX;
+                    for (size_t s = 0; s < bslot_ss.size(); ++s) {
+                        if (!bslot_ss[s][(size_t) b] || !bslot_ss[s][(size_t) b]->shared_kv) continue;
+                        const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[s][(size_t) b], sl.p, 1);
+                        if (est > slot_need) slot_need = est;
+                        excl = std::min<int64_t>(excl, strata::core::shared_kv_exclusive_pages(*bslot_ss[s][(size_t) b]));
+                    }
+                    if (excl == INT64_MAX) excl = 0;
+                    acands.push_back({b, true, false, false, sl.cached_tick, hp, slot_need, excl});
+                }
+                return strata::core::shared_kv_pick_active_victim(acands, std::max<int64_t>(deficit, 1));
+            };
+            auto pipe_skv_recover = [&]() -> bool {
+                if (!ss.shared_kv || !ss.shared_kv->arena) {
+                    pipe_skv_drain = false;
+                    pipe_skv_need = 0;
+                    return true;
+                }
+                if (pipe_stages_busy()) return true;   // Never synchronize while any stage graph is running
+                if (done_g >= 0) {
+                    const int dg = done_g;
+                    done_g = -1;
+                    if (!finish_group(dg, true)) return false;
+                }
+                const bool can_sync = !in_conc_prompt_read && !(conc_serving && in_prompt_read);
+                if (!can_sync) {
+                    // STRATA_PIPED_CONCURRENT with reader thread active: no cudaDeviceSynchronize() (#31);
+                    // try lock-free CPU eviction of already-settled idle slots, and otherwise pause new launches
+                    // until the concurrent reader finishes.
+                    (void) evict_idle_shared_kv(std::max<int64_t>(pipe_skv_need, 1), -1, -1, /*ignore_in_main=*/false,
+                                                /*allow_evict_main=*/false, /*allow_sync=*/false,
+                                                pipe_slot_in_inflight_group);
+                    bool any_fits = false;
+                    for (int gi = 0; gi < (int) pg.size() && !any_fits; ++gi) {
+                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage > 0) {
+                            const int s = pg[(size_t) gi].stage;
+                            if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
+                                !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
+                                !bslot_ss[(size_t) s][0]->shared_kv->arena) { any_fits = true; break; }
+                            const int64_t need_s = pipe_group_need_on_stage(gi, pg[(size_t) gi], s, /*include_pad=*/true);
+                            const int64_t free_s = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
+                            if (free_s >= need_s) any_fits = true;
+                        }
+                    }
+                    if (!pipe_inflight() && shared_kv_min_free_pages() >= std::max<int64_t>(pipe_skv_need, 1))
+                        any_fits = true;
+                    if (any_fits) { pipe_skv_drain = false; pipe_skv_need = 0; }
+                    return true;
+                }
+                // All pipeline stages are idle and no concurrent reader is active: safe to settle & synchronize.
+                if (pmtp && !pmtp_settle()) return false;
+                (void) evict_idle_shared_kv(std::max<int64_t>(pipe_skv_need, 1), -1, -1, /*ignore_in_main=*/false,
+                                            /*allow_evict_main=*/!in_prompt_read, /*allow_sync=*/true,
+                                            pipe_slot_in_inflight_group);
+                // First check paused inflight groups waiting at stage k > 0.
+                int blocked_gi = -1;
+                int64_t paused_def = 0;
+                for (int gi = 0; gi < (int) pg.size(); ++gi) {
+                    if (!pg[(size_t) gi].inflight || pg[(size_t) gi].stage <= 0) continue;
+                    const int s = pg[(size_t) gi].stage;
+                    if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
+                        !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
+                        !bslot_ss[(size_t) s][0]->shared_kv->arena) continue;
+                    const int64_t need_s = pipe_group_need_on_stage(gi, pg[(size_t) gi], s, /*include_pad=*/true);
+                    const int64_t free_s = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
+                    if (need_s - free_s > paused_def) { paused_def = need_s - free_s; blocked_gi = gi; }
+                }
+                if (blocked_gi >= 0 && paused_def > 0) {
+                    const int victim = pipe_pick_victim(paused_def);
+                    if (victim >= 0) {
+                        pipe_end_slot_oom(victim);
+                    } else {
+                        PGroup& BG = pg[(size_t) blocked_gi];
+                        if (pmtp) {
+                            for (int t = 0; t < BG.S; ++t) {
+                                const int b = BG.rows[t];
+                                if (BG.forced && bs[(size_t) b].fly > 0) --bs[(size_t) b].fly;
+                            }
+                            for (int t = 0; t < BG.S; ++t) {
+                                const int b = BG.rows[t];
+                                if (bs[(size_t) b].active) pipe_end_slot_oom(b);
+                            }
+                        } else {
+                            for (int t = 0; t < BG.S; ++t) {
+                                const int b = blocked_gi * GS + t;
+                                if (bs[(size_t) b].active) pipe_end_slot_oom(b);
+                            }
+                        }
+                        BG.inflight = false;
+                        BG.S = 0;
+                        BG.fixed = false;
+                        BG.forced = false;
+                    }
+                    pipe_skv_drain = false;
+                    pipe_skv_need = 0;
+                    return true;
+                }
+                if (!pipe_inflight()) {
+                    int64_t worst_def = 0;
+                    for (int gi = 0; gi < (int) pg.size(); ++gi) {
+                        if (!group_active(gi)) continue;
+                        int last_act = -1;
+                        for (int t = 0; t < GS; ++t)
+                            if (bs[(size_t) (gi * GS + t)].active) last_act = t;
+                        for (int s = 0; s < n_pipe; ++s) {
+                            if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
+                                !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
+                                !bslot_ss[(size_t) s][0]->shared_kv->arena) continue;
+                            int64_t need_s = 0;
+                            for (int t = 0; t <= last_act; ++t) {
+                                const int b = gi * GS + t;
+                                const BSlot& sl = bs[(size_t) b];
+                                if (sl.active) {
+                                    const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                        *bslot_ss[(size_t) s][(size_t) b], sl.p, 1);
+                                    if (est > 0) need_s += est;
+                                } else if (!pmtp) {
+                                    const int64_t est = strata::core::shared_kv_estimate_write_pages(
+                                        *bslot_ss[(size_t) s][(size_t) b], 0, 1);
+                                    if (est > 0) need_s += est;
+                                }
+                            }
+                            const int64_t free_s = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
+                            if (need_s - free_s > worst_def) worst_def = need_s - free_s;
+                        }
+                    }
+                    if (worst_def > 0) {
+                        const int victim = pipe_pick_victim(worst_def);
+                        if (victim >= 0) pipe_end_slot_oom(victim);
+                    }
+                }
+                pipe_skv_drain = false;
+                pipe_skv_need = 0;
+                return true;
+            };
+            if (pipe_skv_drain && !pipe_stages_busy()) {
+                if (!pipe_skv_recover()) return false;
+            }
             // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
             for (int k = n_pipe - 1; k >= 0; --k) {
                 // All later stages have had a chance to launch; finish before stage 0
                 // tests adaptive rounds, checkpoints, or starts the completed group.
-                if (k == 0 && done_g >= 0 && !finish_group(done_g, true)) return false;
+                if (k == 0 && done_g >= 0) {
+                    const int dg = done_g;
+                    done_g = -1;
+                    if (!finish_group(dg, true)) return false;
+                }
                 if (stage_group[(size_t) k] >= 0) continue;
                 int pick = -1;
                 if (k > 0) {
@@ -21070,8 +21408,11 @@ int main(int argc, char** argv) {
                     if (pick < 0) continue;
                 } else {
                     // STRATA_PIPE_ADAPT_EVERY: a round is due, the pipeline empties first; STRATA_SLOT_READ: so it does for
-                    // a slot's turn checkpoint
-                    if (!may_start || pa_due() || rd_ck_pending > 0) continue;
+                    // a slot's turn checkpoint; pipe_skv_drain: drain before synchronous shared_kv eviction
+                    if (!may_start || pa_due() || rd_ck_pending > 0 || pipe_skv_drain) continue;
+                    int skv_pipe_retries = 0;
+                retry_pipe_stage0:
+                    pick = -1;
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
@@ -21123,10 +21464,10 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (pick < 0) continue;
-                    if (ahead_b < 0) rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
                     G.fixed = false;
+                    G.forced = false;
                     if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
                         G.hbase = pmtp_group_cap * pick;
                         G.S = 0;
@@ -21147,7 +21488,6 @@ int main(int argc, char** argv) {
                         if (ahead_b >= 0) {
                             G.active = 1;
                             read_rows(ahead_b, bs[(size_t) ahead_b].w_rd + bs[(size_t) ahead_b].w_rd_x);
-                            ++bt_rd_ahead;
                         }
                         // STRATA_SLOT_READ_WIDE: the one slot of the group that runs, reading its turn with a whole
                         // window's worth still to read, takes the whole window.  Only the whole one: every layout of
@@ -21190,13 +21530,6 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (G.S == 0) { G.inflight = false; continue; }   // every slot of the group went idle
-                        // STRATA_SLOT_READ_AHEAD: prompt rows only - kept whole whatever the last stage picks: every
-                        // stage commits the window behind its launch (below), and its rows are in flight for their slots
-                        if (slot_read_ahead) {
-                            G.forced = true;
-                            for (int t = 0; t < G.S; ++t) G.forced = G.forced && bs[(size_t) G.rows[t]].rd_on;
-                            for (int t = 0; t < G.S && G.forced; ++t) ++bs[(size_t) G.rows[t]].fly;
-                        }
                     } else {
                         G.active = 0;
                         for (int t = 0; t < GS; ++t) if (bs[(size_t) (pick * GS + t)].active) {
@@ -21213,9 +21546,101 @@ int main(int argc, char** argv) {
                             if (safe) { G.S = GS; G.fixed = true; }
                         }
                         for (int t = 0; t < G.S; ++t) {
-                            BSlot& sl = bs[(size_t) (pick * GS + t)];
+                            const BSlot& sl = bs[(size_t) (pick * GS + t)];
                             G.tok[t] = sl.active ? sl.x : 0;
                             G.pos[t] = sl.active ? sl.p : 0;
+                        }
+                    }
+                    // Pre-launch SharedKvArena capacity check across ALL pipeline stages BEFORE mutating slot/group state
+                    // or calling cudaDeviceSynchronize(). Drops optional fixed padding / speculative drafts first, and
+                    // drains in-flight pipeline stages before any synchronous eviction (no doorbell deadlock).
+                    if (ss.shared_kv && ss.shared_kv->arena) {
+                        auto stage_need_with_inflight = [&](int s) -> int64_t {
+                            int64_t need = pipe_group_need_on_stage(pick, G, s, /*include_pad=*/true);
+                            for (int gi2 = 0; gi2 < (int) pg.size(); ++gi2) {
+                                if (gi2 == pick || !pg[(size_t) gi2].inflight) continue;
+                                if (pg[(size_t) gi2].stage >= 0 && pg[(size_t) gi2].stage <= s &&
+                                    stage_group[(size_t) s] != gi2)
+                                    need += pipe_group_need_on_stage(gi2, pg[(size_t) gi2], s, /*include_pad=*/true);
+                            }
+                            return need;
+                        };
+                        auto all_stages_fit = [&](int64_t& worst_need) -> bool {
+                            worst_need = 0;
+                            bool ok = true;
+                            for (int s = 0; s < n_pipe; ++s) {
+                                if ((size_t) s >= bslot_ss.size() || bslot_ss[(size_t) s].empty() ||
+                                    !bslot_ss[(size_t) s][0] || !bslot_ss[(size_t) s][0]->shared_kv ||
+                                    !bslot_ss[(size_t) s][0]->shared_kv->arena) continue;
+                                const int64_t ns = stage_need_with_inflight(s);
+                                if (ns > worst_need) worst_need = ns;
+                                const int64_t fs = bslot_ss[(size_t) s][0]->shared_kv->arena->free_pages();
+                                if (fs < ns) ok = false;
+                            }
+                            return ok;
+                        };
+                        int64_t worst_need = 0;
+                        bool fits = all_stages_fit(worst_need);
+                        if (!fits && !pmtp && G.fixed) {
+                            // Fall back to unpadded execution before draining or dropping any active slot.
+                            int last_act = 0;
+                            for (int t = 0; t < GS; ++t)
+                                if (bs[(size_t) (pick * GS + t)].active) last_act = t + 1;
+                            G.S = last_act;
+                            G.fixed = false;
+                            fits = all_stages_fit(worst_need);
+                        }
+                        if (!fits && pmtp) {
+                            if (ahead_b >= 0) {
+                                // Skip optional read-ahead launch under page pressure.
+                                G.S = 0;
+                                continue;
+                            }
+                            if (G.S > G.active) {
+                                // Drop speculative drafts / extra read rows to 1 row per active slot before draining/dropping.
+                                G.S = 0;
+                                for (int t = 0; t < GS; ++t) {
+                                    const int b = pick * GS + t;
+                                    const BSlot& sl = bs[(size_t) b];
+                                    if (!sl.active) continue;
+                                    const int64_t i = sl.rd_on ? (int64_t) sl.fly : 0;
+                                    G.rows[G.S] = b;
+                                    G.tok[G.S] = (i == 0) ? sl.x : sl.rd[sl.rd_at + (size_t) (i - 1)];
+                                    G.pos[G.S] = sl.p + i;
+                                    ++G.S;
+                                }
+                                fits = all_stages_fit(worst_need);
+                            }
+                        }
+                        if (!fits) {
+                            G.S = 0;
+                            G.fixed = false;
+                            G.forced = false;
+                            pipe_skv_drain = true;
+                            pipe_skv_need = std::max<int64_t>(pipe_skv_need, worst_need);
+                            const bool can_sync_now = !pipe_stages_busy() && !pipe_inflight() &&
+                                                      !in_conc_prompt_read && !(conc_serving && in_prompt_read);
+                            if (can_sync_now && skv_pipe_retries < (int) bs.size() + 2) {
+                                ++skv_pipe_retries;
+                                if (!pipe_skv_recover()) return false;
+                                if (!pipe_skv_drain) goto retry_pipe_stage0;
+                            }
+                            continue;
+                        }
+                    }
+                    if (ahead_b < 0) rr = pick + 1;
+                    else ++bt_rd_ahead;
+                    if (pmtp) {
+                        // STRATA_SLOT_READ_AHEAD: prompt rows only - kept whole whatever the last stage picks: every
+                        // stage commits the window behind its launch (below), and its rows are in flight for their slots
+                        if (slot_read_ahead) {
+                            G.forced = true;
+                            for (int t = 0; t < G.S; ++t) G.forced = G.forced && bs[(size_t) G.rows[t]].rd_on;
+                            for (int t = 0; t < G.S && G.forced; ++t) ++bs[(size_t) G.rows[t]].fly;
+                        }
+                    } else {
+                        for (int t = 0; t < G.S; ++t) {
+                            BSlot& sl = bs[(size_t) (pick * GS + t)];
                             if (!sl.active) { sl.cached = false; release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state
                         }
                     }
@@ -21233,7 +21658,6 @@ int main(int argc, char** argv) {
                 }
                 PGroup& G = pg[(size_t) pick];
                 strata::core::progress().busy.store(true);
-                if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (k == 0) {   // the penalised slots' reply tails for the group's rows (the last stage draws them)
                     int grows[strata::kernels::kVerifyMaxT] = {};
                     for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t) grows[t] = pmtp ? G.rows[t] : pick * GS + t;
@@ -21264,14 +21688,29 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 }
-                if (k == 0 && ss.shared_kv && ss.shared_kv->arena && shared_kv_min_free_pages() < (int64_t) G.S)
-                    (void) evict_idle_shared_kv((int64_t) G.S, -1, -1, /*ignore_in_main=*/false,
-                                                /*allow_evict_main=*/!in_prompt_read && !pipe_inflight());
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
+                    if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                        // Atomic shared_kv_pool OOM before cudaGraphLaunch: roll back k==0 launch state (or leave
+                        // k > 0 paused at G.stage == k), drain running stages, and recover without terminating engine.
+                        err.clear();
+                        pipe_skv_drain = true;
+                        pipe_skv_need = std::max<int64_t>(pipe_skv_need, (int64_t) G.S);
+                        if (k == 0) {
+                            if (pmtp && G.forced)
+                                for (int t = 0; t < G.S; ++t)
+                                    if (bs[(size_t) G.rows[t]].fly > 0) --bs[(size_t) G.rows[t]].fly;
+                            G.inflight = false;
+                            G.S = 0;
+                            G.fixed = false;
+                            G.forced = false;
+                        }
+                        continue;
+                    }
                     std::printf("ERR %s\n", err.c_str());
                     return false;
                 }
+                if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
                 if (G.fixed) for (int t = 0; t < G.S; ++t) {
                     const int b = pick * GS + t;
                     if (!bs[(size_t) b].active) {
@@ -21287,6 +21726,7 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return false;
                     }
+                    for (int t = 0; t < G.S; ++t) bs[(size_t) G.rows[t]].commit_pending = true;
                 }
                 p4.launched(k, pick, p4_l0);
                 stage_group[(size_t) k] = pick;
@@ -21297,6 +21737,9 @@ int main(int argc, char** argv) {
                         bell_cv.notify_one();
                     }
                 }
+            }
+            if (pipe_skv_drain && !pipe_stages_busy()) {
+                if (!pipe_skv_recover()) return false;
             }
             if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             // STRATA_SLOT_READ: the turn checkpoints the slots' own reads have reached, with nothing in flight - the
@@ -21796,6 +22239,18 @@ int main(int argc, char** argv) {
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
+                    if (ss.shared_kv && ss.shared_kv->arena && !image.live.ids.empty()) {
+                        strata::core::shared_kv_truncate(ss, 0, nullptr);
+                        for (size_t i = 0; i < stages.size(); ++i)
+                            if (stages[i]->ss.shared_kv) strata::core::shared_kv_truncate(stages[i]->ss, 0, nullptr);
+                        const int64_t ps = ss.shared_kv->arena->page_size;
+                        const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
+                        if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                            release_main_shared_kv();
+                            refuse(shared_kv_format_oom(need_p), strata::core::SessionError::memory);
+                            continue;
+                        }
+                    }
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
                     if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
@@ -22514,13 +22969,13 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
+                    if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
                     if (ss.shared_kv && ss.shared_kv->arena && n > rd_from) {
                         const int64_t ps = ss.shared_kv->arena->page_size;
                         const int64_t rd_need = (n - rd_from + ps - 1) / ps + 2;
                         (void) evict_idle_shared_kv(rd_need, b, -1, /*ignore_in_main=*/false, /*allow_evict_main=*/false);
                     }
                     const bool from_ck = rd_ck != nullptr;
-                    if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
                     if (from_ck)
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -23158,7 +23613,22 @@ int main(int argc, char** argv) {
                         if (stages[i]->ss.shared_kv) strata::core::shared_kv_truncate(stages[i]->ss, 0, nullptr);
                     const int64_t ps = ss.shared_kv->arena->page_size;
                     const int64_t need_p = (parked.tokens + ps - 1) / ps;
-                    if (!evict_idle_shared_kv(need_p, slot_source, admit_slot, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                    // Guard the borrowed donor against eviction while park_slot() runs inside evict_idle_shared_kv,
+                    // then re-acquire donor because inserting into conversations may reallocate its backing vector.
+                    struct BorrowDonorGuard {
+                        strata::core::ConversationCache& cache;
+                        BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {
+                            cache.guard(serial);
+                        }
+                        ~BorrowDonorGuard() { cache.unguard(); }
+                    };
+                    bool evicted_ok = false;
+                    {
+                        const BorrowDonorGuard donor_guard(conversations, parked.serial);
+                        evicted_ok = evict_idle_shared_kv(need_p, slot_source, admit_slot,
+                                                          /*ignore_in_main=*/true, /*allow_evict_main=*/false);
+                    }
+                    if (!evicted_ok) {
                         release_main_shared_kv();
                         const std::string oom = shared_kv_format_oom(need_p);
                         std::fprintf(stderr, "strata serve: %s\n", oom.c_str());
@@ -23166,7 +23636,15 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
+                    donor = conversations.find(parked.serial);
                 }
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone after eviction); prefilling plainly\n");
+                    release_main_shared_kv();
+                    borrow = false;
+                    err.clear();
+                } else {
                 if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
@@ -23200,6 +23678,7 @@ int main(int argc, char** argv) {
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
                 }
             }
             if (incoming) {
@@ -23441,22 +23920,27 @@ int main(int argc, char** argv) {
             }
             // Pre-flight SharedKvArena eviction & capacity check before prefill starts: reclaims LRU idle cached slots
             // (preferring admit_slot when not needed as lent_slot) so finished slots never starve incoming prompts,
-            // and rejects cleanly per-request without wasting prefill compute when active slots genuinely fill the pool.
+            // recalculates CoW page demand AFTER eviction (evicting a co-owner drops refcount 2 -> 1 without changing
+            // free_pages), and rejects cleanly per-request only when the request genuinely still does not fit.
             if (ss.shared_kv && ss.shared_kv->arena) {
                 const int64_t pre_pos0 = reread_to > 0 ? 0 : resume;
                 const int64_t pre_n = n - pre_pos0;
                 if (pre_n > 0) {
-                    const int64_t need_p = strata::core::shared_kv_estimate_write_pages(ss, pre_pos0, pre_n);
-                    const int pref_evict = (admit_slot >= 0 && admit_slot != lent_slot) ? admit_slot : -1;
-                    if (need_p > 0 &&
-                        !evict_idle_shared_kv(need_p + 2, lent_slot, pref_evict, /*ignore_in_main=*/true, /*allow_evict_main=*/false) &&
-                        shared_kv_min_free_pages() < need_p) {
-                        release_main_shared_kv();
-                        const std::string oom = shared_kv_format_oom(need_p);
-                        std::fprintf(stderr, "strata serve: %s\n", oom.c_str());
-                        std::printf("ERR %s\n", oom.c_str());
-                        std::fflush(stdout);
-                        continue;
+                    int64_t need_before = 0;
+                    if (!shared_kv_main_fits(pre_pos0, pre_n, need_before) ||
+                        (need_before > 0 && shared_kv_min_free_pages() < need_before + 2)) {
+                        const int pref_evict = (admit_slot >= 0 && admit_slot != lent_slot) ? admit_slot : -1;
+                        (void) evict_idle_shared_kv(std::max<int64_t>(need_before, 0) + 2, lent_slot, pref_evict,
+                                                    /*ignore_in_main=*/true, /*allow_evict_main=*/false);
+                        int64_t need_after = 0;
+                        if (!shared_kv_main_fits(pre_pos0, pre_n, need_after)) {
+                            release_main_shared_kv();
+                            const std::string oom = shared_kv_format_oom(need_after);
+                            std::fprintf(stderr, "strata serve: %s\n", oom.c_str());
+                            std::printf("ERR %s\n", oom.c_str());
+                            std::fflush(stdout);
+                            continue;
+                        }
                     }
                 }
             }

@@ -166,11 +166,11 @@ int main() {
         check(order.size() == 4 && order[0] == 5 && order[1] == 4 && order[2] == 3 && order[3] == 2,
               "evict order: uncached(5) -> prefer_slot(4) -> LRU(3) -> newer(2); skips active(0)/protected(1)");
 
-        // Active victim selection under active-only pool exhaustion: newest admitted first, tie-break largest pages.
+        // Active victim selection under active-only pool exhaustion: backward-compat tie-break when need=0.
         const std::vector<SharedKvSlotEvictCandidate> active_only = {
-            {0, true, false, false, 10, 400},
-            {1, true, false, false, 20, 200},
-            {2, true, false, false, 20, 350},
+            {0, true, false, false, 10, 400, 0, 0},
+            {1, true, false, false, 20, 200, 0, 0},
+            {2, true, false, false, 20, 350, 0, 0},
         };
         check(shared_kv_pick_active_victim(active_only) == 2,
               "active victim picks newest admitted (tick 20) with largest held pages (slot 2)");
@@ -178,6 +178,91 @@ int main() {
               shared_kv_is_pool_oom_error("shared_kv_pool: clone_prefix out of physical pages (10/10, need 5)") &&
               !shared_kv_is_pool_oom_error("shared_kv_pool: page_table H2D failed: illegal memory access"),
               "shared_kv_is_pool_oom_error classifies atomic OOM cleanly and excludes CUDA faults");
+    }
+
+    // 12. Post-eviction CoW re-estimation (2 pages estimated pre-eviction, 1 actually needed, 1 available):
+    // Evicting an idle co-owner drops refcount 2 -> 1 without increasing free_pages(), eliminating CoW demand.
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        std::vector<int32_t> main_pt(8, -1), idle_pt(8, -1);
+        int64_t main_act = 0, idle_act = 0, shared_n = 0;
+        std::string err;
+        check(c.prepare_write(main_pt.data(), 8, main_act, 0, 4, err).ok, "CoW replay: main maps page 0");
+        check(c.share_prefix(main_pt.data(), 8, idle_pt.data(), 8, idle_act, 4, shared_n, err),
+              "CoW replay: idle slot shares page 0 (refcount=2)");
+        check(c.free_pages() == 1 && c.refcount[(size_t) main_pt[0]] == 2u,
+              "CoW replay: 1 free page available, page 0 shared");
+        const int64_t need_before = c.estimate_write_pages(main_pt.data(), 8, 2, 4);
+        check(need_before == 2 && c.free_pages() < need_before,
+              "CoW replay: pre-eviction estimate is 2 (CoW page 0 + new page 1) > 1 free");
+        // Evict idle slot 0: free_pages stays 1, but page 0 becomes exclusively owned by main!
+        c.release_from(idle_pt.data(), idle_act, 0);
+        const int64_t need_after = c.estimate_write_pages(main_pt.data(), 8, 2, 4);
+        check(c.free_pages() == 1 && need_after == 1 && c.free_pages() >= need_after,
+              "CoW replay: post-eviction estimate drops to 1 <= 1 free even though free_pages stayed 1");
+        const auto res = c.prepare_write(main_pt.data(), 8, main_act, 2, 4, err);
+        check(res.ok && res.cow_copies.empty() && c.free_pages() == 0,
+              "CoW replay: prefill write [2, 6) succeeds with 0 CoW copies after recalculation");
+        c.release_from(main_pt.data(), main_act, 0);
+        check(c.used_pages == 0 && c.free_pages() == 2, "CoW replay: clean release");
+    }
+
+    // 13. Unpadded fallback & demand-aware active victim selection:
+    //   (a) Dummy fixed_graph pad rows needing pages must not kill healthy 0-demand active slots.
+    //   (b) A demanding slot (need > 0) is victimized before a healthy 0-demand slot regardless of age.
+    //   (c) Among demanding slots, one whose single kill resolves deficit beats a 0-exclusive shared slot.
+    //   (d) Ties on demand & deficit relief still pick newest admitted slot (least decode work lost).
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        std::vector<int32_t> s0(8, -1), s1(8, -1), pad2(8, -1), pad3(8, -1);
+        int64_t a0 = 0, a1 = 0;
+        std::string err;
+        check(c.prepare_write(s0.data(), 8, a0, 0, 1, err).ok && c.prepare_write(s1.data(), 8, a1, 0, 1, err).ok,
+              "pad replay: 2 active slots consume both physical pages (free=0)");
+        const int64_t active_need = c.estimate_write_pages(s0.data(), 8, 1, 1) +
+                                    c.estimate_write_pages(s1.data(), 8, 1, 1);
+        const int64_t pad_need = c.estimate_write_pages(pad2.data(), 8, 0, 1) +
+                                 c.estimate_write_pages(pad3.data(), 8, 0, 1);
+        check(c.free_pages() == 0 && active_need == 0 && pad_need == 2,
+              "pad replay: active slots need 0 pages while dummy fixed_graph pad rows need 2");
+        check(c.prepare_write(s0.data(), 8, a0, 1, 1, err).ok && c.prepare_write(s1.data(), 8, a1, 1, 1, err).ok,
+              "pad replay: unpadded execution succeeds for both active slots with 0 victims");
+        c.release_from(s0.data(), a0, 0);
+        c.release_from(s1.data(), a1, 0);
+
+        // Demand beats admission age: older slot 0 needs 1 page; newer slot 1 needs 0 pages.
+        const std::vector<SharedKvSlotEvictCandidate> demand_vs_age = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/0, /*excl=*/5},
+        };
+        check(shared_kv_pick_active_victim(demand_vs_age, /*deficit=*/1) == 0,
+              "active victim prefers demanding slot 0 (need=1) over newer healthy slot 1 (need=0)");
+
+        // Single-kill deficit relief: both need 1, deficit=2; slot 0 (excl=5, relief=6>=2) saves slot 1.
+        const std::vector<SharedKvSlotEvictCandidate> relief_vs_shared = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/1, /*excl=*/0},
+        };
+        check(shared_kv_pick_active_victim(relief_vs_shared, /*deficit=*/2) == 0,
+              "active victim prefers slot 0 whose single termination resolves deficit=2 over 0-exclusive slot 1");
+
+        // Equal demand & deficit relief: still picks newest admitted slot (least decode work lost).
+        const std::vector<SharedKvSlotEvictCandidate> equal_demand = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/1, /*excl=*/5},
+        };
+        check(shared_kv_pick_active_victim(equal_demand, /*deficit=*/2) == 1,
+              "active victim breaks equal demand/relief ties by newest admitted slot 1");
+
+        // All active slots need 0 (e.g., unavoidable interior pad deficit): prefer slot owning exclusive pages.
+        const std::vector<SharedKvSlotEvictCandidate> zero_demand_excl = {
+            {0, true, false, false, 99, 5, /*need=*/0, /*excl=*/0},
+            {1, true, false, false, 10, 5, /*need=*/0, /*excl=*/3},
+        };
+        check(shared_kv_pick_active_victim(zero_demand_excl, /*deficit=*/1) == 1,
+              "zero-demand fallback picks slot 1 with exclusive pages over shared-only slot 0");
     }
 
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);

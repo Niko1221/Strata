@@ -285,6 +285,8 @@ struct SharedKvSlotEvictCandidate {
     bool protected_slot = false;  // e.g. slot_source, lent_slot, co_pending, partial yield
     uint64_t last_used = 0;       // monotonic LRU tick (smaller = older)
     int64_t held_pages = 0;       // logical pages currently mapped on this slot
+    int64_t need_pages = 0;       // physical pages this slot needs for the current step (0 = fits without alloc)
+    int64_t exclusive_pages = 0;  // physical pages owned exclusively (refcount == 1) by this slot
 };
 
 /// Order idle evictable slots under SharedKvArena pressure:
@@ -315,25 +317,42 @@ inline std::vector<int> shared_kv_pick_evict_order(const std::vector<SharedKvSlo
     return order;
 }
 
-/// When all idle slots are already evicted and active slots exhaust the pool during `batch_step`, pick one
+/// When all idle slots are already evicted and unpadded active slots still exhaust the pool, pick one
 /// active victim slot to terminate cleanly via BDONE length so surviving slots keep decoding.
-/// Prefers the most recently admitted slot (highest `last_used`, least decode work invested), breaking ties
-/// by largest `held_pages` (maximum immediate reclamation), then highest slot index.
-inline int shared_kv_pick_active_victim(const std::vector<SharedKvSlotEvictCandidate>& candidates) {
-    int best = -1;
-    uint64_t best_tick = 0;
-    int64_t best_pages = -1;
-    for (const SharedKvSlotEvictCandidate& c : candidates) {
-        if (c.slot < 0 || !c.active || c.held_pages <= 0) continue;
-        if (best < 0 || c.last_used > best_tick ||
-            (c.last_used == best_tick && (c.held_pages > best_pages ||
-                                          (c.held_pages == best_pages && c.slot > best)))) {
-            best = c.slot;
-            best_tick = c.last_used;
-            best_pages = c.held_pages;
+/// Priority order:
+///   1. Slots with actual allocation demand for this step (`need_pages > 0`) before zero-demand healthy slots.
+///   2. Within that tier, slots whose single termination resolves `deficit` (`need_pages + exclusive_pages >= deficit`).
+///   3. Higher `need_pages` (largest current-step allocation demand).
+///   4. Slots owning exclusive pages (`exclusive_pages > 0`) before shared-only slots that free 0 pages.
+///   5. Most recently admitted slot (highest `last_used`, least decode work invested).
+///   6. Larger `exclusive_pages`, larger `held_pages`, then highest slot index.
+inline int shared_kv_pick_active_victim(const std::vector<SharedKvSlotEvictCandidate>& candidates,
+                                        int64_t deficit = 0) {
+    const SharedKvSlotEvictCandidate* best = nullptr;
+    auto better = [deficit](const SharedKvSlotEvictCandidate& a, const SharedKvSlotEvictCandidate& b) {
+        const bool a_need = a.need_pages > 0;
+        const bool b_need = b.need_pages > 0;
+        if (a_need != b_need) return a_need;
+        if (deficit > 0) {
+            const bool a_solves = (a.need_pages + a.exclusive_pages) >= deficit;
+            const bool b_solves = (b.need_pages + b.exclusive_pages) >= deficit;
+            if (a_solves != b_solves) return a_solves;
         }
+        if (a.need_pages != b.need_pages) return a.need_pages > b.need_pages;
+        const bool a_excl = a.exclusive_pages > 0;
+        const bool b_excl = b.exclusive_pages > 0;
+        if (a_excl != b_excl) return a_excl;
+        if (a.last_used != b.last_used) return a.last_used > b.last_used;
+        if (a.exclusive_pages != b.exclusive_pages) return a.exclusive_pages > b.exclusive_pages;
+        if (a.held_pages != b.held_pages) return a.held_pages > b.held_pages;
+        return a.slot > b.slot;
+    };
+    for (const SharedKvSlotEvictCandidate& c : candidates) {
+        if (c.slot < 0 || !c.active) continue;
+        if (c.need_pages <= 0 && c.exclusive_pages <= 0 && c.held_pages <= 0) continue;
+        if (best == nullptr || better(c, *best)) best = &c;
     }
-    return best;
+    return best != nullptr ? best->slot : -1;
 }
 
 /// True when `err` reports an atomic shared_kv_pool physical-page exhaustion (clean rollback, no CUDA fault).

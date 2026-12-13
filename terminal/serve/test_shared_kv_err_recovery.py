@@ -1,6 +1,9 @@
 """serve/test_shared_kv_err_recovery.py: protocol tests for shared_kv_pool exhaustion recovery.
 
-Verifies the server.py <-> engine wire seam without a GPU or model pack:
+Drives a lightweight Python stub engine subprocess to verify the server.py <-> engine wire seam
+without a GPU or model pack (native C++ allocator/planner invariants live in
+engine/src/core/shared_kv_pool_test.cpp and generate.cpp lifecycle checks live in
+tools/test_shared_kv_pool_contract.py):
   1. Reproduces the PR #9141 symptom: when an engine exits on `ERR shared_kv_pool: out of physical
      pages ...`, 3 hits within CRASH_LOOP_WINDOW_S trip server.py's 503 circuit breaker.
   2. Proves server.py in main already handles non-fatal per-request `ERR shared_kv_pool: ...`
