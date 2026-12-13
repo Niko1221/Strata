@@ -1651,6 +1651,7 @@ struct Engine {
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
+    float *mtp_seeds = nullptr;   // the priming pass' seeds ([prev h, hmain rows 0 .. T-2])
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
     // graphs: [0] the decode step, [T] a verify window of T rows, mtp1 the MTP draft step
     // (the graphs hold the current session's state pointers as kernel arguments: one set per session)
@@ -2020,6 +2021,7 @@ struct Engine {
         if (m->has_mtp) {
             mtp_cat = dalloc(T * 2 * N);
             hmtp = dalloc(T * N);
+            mtp_seeds = dalloc((size_t) (T + 1) * N);
             logits_m = dalloc((size_t) g.n_vocab);
             tok_m = dalloc_t<int32_t>(T);
             pos0_m = dalloc_t<int32_t>(1);
@@ -4125,6 +4127,38 @@ work-group size if needed.
         forward(T, p0, heads, false, false);
         pipe_in_raw = false;
     }
+    /// Verify window: the same raw handoff, but the GDN rows are left for commit(n_keep) (the drafts are compared
+    /// first, so the state must be written for the rows the window keeps only).
+    void forward_pipe_first_raw_verify(int T, int64_t p0, const int32_t* host_ids, float* host_hidden) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(tok, host_ids, (size_t) T * 4).wait_and_throw();
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        pipe_in = false;
+        pipe_in_raw = false;
+        pipe_first = true;
+        pipe_first_raw = true;
+        rows_deferred = true;
+        forward(T, p0, 0, false, true);
+        rows_deferred = false;
+        st->memcpy(host_hidden, x, (size_t) T * N * 4).wait_and_throw();
+        pipe_first = false;
+        pipe_first_raw = false;
+    }
+    void forward_pipe_last_raw_verify(int T, int64_t p0, const float* host_hidden, int heads) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        st->memcpy(x, host_hidden, (size_t) T * N * 4).wait_and_throw();
+        pipe_in = false;
+        pipe_in_raw = true;
+        rows_deferred = true;
+        forward(T, p0, heads, false, true);
+        rows_deferred = false;
+        pipe_in_raw = false;
+    }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
         const auto& g = m->g;
@@ -4394,6 +4428,22 @@ work-group size if needed.
         });
         layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, m->mtp_shnorm, hmtp);
         if (draft) head_draft(hmtp + (size_t) (T - 1) * N);
+    }
+    /// Prime the MTP block's own K / V over a prompt chunk.  A draft cell c pairs the token x_c with the main
+    /// model's h of the cell before it (llama.cpp's draft driver: "pair (h_p, x_{p+1}) at MTP pos p+1"), so the
+    /// seeds are the chunk's hmain rows shifted right by one, the first row being the previous cell's h (hlast).
+    /// The chunk's tokens must be in `tok`.  Leaves hlast = the chunk's last h row for the next chunk / the first
+    /// draft window.
+    void mtp_prime(int T, int64_t p0) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(tok_m, tok, (size_t) T * 4).wait_and_throw();
+        st->memcpy(pos0_m, &pp, 4).wait_and_throw();
+        st->memcpy(mtp_seeds, hlast, (size_t) N * 4).wait_and_throw();
+        if (T > 1) st->memcpy(mtp_seeds + N, hmain, (size_t) (T - 1) * N * 4).wait_and_throw();
+        forward_mtp(T, p0, mtp_seeds, false, false);
+        st->memcpy(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4).wait_and_throw();
     }
 
     /// After a verify window of T rows: the GDN state takes the first n_keep rows (conv history and recurrence run
@@ -7181,7 +7231,8 @@ int serve(Engine& E) {
 /// True layer split (prototype): layer 0 .. split-1 on device 0, split .. n-1 on device 1.  The first half embeds
 /// the prompt/next token, runs its layers and hands the normed hidden state to the second half; the second half
 /// runs its layers and the head.  One process, two Models/Engines, one queue per device.
-int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const std::string& tokens, int n_gen) {
+int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const std::string& tokens, int n_gen,
+                   int mtp_draft) {
     auto ids = parse_ids(tokens.c_str());
     if (ids.empty()) {
         std::fprintf(stderr, "strata-q36: --split needs --tokens IDS\n");
@@ -7201,9 +7252,10 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
         std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
         return 1;
     }
+    const bool mtp_active = mtp_draft > 0 && (int) ids.size() >= 12288;   // the MTP block only pays off on a long prompt
     dpct::select_device(1);
     Model m1;
-    if (!load(path, m1, err, false, split, m0.g.n_layers)) {
+    if (!load(path, m1, err, mtp_active, split, m0.g.n_layers)) {
         std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
         return 1;
     }
@@ -7236,6 +7288,11 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
         auto b = Clock::now();
         dpct::select_device(1);
         E1.forward_pipe_last_raw(n, off, hidden.data(), off + n == T ? 1 : 0);
+        if (mtp_active && m1.has_mtp) {
+            // the draft block's cache is built over the prompt like the target's: one extra layer per chunk
+            E1.st->memcpy(E1.tok, ids.data() + off, (size_t) n * 4).wait_and_throw();
+            E1.mtp_prime(n, off);
+        }
         auto c = Clock::now();
         h0_ms += dur(a, b);
         h1_ms += dur(b, c);
@@ -7248,29 +7305,114 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
     E1.prof_reset();
 
     std::vector<float> hd((size_t) N);
+    // The last prompt chunk's row count: the MTP block's seed for the first drafted token is the hidden state of the
+    // prompt's last row.
+    // (mtp_prime left hlast = the prompt's last hidden row: the seed of the first drafted token)
+    const int Dmax = std::min(7, mtp_draft);
+    bool use_mtp = mtp_active && m1.has_mtp;
+    std::vector<int32_t> drafts((size_t) Dmax + 1), picks((size_t) Dmax + 2), win, fix, mtp_toks;
+    std::vector<float> hv((size_t) (Dmax + 2) * N);
+    long mtp_win = 0, mtp_off = 0, mtp_acc = 0;
+    double draft_ms = 0, verify_ms = 0;
+    int64_t p = T;
     auto t1 = Clock::now();
-    for (int i = 0; i < n_gen; ++i) {
-        const int64_t p = (int64_t) T + i;
+    while ((int) gen.size() < n_gen + 1) {
+        if (!use_mtp) {
+            p = (int64_t) T + (int64_t) (gen.size() - 1);
+            dpct::select_device(0);
+            auto a = Clock::now();
+            E0.forward_pipe_first_raw(1, p, &x, hd.data());
+            auto b = Clock::now();
+            dpct::select_device(1);
+            E1.forward_pipe_last_raw(1, p, hd.data(), 1);
+            auto c = Clock::now();
+            h0_ms += dur(a, b);
+            h1_ms += dur(b, c);
+            E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
+            gen.push_back(x);
+            continue;
+        }
+        const int D = (int) std::min<int64_t>((int64_t) Dmax, (int64_t) ctx - p - 1);
+        if (D <= 0) { use_mtp = false; continue; }
+        auto d0 = Clock::now();
+        // The fixed rows are the drafts the previous window accepted: replay them through the MTP block with the main
+        // model's hmain seeds (rows 0..F-1), then the current token x with hlast.  This is the CUDA spec_step's `fix`
+        // rule; without it the block's own K/V for the accepted drafts is seeded by its own guesses.
+        const int F = (int) fix.size();
+        const int T0 = F + 1;
+        mtp_toks.clear();
+        mtp_toks.insert(mtp_toks.end(), fix.begin(), fix.end());
+        mtp_toks.push_back(x);
+        int32_t pp = (int32_t) (p - F);
+        E1.st->memcpy(E1.tok_m, mtp_toks.data(), (size_t) T0 * 4).wait_and_throw();
+        E1.st->memcpy(E1.pos0_m, &pp, 4).wait_and_throw();
+        E1.forward_mtp(T0, p - F, F > 0 ? E1.hmain : E1.hlast, true, false);
+        E1.st->memcpy(&drafts[0], E1.pick_m, 4).wait_and_throw();
+        int last_row = T0 - 1;
+        for (int d = 1; d < D; ++d) {
+            const int32_t prev = drafts[(size_t) (d - 1)];
+            int32_t pd = (int32_t) (p + d);
+            E1.st->memcpy(E1.tok_m, &prev, 4).wait_and_throw();
+            E1.st->memcpy(E1.pos0_m, &pd, 4).wait_and_throw();
+            E1.forward_mtp(1, p + d, E1.hmtp + (size_t) last_row * N, true, false);
+            last_row = 0;
+            E1.st->memcpy(&drafts[(size_t) d], E1.pick_m, 4).wait_and_throw();
+        }
+        auto d1 = Clock::now();
+        draft_ms += dur(d0, d1);
+        win.clear();
+        win.push_back(x);
+        for (int d = 0; d < D; ++d) win.push_back(drafts[(size_t) d]);
+        const int Tv = D + 1;
         dpct::select_device(0);
         auto a = Clock::now();
-        E0.forward_pipe_first_raw(1, p, &x, hd.data());
+        E0.forward_pipe_first_raw_verify(Tv, p, win.data(), hv.data());
         auto b = Clock::now();
         dpct::select_device(1);
-        E1.forward_pipe_last_raw(1, p, hd.data(), 1);
+        E1.forward_pipe_last_raw_verify(Tv, p, hv.data(), Tv);
         auto c = Clock::now();
         h0_ms += dur(a, b);
         h1_ms += dur(b, c);
-        E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
-        gen.push_back(x);
+        verify_ms += dur(a, c);
+        E1.st->memcpy(picks.data(), E1.pick, (size_t) Tv * 4).wait_and_throw();
+        int acc = 0;
+        while (acc < D && picks[(size_t) acc] == drafts[(size_t) acc]) ++acc;
+        if (std::getenv("STRATA_Q36_MTP_DEBUG") != nullptr) {
+            std::fprintf(stderr, "q36 mtp win %ld pos %lld x %d | drafts", mtp_win + 1, (long long) p, x);
+            for (int d = 0; d < D; ++d) std::fprintf(stderr, " %d", drafts[(size_t) d]);
+            std::fprintf(stderr, " | picks");
+            for (int i = 0; i < D; ++i) std::fprintf(stderr, " %d", picks[(size_t) i]);
+            std::fprintf(stderr, " | acc %d\n", acc);
+        }
+        E0.commit(acc + 1);
+        E1.commit(acc + 1);
+        for (int i = 0; i <= acc && (int) gen.size() < n_gen + 1; ++i) gen.push_back(picks[(size_t) i]);
+        fix.assign(drafts.begin(), drafts.begin() + acc);
+        x = picks[(size_t) acc];
+        p += acc + 1;
+        E1.st->memcpy(E1.hlast, E1.hmain + (size_t) acc * N, (size_t) N * 4).wait_and_throw();
+        ++mtp_win;
+        mtp_off += D;
+        mtp_acc += acc;
+        // The drafts only pay when enough of them land: after a few windows, give the plan up and decode plainly (the
+        // generated tokens are unaffected - a verify window commits exactly its accepted rows).
+        const double rate = (double) mtp_acc / std::max(1L, mtp_off);
+        if ((mtp_win == 3 && rate < 0.25) || (mtp_win == 8 && rate < 0.45)) use_mtp = false;
     }
     const double dec_ms = ms_since(t1);
-    E0.prof_dump("half0", n_gen);
-    E1.prof_dump("half1", n_gen);
+    const int n_dec = std::max(1, (int) gen.size() - 1);
+    E0.prof_dump("half0", n_dec);
+    E1.prof_dump("half1", n_dec);
+    if (mtp_win > 0)
+        std::fprintf(stderr, "strata-q36 MTP: windows %ld, drafts %ld, accepted %ld (%.2f per window, %.0f%%), "
+                     "draft %.1f ms/token, verify %.1f ms/token\n",
+                     mtp_win, mtp_off, mtp_acc, (double) mtp_acc / std::max(1L, mtp_win),
+                     100.0 * (double) mtp_acc / std::max(1L, mtp_off), draft_ms / n_dec, verify_ms / n_dec);
     std::fprintf(stderr, "strata-q36 PIPE: split %d/%lld, prompt %d, prefill %.1f ms, decode %d in %.1f ms = %.2f tok/s; "
                  "half0 %.1f ms/token, half1 %.1f ms/token\n",
-                 split, (long long) m0.g.n_layers, T, prefill_ms, n_gen, dec_ms,
-                 dec_ms > 0 ? (double) n_gen * 1000.0 / dec_ms : 0.0,
-                 (double) h0_ms / std::max(1, n_gen), (double) h1_ms / std::max(1, n_gen));
+                 split, (long long) m0.g.n_layers, T, prefill_ms, n_dec, dec_ms,
+                 dec_ms > 0 ? (double) n_dec * 1000.0 / dec_ms : 0.0,
+                 (double) h0_ms / std::max(1, n_dec), (double) h1_ms / std::max(1, n_dec));
     std::fprintf(stderr, "strata-q36 PIPE gen:");
     for (size_t i = 0; i < gen.size() && i < 24; ++i) std::fprintf(stderr, " %d", gen[i]);
     std::fprintf(stderr, "\n");
@@ -7375,7 +7517,7 @@ int strata::qwen35::run(int argc, char** argv) {
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     if (split_at > 0)
-        return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen);
+        return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen, mtp_d);
     Model m;
     std::string err;
     try {

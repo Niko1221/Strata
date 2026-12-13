@@ -55,7 +55,7 @@ void gdn_sequence_columns(sycl::queue* q, float* state, const float* input,
 }
 void attention_prepare(sycl::queue* q, const float* qg, const float* kx,
                        const float* vx, const float* qw, const float* kw,
-                       float* query, float* gate, float* kc, float* vc,
+                       float* query, float* gate, sycl::half* kc, sycl::half* vc,
                        int T, int H, int HKV, const int32_t* pos,
                        int ctx, float base, float eps,
                        const int32_t* delta, const int32_t* mtab) {
@@ -69,8 +69,8 @@ void attention_prepare(sycl::queue* q, const float* qg, const float* kx,
             });
     });
 }
-void attention_split(sycl::queue* q, const float* query, const float* keys,
-                     const float* values, const float* gate, const int32_t* pos,
+void attention_split(sycl::queue* q, const float* query, const sycl::half* keys,
+                     const sycl::half* values, const float* gate, const int32_t* pos,
                      int T, int H, int HKV, int ctx, float* part,
                      float* pm, float* pl, float* out) {
     const int chunks=(ctx+kChunkCells-1)/kChunkCells;

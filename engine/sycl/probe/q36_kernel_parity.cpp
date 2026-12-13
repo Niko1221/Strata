@@ -39,6 +39,14 @@ void near(const float* a,const std::vector<double>& b,const std::string& s,doubl
     std::cout<<s<<" max_abs="<<mx<<" relative_l2="<<rl<<"\n";
     require(mx<=abs&&rl<=rel_l2,s+" exceeds fixed numerical tolerance");
 }
+void near_h(const sycl::half* a,const std::vector<double>& b,const std::string& s,double abs=2e-3,double rel_l2=2e-3){
+    double mx=0,se=0,sr=0;
+    for(size_t i=0;i<b.size();++i){const double x=double(a[i]);require(std::isfinite(x)&&std::isfinite(b[i]),s+" nonfinite");
+        const double d=x-b[i];mx=std::max(mx,std::abs(d));se+=d*d;sr+=b[i]*b[i];}
+    const double rl=std::sqrt(se/std::max(sr,1e-30));
+    std::cout<<s<<" max_abs="<<mx<<" relative_l2="<<rl<<" (fp16 cache)\n";
+    require(mx<=abs&&rl<=rel_l2,s+" exceeds fp16 cache tolerance");
+}
 float xor_sum(std::array<float,32> x){for(int m=16;m;m>>=1){auto old=x;for(int l=0;l<32;++l)x[l]=old[l]+old[l^m];}return x[0];}
 QB quant_cpu(const float* x){
     QB q{};std::array<float,32> sum;float a=0;
@@ -157,16 +165,16 @@ void driver_conv(sycl::queue& q,int T){const int HK=2,HV=4,C=(2*HK+HV)*128;Buf<f
     for(int t=0;t<T;++t){for(int c=0;c<C;++c){double v=hs[c*3]*w.p[c*4]+hs[c*3+1]*w.p[c*4+1]+hs[c*3+2]*w.p[c*4+2]+input.p[t*C+c]*double(w.p[c*4+3]);hs[c*3]=hs[c*3+1];hs[c*3+1]=hs[c*3+2];hs[c*3+2]=input.p[t*C+c];gold[t*C+c]=v/(1+std::exp(-v));}for(int h=0;h<2*HK;++h){double ss=1e-6;for(int c=0;c<128;++c)ss+=gold[t*C+h*128+c]*gold[t*C+h*128+c];for(int c=0;c<128;++c)gold[t*C+h*128+c]/=std::sqrt(ss);}}
     near(out.p,gold,"conv T="+std::to_string(T));near(hist.p,hs,"conv history");
 }
-void driver_prep(sycl::queue& q,bool vision){const int T=3,H=16,HK=2,HD=256,ctx=16,pos=5;const size_t nq=size_t(T)*H*HD,nk=size_t(HK)*ctx*HD;Buf<float>qg(q,nq*2),kx(q,T*HK*HD),vx(q,T*HK*HD),qw(q,HD),kw(q,HD),query(q,nq),gate(q,nq),kc(q,nk),vc(q,nk);Buf<int32_t>pp(q,1),delta(q,1),tab(q,ctx*3);*pp.p=pos;*delta.p=7;
-    for(size_t i=0;i<nq*2;++i)qg.p[i]=value(i,1.0f/256);for(int i=0;i<T*HK*HD;++i){kx.p[i]=value(i+17,1.0f/256);vx.p[i]=value(i+31,1.0f/256);}for(int i=0;i<HD;++i){qw.p[i]=1+value(i,1.0f/1024);kw.p[i]=1+value(i+41,1.0f/1024);}for(int p=0;p<ctx;++p){tab.p[p*3]=p*2;tab.p[p*3+1]=p+11;tab.p[p*3+2]=p+23;}std::fill(kc.p,kc.p+nk,-999);std::fill(vc.p,vc.p+nk,-999);
+void driver_prep(sycl::queue& q,bool vision){const int T=3,H=16,HK=2,HD=256,ctx=16,pos=5;const size_t nq=size_t(T)*H*HD,nk=size_t(HK)*ctx*HD;Buf<float>qg(q,nq*2),kx(q,T*HK*HD),vx(q,T*HK*HD),qw(q,HD),kw(q,HD),query(q,nq),gate(q,nq);Buf<sycl::half>kc(q,nk),vc(q,nk);Buf<int32_t>pp(q,1),delta(q,1),tab(q,ctx*3);*pp.p=pos;*delta.p=7;
+    for(size_t i=0;i<nq*2;++i)qg.p[i]=value(i,1.0f/256);for(int i=0;i<T*HK*HD;++i){kx.p[i]=value(i+17,1.0f/256);vx.p[i]=value(i+31,1.0f/256);}for(int i=0;i<HD;++i){qw.p[i]=1+value(i,1.0f/1024);kw.p[i]=1+value(i+41,1.0f/1024);}for(int p=0;p<ctx;++p){tab.p[p*3]=p*2;tab.p[p*3+1]=p+11;tab.p[p*3+2]=p+23;}std::fill(kc.p,kc.p+nk,sycl::half(-999.f));std::fill(vc.p,vc.p+nk,sycl::half(-999.f));
     D::attention_prepare(&q,qg.p,kx.p,vx.p,qw.p,kw.p,query.p,gate.p,kc.p,vc.p,T,H,HK,pp.p,ctx,10000000.0f,1e-6f,delta.p,vision?tab.p:nullptr);q.wait_and_throw();std::vector<double>gq(nq),gk(nk,-999),gv(nk,-999);
     for(int t=0;t<T;++t)for(int h=0;h<H+HK;++h){bool isq=h<H;const float*src=isq?qg.p+(size_t(t)*H+h)*2*HD:kx.p+(size_t(t)*HK+h-H)*HD;const float*wn=isq?qw.p:kw.p;double norm=0;for(int d=0;d<HD;++d)norm+=double(src[d])*src[d];norm=1/std::sqrt(norm/HD+1e-6);double buf[HD];for(int d=0;d<HD;++d)buf[d]=src[d]*norm*wn[d];
         for(int d=0;d<HD;++d){double v=buf[d];if(d<64){int pair=d<32?d:d-32,rp=vision?tab.p[(pos+t)*3+pair%3]:pos+t+7;double a=rp*std::pow(10000000.0,-2.0*pair/64);v=d<32?buf[d]*std::cos(a)-buf[d+32]*std::sin(a):buf[d-32]*std::sin(a)+buf[d]*std::cos(a);}if(isq){gq[(size_t(t)*H+h)*HD+d]=v;require(gate.p[(size_t(t)*H+h)*HD+d]==qg.p[(size_t(t)*H+h)*2*HD+HD+d],"attention prep gate copy");}else{size_t i=(size_t(h-H)*ctx+pos+t)*HD+d;gk[i]=v;gv[i]=vx.p[(size_t(t)*HK+h-H)*HD+d];}}}
-    near(query.p,gq,vision?"M-RoPE query":"text RoPE query");near(kc.p,gk,vision?"M-RoPE key cache":"text RoPE key cache");near(vc.p,gv,"attention V cache",0,0);
+    near(query.p,gq,vision?"M-RoPE query":"text RoPE query");near_h(kc.p,gk,vision?"M-RoPE key cache":"text RoPE key cache");near_h(vc.p,gv,"attention V cache");
 }
-void driver_attention(sycl::queue& q,int T,int pos){const int H=16,HK=2,HD=256,ctx=pos+T+1,chunks=(ctx+255)/256;const size_t n=size_t(T)*H*HD,kn=size_t(HK)*ctx*HD;Buf<float>query(q,n),k(q,kn),v(q,kn),gate(q,n),out(q,n),seq(q,n),part(q,size_t(T)*H*chunks*HD),pm(q,T*H*chunks),pl(q,T*H*chunks);Buf<int32_t>pp(q,T);for(size_t i=0;i<n;++i){query.p[i]=value(i,1.0f/256);gate.p[i]=value(i+17,1.0f/128);}for(size_t i=0;i<kn;++i){k.p[i]=value(i+37,1.0f/256);v.p[i]=value(i+71,1.0f/256);}for(int t=0;t<T;++t)pp.p[t]=pos+t;
+void driver_attention(sycl::queue& q,int T,int pos){const int H=16,HK=2,HD=256,ctx=pos+T+1,chunks=(ctx+255)/256;const size_t n=size_t(T)*H*HD,kn=size_t(HK)*ctx*HD;Buf<float>query(q,n),gate(q,n),out(q,n),seq(q,n),part(q,size_t(T)*H*chunks*HD),pm(q,T*H*chunks),pl(q,T*H*chunks);Buf<sycl::half>k(q,kn),v(q,kn);Buf<int32_t>pp(q,T);for(size_t i=0;i<n;++i){query.p[i]=value(i,1.0f/256);gate.p[i]=value(i+17,1.0f/128);}for(size_t i=0;i<kn;++i){k.p[i]=sycl::half(value(i+37,1.0f/256));v.p[i]=sycl::half(value(i+71,1.0f/256));}for(int t=0;t<T;++t)pp.p[t]=pos+t;
     D::attention_split(&q,query.p,k.p,v.p,gate.p,pp.p,T,H,HK,ctx,part.p,pm.p,pl.p,out.p);for(int t=0;t<T;++t)D::attention_split(&q,query.p+size_t(t)*H*HD,k.p,v.p,gate.p+size_t(t)*H*HD,pp.p+t,1,H,HK,ctx,part.p,pm.p,pl.p,seq.p+size_t(t)*H*HD);q.wait_and_throw();bits(out.p,seq.p,n,"attention window/step");
-    std::vector<double>gold(n);for(int t=0;t<T;++t)for(int h=0;h<H;++h){int kv=h/(H/HK),npos=pos+t+1;std::vector<double>scores(npos);double mx=-INFINITY;for(int p=0;p<npos;++p){double s=0;for(int d=0;d<HD;++d)s+=double(query.p[(size_t(t)*H+h)*HD+d])*k.p[(size_t(kv)*ctx+p)*HD+d];mx=std::max(mx,scores[p]=s/16);}double sum=0;for(double& s:scores)sum+=s=std::exp(s-mx);for(int d=0;d<HD;++d){double num=0;for(int p=0;p<npos;++p)num+=scores[p]*v.p[(size_t(kv)*ctx+p)*HD+d];size_t i=(size_t(t)*H+h)*HD+d;gold[i]=num/sum/(1+std::exp(-double(gate.p[i])));}}
+    std::vector<double>gold(n);for(int t=0;t<T;++t)for(int h=0;h<H;++h){int kv=h/(H/HK),npos=pos+t+1;std::vector<double>scores(npos);double mx=-INFINITY;for(int p=0;p<npos;++p){double s=0;for(int d=0;d<HD;++d)s+=double(query.p[(size_t(t)*H+h)*HD+d])double(k.p[(size_t(kv)*ctx+p)*HD+d]);mx=std::max(mx,scores[p]=s/16);}double sum=0;for(double& s:scores)sum+=s=std::exp(s-mx);for(int d=0;d<HD;++d){double num=0;for(int p=0;p<npos;++p)num+=scores[p]*double(v.p[(size_t(kv)*ctx+p)*HD+d]);size_t i=(size_t(t)*H+h)*HD+d;gold[i]=num/sum/(1+std::exp(-double(gate.p[i])));}}
     near(out.p,gold,"attention H16/HKV2 T="+std::to_string(T)+" pos="+std::to_string(pos));
 }
 #endif
