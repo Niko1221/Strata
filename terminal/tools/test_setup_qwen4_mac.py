@@ -145,6 +145,37 @@ class Chain(unittest.TestCase):
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
 
+    def test_tier_sidecar_switches_older_sources_and_returns_to_default(self):
+        for main in (False, True):
+            with self.subTest(main=main), tempfile.TemporaryDirectory() as sd:
+                root = Path(sd)
+                strata, ple, _ = self.inputs(root)
+                tok = tok_files(root)
+                paths = (F.main_paths if main else F.metal_paths)(root, "Compact")
+                default, a, b = (root / name for name in (F.MTP_FILE, "A.strata", "B.strata"))
+                for source in (default, a, b):
+                    source.write_bytes(BLOB)
+                    os.utime(source, (100, 100))
+                ran = []
+                fake = fake_tools(ran)
+
+                def run(cmd, **kw):
+                    fake(cmd, **kw)
+                    if Path(cmd[1]).name == "qwen4_mtp_strata_rt.py":
+                        rt = Path(cmd[cmd.index("--out") + 1])
+                        rt.mkdir(parents=True, exist_ok=True)
+                        (rt / "dense.bin").write_bytes(BLOB)
+                        (rt / "dense.txt").touch()
+                        (rt / "experts.txt").write_text("strata_file " + cmd[cmd.index("--strata") + 1], encoding="utf-8")
+
+                with mock.patch.multiple(setup, run=run, qwen4_ensure_zstd=lambda: None):
+                    for source in (default, a, a, b, default):
+                        if main:
+                            self.assertTrue(setup.qwen4_main_prepare(paths, strata, ple, tok, source, free_bytes=100_000_000_000)["mtp_ok"])
+                        else:
+                            self.assertTrue(setup.qwen4_metal_prepare(paths, strata, ple, tok, source))
+                self.assertEqual([Path(c[c.index("--strata") + 1]) for c in ran if "qwen4_mtp_strata" in c[1]], [default, a, b, default])
+
     def test_a_failing_draft_layer_step_is_one_warning_and_mtp_off(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

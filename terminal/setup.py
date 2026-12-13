@@ -12741,6 +12741,12 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
     return paths["mmproj"].is_file()
 
 
+def qwen4_draft_fresh(paths: dict, output: Path, strata: Path) -> bool:
+    # The same output serves both custom and pinned drafts. An older file can be a new choice.
+    source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
+    return qwen4_fresh(output, strata) and source.is_file() and source.read_bytes() == str(strata.resolve()).encode("utf-8")
+
+
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:
     """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
     1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
@@ -12768,10 +12774,13 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     if mtp_strata is None:
         return False
     try:
-        if not qwen4_fresh(paths["mtp_gguf"], mtp_strata):
+        if not qwen4_draft_fresh(paths, paths["mtp_gguf"], mtp_strata):
             paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
+            source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
+            source.unlink(missing_ok=True)
             say("  Converting the draft layer ...")
             run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])])
+            source.write_text(str(mtp_strata.resolve()), encoding="utf-8")
         paths["mtp_rt"].mkdir(parents=True, exist_ok=True)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
@@ -12994,11 +13003,14 @@ def qwen4_main_prepare(
     if mtp_strata is not None:
         try:
             rt = paths["mtp_rt"]
-            if not (qwen4_fresh(rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file()):
+            if not (qwen4_draft_fresh(paths, rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file()):
                 paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
+                source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
+                source.unlink(missing_ok=True)
                 say("  Converting the draft layer for the main engine ...")
                 run([sys.executable, str(qwen4_main_tool("mtp_rt", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(rt)])
-            mtp_ok = (rt / "dense.bin").is_file() and (rt / "experts.txt").is_file()
+                source.write_text(str(mtp_strata.resolve()), encoding="utf-8")
+            mtp_ok = all((rt / name).is_file() for name in ("dense.bin", "dense.txt", "experts.txt"))
         except (SystemExit, subprocess.SubprocessError, OSError) as e:
             warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
             mtp_ok = False
@@ -13052,7 +13064,15 @@ def qwen4_main_prepare_if_needed(
         tok = found_tok
 
     mtp_raw = cfg.get(qwen4_family.MTP_CONFIG_KEY)
-    mtp_strata = Path(mtp_raw) if mtp_raw and Path(str(mtp_raw)).is_file() else qwen4_family.find_mtp(strata, [folder])
+    explicit = cfg.get(qwen4_family.MTP_SIDECAR_CONFIG_KEY)
+    if cfg.get("mtp") is False:
+        mtp_strata = None
+    elif explicit:
+        mtp_strata = Path(explicit)
+        if not mtp_strata.is_file():
+            return cfg
+    else:
+        mtp_strata = Path(mtp_raw) if mtp_raw and Path(str(mtp_raw)).is_file() else qwen4_family.find_mtp(strata, [folder])
     vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
     vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
     mp = qwen4_family.main_paths(folder, build)
@@ -13112,6 +13132,11 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     files = qwen4_family.files_of(model, vision=False, mtp=False, ple=ple, loop=False)
     if local_native is not None:
         files = [n for n in files if n != model_name]
+    sidecar_path, _ = qwen4_mtp_sidecar(a, own=own) if mtp_mode != "off" else (None, None)
+    if sidecar_path is not None:
+        _, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=False, metal=False)
+        if sidecar_err:
+            fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     free_val = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     free_bytes = int(free_val * 1e9) if free_val is not None else None
     mp = qwen4_family.main_paths(folder, model)
@@ -13151,14 +13176,15 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     data, _ = data_folder_for(a)
     extra = [data / "models" / qwen4_family.FAMILY]
     main_here = all(qwen4_have(a, folder / n) for n in files)
-    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
-    if defer_mtp:
+    if sidecar_path is not None:
+        mtp_strata = sidecar_path
+    elif mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here):
         mtp_strata = qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, *extra])
         if mtp_strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
     else:
         mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, extra, "MTP") if mtp_mode != "off" else None
-    if mtp_strata is not None and mtp_mode != "off" and not own:
+    if mtp_strata is not None and sidecar_path is None and not own:
         mtp_strata = qwen4_refresh_sidecar(a, mtp_strata)
     vision_strata = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, strata, extra, "pictures")
 
@@ -13204,6 +13230,8 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = 2
+        if sidecar_path is not None:
+            cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
@@ -13216,7 +13244,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_ok))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()

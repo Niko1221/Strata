@@ -1506,6 +1506,59 @@ class StandaloneMtpSidecar(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("--mtp-sidecar", r.stdout)
 
+    def test_tier_sidecar_install(self):
+        with tempfile.TemporaryDirectory() as sd:
+            custom = Path(sd) / "custom.strata"
+            custom.write_bytes(BLOB)
+            missing = custom.with_name("missing.strata")
+            for backend, main in (("cuda", True), ("cuda", False), ("metal", False)):
+                with self.subTest(backend=backend, main=main), mock.patch.object(qwen4_family, "uses_main_converter", return_value=main), \
+                        mock.patch.multiple(setup, free_gb=lambda _: 200, qwen4_tokenizer_raw=lambda *a: {}, qwen4_ensure_zstd=lambda: None), \
+                        mock.patch.object(setup, "qwen4_main_prepare", side_effect=lambda *a, **kw: dict(ok=True, mtp_ok=a[4] is not None, vision_ok=False)) as prepare, \
+                        mock.patch.object(setup, "qwen4_metal_prepare", side_effect=lambda *a: a[4] is not None) as metal, \
+                        mock.patch.object(setup, "qwen4_refresh_sidecar") as refresh:
+                    def install(path, mode):
+                        return Install().run_install(model="Balanced", backend=backend, mtp_sidecar=str(path), mtp=mode, vision="off")
+
+                    with self.subTest(missing=True), self.assertRaises(SystemExit):
+                        install(missing, "on")
+                    _, written, _, fetched, _ = install(custom, "on")
+                    self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+                    self.assertEqual(written["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(custom))
+                    if main or backend == "metal":
+                        self.assertEqual((prepare if main else metal).call_args.args[4], custom)
+                    else:
+                        self.assertEqual(written["cfg"][qwen4_family.MTP_CONFIG_KEY], str(custom))
+                    _, written, _, fetched, _ = install(missing, "off")
+                    self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+                    self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, written["cfg"])
+                    self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, written["cfg"])
+                    refresh.assert_not_called()
+
+    def test_tier_sidecar_lazy_main_does_not_substitute_default(self):
+        f = qwen4_family
+        with tempfile.TemporaryDirectory() as sd, mock.patch.dict(f.FILES, TINY), mock.patch.object(setup, "qwen4_main_prepare", return_value={"ok": False}) as prepare:
+            root = Path(sd)
+            model, ple = root / f.build_file("Compact"), root / "PLE.gguf"
+            for path in (model, ple, root / f.MTP_FILE):
+                path.write_bytes(BLOB)
+            cfg = {"arch": f.ARCH, "model_name": f.model_key("Compact"), "args": ["--model", str(model), "--ple-gguf", str(ple)]}
+            def convert(**choice):
+                prepare.reset_mock()
+                setup.qwen4_main_prepare_if_needed({**cfg, **choice}, tok={}, env={f.QWEN4_ON_MAIN_ENV: "1"})
+
+            convert()
+            self.assertEqual(prepare.call_args.args[4], root / f.MTP_FILE)
+            convert(mtp=False)
+            self.assertIsNone(prepare.call_args.args[4])
+            custom = root / "custom.strata"
+            custom.write_bytes(BLOB)
+            convert(**{f.MTP_SIDECAR_CONFIG_KEY: str(custom), f.MTP_CONFIG_KEY: str(root / "rt")})
+            self.assertEqual(prepare.call_args.args[4], custom)
+            custom.unlink()
+            convert(**{f.MTP_SIDECAR_CONFIG_KEY: str(custom), f.MTP_CONFIG_KEY: str(custom)})
+            prepare.assert_not_called()
+
     def test_strata_build_accepts_explicit_sidecar_skips_refresh_and_clears_when_off(self):
         with tempfile.TemporaryDirectory() as sd:
             custom = Path(sd) / qwen4_family.MTP_FILE
