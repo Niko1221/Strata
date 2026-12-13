@@ -154,6 +154,32 @@ class Chain(unittest.TestCase):
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
 
+    def test_tier_conversion_does_not_write_through_linked_draft_directories(self):
+        for main in (False, True):
+            for key in ("mtp_dir", "mtp_rt"):
+                with self.subTest(main=main, key=key), tempfile.TemporaryDirectory() as sd:
+                    root = Path(sd)
+                    paths = (F.main_paths if main else F.metal_paths)(root, "Compact")
+                    a, b = root / "a.strata", root / "b.strata"
+                    a.write_bytes(b"A")
+                    b.write_bytes(b"B")
+                    paths["dir"].mkdir(parents=True, exist_ok=True)
+                    with mock.patch.object(setup, "run", fake_tools([])):
+                        setup.qwen4_convert_tier_draft(paths, a, main=main)
+                        target = root / "other"
+                        paths[key].rename(target)
+                        try:
+                            paths[key].symlink_to(target, target_is_directory=True)
+                        except (NotImplementedError, OSError):
+                            self.skipTest("directory symlinks unavailable")
+                        def contents():
+                            return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+                        before = contents()
+                        with self.assertRaises(OSError):
+                            setup.qwen4_convert_tier_draft(paths, b, main=main)
+                        self.assertEqual(contents(), before)
+                        self.assertTrue(paths[key].is_symlink())
+
     def test_tier_partial_write_keeps_previous_draft_launchable(self):
         for main in (False, True):
             with self.subTest(main=main), tempfile.TemporaryDirectory() as sd:

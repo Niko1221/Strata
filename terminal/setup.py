@@ -12751,7 +12751,20 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
     return paths["mmproj"].is_file()
 
 
+def qwen4_check_draft_dirs(paths: dict) -> None:
+    # A directory link can redirect both conversion output and a later vocab refresh.
+    import stat
+    for directory in (paths["mtp_dir"], paths["mtp_rt"]):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"expected an ordinary draft directory: {directory}")
+
+
 def qwen4_draft_fresh(paths: dict, output: Path, strata: Path) -> bool:
+    qwen4_check_draft_dirs(paths)
     # The same output serves both custom and pinned drafts. An older file can be a new choice.
     source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
     return qwen4_fresh(output, strata) and source.is_file() and source.read_bytes() == str(strata.resolve()).encode("utf-8")
@@ -12778,6 +12791,7 @@ def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
             raise OSError("incomplete draft conversion")
         marker = stage / qwen4_family.METAL_MTP_SOURCE_FILE
         atomic.write_text(marker, str(strata.resolve()))
+        qwen4_check_draft_dirs(paths)
         if not live.exists():
             os.replace(stage, live)
             return
@@ -12791,11 +12805,17 @@ def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
                 dst = live / src.relative_to(stage)
                 if dst.is_symlink() or (dst.exists() and not dst.is_file()):
                     raise OSError(f"not a regular draft output: {dst}")
-                backup = stage / f"old-{len(undo)}" if dst.exists() else None
-                if backup is not None:
-                    os.replace(dst, backup)
-                undo.append((dst, backup))
+                # Keep every previous file in place until its replacement succeeds.
+                # The marker is the last operation, so it never needs a backup.
+                backup = None
+                if src != marker and dst.exists():
+                    backup = stage / f"old-{len(undo)}"
+                    try:
+                        os.link(dst, backup)
+                    except OSError:  # e.g. an external drive without hard links
+                        shutil.copy2(dst, backup)
                 os.replace(src, dst)
+                undo.append((dst, backup))
         except OSError:
             keep_stage = True  # retain backups if the filesystem also refuses rollback
             for dst, backup in reversed(undo):

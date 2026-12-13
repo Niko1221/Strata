@@ -1617,7 +1617,7 @@ class StandaloneMtpSidecar(unittest.TestCase):
             marker.write_bytes(b"previous")
             replace = os.replace
             def fail_marker(src, dst):
-                if Path(dst) == marker and Path(src).read_text() != "previous":
+                if Path(dst) == marker:
                     raise OSError(errno.ENOSPC, "disk full")
                 replace(src, dst)
             with mock.patch.object(setup, "run", side_effect=convert), \
