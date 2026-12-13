@@ -944,7 +944,7 @@ bool vhead_bitplane_enabled() {
     if (env == 0) return false;
     if (env == 1) return vhead_bitplane_supported();
     // Auto-enable under STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201, >=30 GiB).
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", true) &&
+    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", false) &&
         vhead_bitplane_supported()) {
         return true;
     }
