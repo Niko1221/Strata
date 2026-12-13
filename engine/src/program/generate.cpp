@@ -79,6 +79,7 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
+#include "strata/core/co_read.hpp"
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -289,12 +290,9 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
 // Format matches the SYCL port's LP line so one server-side reader serves both.
 // Called only when the request asked (`req_logprobs >= 0`): a request without logprobs never reaches it, so the
 // default path does no work for this and prints exactly what it printed before.
-static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token, int k,
-                         const std::vector<int32_t>& allowed) {
-    if (k < 0) return;
-    static std::vector<float> row;
-    row.resize((size_t) ver.vocab());
-    if (!ver.copy_logits(t, row.data()) || token < 0 || (size_t) token >= row.size()) {
+static void print_lp_line(const std::vector<float>& row, int32_t token, int k,
+                          const std::vector<int32_t>& allowed) {
+    if (token < 0 || (size_t) token >= row.size()) {
         std::printf("LP nan\n");
         return;
     }
@@ -310,7 +308,7 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
         // tokenizer.  The engine's own vocab() is the authority: an id past it is left off the line, so the logits
         // are never read out of bounds.
         for (const int32_t id : allowed) {
-            if (id == token || id < 0 || (int64_t) id >= ver.vocab()) continue;
+            if (id == token || id < 0 || (size_t) id >= row.size()) continue;
             std::printf(" %d:%.6f", (int) id, (double) row[(size_t) id] - lse);
         }
         std::printf("\n");
@@ -19294,12 +19292,12 @@ int main(int argc, char** argv) {
                 }
             }
         };
-        auto reclaim_idle_slot_kv = [&](int skip_slot) {
+        using CoFollowers = std::vector<const CoReq*>;
+        auto reclaim_idle_slot_kv = [&](int skip_slot, const CoFollowers* followers = nullptr) {
             if (!slot_kv_elastic || bslot_ss.empty()) return;
             for (size_t i = 0; i < bs.size(); ++i) {
-                if ((int) i == skip_slot) continue;
-                const BSlot& q = bs[i];
-                if (!q.active && !q.cached && !q.co_pending) shrink_slot_kv((int) i, slot_kv_init);
+                if (strata::core::slot_kv_reclaimable(bs[i], (int) i, skip_slot, followers))
+                    shrink_slot_kv((int) i, slot_kv_init);
             }
         };
         auto slot_kv_fits_active = [&]() -> bool {
@@ -19313,7 +19311,7 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        auto ensure_slot_kv = [&](int b, int64_t need_cells, std::string& e) -> bool {
+        auto ensure_slot_kv = [&](int b, int64_t need_cells, std::string& e, const CoFollowers* followers = nullptr) -> bool {
             if (!slot_kv_elastic || b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
             const int64_t clamped = std::min<int64_t>(need_cells, o.max_context);
             const int64_t target = strata::core::slot_kv_target_cells(clamped, o.max_context);
@@ -19322,7 +19320,7 @@ int main(int argc, char** argv) {
             for (int64_t j = 0; j < s0.qsa_alloc; ++j)
                 total_need += strata::core::qsa_state_elastic_need(s0.qsa_states[s0.qsa_ord0 + j], target);
             if (total_need == 0) return true;
-            reclaim_idle_slot_kv(b);
+            reclaim_idle_slot_kv(b, followers);
             const strata::core::OnDevice on_0(0);
             adapt_quiesce();
             int64_t from_free = 0, gave = 0, moved = 0;
@@ -19664,7 +19662,9 @@ int main(int argc, char** argv) {
         auto evict_idle_shared_kv = [&](int64_t need_pages, int skip_slot, int prefer_slot,
                                         bool ignore_in_main, bool allow_evict_main,
                                         bool allow_sync = true,
-                                        const std::function<bool(int)>& extra_protect = nullptr) -> bool {
+                                        const std::function<bool(int)>& extra_protect = nullptr,
+                                        uint64_t reclaim_co_after = UINT64_MAX,
+                                        std::string* sync_error = nullptr) -> bool {
             if (!ss.shared_kv || !ss.shared_kv->arena || need_pages <= 0) return true;
             if (shared_kv_min_free_pages() >= need_pages) return true;
             const bool do_sync = allow_sync && !in_conc_prompt_read;
@@ -19674,16 +19674,24 @@ int main(int argc, char** argv) {
                 const BSlot& sl = bs[b];
                 const int64_t hp = (!bslot_ss.empty() && bslot_ss[0][b] && bslot_ss[0][b]->shared_kv)
                                        ? bslot_ss[0][b]->shared_kv->active_pages : 0;
-                const bool prot = ((int) b == skip_slot) || co_held((int) b) || sl.partial ||
+                const bool prot = ((int) b == skip_slot) ||
+                                  (co_held((int) b) && strata::core::SharedKvAdmission::protect_follower(
+                                      sl.cached_tick, reclaim_co_after, do_sync)) || sl.partial ||
                                   (!do_sync && (sl.commit_pending || sl.shared_kv_release_pending)) ||
                                   (extra_protect && extra_protect((int) b));
                 cands.push_back({(int) b, sl.active, sl.cached, prot, sl.cached_tick, hp, 0, 0});
             }
             const std::vector<int> order = strata::core::shared_kv_pick_evict_order(cands, prefer_slot);
             if (!order.empty() && do_sync) {
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                auto sync = [&](size_t k) {
                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    (void) cudaDeviceSynchronize();
+                    return cudaDeviceSynchronize() == cudaSuccess;
+                };
+                if (sync_error) {
+                    if (!strata::core::co_read_fence(bslot_ss.size(), sync,
+                            [] { return cudaPeekAtLastError() == cudaSuccess; }, *sync_error)) return false;
+                } else {
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) (void) sync(k);
                 }
             }
             for (const int b : order) {
@@ -19699,6 +19707,7 @@ int main(int argc, char** argv) {
                     err = std::move(saved_err);
                 }
                 sl.cached = false;
+                sl.co_pending = false;
                 sl.partial = false;
                 sl.commit_pending = false;
                 sl.shared_kv_release_pending = false;
@@ -23104,6 +23113,38 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            // A direct slot read above needs no copy. Otherwise main keeps its
+            // live cache and checkpoints, so a non-CoW slot needs separate pages.
+            // Count only active owners against capacity: idle pages (including
+            // the destination's old cache) can be reclaimed at handoff.
+            const bool shared_admit = admit_slot >= 0 && ss.shared_kv && ss.shared_kv->arena;
+            const strata::core::SharedKvAdmission admission(shared_admit ? admit_max_new : 0,
+                                                            shared_admit && strata::core::prefix_cow_enabled());
+            const bool clone_admission = admission.clone;
+            // Active slots can grow between pieces after a successful co-read. Only this
+            // lead may reclaim its own new followers under chunk or handoff pressure.
+            const uint64_t reclaim_co_after = clone_admission ? slot_cache_clock : UINT64_MAX;
+            if (clone_admission) {
+                bool fits = true;
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    const auto& binding = k == 0 ? ss.shared_kv : stages[k - 1]->ss.shared_kv;
+                    if (!binding || !binding->arena) continue;
+                    const auto& arena = *binding->arena;
+                    int64_t available = arena.total_pages;
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        if (bs[b].active && bslot_ss[k][b])
+                            available -= strata::core::shared_kv_exclusive_pages(*bslot_ss[k][b]);
+                    const int64_t need = admission.pages(n, arena.page_size);
+                    if (need <= available) continue;
+                    std::printf("ERR shared_kv_pool: out of physical pages (stage %zu: main and slot need %lld, "
+                                "%lld available; increase STRATA_SHARED_KV_CELLS)\n",
+                                k + 1, (long long) need, (long long) available);
+                    std::fflush(stdout);
+                    fits = false;
+                    break;
+                }
+                if (!fits) continue;
+            }
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -24716,58 +24757,89 @@ int main(int argc, char** argv) {
                     lead.n = r - q;
                     lead.pos0 = q;
                     segs.push_back(lead);
-                    std::vector<const CoReq*> used;
-                    for (const CoReq& c : co_set) {
-                        if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
-                            bs[(size_t) c.slot].partial)
-                            continue;
-                        bool dup = false;
-                        for (const CoReq* u : used) dup = dup || u->slot == c.slot;
-                        if (dup) continue;
+                    // Protect the whole pass independently of BSlot resets and pending-cache timeouts.
+                    const auto used = strata::core::co_read_followers(co_set, bs, admit_slot);
+                    for (const CoReq* follower : used) {
+                        const CoReq& c = *follower;
                         PSeg sg;
                         sg.tokens = c.ids.data();
                         sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
                         sg.pos0 = 0;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
                         segs.push_back(sg);
-                        used.push_back(&c);
                     }
+                    // A failed prepare may still be reading pinned page tables on any stage.
+                    // Drain before releasing pages, retrying, or letting the caller invalidate the prefix.
+                    auto fence = [&]() {
+                        const bool ok = strata::core::co_read_fence(bslot_ss.size(), [&](size_t k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            return cudaDeviceSynchronize() == cudaSuccess;
+                        }, [] { return cudaPeekAtLastError() == cudaSuccess; }, ce);
+                        if (!ok) batch_fatal = true;
+                        return ok;
+                    };
+                    auto run_lead = [&]() {
 #ifdef STRATA_WITH_LOOP
-                    if (segs.size() < 2) {
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(lead.pos0));
-                        return sp.run(lead.tokens, lead.n, lead.pos0, ce);
-                    }
-#else
-                    if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
 #endif
+                        if (sp.run(lead.tokens, lead.n, lead.pos0, ce)) return true;
+                        fence();
+                        return false;
+                    };
+                    if (segs.size() < 2) return run_lead();
+                    // A successful run_multi pins followers against eviction. Budget through the
+                    // full prompt and handoff, not just [q,r), before disturbing any idle slot.
+                    if (clone_admission) {
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const auto& main = k == 0 ? ss : stages[k - 1]->ss;
+                            if (!main.shared_kv || !main.shared_kv->arena) continue;
+                            auto& arena = *main.shared_kv->arena;
+                            int64_t available = arena.free_pages();
+                            // session_zero below releases the old follower prefixes.
+                            for (const CoReq* c : used)
+                                available += strata::core::shared_kv_exclusive_pages(*bslot_ss[k][(size_t) c->slot]);
+                            const int64_t need = strata::core::shared_kv_estimate_write_pages(main, q, n - q);
+                            if (!admission.co_read_fits(n, arena.page_size, available, need, segs)) return run_lead();
+                        }
+                    }
+                    // session_zero itself releases the old shared prefix on the host.
+                    if (ss.shared_kv && !fence()) return false;
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
-                        if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce)) return false;
+                        if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce, &used)) return false;
+                        bs[(size_t) c->slot] = BSlot{};   // no cached prefix survives even a failed reset
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
-                            cudaDeviceSynchronize();
                         }
-                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                        if (!fence()) return false;
+                    }
+                    if (slot_kv_elastic) {
+                        for (const CoReq* c : used) {
+                            const auto& state = *bslot_ss[0][(size_t) c->slot];
+                            for (int64_t j = 0; j < state.qsa_alloc; ++j) {
+                                const auto& layer = state.qsa_states[state.qsa_ord0 + j];
+                                if (strata::core::qsa_state_elastic_cells(layer) < (int64_t) c->ids.size() - 1) {
+                                    ce = "STRATA_SLOT_KV_ELASTIC: insufficient mapping for co-read slot " + std::to_string(c->slot);
+                                    return false;
+                                }
+                            }
+                        }
                     }
                     const auto tco = Clock::now();
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
                                  used.size(), (long long) lead.n);
                     std::fflush(stderr);
                     if (!sp.run_multi(segs, ce)) {
+                        if (!fence()) return false;
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0 ||
                             strata::core::shared_kv_is_pool_oom_error(ce)) {   // nothing was read: the usual run
                             for (const CoReq* c : used) release_slot_shared_kv(c->slot);
                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             ce.clear();
-#ifdef STRATA_WITH_LOOP
-                            if (req_la.loaded())
-                                sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                    think_before(lead.pos0));
-#endif
-                            return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                            return run_lead();
                         }
                         return false;
                     }
@@ -24788,6 +24860,31 @@ int main(int argc, char** argv) {
                                          "(%.0f ms)\n", used.size(), (long long) lead.n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
                     return true;
+                };
+                // Writers can grow after a joint read, even when the full prompt and clone
+                // originally fit. Recheck on the serving thread before any next piece, never
+                // in the reader thread that runs beside the decode windows.
+                auto prepare_piece = [&](int64_t q, int64_t r, bool ordinary_piece) {
+                    if (!ss.shared_kv || !ss.shared_kv->arena) return true;
+                    auto reclaim = [&](int64_t need) {
+                        const int preferred = admit_slot >= 0 && admit_slot != lent_slot ? admit_slot : -1;
+                        std::string sync_error;
+                        (void) evict_idle_shared_kv(need, lent_slot, preferred, /*ignore_in_main=*/true,
+                                                   /*allow_evict_main=*/false, true, nullptr, reclaim_co_after,
+                                                   clone_admission && co_tried ? &sync_error : nullptr);
+                        if (sync_error.empty()) return true;   // actual allocation still decides capacity
+                        batch_fatal = true;
+                        e = sync_error;
+                        return false;
+                    };
+                    if (!ordinary_piece || (clone_admission && co_tried)) {
+                        return admission.before_piece(co_tried, [&](int64_t& need) {
+                            return shared_kv_main_fits(q, r - q, need);
+                        }, reclaim);
+                    }
+                    const int64_t ps = ss.shared_kv->arena->page_size;
+                    const int64_t need = (r - q + ps - 1) / ps + 1;
+                    return shared_kv_min_free_pages() >= need || reclaim(need);
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
@@ -25257,7 +25354,7 @@ int main(int argc, char** argv) {
                         int64_t q = a0;
                         while (q < b0) {
                             const int64_t r = pyr::piece_end(q, b0, py_piece);
-                            if (!run(q, r)) return false;
+                            if (!prepare_piece(q, r, false) || !run(q, r)) return false;
                             ++py_pieces;
                             q = r;
                             if (q >= b0) break;
@@ -25396,7 +25493,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
-                if (piece <= 0) return run(a0, b0);
+                if (piece <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
                 const bool itl_on = itl_eligible && !pr_on && !planned;
                 int64_t itl_pieces = 0, itl_min_seen = 0;
                 auto piece_for = [&]() -> int64_t {
@@ -25405,14 +25502,7 @@ int main(int argc, char** argv) {
                 for (int64_t q = a0; q < b0;) {
                     const int64_t pc = piece_for();
                     const int64_t r = std::min(b0, q + pc);
-                    if (ss.shared_kv && ss.shared_kv->arena) {
-                        const int64_t ps = ss.shared_kv->arena->page_size;
-                        const int64_t chunk_need = (r - q + ps - 1) / ps + 1;
-                        if (shared_kv_min_free_pages() < chunk_need) {
-                            const int pref_evict = (admit_slot >= 0 && admit_slot != lent_slot) ? admit_slot : -1;
-                            (void) evict_idle_shared_kv(chunk_need, lent_slot, pref_evict, /*ignore_in_main=*/true, /*allow_evict_main=*/false);
-                        }
-                    }
+                    if (!prepare_piece(q, r, true)) return false;
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
@@ -25787,6 +25877,22 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             bool solo_shared_kv_oom = false;
+            // BGEN samples at most one token. Preflight is not a reservation:
+            // another slot can grow before the copy. Hold T and its logits
+            // until the handoff succeeds, before publishing DONE and BADM.
+            int32_t pending_token = -1;
+            std::vector<float> pending_logits;
+            auto emit_token = [&](int32_t token) {
+                if (clone_admission) pending_token = token;
+                else std::printf("T %d\n", (int) token);
+            };
+            auto emit_lp_line = [&](const strata::core::Verifier& v, int t, int32_t token) {
+                static std::vector<float> scratch;
+                auto& row = clone_admission ? pending_logits : scratch;
+                row.resize((size_t) v.vocab());
+                if (!v.copy_logits(t, row.data())) row.clear();
+                if (!clone_admission) print_lp_line(row, token, req_logprobs, req_allowed);
+            };
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             // STRATA_FOLLOW=<file> (token forcing, measurement only, off by default; tools/force_check.py): one line per request in the order the
             // engine decodes them, comma-separated token ids (an empty line: that request is not forced).  The serial decode windows below
@@ -26533,10 +26639,10 @@ int main(int argc, char** argv) {
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
-                        std::printf("T %d\n", (int) outp[(size_t) i]);
+                        emit_token(outp[(size_t) i]);
                         if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
                         if (dump_on) dump_ids.push_back(outp[(size_t) i]);
-                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
+                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
@@ -27343,10 +27449,10 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    emit_token(outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -27824,31 +27930,57 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
-            if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
-                        (long long) produced_n,
-                        (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                        (long long) resume, (long long) req_hits, (long long) req_look,
-                        (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
-                        (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
-            std::fflush(stdout);
+            auto publish_done = [&]() {
+                if (clone_admission && produced_n == 1) {
+                    std::printf("T %d\n", (int) pending_token);
+                    if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
+                }
+                if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+                std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+                            "experts_streamed=%lld\n",
+                            (long long) produced_n,
+                            (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                            (long long) resume, (long long) req_hits, (long long) req_look,
+                            (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
+                            (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
+                            (long long) req_offload, chain_txt, (long long) req_chunk,
+                            (long long) (sp.chain_experts_streamed() - streamed0));
+                std::fflush(stdout);
+            };
+            if (!clone_admission) publish_done();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
-                if (cont && ss.shared_kv && ss.shared_kv->arena && !strata::core::prefix_cow_enabled()) {
+                if (cont && clone_admission) {
                     const int64_t ps = ss.shared_kv->arena->page_size;
+                    std::string sync_error;
                     (void) evict_idle_shared_kv(((int64_t) live.size() + ps - 1) / ps, admit_slot, -1,
-                                                /*ignore_in_main=*/false, /*allow_evict_main=*/false);
+                                                /*ignore_in_main=*/false, /*allow_evict_main=*/false,
+                                                true, nullptr, reclaim_co_after, &sync_error);
+                    if (!sync_error.empty()) {
+                        std::printf("ERR %s\n", sync_error.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
                 }
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     release_slot_shared_kv(admit_slot);
+                    if (clone_admission) {
+                        BSlot& failed = bs[(size_t) admit_slot];
+                        failed.partial = false;
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : failed.checks) ckpt_pool.give(std::move(c));
+                        failed.checks.clear();
+                        std::printf("ERR %s\n", err.empty() ? "batch admission failed" : err.c_str());
+                        std::fflush(stdout);
+                        if (drive.d.failed || cudaPeekAtLastError() != cudaSuccess) return 1;
+                        err.clear();
+                        continue;
+                    }
                     cont = false;
                 }
                 const auto tc1 = Clock::now();
@@ -28013,6 +28145,7 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
+                if (clone_admission) publish_done();
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";

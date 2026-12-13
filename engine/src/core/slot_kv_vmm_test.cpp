@@ -1,5 +1,6 @@
 // src/core/slot_kv_vmm_test.cpp - STRATA_SLOT_KV_ELASTIC 2 MiB VMM chunk sizing & cache-borrow planning (CPU).
 #include "strata/core/slot_kv_vmm.hpp"
+#include "strata/core/co_read.hpp"
 
 #include <cstdio>
 
@@ -15,6 +16,25 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("slot_kv_vmm_test\n");
+    struct Slot { bool active = false, cached = false, co_pending = false, partial = false; };
+    struct Request { int slot; };
+    std::vector<Slot> slots(8);
+    slots[3].active = slots[4].partial = slots[5].cached = slots[6].co_pending = true;
+    const std::vector<Request> requests{{-1}, {8}, {0}, {1}, {1}, {2}, {3}, {4}};
+    const auto followers = co_read_followers(requests, slots, 0);
+    check(followers.size() == 2 && followers[0] == &requests[3] && followers[1] == &requests[5],
+          "co-read selects unique idle followers in order, excluding lead and partial slots");
+    int mapped[] = {0, 0, 4096, 4096, 4096, 4096, 4096, 4096};
+    for (const Request* r : followers) {
+        for (int i = 0; i < (int) slots.size(); ++i)
+            if (slot_kv_reclaimable(slots[i], i, r->slot, &followers)) mapped[i] = 0;
+        check(mapped[2] == 4096, "growth preserves even a not-yet-prepared follower");
+        mapped[r->slot] = 4096;
+        slots[r->slot] = {};
+    }
+    check(mapped[1] && mapped[2], "both followers mapped at launch despite slot resets");
+    check(mapped[3] && mapped[5] && mapped[6] && !mapped[7], "unrelated idle mapping reclaimed, protected slots kept");
+    check(slot_kv_reclaimable<Slot, Request>(slots[1], 1, 2, nullptr), "no reservation leaks after co-read");
     int64_t init = -1;
     check(!slot_kv_elastic_parse(nullptr, init) && init == 0, "unset: off");
     check(!slot_kv_elastic_parse("", init) && init == 0, "empty: off");
