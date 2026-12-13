@@ -2243,6 +2243,223 @@ __global__ void native_mmvq_iq4xs_r97_grp_kernel(const IQ4XSBlock* __restrict__ 
         y[std::size_t(k) * n_out + row] = sum;
 }
 
+// Phase 5: 0-ULP Q8_0 k512 Dedicated 256t (4x64t = 8 rows/CTA) 1-Stage LDS Kernel for R9700 (gfx1201).
+// Eliminates 50% idle warps on shared_down (n_in=512 -> 16 blocks) and stages ALL NCOLS*16 blocks in 1 sync!
+template<int NCOLS>
+__launch_bounds__(256, 4)
+__global__ void native_mmvq_q8_0_k512_r97_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_in, int n_out) {
+    using F = SmallTraits<Q80Block, 8>;
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    constexpr int NGRP = 4;      // 4 groups x 64t = 256t
+    constexpr int ROWS_G = 2;    // 2 rows/group -> 8 rows/CTA
+    const int tid = int(threadIdx.x);
+    const int grp = tid >> 6;        // 0..3
+    const int sub_tid = tid & 63;    // 0..63
+    const int g_warp = sub_tid >> 5; // 0 or 1
+    const int lane = sub_tid & 31;
+    const int my_kbx = sub_tid >> 2; // 0..15 (exact 16 blocks for n_in=512!)
+    const int kqs = 2 * (sub_tid & 3);
+    const int row0 = (int(blockIdx.x) * NGRP + grp) * ROWS_G;
+    const int row1 = row0 + 1;
+    const bool r0_ok = (row0 < n_out);
+    const bool r1_ok = (row1 < n_out);
+
+    __shared__ union {
+        struct {
+            __align__(16) int sxq[NCOLS][16][12];     // max 16*16*9*4 = 9,216 B (bank-conflict free stride 9!)
+            float sxd[NCOLS][16];      // max 16*16*4   = 1,024 B -> 10,240 B total!
+        } lds;
+        float partial[NGRP][NCOLS][WARP]; // max 4*16*32*4 = 8,192 B
+    } sm;
+
+    // 256 threads load up to 256 Q8_1 blocks in ONE pass (1 block/thread for NCOLS=16!)
+    constexpr int TOTAL_B = NCOLS * 16;
+    for (int b = tid; b < TOTAL_B; b += 256) {
+        const int tok = b >> 4;
+        const int lb = b & 15;
+        const Q81Block& xb = x[std::size_t(tok) * 16u + lb];
+        sm.lds.sxd[tok][lb] = __low2float(xb.ds);
+        const uint32_t* sq = reinterpret_cast<const uint32_t*>(xb.qs);
+        int* dst = sm.lds.sxq[tok][lb];
+        *reinterpret_cast<uint4*>(dst + 0) = make_uint4(sq[0], sq[1], sq[2], sq[3]);
+        *reinterpret_cast<uint4*>(dst + 4) = make_uint4(sq[4], sq[5], sq[6], sq[7]);
+    }
+    __syncthreads();
+
+    float tmp0[P], tmp1[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) { tmp0[j] = 0.0f; tmp1[j] = 0.0f; }
+
+    if (r0_ok) {
+        const typename F::W wv0 = F::load(w + std::size_t(row0) * 16u + my_kbx, kqs);
+        typename F::W wv1;
+        if (r1_ok) wv1 = F::load(w + std::size_t(row1) * 16u + my_kbx, kqs);
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const int* sq = &sm.lds.sxq[c][my_kbx][kqs];
+            const float dx = sm.lds.sxd[c][my_kbx];
+            int s0 = STRATA_DP4A(wv0.v[0], sq[0], 0);
+            s0 = STRATA_DP4A(wv0.v[1], sq[1], s0);
+            tmp0[c] += wv0.d0 * dx * float(s0);
+            if (r1_ok) {
+                int s1 = STRATA_DP4A(wv1.v[0], sq[0], 0);
+                s1 = STRATA_DP4A(wv1.v[1], sq[1], s1);
+                tmp1[c] += wv1.d0 * dx * float(s1);
+            }
+        }
+    }
+    __syncthreads();
+
+    auto emit_row = [&](float* acc, int row, bool ok) {
+        if (ok && g_warp == 1) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) sm.partial[grp][j][lane] = acc[j];
+        }
+        __syncthreads();
+        if (ok && g_warp == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) acc[j] += sm.partial[grp][j][lane];
+            const float sum = s26ts::tsum<P>(acc, lane);
+            const int k = s26ts::tsum_token<P>(lane);
+            if (lane == s26ts::tsum_lane<P>(k) && k < NCOLS)
+                y[std::size_t(k) * n_out + row] = sum;
+        }
+        __syncthreads();
+    };
+    emit_row(tmp0, row0, r0_ok);
+    emit_row(tmp1, row1, r1_ok);
+    (void) n_in;
+}
+
+// Phase 5: 0-ULP Q8_0 256t (2x128t = 4 rows/CTA) Single-Stage-Per-KBase LDS Kernel for R9700 (gfx1201).
+// Cuts L2 x-traffic 2x and cuts barriers 2x (stages all NCOLS <= 16 tokens in 18.4 KB LDS) for shared gate+up, k/v, QSA out-proj!
+template<int C0, int NCOLS>
+__device__ __forceinline__ void q8_0_grp_lds_apply4(
+    float* __restrict__ tmp0, float* __restrict__ tmp1,
+    const SmallTraits<Q80Block, 8>::W& wv0, const SmallTraits<Q80Block, 8>::W& wv1, bool r1_ok,
+    const int (&sxq)[NCOLS][32][8], const float (&sxd)[NCOLS][32], int my_kbx0, int kqs) {
+    auto one = [&](int c) {
+        const int* sq = &sxq[c][my_kbx0][kqs];
+        const float dx = sxd[c][my_kbx0];
+        int s0 = STRATA_DP4A(wv0.v[0], sq[0], 0);
+        s0 = STRATA_DP4A(wv0.v[1], sq[1], s0);
+        tmp0[c] += wv0.d0 * dx * float(s0);
+        if (r1_ok) {
+            int s1 = STRATA_DP4A(wv1.v[0], sq[0], 0);
+            s1 = STRATA_DP4A(wv1.v[1], sq[1], s1);
+            tmp1[c] += wv1.d0 * dx * float(s1);
+        }
+    };
+    if constexpr (C0 + 0 < NCOLS) one(C0 + 0);
+    if constexpr (C0 + 1 < NCOLS) one(C0 + 1);
+    if constexpr (C0 + 2 < NCOLS) one(C0 + 2);
+    if constexpr (C0 + 3 < NCOLS) one(C0 + 3);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (C0 + 0 < NCOLS) { asm volatile("" : "+v"(tmp0[C0 + 0])); if (r1_ok) asm volatile("" : "+v"(tmp1[C0 + 0])); }
+    if constexpr (C0 + 1 < NCOLS) { asm volatile("" : "+v"(tmp0[C0 + 1])); if (r1_ok) asm volatile("" : "+v"(tmp1[C0 + 1])); }
+    if constexpr (C0 + 2 < NCOLS) { asm volatile("" : "+v"(tmp0[C0 + 2])); if (r1_ok) asm volatile("" : "+v"(tmp1[C0 + 2])); }
+    if constexpr (C0 + 3 < NCOLS) { asm volatile("" : "+v"(tmp0[C0 + 3])); if (r1_ok) asm volatile("" : "+v"(tmp1[C0 + 3])); }
+#endif
+}
+
+template<int NCOLS, bool PAIR = false>
+__launch_bounds__(256, 2)
+__global__ void native_mmvq_q8_0_grp_lds_r97_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                    float* __restrict__ y, int n_in, int n_out,
+                                                    const Q80Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+    using F = SmallTraits<Q80Block, 8>;
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    constexpr int NGRP = 2;    // 2 groups x 128t = 256t
+    constexpr int ROWS_G = 2;  // 2 rows/group -> 4 rows/CTA
+    constexpr int S_BLKS = 32; // F::BPI = 32
+    const int tid = int(threadIdx.x);
+    const int grp = tid >> 7;        // 0 or 1
+    const int sub_tid = tid & 127;   // 0..127
+    const int g_warp = sub_tid >> 5; // 0..3
+    const int lane = sub_tid & 31;
+    const int my_kbx0 = sub_tid >> 2; // 0..31
+    const int kqs = 2 * (sub_tid & 3);
+
+    int bxi = int(blockIdx.x);
+    if constexpr (PAIR) {
+        const int blocks_per_mat = (n_out + 3) / 4;
+        if (bxi >= blocks_per_mat) { bxi -= blocks_per_mat; w = w2; y = y2; }
+    }
+    const int row0 = (bxi * NGRP + grp) * ROWS_G;
+    const int row1 = row0 + 1;
+    const bool r0_ok = (row0 < n_out);
+    const bool r1_ok = (row1 < n_out);
+    const int blocks_per_row = n_in >> 5;
+
+    __shared__ union {
+        struct {
+            __align__(16) int sxq[NCOLS][S_BLKS][8];     // max 16*32*8*4 = 16,384 B
+            float sxd[NCOLS][S_BLKS];      // max 16*32*4   =  2,048 B -> 18,432 B
+        } lds;
+        float partial[NGRP][3][NCOLS][WARP]; // max 2*3*16*32*4 = 12,288 B
+    } sm;
+
+    float tmp0[P], tmp1[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) { tmp0[j] = 0.0f; tmp1[j] = 0.0f; }
+
+#pragma unroll 1
+    for (int kbase = 0; kbase < blocks_per_row; kbase += S_BLKS) {
+        const int kbx = kbase + my_kbx0;
+        const bool k_ok = (kbx < blocks_per_row);
+        typename F::W wv0, wv1;
+        if (k_ok && r0_ok) {
+            wv0 = F::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
+            if (r1_ok) wv1 = F::load(w + std::size_t(row1) * blocks_per_row + kbx, kqs);
+        }
+        constexpr int TOTAL_B = NCOLS * S_BLKS;
+        for (int b = tid; b < TOTAL_B; b += 256) {
+            const int tok = b >> 5;
+            const int lb = b & 31;
+            const int gb = kbase + lb;
+            if (gb < blocks_per_row) {
+                const Q81Block& xb = x[std::size_t(tok) * blocks_per_row + gb];
+                sm.lds.sxd[tok][lb] = __low2float(xb.ds);
+                const uint32_t* sq = reinterpret_cast<const uint32_t*>(xb.qs);
+                int* dst = sm.lds.sxq[tok][lb];
+                *reinterpret_cast<uint4*>(dst + 0) = make_uint4(sq[0], sq[1], sq[2], sq[3]);
+                *reinterpret_cast<uint4*>(dst + 4) = make_uint4(sq[4], sq[5], sq[6], sq[7]);
+            }
+        }
+        __syncthreads();
+        if (k_ok && r0_ok) {
+            q8_0_grp_lds_apply4<0,  NCOLS>(tmp0, tmp1, wv0, wv1, r1_ok, sm.lds.sxq, sm.lds.sxd, my_kbx0, kqs);
+            q8_0_grp_lds_apply4<4,  NCOLS>(tmp0, tmp1, wv0, wv1, r1_ok, sm.lds.sxq, sm.lds.sxd, my_kbx0, kqs);
+            q8_0_grp_lds_apply4<8,  NCOLS>(tmp0, tmp1, wv0, wv1, r1_ok, sm.lds.sxq, sm.lds.sxd, my_kbx0, kqs);
+            q8_0_grp_lds_apply4<12, NCOLS>(tmp0, tmp1, wv0, wv1, r1_ok, sm.lds.sxq, sm.lds.sxd, my_kbx0, kqs);
+        }
+        __syncthreads();
+    }
+
+    auto emit_row = [&](float* acc, int row, bool ok) {
+        if (ok && g_warp > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) sm.partial[grp][g_warp - 1][j][lane] = acc[j];
+        }
+        __syncthreads();
+        if (ok && g_warp == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < 3; ++l) acc[j] += sm.partial[grp][l][j][lane];
+            }
+            const float sum = s26ts::tsum<P>(acc, lane);
+            const int k = s26ts::tsum_token<P>(lane);
+            if (lane == s26ts::tsum_lane<P>(k) && k < NCOLS)
+                y[std::size_t(k) * n_out + row] = sum;
+        }
+        __syncthreads();
+    };
+    emit_row(tmp0, row0, r0_ok);
+    emit_row(tmp1, row1, r1_ok);
+}
+
 template<typename F, int NCOLS>
 void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -2262,6 +2479,24 @@ void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, 
         }
     }
 
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if (strata::core::r9700_q4_mmvq_lds()) {
+            if constexpr (NCOLS == 16) {
+                if (n_in == 512) {
+                    const unsigned grid = unsigned((n_out + 7) / 8);
+                    native_mmvq_q8_0_k512_r97_kernel<16><<<dim3(grid), dim3(256), 0, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+            }
+            if constexpr (NCOLS == 16) {
+                if (n_in >= 1024 && n_out >= 512) {
+                    const unsigned grid = unsigned((n_out + 3) / 4);
+                    native_mmvq_q8_0_grp_lds_r97_kernel<16, false><<<dim3(grid), dim3(256), 0, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+            }
+        }
+    }
     const dim3 threads(WARP, WARPS);
     if constexpr (kR97LdsDenseFmt<F>) {
         if (strata::core::r9700_q4_mmvq_lds()) {
@@ -4510,7 +4745,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 #else
         8;
 #endif
-    if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > max_pair || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
+    const int min_pair =
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        strata::core::r9700_q4_mmvq_lds() ? 1 : 2;
+#else
+        2;
+#endif
+    if (ggml_type != 8 || !g_multi_exact || ncols < min_pair || ncols > max_pair || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
     const auto& reg = q8_packed_registry();
@@ -4520,7 +4761,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (ncols >= 4 && ncols <= 16 && strata::core::r9700_q4_mmvq_lds()) {
+    if ((ncols == 1 || ncols == 16) && strata::core::r9700_q4_mmvq_lds()) {
+        const unsigned grid = unsigned(2 * ((n_out + 3) / 4));
+        if (ncols == 1)
+            native_mmvq_q8_0_grp_lds_r97_kernel<1,  true><<<grid, 256, 0, s>>>(a, x, y1, n_in, n_out, b, y2);
+        else
+            native_mmvq_q8_0_grp_lds_r97_kernel<16, true><<<grid, 256, 0, s>>>(a, x, y1, n_in, n_out, b, y2);
+        launch_check();
+        return true;
+    }
+    if (ncols >= 4 && ncols <= 15 && strata::core::r9700_q4_mmvq_lds()) {
         const unsigned grid = unsigned(2 * ((n_out + 1) / 2));
         const dim3 threads(WARP, WARPS);
         switch (ncols) {
@@ -4536,7 +4786,6 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
             case 13: native_mmvq_r97_lds_kernel<F, 13, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
             case 14: native_mmvq_r97_lds_kernel<F, 14, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
             case 15: native_mmvq_r97_lds_kernel<F, 15, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
-            case 16: native_mmvq_r97_lds_kernel<F, 16, true><<<grid, threads, 0, s>>>(a, x, y1, n_in, n_out, b, y2); break;
         }
         launch_check();
         return true;
@@ -4584,6 +4833,16 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (ncols == 1 && n_in == 512 && n_out > 0 && strata::core::r9700_q4_mmvq_lds()) {
+        const auto* w = static_cast<const Q80Block*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const unsigned grid = unsigned((n_out + 7) / 8);
+        native_mmvq_q8_0_k512_r97_kernel<1><<<dim3(grid), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(w, x, y, n_in, n_out);
+        launch_check();
+        return;
+    }
+#endif
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 

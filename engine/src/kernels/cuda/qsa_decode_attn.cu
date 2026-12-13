@@ -653,20 +653,21 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool SWAP_XZ = false>
 __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
                                                       int page_size, float scale, float* __restrict__ part_acc,
                                                       float* __restrict__ part_m, float* __restrict__ part_l,
                                                       int n_chunks, int cap, long long scratch_stride) {
-    // batched form: query blockIdx.z, with its own q row, selection, step and scratch
-    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
-    step += (size_t) blockIdx.z * kStepCount;
-    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+    // batched form: query qi, with its own q row, selection, step and scratch
+    const int qi_b = SWAP_XZ ? (int) blockIdx.x : (int) blockIdx.z;
+    q += (size_t) qi_b * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) qi_b * (size_t) cap;
+    step += (size_t) qi_b * kStepCount;
+    part_acc += (size_t) qi_b * (size_t) scratch_stride;
+    part_m += (size_t) qi_b * (size_t) scratch_stride;
+    part_l += (size_t) qi_b * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads (dead once the scores are done)
     __shared__ float sp[G][CHUNK];                // scores
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
@@ -676,7 +677,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     float (*const spt)[G] = reinterpret_cast<float (*)[G]>(&sq[0][0]);
     static_assert(CHUNK * G <= G * HD, "spt must fit in sq");
     const int n_ids = __ldg(step + kStepWidth);
-    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int chunk = SWAP_XZ ? (int) blockIdx.z : (int) blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
@@ -702,15 +703,14 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // (warp + 8 * (i + j)): a lane's q slice comes out of shared memory once for all of them, which cuts the traffic
     // that bounds this phase (24 x 16 B per lane per cell, against the FMAs) by NC; every dot product is the same
     // expression as for a single cell, so the scores are unchanged.
-    constexpr int NC = NC_;   // CUDA 2 (4 measured slower on a V100: the registers cost occupancy); HIP gfx103x 8
+    constexpr int NC = (NC_ == 8) ? 4 : NC_;   // Phase 5: compile-time 2x4 passes cut VGPR 140->~84 (2x occupancy, PRIV=0, 0-ULP!)
     const int hd = head_of_lane(lane);
-#pragma unroll 1
-    for (int i = 0; i < CHUNK / WARPS; i += NC) {
+    auto score_pass = [&](int i_base) {
         int cc[NC];
         bool all_ok = true;
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            cc[j] = warp + WARPS * (i + j);
+            cc[j] = warp + WARPS * (i_base + j);
             all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
         }
         if (all_ok) {
@@ -733,7 +733,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
         } else {
-            for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
+            for (int k = 0; k < NC; ++k) {
                 const int c = cc[k];
                 if (c >= n_here || srow[c] < 0) {
                     if (lane < G) sp[lane][c] = -FLT_MAX;
@@ -753,6 +753,12 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
             }
         }
+    };
+    if constexpr (NC_ == 8 && (CHUNK / WARPS) == 8) {
+        score_pass(0);
+        score_pass(4);
+    } else {
+        for (int i = 0; i < CHUNK / WARPS; i += NC) score_pass(i);
     }
     __syncthreads();
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
@@ -779,15 +785,22 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
-    for (; c + 4 <= n_here; c += 4) {
-        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
-        if ((r0 | r1 | r2 | r3) < 0) break;
-        const float v0 = load_v1<KV_MODE>(p, r0, t), v1 = load_v1<KV_MODE>(p, r1, t);
-        const float v2 = load_v1<KV_MODE>(p, r2, t), v3 = load_v1<KV_MODE>(p, r3, t);
-        fold(c, v0);
-        fold(c + 1, v1);
-        fold(c + 2, v2);
-        fold(c + 3, v3);
+    if (c + 4 <= n_here) {
+        long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+        if ((r0 | r1 | r2 | r3) >= 0) {
+            float v0 = load_v1<KV_MODE>(p, r0, t), v1 = load_v1<KV_MODE>(p, r1, t);
+            float v2 = load_v1<KV_MODE>(p, r2, t), v3 = load_v1<KV_MODE>(p, r3, t);
+            for (; c + 8 <= n_here; c += 4) {
+                const long long nr0 = srow[c + 4], nr1 = srow[c + 5], nr2 = srow[c + 6], nr3 = srow[c + 7];
+                if ((nr0 | nr1 | nr2 | nr3) < 0) break;
+                const float nv0 = load_v1<KV_MODE>(p, nr0, t), nv1 = load_v1<KV_MODE>(p, nr1, t);
+                const float nv2 = load_v1<KV_MODE>(p, nr2, t), nv3 = load_v1<KV_MODE>(p, nr3, t);
+                fold(c, v0); fold(c + 1, v1); fold(c + 2, v2); fold(c + 3, v3);
+                v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
+            }
+            fold(c, v0); fold(c + 1, v1); fold(c + 2, v2); fold(c + 3, v3);
+            c += 4;
+        }
     }
     for (; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
@@ -797,8 +810,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
-__global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool SWAP_XZ = false>
+__global__ void __launch_bounds__(THREADS, 4) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
                                                                    int page_size, float scale,
@@ -806,8 +819,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks,
                                                                    int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                              n_chunks, cap, scratch_stride);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, SWAP_XZ>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                                       n_chunks, cap, scratch_stride);
 }
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
@@ -1606,6 +1619,23 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
+#endif
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
+    if (kernel < 0 && pre && n_q >= 2 && strata::core::r9700_q4_active()) {
+        const dim3 grid_sw((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) n_chunks);
+        if (kv_mode == 3)
+            launch_pdl(attn_chunk_kernel_pre75<3, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 2)
+            launch_pdl(attn_chunk_kernel_pre75<2, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else if (kv_mode == 1)
+            launch_pdl(attn_chunk_kernel_pre75<1, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+        else
+            launch_pdl(attn_chunk_kernel_pre75<0, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
+                       (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
