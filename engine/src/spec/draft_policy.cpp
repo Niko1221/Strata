@@ -679,6 +679,12 @@ void DraftPolicy::reset_learning() {
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    // A shared batch window has no per-slot time. Count its lookup once, just
+    // like a committed proposal, without adding a sample to the cost model.
+    if (lookup && round_ms == 0.0 && !fixed_) {
+        observe_committed(lookup, t, accepted, match);
+        return;
+    }
     t = std::clamp(t, 1, kMaxT);
     if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
     if (calib_on_ && round_ms > 0) calib_add(bk_, t, round_ms, busy_age_);

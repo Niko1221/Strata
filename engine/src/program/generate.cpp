@@ -19839,7 +19839,9 @@ int main(int argc, char** argv) {
                         if (gate_ok) {
                             batch_sfx_policy.set_context(q.p);
                             const int t_df2 = 1 + (q.draft_ready ? df2_snapped : std::min(df2_max, (int) strata::core::Dflash2Drafter::kDrafts));
-                            const strata::spec::DraftPolicy::Pick pk = batch_sfx_policy.choose(t_df2, sfx_n, sfx_m);
+                            // Probe only up to a width we can actually observe after row snapping.
+                            const int lookup_k = snap_slot_extra(sfx_n, max_sfx);
+                            const strata::spec::DraftPolicy::Pick pk = batch_sfx_policy.choose(t_df2, lookup_k, sfx_m);
                             if (pk.lookup && pk.t >= 2) {
                                 sfx_pick_extra = snap_slot_extra(std::min(sfx_n, pk.t - 1), max_sfx);
                                 take_sfx = sfx_pick_extra >= 1;
@@ -20312,9 +20314,9 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (batch_df2 && sl.active && (df2_backoff || sl.df2_skipped)) {
+                if (batch_df2 && sl.active && !strata::program::batch_groups::df2_collect_taps(
+                        df2_backoff, sl.df2_skipped, *slot_df2[(size_t) b])) {
                     sl.draft_ready = false;
-                    sl.df2_skipped = true;
                 } else if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
