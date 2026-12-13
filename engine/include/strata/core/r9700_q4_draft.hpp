@@ -98,20 +98,22 @@ struct R9700LinearDinkelbach {
 
     R9700LinearDinkelbach() { reset(); }
 
-    // Calibrated directly to Phase-3 R9700 verifier curves (#1126) + ~1.24 ms DFlash2 draft.
+    // Calibrated directly to Phase-4 R9700 verifier curves (#1132) + ~1.25 ms DFlash2 draft.
+    // Phase-4 Q4=1: T4=12.12, T8=15.10, T12=16.63, T16=18.97 ms (+1.25ms draft -> 13.4..20.2 ms)
     static constexpr double kPriorFast[kMaxN + 1] = {
-        13.4, 13.41, 12.90, 13.31, 13.72, 14.32, 14.93, 15.83, 16.73,
-        17.11, 17.49, 17.87, 18.25, 18.85, 19.45, 20.05, 20.65,
-        // T=17..32 runs 2x16 verifier tiling (+~8ms step at T=17, refined online via observe())
-        28.50, 29.00, 29.50, 30.00, 30.50, 31.00, 31.50, 32.00,
-        32.50, 33.00, 33.50, 34.00, 34.50, 35.00, 35.50, 36.00
+        12.0, 12.10, 12.50, 12.95, 13.37, 14.12, 14.87, 15.61, 16.35,
+        16.73, 17.12, 17.50, 17.88, 18.47, 19.05, 19.64, 20.22,
+        // T=17..32 runs 2x16 verifier tiling (+~6.0ms step at T=17, refined online via observe())
+        26.30, 26.80, 27.30, 27.80, 28.30, 28.80, 29.30, 29.80,
+        30.30, 30.80, 31.30, 31.80, 32.30, 32.80, 33.30, 33.80
     };
+    // Phase-4 EXACT=1: T4=13.61, T8=17.93, T12=20.95, T16=25.69 ms (+1.25ms draft -> 14.9..26.9 ms)
     static constexpr double kPriorExact[kMaxN + 1] = {
-        13.9, 13.98, 13.30, 14.22, 15.14, 16.48, 17.82, 19.22, 20.63,
-        21.49, 22.34, 23.20, 24.06, 25.53, 27.00, 28.48, 29.95,
-        // T=17..32 runs 2x16 exact tiling (+~7ms step at T=17, refined online via observe())
-        36.50, 37.50, 38.50, 39.50, 40.50, 41.50, 42.50, 43.50,
-        44.50, 45.50, 46.50, 47.50, 48.50, 49.50, 50.50, 51.50
+        13.2, 13.30, 13.80, 14.35, 14.86, 15.94, 17.02, 18.10, 19.18,
+        19.94, 20.69, 21.45, 22.20, 23.39, 24.57, 25.76, 26.94,
+        // T=17..32 runs 2x16 exact tiling (+~7.5ms step at T=17, refined online via observe())
+        34.50, 35.30, 36.10, 36.90, 37.70, 38.50, 39.30, 40.10,
+        40.90, 41.70, 42.50, 43.30, 44.10, 44.90, 45.70, 46.50
     };
 
     static inline double prior_of(int t) {
