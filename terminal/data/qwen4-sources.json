@@ -3,7 +3,7 @@
  "released": true,
  "sources": [
   {"kind": "http", "site": "huggingface", "base": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"},
-  {"kind": "http", "site": "modelscope.ai", "base": "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"},
-  {"kind": "http", "site": "modelscope.cn", "base": "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"}
+  {"kind": "http", "site": "modelscope.cn", "base": "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"},
+  {"kind": "http", "site": "modelscope.ai", "base": "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"}
  ]
 }

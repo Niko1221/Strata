@@ -37,7 +37,8 @@ from strata_control import qwen4_family as F  # noqa: E402
 MB = 1_000_000
 NAME = F.VISION_FILE
 BIG = 1 << 30                                         # a file big enough to be measured
-SITES = ("huggingface", "modelscope.ai", "modelscope.cn")
+SITES = ("huggingface", "modelscope.ai", "modelscope.cn")          # the order of the FAKE hosts below (the rules of arrange / measure do not care which site is listed second)
+SHIPPED = ("huggingface", "modelscope.cn", "modelscope.ai")        # the listed order of data/qwen4-sources.json: .cn answered everywhere (8 to 110 MB/s), .ai returned nothing in 2 of 5 places: the last resort
 
 
 def tagged(a, b, c, extra=()):
@@ -94,18 +95,28 @@ class Shipped(unittest.TestCase):
         self.assertIs(data["released"], True)
         self.assertEqual([(s["site"], s["base"]) for s in data["sources"]], [
             ("huggingface", "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"),
-            ("modelscope.ai", "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"),
-            ("modelscope.cn", "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master")])
+            ("modelscope.cn", "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"),
+            ("modelscope.ai", "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master")])
         text = json.dumps(data["sources"]).lower()
         for word in ("token", "authorization", "api_key", "apikey", "secret", "password", "r2", "bearer", "?"):
             self.assertNotIn(word, text.replace("strata-engine", ""))           # public repos: no key, no credential, no signed link, never the internal bucket
-        self.assertEqual([s["site"] for s in F.sources(env={}, cfg={})], list(SITES))        # the tag survives normalisation
+        self.assertEqual([s["site"] for s in F.sources(env={}, cfg={})], list(SHIPPED))        # the tag survives normalisation
+
+    def test_nothing_measured_the_shipped_order_is_huggingface_then_cn_then_ai(self):
+        """Owner 12-13: modelscope.cn answered from everywhere, modelscope.ai did not: with no measurement (an explicit Hugging Face choice, an offline PC, every probe silent) the order is HF, .cn, .ai."""
+        srcs = F.sources(env={}, cfg={})
+        names = lambda ordered: [s["site"] for s in ordered]          # noqa: E731
+        self.assertEqual(names(DS.arrange(srcs, "huggingface")), list(SHIPPED))
+        self.assertEqual(names(DS.arrange(srcs, "auto", {})), list(SHIPPED))
+        self.assertEqual(names(DS.arrange(srcs, "modelscope", {})), ["modelscope.cn", "modelscope.ai", "huggingface"])
+        self.assertEqual(names(DS.arrange(srcs, "auto", {"huggingface": 40e6, "modelscope.cn": None, "modelscope.ai": None})), list(SHIPPED))
+        self.assertEqual(names(DS.arrange(srcs, "auto", {"huggingface": 40e6, "modelscope.ai": 3e6, "modelscope.cn": 1e6}))[0], "huggingface")
 
     def test_the_same_file_name_at_every_host_the_tokenizer_in_its_folder(self):
         urls = [u for s in F.sources(env={}, cfg={}) for u in F.urls_for("Qwen4-35B-A3B-Compact.strata", s)]
         self.assertEqual([u.rsplit("/", 1)[1] for u in urls], ["Qwen4-35B-A3B-Compact-v3.strata"] * 3)
-        self.assertEqual(urls[1], "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master/Qwen4-35B-A3B-Compact-v3.strata")
-        self.assertEqual(urls[2], "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master/Qwen4-35B-A3B-Compact-v3.strata")
+        self.assertEqual(urls[1], "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master/Qwen4-35B-A3B-Compact-v3.strata")
+        self.assertEqual(urls[2], "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master/Qwen4-35B-A3B-Compact-v3.strata")
         tok = [u for s in F.sources(env={}, cfg={}) for u in F.urls_for("tokenizer.json", s, F.TOKENIZER_DIR)]
         self.assertEqual([u.split("/resolve/")[1] for u in tok], ["main/tokenizer/tokenizer.json", "master/tokenizer/tokenizer.json", "master/tokenizer/tokenizer.json"])
 

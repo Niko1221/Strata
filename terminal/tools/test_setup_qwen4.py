@@ -126,8 +126,8 @@ class Offered(unittest.TestCase):
         data = json.loads(qwen4_family.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["released"], True)                                # 0.2.26: the file in the repository is released
         self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main",
-                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
-                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])      # W1-12: ModelScope holds the same files
+                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
+                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])      # W1-12: ModelScope holds the same files
         self.assertNotIn("r2", json.dumps(data["sources"]).lower())      # R2 is internal only
 
     def test_a_source_show_or_a_whole_file_offers_it(self):

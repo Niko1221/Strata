@@ -80,8 +80,8 @@ class Sources(unittest.TestCase):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["released"], True)                                      # 0.2.26: the file in the repository is released
         self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main",          # 0.2.31: ModelScope holds every file too (W1-12)
-                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
-                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])
+                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
+                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])
         for s in data["sources"]:                                                   # never the internal bucket
             self.assertTrue(s["base"].startswith(("https://huggingface.co/", "https://www.modelscope.ai/", "https://www.modelscope.cn/")))
             self.assertNotIn("r2", s["base"].lower().replace("strata-engine", ""))
