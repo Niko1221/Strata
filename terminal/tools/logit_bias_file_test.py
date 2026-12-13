@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+from threading import Timer
 
 
 def main():
@@ -57,6 +58,9 @@ def main():
             stdout=subprocess.PIPE, stderr=log, text=True, errors="replace"
         ) as engine:
             seen = []
+            # A blocked read on a Windows pipe must also have a deadline.
+            deadline = Timer(300, engine.kill)
+            deadline.start()
             try:
                 for line in engine.stdout:
                     if line.startswith("READY "):
@@ -69,8 +73,11 @@ def main():
                         seen.append(" ".join(line.split()[:3]))
                         break
             finally:
-                if engine.poll() is None:
-                    engine.communicate("QUIT\n", timeout=30)
+                try:
+                    if engine.poll() is None:
+                        engine.communicate("QUIT\n")
+                finally:
+                    deadline.cancel()
             assert engine.returncode == 0 and seen == ["T 42", "BADM 0 1", "BT 0 42", "BDONE 0 2"], seen
 
         # The CLI must override the now-missing environment file. A rejected request must not poison the next.
