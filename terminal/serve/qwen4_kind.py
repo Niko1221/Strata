@@ -64,15 +64,18 @@ def parse_features(text: str) -> dict:
     return {}
 
 
-def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
-    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
-    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
+def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0, *, extra_args: tuple[str, ...] = ()) -> dict | None:
+    """What the standalone engine says it can do: `exe --features` (no model, no card).
+
+    Extra arguments ask the same parser whether it accepts an option before starting Serve.
+    An unavailable or incompatible engine returns None. Results are cached per program and argument tuple.
+    """
     import subprocess
     if not exe or not Path(str(exe)).is_file():
         return None
     try:
         st = Path(str(exe)).stat()
-        key = (str(exe), st.st_mtime_ns, st.st_size)
+        key = (str(exe), st.st_mtime_ns, st.st_size, extra_args)
     except OSError:
         return None
     if key in _FEATURES:
@@ -84,7 +87,7 @@ def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) ->
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        done = subprocess.run([str(exe), *extra_args, "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         found = parse_features(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         found = None
@@ -616,6 +619,15 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
              or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)
              or (k in qwen4_family.STRATA_DFLASH2_FLAGS and df2_cap is True)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
+    if _is_windows() and str(cfg.get("backend") or "").lower() == "hip" and "--ple-io" in args and _windows_gfx12(cfg):
+        ple_idx = len(args) - 1 - args[::-1].index("--ple-io")
+        ple_val = args[ple_idx + 1] if ple_idx + 1 < len(args) else None
+        if ple_val in ("direct", "mmap"):
+            feats = features(_resolve_exe_path(exe, cfg), cfg, extra_args=("--ple-io", ple_val))
+            if feats and feats.get("serve") == "1":
+                known["--ple-io"] = 1
+            else:
+                dropped.append("--ple-io")
     if str(cfg.get("backend") or "").lower() == "sycl":                  # Intel Arc: the .strata port takes none of the flags it lacks (qwen4_family.INTEL_TIER_WITHHELD_FLAGS)
         known = {k: v for k, v in known.items() if k not in qwen4_family.INTEL_TIER_WITHHELD_FLAGS}
     while i < len(args):

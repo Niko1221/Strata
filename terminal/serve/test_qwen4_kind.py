@@ -485,6 +485,35 @@ class StrataServe(unittest.TestCase):
         K.refuse(other, {"logprobs": True, "top_logprobs": 2})                       # not this engine: the others' own rules apply
 
 
+class PleIo(unittest.TestCase):
+    """Windows HIP RDNA4 `--ple-io direct|mmap`: forwarded once only when `--features` with that value returns serve=1."""
+
+    BASE = ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q8_0.gguf", "--max-ctx", "65536"]
+    CFG = {"backend": "hip", "args": [*BASE, "--ple-io", "direct"], "user_args": ["--ple-io", "mmap"]}
+
+    def start(self, cfg=None, *, windows=True, gfx12=True, features=None):
+        with mock.patch.object(K, "_is_windows", return_value=windows), mock.patch.object(K, "_windows_gfx12", return_value=gfx12):
+            with mock.patch.object(K, "_resolve_exe_path", return_value=EXE), mock.patch.object(K, "features", return_value=features) as feat:
+                return K.strata_engine_args(cfg or self.CFG, EXE, announce=False), feat
+
+    def test_windows_hip_rdna4_forwards_effective_ple_io_only_when_served(self):
+        args, feat = self.start(features={"serve": "1"})
+        self.assertEqual(args.count("--ple-io"), 1)
+        self.assertEqual(args[args.index("--ple-io") + 1], "mmap")
+        feat.assert_called_once_with(EXE, self.CFG, extra_args=("--ple-io", "mmap"))
+        rejected, feat_rej = self.start(features=None)
+        self.assertNotIn("--ple-io", rejected)
+        feat_rej.assert_called_once_with(EXE, self.CFG, extra_args=("--ple-io", "mmap"))
+
+    def test_omitted_or_other_platform_skips_ple_io(self):
+        omitted, feat = self.start({"backend": "hip", "args": list(self.BASE)}, features={"serve": "1"})
+        self.assertNotIn("--ple-io", omitted)
+        feat.assert_not_called()
+        for name, win, gfx12 in (("linux", False, True), ("other-arch", True, False)):
+            args, _ = self.start(windows=win, gfx12=gfx12, features={"serve": "1"})
+            self.assertNotIn("--ple-io", args, name)
+
+
 class WddmReserve(unittest.TestCase):
     """ELASTIC's RTX 5070 run: the engine's default reserve of 640 MB lets the display driver page when another app takes about 1.4 GB (prompt reading 3.5 s -> 29-44 s).  On a Windows display card
     (WDDM) the .strata builds start with `--vram-reserve 1536` (MB, the engine's existing flag); Linux, a Mac and a TCC / headless card keep the engine's default."""
