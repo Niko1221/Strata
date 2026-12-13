@@ -23,6 +23,8 @@ UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q
 UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 and 0.2.30 apps name (UD-Q4_K_M: app 0.2.31, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
+UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
+UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
@@ -50,11 +52,12 @@ def engine(version):
 
 class Rows(unittest.TestCase):
     def test_the_builds_are_appended_after_the_six_and_nothing_before_them_moved(self):
-        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL)
-        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL)
+        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS)
+        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS)
+        self.assertEqual(F.UKIS_BUILDS, UKIS)
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL)
+        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
 
     def test_every_row_is_pinned(self):
@@ -154,7 +157,7 @@ class Offering(unittest.TestCase):
         for version in (None, "0.1.76", "0.1.76.1", "0.2.0"):
             with engine(version):
                 for be in ("cuda", "hip", None):
-                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL, (version, be))
+                    self.assertEqual(F.offered_builds(be), F.BUILDS + UD + GSQ_OLD + ABL + UKIS_OLD, (version, be))
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", be))
 
     def test_the_released_engines_do_not_have_the_kernels_so_the_builds_are_hidden_and_the_rest_is_what_it_was(self):
@@ -173,30 +176,30 @@ class Offering(unittest.TestCase):
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
         with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL)
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
     def test_the_abliterated_builds_need_app_0_2_31(self):
-        """#9579 (W1-11): SC117's two abliterated builds are in the app's tables from 0.2.31; the 0.2.29 / 0.2.30 apps are not shown them (they would not know the names), the Terminal (no app) and a new app are."""
+        """#9579 / #9455 (W1-11): SC117's two abliterated builds and UkisAI's four Swift builds are in the app's tables from 0.2.31; the 0.2.29 / 0.2.30 apps are not shown them (they would not know the names), the Terminal (no app) and a new app are."""
         with engine(None):
             for app in ("0.2.29", "0.2.30", "0.2.30.9", "x.y.z"):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
-                    for b in ABL:
+                    for b in ABL + UKIS_OLD:
                         for be in ("cuda", "hip", "sycl"):
                             want = "GSQ-RCO builds need Strata app 0.2.29 or newer" if app == "x.y.z" else F.GGUF_QUANTS[b]["title"] + " needs Strata app 0.2.31 or newer"          # an unreadable version fails the older gate first
                             self.assertEqual(F.gsq_hidden(b, be), want, (app, b, be))
-                    self.assertFalse(set(ABL) & set(F.offered_builds("cuda")), app)
+                    self.assertFalse(set(ABL + UKIS) & set(F.offered_builds("cuda")), app)
                     self.assertEqual(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "cuda") is None, app != "x.y.z", app)          # ISTA's own are as they were (app 0.2.29)
             for app in ("0.2.31", "0.2.31.1", "0.3.0", None):
                 with mock.patch.dict("os.environ", {} if app is None else {"STRATA_APP_VERSION": app}):
                     if app is None:
                         os.environ.pop("STRATA_APP_VERSION", None)
-                    for b in ABL:
+                    for b in ABL + UKIS_OLD:
                         for be in ("cuda", "hip", "sycl"):
                             self.assertIsNone(F.gsq_hidden(b, be), (app, b, be))
                         self.assertIn("not offered on a Mac", F.gsq_hidden(b, "metal"))
-                    self.assertTrue(set(ABL) <= set(F.offered_builds("cuda")), app)
+                    self.assertTrue(set(ABL + UKIS_OLD) <= set(F.offered_builds("cuda")), app)
 
     def test_the_0_2_28_app_does_not_get_them_the_terminal_and_the_next_app_do(self):
         """0.1.76 ships to the 0.2.28 app (owner 12-07: GSQ-RCO through the Terminal now, in the app with the next app release); STRATA_APP_VERSION is what the desktop shell passes."""
@@ -212,7 +215,7 @@ class Offering(unittest.TestCase):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
                     old = app.strip().startswith(("0.2.29", "0.2.30"))          # the 0.2.29 and 0.2.30 apps' tables name neither UD-Q4_K_M nor the abliterated builds (0.2.31)
-                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL), app)
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL + UKIS_OLD), app)
             with mock.patch.dict("os.environ", {}):
                 os.environ.pop("STRATA_APP_VERSION", None)
                 self.assertIsNone(F.app_too_old("gsq_rco"))
@@ -511,8 +514,8 @@ class Notices(unittest.TestCase):
             self.assertFalse(any("not offered" in n.text for n in S._check_qwen4_gguf(s, vram_gb=24.0, ram_gb=64.0, vendor="nvidia")))
 
 
-WITH_COST = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ2_S-abliterated")                # the rows with "run_env": STRATA_SPEC_COST=1 was positive on both (R9700 and RTX 5090) and mixed on IQ3_XXS
-WITHOUT_COST = UD + ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated")
+WITH_COST = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ2_S-abliterated", "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-IQ3_S")                # the rows with "run_env": STRATA_SPEC_COST=1 was positive on both (R9700 and RTX 5090) and mixed on IQ3_XXS
+WITHOUT_COST = UD + ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS")
 
 
 class RunEnv(unittest.TestCase):
