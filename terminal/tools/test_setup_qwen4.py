@@ -658,7 +658,9 @@ class GgufBuild(unittest.TestCase):
                 rt = Path(w["cfg"][qwen4_family.MTP_CONFIG_KEY])
                 self.assertEqual(rt.name, "rt")
                 conv = next(c for c in ran if c[1].endswith("qwen4_mtp_strata_to_gguf.py"))
-                self.assertEqual(conv[conv.index("--out") + 1], str(rt.parent / qwen4_family.METAL_MTP_GGUF))                  # the GGUF beside the rt folder
+                staged = Path(conv[conv.index("--out") + 1])
+                self.assertEqual(staged.parent, rt.parent)
+                self.assertNotEqual(staged.name, qwen4_family.METAL_MTP_GGUF)
                 self.assertEqual(conv[conv.index("--strata") + 1], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE))   # made from the .strata that stays where it is
                 self.assertEqual(w["cfg"][qwen4_family.MTP_SPEC_CONFIG_KEY], 3)
                 self.assertFalse(any("Draft layer not downloaded" in s for s in says))
@@ -1549,6 +1551,39 @@ class StandaloneMtpSidecar(unittest.TestCase):
                             Install().run_install(model="Balanced", backend=backend, mtp_sidecar=str(custom), mtp="on", previous=previous)
                         self.assertIn(str(custom), fail.call_args.args[0])
                     refresh.assert_not_called()
+
+    def test_metal_gguf_sidecar_failed_switch_preserves_cached_source(self):
+        with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd"), \
+                mock.patch.object(setup, "qwen4_metal_tool", return_value="convert.py"):
+            root = Path(sd)
+            a, b = root / "a.strata", root / "b.strata"
+            a.write_bytes(b"A")
+            mdir = root / "mtp"
+            gguf = mdir / qwen4_family.METAL_MTP_GGUF
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+
+            def prepare(path):
+                return setup.qwen4_gguf_metal_mtp(ns(), root, root, False, None, [], False, strata_override=path)
+
+            def convert(cmd):
+                src = Path(cmd[cmd.index("--strata") + 1])
+                out = Path(cmd[cmd.index("--out") + 1])
+                out.write_bytes(src.read_bytes())
+                if src == b and out.stat().st_size:
+                    raise OSError("failed after writing B")
+
+            with mock.patch.object(setup, "run", side_effect=convert) as run:
+                self.assertEqual(prepare(a), mdir / "rt")
+                for data in (b"B", b""):
+                    with self.subTest(data=data):
+                        b.write_bytes(data)
+                        with self.assertRaises(SystemExit):
+                            prepare(b)
+                        self.assertEqual(prepare(a), mdir / "rt")
+                        self.assertEqual(gguf.read_bytes(), b"A")
+                        self.assertEqual(marker.read_text(encoding="utf-8"), str(a))
+                        self.assertEqual(set(mdir.iterdir()), {gguf, marker, mdir / "rt"})
+                self.assertEqual(run.call_count, 3)
 
     def test_metal_gguf_sidecar_conversion_failure(self):
         with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd", side_effect=OSError("conversion failed")), \

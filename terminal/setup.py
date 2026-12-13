@@ -59,6 +59,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -12382,8 +12383,18 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
             qwen4_ensure_zstd()
             mdir.mkdir(parents=True, exist_ok=True)
             say("  Converting the draft layer ...")
-            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(strata), "--out", str(gguf)])
-            source.write_text(str(strata), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(dir=mdir, suffix=".gguf", delete=False) as tmp:
+                staged = Path(tmp.name)
+            try:
+                run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(strata), "--out", str(staged)])
+                if not qwen4_fresh(staged):
+                    raise OSError("draft layer conversion did not produce a nonempty GGUF")
+                # A failed conversion leaves the old pair intact. Never label new bytes with the old source.
+                source.unlink(missing_ok=True)
+                atomic.replace(staged, gguf)
+                atomic.write_text(source, str(strata))
+            finally:
+                staged.unlink(missing_ok=True)
         rt.mkdir(parents=True, exist_ok=True)
         vocab = ROOT / "data" / "draft_vocab.bin"
         if vocab.is_file() and not (rt / vocab.name).is_file():
