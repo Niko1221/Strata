@@ -112,7 +112,7 @@ inline float r9700_draft_env_sub_float(const char* name, float def_val) {
 }
 
 // Per-feature R9700 lossless drafter sub-switches (all gated behind STRATA_R9700_Q4=1 + R9700 card guard)
-inline int  r9700_mtp_bits(int dev)       { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_BITS", 4) : 32; }
+inline int  r9700_mtp_bits(int dev)       { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_BITS", 8) : 32; }
 inline bool r9700_mtp_head_q4(int dev)    { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_HEAD_Q4", true); }
 inline int  r9700_mtp_vocab(int dev)      { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_VOCAB", 65536) : 0; }
 inline bool r9700_mtp_graph_on(int dev)   { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_GRAPH", true); }
