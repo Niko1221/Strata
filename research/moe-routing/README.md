@@ -14,7 +14,9 @@ variant takes sixteen and divides by the sum of the first eight. The
 shared expert stays unchanged. See the [host patch](design-host/README.md)
 and [CUDA checks](design-device/README.md) for the pinned source and flags.
 The isolated router passed on an RTX 3080 (SM 86) and an RTX 5060 Ti
-(SM 120a). This checks selection and weights only.
+(SM 120a). [Separate CUDA checks](design-device/COMBINE.md) verified
+synthetic sums including rank 16 on both cards. Each child process has
+a [recorded response](design-device/probe-results.json).
 The [analysis of the public totals](public-audit/REPORT-ja.md)
 explains why paired answers, token counts and times are needed.
 

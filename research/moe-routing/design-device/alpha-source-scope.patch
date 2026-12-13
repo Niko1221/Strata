@@ -1,0 +1,13 @@
+--- a/engine/cmake/strata_geometry.cmake
++++ b/engine/cmake/strata_geometry.cmake
+@@ -34,7 +34,9 @@
+   endif()
+   add_compile_definitions(STRATA_Q4_K16=1)
+   if(STRATA_Q4_TOKEN_ALPHA)
+-    add_compile_definitions(STRATA_Q4_TOKEN_ALPHA=1)
++    # The only two users in this source snapshot. K16 remains global.
++    set_property(SOURCE src/kernels/cuda/router_top10.cu src/program/generate.cpp
++                 APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4_TOKEN_ALPHA=1)
+   endif()
+ endif()
+ 

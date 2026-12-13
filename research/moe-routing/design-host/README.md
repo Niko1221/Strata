@@ -5,9 +5,9 @@ It targets the common CUDA `strata` engine at [upstream commit 68d642db5](https:
 The checkpoint still declares eight selected experts out of 256.
 The trial selects sixteen at inference time.
 
-**Evidence is limited to static checks and the isolated router.**
-All three router variants passed on an RTX 3080 and an RTX 5060 Ti.
-The complete engine, combined expert output, model quality and speed remain unverified.
+All three router variants and both K16 [synthetic combine checks](../design-device/COMBINE.md)
+passed on an RTX 3080 and an RTX 5060 Ti. Complete inference, model quality
+and speed remain unverified by these checks.
 
 ## Static checks
 

@@ -1,0 +1,172 @@
+{
+  "executables": {
+    "router-86-stock": "c16793019122c4d95facbcb3cfb1c9e103dbfb0af62eb0f3d59fb394ab745c39",
+    "router-86-plain": "c1c0760ed0f18ed300bc13619b5551795bc551f659c26f03f0abae613d8d57be",
+    "router-86-alpha": "a04239d7fddff6020f8ed027785c32155b9ac9c6e2ac7f4c4f48c2967cb32a39",
+    "combine-plain": "aacaf6f5acde50a3b1ec431836bc3c90a2417356508c32441c61cf287fda9847",
+    "combine-alpha": "e815ffb83b55e8d7cc61b441fd352424f6383ad5efff1faa416ed26ea555ebaf",
+    "router-120-stock": "d00351214ea7f22d55c35a652ff52087c6af35722426d8ac9680896aae252806",
+    "router-120-plain": "603a257fe5d52971844f2933b666869be1744ab41f90867996e18cd12d20a3de",
+    "router-120-alpha": "6ebf95dcfac59330454eb13683b8b94499d6fe8ef0a2a94b71908241ed3fd337"
+  },
+  "drivers": {
+    "86": "621.47",
+    "120": "621.47"
+  },
+  "runs": [
+    {
+      "probe": "router",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "stock",
+      "dispatch": null,
+      "sha256": "c16793019122c4d95facbcb3cfb1c9e103dbfb0af62eb0f3d59fb394ab745c39",
+      "exit": 0,
+      "stdout": "stock: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "router",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "plain",
+      "dispatch": null,
+      "sha256": "c1c0760ed0f18ed300bc13619b5551795bc551f659c26f03f0abae613d8d57be",
+      "exit": 0,
+      "stdout": "plain: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "router",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "alpha",
+      "dispatch": null,
+      "sha256": "a04239d7fddff6020f8ed027785c32155b9ac9c6e2ac7f4c4f48c2967cb32a39",
+      "exit": 0,
+      "stdout": "alpha: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "plain",
+      "dispatch": "0",
+      "sha256": "aacaf6f5acde50a3b1ec431836bc3c90a2417356508c32441c61cf287fda9847",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 3080 cc=86 NV8211=0 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "plain",
+      "dispatch": "1",
+      "sha256": "aacaf6f5acde50a3b1ec431836bc3c90a2417356508c32441c61cf287fda9847",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 3080 cc=86 NV8211=1 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "alpha",
+      "dispatch": "0",
+      "sha256": "e815ffb83b55e8d7cc61b441fd352424f6383ad5efff1faa416ed26ea555ebaf",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 3080 cc=86 NV8211=0 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "86",
+      "device": "NVIDIA GeForce RTX 3080",
+      "arm": "alpha",
+      "dispatch": "1",
+      "sha256": "e815ffb83b55e8d7cc61b441fd352424f6383ad5efff1faa416ed26ea555ebaf",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 3080 cc=86 NV8211=1 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "router",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "stock",
+      "dispatch": null,
+      "sha256": "d00351214ea7f22d55c35a652ff52087c6af35722426d8ac9680896aae252806",
+      "exit": 0,
+      "stdout": "stock: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "router",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "plain",
+      "dispatch": null,
+      "sha256": "603a257fe5d52971844f2933b666869be1744ab41f90867996e18cd12d20a3de",
+      "exit": 0,
+      "stdout": "plain: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "router",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "alpha",
+      "dispatch": null,
+      "sha256": "6ebf95dcfac59330454eb13683b8b94499d6fe8ef0a2a94b71908241ed3fd337",
+      "exit": 0,
+      "stdout": "alpha: prefill, window and decode passed\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "plain",
+      "dispatch": "0",
+      "sha256": "aacaf6f5acde50a3b1ec431836bc3c90a2417356508c32441c61cf287fda9847",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 5060 Ti cc=120 NV8211=0 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "plain",
+      "dispatch": "1",
+      "sha256": "aacaf6f5acde50a3b1ec431836bc3c90a2417356508c32441c61cf287fda9847",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 5060 Ti cc=120 NV8211=1 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "alpha",
+      "dispatch": "0",
+      "sha256": "e815ffb83b55e8d7cc61b441fd352424f6383ad5efff1faa416ed26ea555ebaf",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 5060 Ti cc=120 NV8211=0 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    },
+    {
+      "probe": "combine",
+      "cc": "120",
+      "device": "NVIDIA GeForce RTX 5060 Ti",
+      "arm": "alpha",
+      "dispatch": "1",
+      "sha256": "e815ffb83b55e8d7cc61b441fd352424f6383ad5efff1faa416ed26ea555ebaf",
+      "exit": 0,
+      "stdout": "PASS NVIDIA GeForce RTX 5060 Ti cc=120 NV8211=1 K=16 cases=34 rejected_K17=5 guards=ok\n",
+      "stderr": ""
+    }
+  ]
+}

@@ -70,6 +70,7 @@ against a CPU reference with absolute tolerance `2e-6`, and output
 sentinels. Both K16 modes also require identical bytes across prefill,
 five-row and single-row routing.
 
-The check covers the router alone. It does not exercise expert computation,
-the combine kernels, KV state or complete inference. No model-quality or
-throughput comparison has been established.
+The router test covers selection and weights. The [combine replay](COMBINE.md)
+checks the sum on synthetic inputs and captures both tests on both GPUs.
+Expert computation, KV state, complete inference, model quality and
+throughput remain outside these tests.
