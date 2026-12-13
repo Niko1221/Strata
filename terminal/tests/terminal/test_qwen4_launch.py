@@ -664,7 +664,7 @@ class Quants(unittest.TestCase):
             out = S.check_qwen4(S.LaunchSettings(family=FAM, model=b, ple="q8"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=self.CARD)
             texts = [n.text for n in out]
             self.assertFalse(any("community-supported" in t for t in texts), (b, texts))
-            self.assertTrue(any("--ple is not used" in t and b in t for t in texts), b)
+            self.assertTrue(any("--ple is not used" in t and (b in t or F.gguf_title(b) in t) for t in texts), b)          # the notice names the build by its title (SC117's abliterated builds are titled "... uncensored (SC117 GGUF)")
             short = S.check_qwen4(S.LaunchSettings(family=FAM, model=b), vram_gb=8, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 89, "vram_gb": 8}])
             self.assertFalse(any("needs about" in n.text for n in short), b)                              # no fit paragraph; never an error
             self.assertTrue(all(n.level == "warn" for n in short), b)
