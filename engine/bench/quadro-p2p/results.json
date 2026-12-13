@@ -705,5 +705,220 @@
       "lat_staged_us": 8.759,
       "lat_doorbell_us": 0
     }
-  ]
+  ],
+  "stock_p2p": {
+    "base_commit": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+    "binary_sha256": "79fa0a57d920afc89c5b8b60f758c0f6522ef8536b8d97107ef9166e7d02ec43",
+    "driver": "NVIDIA 615.78.08",
+    "short": {
+      "chat": {
+        "metric": "decode_tps",
+        "all": {
+          "n": 15,
+          "median": 41.5,
+          "min": 22.6,
+          "max": 125.8
+        },
+        "first_round": {
+          "n": 3,
+          "median": 25.4,
+          "min": 22.6,
+          "max": 41.5
+        },
+        "later_rounds": {
+          "n": 12,
+          "median": 44.0,
+          "min": 24.2,
+          "max": 125.8
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 3,
+            "median": 0.89,
+            "min": 0.647,
+            "max": 0.978
+          },
+          "later_rounds": {
+            "n": 12,
+            "median": 0.535,
+            "min": 0.417,
+            "max": 0.674
+          }
+        },
+        "read_tokens": {
+          "n": 15,
+          "median": 57,
+          "min": 54,
+          "max": 62
+        },
+        "reused_tokens": {
+          "n": 15,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "4K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1165.1,
+          "min": 254.8,
+          "max": 1178.7
+        },
+        "first_round": {
+          "n": 1,
+          "median": 254.8,
+          "min": 254.8,
+          "max": 254.8
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1165.8,
+          "min": 1158.8,
+          "max": 1178.7
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 15.801,
+            "min": 15.801,
+            "max": 15.801
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 3.4745,
+            "min": 3.437,
+            "max": 3.495
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 4020,
+          "min": 4020,
+          "max": 4020
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "16K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 2062.6,
+          "min": 627.5,
+          "max": 2086.8
+        },
+        "first_round": {
+          "n": 1,
+          "median": 627.5,
+          "min": 627.5,
+          "max": 627.5
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 2074.3,
+          "min": 2037.0,
+          "max": 2086.8
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 25.626,
+            "min": 25.626,
+            "max": 25.626
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 7.778499999999999,
+            "min": 7.731,
+            "max": 7.92
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 16058,
+          "min": 16058,
+          "max": 16058
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      }
+    },
+    "verification": {
+      "retrieval": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4257153024,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        }
+      },
+      "long-code": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4262363136,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        }
+      },
+      "short": {
+        "prefill_transfers": 28,
+        "prefill_bytes": 3360063488,
+        "decode_buffer_bytes": 327808
+      }
+    },
+    "retrieval": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 57.211,
+      "total_s": 59.928,
+      "prompt_tokens": 129923,
+      "reused_tokens": 0,
+      "read_tokens": 129923,
+      "generated_tokens": 102,
+      "prompt_tps": 2277.9,
+      "prompt_tps_source": "engine",
+      "decode_tps": 36.9,
+      "decode_tps_source": "engine",
+      "prompt_ms": 57036.7,
+      "decode_ms": 2767.2,
+      "drafts_offered": 71,
+      "drafts_accepted": 65
+    },
+    "code_archive": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 473.708,
+      "total_s": 474.848,
+      "prompt_tokens": 130082,
+      "reused_tokens": 0,
+      "read_tokens": 130082,
+      "generated_tokens": 102,
+      "prompt_tps": 274.8,
+      "prompt_tps_source": "engine",
+      "decode_tps": 87.6,
+      "decode_tps_source": "engine",
+      "prompt_ms": 473345.5,
+      "decode_ms": 1165.0,
+      "drafts_offered": 71,
+      "drafts_accepted": 64
+    }
+  }
 }

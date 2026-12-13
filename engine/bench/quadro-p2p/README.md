@@ -1,17 +1,36 @@
 # Qwen4 on two Quadro GPUs with a 16 MiB peer buffer
 
-**Experimental CUDA build, December 13, 2026.** The base is Strata `68d642db54d4e41054f74ff09d9d173dbcaa446d` (engine 0.1.79). Normal builds remain unchanged. [The patch](handoff.patch) and [window.hpp](window.hpp) contain the tested changes. [Results](results.json) and [75 measured requests](requests.csv) accompany this report.
+**Experimental CUDA build, December 13, 2026.** The base is Strata `68d642db54d4e41054f74ff09d9d173dbcaa446d` (engine 0.1.79). Normal builds remain unchanged. [The patch](handoff.patch) and [window.hpp](window.hpp) contain the tested changes. [Results](results.json) and [100 measured requests](requests.csv) accompany this report.
 
-The best median chat rate was 56.4 tokens/s with the experimental nvdriver build. Prompt throughput fell on both shorter workloads. End-to-end times on the repeated 130K task were within a second of stock. Run-to-run variation was large. These measurements cannot isolate the effect of the driver from the changes in the transfer code.
+With the same peer build, nvdriver generated chat responses faster at the median. Stock NVIDIA processed prompts faster and saved 51.475 seconds on the source archive.
+
+## Same binary with direct GPU transfers
+
+Both driver stacks ran the identical executable with a 16 MiB peer window. The logs confirmed peer VRAM for both prompt processing and generation in all three stock phases. The data files label these runs stock_p2p and experimental_p2p respectively.
+
+| Measurement | Stock NVIDIA | nvdriver |
+|---|---:|---:|
+| Median chat generation, tokens/s | 41.5 | 56.4 |
+| Median chat total, seconds | 3.042 | 2.356 |
+| 4K prompt, tokens/s | 1,165.1 | 1,137.1 |
+| 16K prompt, tokens/s | 2,062.6 | 1,853.7 |
+| Repeated 130K prompt, tokens/s | 2,277.9 | 2,214.7 |
+| Repeated 130K generation, tokens/s | 36.9 | 43.2 |
+| Repeated 130K total, seconds | 59.928 | 61.154 |
+| Code archive prompt, tokens/s | 274.8 | 248.3 |
+| Code archive generation, tokens/s | 87.6 | 46.8 |
+| Code archive total, seconds | 474.848 | 526.323 |
+
+Both stacks retrieved all five records on each long input with zero reused tokens. Each long test ran once per stack. Chat ranged from 22.6 to 125.8 tokens/s on stock and 25.8 to 108.6 on nvdriver. Draft token counts varied across runs. The driver libraries differed too, so these figures describe the full stacks. Repeat the trials before treating small differences as reliable.
 
 ## Hardware and workload
 
 - Linux guest, kernel 7.2.15-4-omarchy, 24 vCPUs, about 31 GiB RAM. GPU 0 is a Quadro RTX 5000 (16 GiB), GPU 1 a Quadro RTX 4000 (8 GiB). Both are Turing SM 75 with a 256 MiB BAR1 aperture (the CPU-visible GPU memory window). Separate PCIe bridges, no native peer atomics.
-- Stock NVIDIA open kernel module and libraries 615.78.08. The other two configurations use [nvdriver c1121e0](https://github.com/nvdriver/nvdriver/commit/c1121e078279c175d18726fef2dbaa60e727ce1a), R580.178.04 Turing GSP firmware and application-local R580.178.04 CUDA and NVML libraries. Driver settings included `force_p2p=0x11`, `dyn_bar1_p2p=1`, `runtime_engines=1`, and `gsp_abi=620`.
+- Stock NVIDIA open kernel module and libraries 615.78.08. The two nvdriver configurations use [nvdriver c1121e0](https://github.com/nvdriver/nvdriver/commit/c1121e078279c175d18726fef2dbaa60e727ce1a), R580.178.04 Turing GSP firmware and application-local R580.178.04 CUDA and NVML libraries. Driver settings included `force_p2p=0x11`, `dyn_bar1_p2p=1`, `runtime_engines=1`, and `gsp_abi=620`.
 - Qwen4 35B A3B GSQ RCO IQ3_S, Q4 Lite engine, Q8_0 lookup table, single sequence, 131,072 context, INT8 KV cache, 4,096-token prefill chunks, 512 MiB VRAM reserve. Memory-mapped experts and table, 28/12 layers in PCI order, multi-token prediction depth 3.
 - Chat uses five rounds of three 100-token responses. The 4K and 16K tests each use five fresh inputs (4,020 and 16,058 tokens) and 24 output tokens. Medians include the first round. Input reuse was zero. Throughput is engine-reported. Durations exclude model startup.
 
-## Matched results
+## Earlier runs with host copies and the nvdriver peer build
 
 | Measurement | Stock, host | nvdriver, host | nvdriver, peer window |
 |---|---:|---:|---:|
@@ -28,7 +47,7 @@ The best median chat rate was 56.4 tokens/s with the experimental nvdriver build
 
 The repeated prompt used 129,923 fresh tokens and generated 102. Each configuration accepted 65 of 71 draft tokens. Each long result is one run.
 
-A separate source-code archive placed five records at 1%, 24%, 49%, 74% and 98% of the text. The peer build read 130,082 fresh tokens, retrieved all five values and produced 102 tokens. Prompt speed was 248.3 tokens/s, generation 46.8 tokens/s, first token 524.459 s, total 526.323 s. It accepted 64 of 73 draft tokens. The earlier stock archive attempt was cancelled during slow random table reads. No matched stock archive time was available for this comparison. Do not compare the two types of 130K input as equivalent workloads.
+A separate source-code archive placed five records at 1%, 24%, 49%, 74% and 98% of the text. The peer build read 130,082 fresh tokens, retrieved all five values and produced 102 tokens. Prompt speed was 248.3 tokens/s, generation 46.8 tokens/s, first token 524.459 s, total 526.323 s. It accepted 64 of 73 draft tokens. The earlier stock archive attempt was cancelled during slow random table reads. The later stock peer run completed successfully. Do not compare the two types of 130K input as equivalent workloads.
 
 ## Transport checks
 
