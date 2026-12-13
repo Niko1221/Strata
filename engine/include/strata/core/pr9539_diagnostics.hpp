@@ -21,7 +21,7 @@ inline Counters counters;
 inline void report_at_exit() {
     std::fprintf(stderr,
         "strata PR9539 diagnostics: zero_copy_combine_batches=%llu zero_copy_combine_tokens=%llu "
-        "adaptive_fetch_admissions=%llu dma_blobs_submitted=%llu adaptive_dst2_blobs_submitted=%llu\\n",
+        "adaptive_fetch_admissions=%llu dma_blobs_submitted=%llu adaptive_dst2_blobs_submitted=%llu\n",
         (unsigned long long)counters.zero_copy_combine_batches.load(std::memory_order_relaxed),
         (unsigned long long)counters.zero_copy_combine_tokens.load(std::memory_order_relaxed),
         (unsigned long long)counters.adaptive_fetch_admissions.load(std::memory_order_relaxed),
