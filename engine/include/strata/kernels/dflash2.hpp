@@ -127,4 +127,12 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+/// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
+/// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.
+void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
+                       const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                       const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
+                       int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
+
 }  // namespace strata::kernels

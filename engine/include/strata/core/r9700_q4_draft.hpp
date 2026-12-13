@@ -103,16 +103,20 @@ struct R9700LinearDinkelbach {
 
     void observe(int T, double round_ms) {
         if (T < 1 || T > kMaxN || round_ms <= 0.1 || round_ms > 500.0) return;
-        const double alpha = (obs[T] < 4) ? 0.40 : 0.12;
+        // Reject transient capture/OS spikes so a single outlier never poisons ms[T]
+        if (obs[T] >= 1 && round_ms > 1.55 * ms[T]) return;
+        if (obs[T] == 0 && T >= 2 && round_ms > ms[T - 1] + 8.0) return;
+        const double alpha = (obs[T] < 4) ? 0.35 : 0.12;
         ms[T] = (obs[T] == 0) ? round_ms : ((1.0 - alpha) * ms[T] + alpha * round_ms);
         ++obs[T];
-        // Keep estimated curve gently monotone for unobserved neighbors using observed slope
-        if (T >= 2 && obs[T] >= 2) {
-            for (int u = T + 1; u <= kMaxN; ++u) {
-                if (obs[u] == 0) {
-                    const double slope = (T >= 3 && obs[T - 1] > 0) ? std::max(0.25, ms[T] - ms[T - 1]) : 1.85;
-                    ms[u] = ms[u - 1] + slope;
-                }
+        // Enforce isotonic monotonicity across neighbors (ms[t] >= ms[t-1] + 0.15)
+        for (int u = 2; u <= kMaxN; ++u) {
+            if (obs[u] == 0) {
+                const double slope = (u >= 3 && obs[u - 1] > 0 && obs[u - 2] > 0)
+                    ? std::clamp(ms[u - 1] - ms[u - 2], 0.25, 3.0) : 1.85;
+                ms[u] = ms[u - 1] + slope;
+            } else if (ms[u] < ms[u - 1] + 0.15) {
+                ms[u] = ms[u - 1] + 0.15;
             }
         }
     }
