@@ -9380,6 +9380,13 @@ def saved_vision_section(earlier: Path | None) -> dict | None:
     return v if isinstance(v, dict) else None
 
 
+def qwen4_saved_vision(tag: str, adopted: Path | None = None) -> dict | None:
+    """The "vision" section of this Qwen4 model's earlier run config (its own, else the adopted one of the same name), or None.  The `.strata` tiers on the main route and on a Mac keep the picture
+    budget (max_tokens) there; a setup run again without --vision-tokens keeps it (#9362 did this for the GGUF builds only: 700 became 1024 here)."""
+    path = home() / f"strata-{tag.lower()}.json"
+    return saved_vision_section(path if path.is_file() else adopted if adopted is not None and adopted.name == path.name else None)
+
+
 def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -> int:
     """#625: the most image tokens a picture becomes (the config's vision.max_tokens): --vision-tokens N, else what an
     earlier config of this model chose for the same encoder device (a setup run again keeps it), else the device's
@@ -13044,7 +13051,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
-        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
+        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -13298,7 +13305,8 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", None))
+        kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
+        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", kept))
     return out
 
 
@@ -13420,7 +13428,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
+        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
