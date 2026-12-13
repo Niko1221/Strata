@@ -63,3 +63,22 @@ Their population interpretation requires independent identically distributed
 pairs. Timing drift and carryover may limit it. Also report the per-period
 sample medians and the descriptive nondominated points for error and time.
 No causal or model-level claim about Qwen, QSA or physical throughput follows.
+
+## Finite challenge fixed before collection
+
+Use three steps, K in {1,2,3}, and the origin as the reference start.
+In integer ticks (256 per unit) take every sequence of the maps
+(x+1,y-1), (-y,x) and (abs(x),min(x,y)). Independently add (a,-a) for
+a in {-1,0,1} at every approximate step and at every joint refresh,
+including the initial boundary. Set eta and delta to the largest absolute
+boundary and step perturbations respectively, in state units. At each
+update require distance <= eta + sum of local errors since refresh
+<= eta + K delta. Require 19,683, 6,561 and 2,187 trajectories by period,
+or 28,431 trajectories and 85,293 updates in total.
+
+Require two failed comparisons for claims outside the assumptions. Three
+steps of doubling plus one tick must break the linear bound (7 > 3 ticks)
+and satisfy the geometric bound. Replaying only the second translation
+at K = 2 must leave a one-tick residual and allow three ticks after two
+more steps, breaking the claimed two ticks for a perfect reset. Exit 1
+for an in-scope witness and 2 for an invalid setup or missed control.
