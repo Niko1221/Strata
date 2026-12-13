@@ -7,6 +7,7 @@
 #include "q4_bw.hpp"
 #include "q4_r9700.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_gdn_halo.cuh"
 
 #include "strata/core/geometry.hpp"
@@ -758,8 +759,21 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
                          cudaStream_t stream, std::string& err) {
     y16_out = nullptr;
 #if defined(STRATA_USE_HIP)
-    static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
     static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool r9700_y16_on = r9700_pf_env_sub("STRATA_R9700_Q4_PF_GDN_Y16", true);
+    if (tc_scan && r9700_y16_on && r9700_pf_on() && N >= 64 && (N & 63) == 0 && N <= sc.max_n && s.hk == 16 && s.hv == 32 && s.S == 128 && s.conv_k == 4) {
+        if (!shape_ok(s, err)) return false;
+        static const bool r9700_h16 = r9700_pf_env_sub("STRATA_R9700_Q4_PF_GDN_H16", true);
+        const bool use_h16 = r9700_pf_fast() && r9700_h16;
+        const int C = s.conv_dim(), qk_heads = 2 * s.hk;
+        gates(s, w, a, b, sc.gate, sc.beta, N, stream);
+        if (!use_h16) conv_l2_kernel<<<dim3(N, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps);
+        if (!gdn_wmma_scan_y16_r9700(st.S, st.hist, qkv, w.conv, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.h, sc.oc, N, use_h16, y16_out, stream)) return false;
+        conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
+        if (!launch_ok(err, "gdn_run_prefill_y16(r9700)")) return false;
+        return true;
+    }
+    static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
     if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
     if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
     if (!shape_ok(s, err)) return false;

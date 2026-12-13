@@ -20,22 +20,37 @@
 
 namespace strata::q4lite::gpu {
 
-#if defined(__CUDACC__) && !defined(__HIPCC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 namespace hc_bf16_detail {
 
 namespace dk = strata::ling32::gpu::dev;
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+#if defined(__HIPCC__)
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+#else
     return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+#endif
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16(float v) {
+#if defined(__HIPCC__)
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+#else
     const __nv_bfloat16 b = __float2bfloat16(v);
     return *reinterpret_cast<const uint16_t*>(&b);
+#endif
 }
 
 __device__ __forceinline__ float hcb_sigmoid(float x) {
+#if defined(__HIPCC__)
+    return 1.0f / (1.0f + __expf(-x));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 
 __global__ void __launch_bounds__(256)

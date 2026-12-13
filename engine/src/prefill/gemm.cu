@@ -3,6 +3,8 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#include "strata/core/r9700_q4_pf.hpp"
+#include "gemm_r9700.inc"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -347,7 +349,8 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
-        if (!table_forced && arch != "gfx1151" && !g11_auto) return nullptr;
+        const bool r9700_auto = strata::core::r9700_pf_fast(device) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true);
+        if (!table_forced && arch != "gfx1151" && !g11_auto && !r9700_auto) return nullptr;
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
                                  "(#6132/#6574); add amdgpu.cwsr_enable=0 to kernel cmdline or set STRATA_HIPBLASLT_TABLE=on "
@@ -745,6 +748,7 @@ bool gemm_dequant_side() {
 
 Gemm::~Gemm() {
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
+    for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
     for (void* e : side_ready_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : side_free_)
@@ -1293,6 +1297,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         }
     }
 #endif
+#if defined(__HIPCC__)
+    if (!x_f16 && N >= 8192 && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM_BF16", true) &&
+        r9700_gemm::try_launch<true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, stream_)) return;
+#endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
@@ -1305,6 +1313,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if defined(__HIPCC__)
+    if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
@@ -1321,7 +1332,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-    if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
+    if ((K <= 2048 || std::getenv("STRATA_HIPBLASLT_TUNING") != nullptr || (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true))) &&
+        try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
@@ -1487,8 +1499,35 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+#if defined(__HIPCC__)
+__global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64_t n) {
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        uint2 v = *reinterpret_cast<const uint2*>(p + i);
+        auto cvt = [](uint16_t h) -> uint16_t {
+            const float f = __half2float(__ushort_as_half(h));
+            const uint32_t u = __float_as_uint(f);
+            if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) ((u >> 16) | ((u & 0xffffu) ? 1u : 0u));
+            return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        };
+        const uint16_t b0 = cvt((uint16_t) (v.x & 0xffffu));
+        const uint16_t b1 = cvt((uint16_t) (v.x >> 16));
+        const uint16_t b2 = cvt((uint16_t) (v.y & 0xffffu));
+        const uint16_t b3 = cvt((uint16_t) (v.y >> 16));
+        *reinterpret_cast<uint2*>(p + i) = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16),
+                                                      (uint32_t) b2 | ((uint32_t) b3 << 16));
+    } else {
+        for (int64_t j = i; j < n && j < i + 4; ++j) {
+            const float f = __half2float(__ushort_as_half(p[j]));
+            const uint32_t u = __float_as_uint(f);
+            p[j] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+    }
+}
+#endif
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1585,7 +1624,22 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
 #endif
-#ifndef STRATA_USE_HIP
+#if !defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // R9700 (gfx1201, STRATA_R9700_Q4=1): unlock bit-exact FP16 dense weight cache (keeps >= 4 GiB free VRAM for 128K KV/verify!).
+#if defined(STRATA_USE_HIP)
+    int r97_w16_dev = 0;
+    const bool r97_w16_on = (cudaGetDevice(&r97_w16_dev) == cudaSuccess) &&
+                            strata::core::r9700_pf_active(r97_w16_dev) &&
+                            strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
+    if (r97_w16_on) {
+        if (w16_budget_ < 0) {
+            w16_budget_ = 6ll << 30;
+            w16_reserve_ = 4ll << 30;
+        }
+    } else if (w16_budget_ < 0) {
+        w16_budget_ = 0;
+    }
+#endif
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
     // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
     // cached while the card keeps kW16AutoReserve free afterwards (the MTP prompt capture, the batch windows and a long
@@ -1611,21 +1665,38 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             // (largest attn_q, 31.5 M) fits it, so cached and uncached are the same GEMM on the same FP16 values (gemm_w16_parity: the engine's scratch,
             // shapes and types, bitwise).  Round0212 item 7: on when the engine says so (set_w16_auto_default: Linux CUDA with batch slots), else off
             // as in v0.2.9.  It takes only VRAM beyond kW16AutoReserve, so a card whose expert cache fills it caches nothing.  =0 turns it off.
+#if defined(__HIPCC__)
+            const bool r97_w16 = strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
+            w16_budget_ = (w16_auto_default_().load() || r97_w16) ? (16ll << 30) : 0;
+#else
             w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+#endif
             w16_reserve_ = kW16AutoReserve;
         }
     }
     if (w16_budget_ > 0 && !side_scratch_) {
         const int64_t bytes = N * K * 2;
+#if defined(__HIPCC__)
+        static const bool r97_w16_bf16_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
+        const bool want_bf16 = (X_bf16 != nullptr) && !f16_io_ && (ldx <= K) && r97_w16_bf16_sub && strata::core::r9700_pf_fast();
+#else
+        const bool want_bf16 = false;
+#endif
         uint16_t* cw = nullptr;
         for (const W16Entry& e : w16_)
-            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) { cw = e.d; break; }
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
-                w16_.push_back({W_blocks, ggml_type, N, K, cw});
+#if defined(__HIPCC__)
+                if (want_bf16) {
+                    const int64_t ne = N * K;
+                    f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+                }
+#endif
+                w16_.push_back({W_blocks, ggml_type, N, K, cw, want_bf16});
                 w16_used_ += bytes;
             } else {
                 (void) cudaGetLastError();
@@ -1639,7 +1710,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
         if (cw != nullptr) {
-            f16(X, cw, Y, T, N, K, ldy, beta);
+            if (want_bf16) bf16(X_bf16, cw, Y, T, N, K, ldy, beta);
+            else f16(X, cw, Y, T, N, K, ldy, beta);
             return;
         }
     }
@@ -1676,6 +1748,107 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+bool Gemm::bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,
+                     int64_t T, int64_t N1, int64_t N2, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    if (!on || f16_io_ || !X || !W1 || !W2 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W1 && e.p2 == W2 && e.p3 == nullptr && e.t1 == -1 && e.t2 == -1 && e.n1 == N1 && e.n2 == N2 && e.k == K) { cw = e.d; break; }
+    if (cw == nullptr) {
+        const size_t b1 = (size_t) N1 * (size_t) K * 2, b2 = (size_t) N2 * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= b1 + b2 + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, b1 + b2) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        (void) cudaMemcpyAsync(cw, W1, b1, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        (void) cudaMemcpyAsync(cw + N1 * K, W2, b2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        wcat_.push_back({W1, W2, -1, -1, N1, N2, K, cw});
+    }
+    bf16(X, cw, Y, T, N1 + N2, K);
+    return true;
+#else
+    (void) X; (void) W1; (void) W2; (void) Y; (void) T; (void) N1; (void) N2; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,
+                            int64_t T, int64_t N1, int64_t N2, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
+    if (!on || !wbf || f16_io_ || !X_bf16 || !W1 || !W2 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W1 && e.p2 == W2 && e.p3 == nullptr && e.t1 == t1 && e.t2 == t2 && e.n1 == N1 && e.n2 == N2 && e.k == K) { cw = e.d; break; }
+    if (cw == nullptr) {
+        const size_t bytes = (size_t) (N1 + N2) * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= bytes + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        strata::kernels::dequant_f16(t1, W1, 0, N1, K, cw, stream_);
+        strata::kernels::dequant_f16(t2, W2, 0, N2, K, cw + N1 * K, stream_);
+        const int64_t ne = (N1 + N2) * K;
+        f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+        wcat_.push_back({W1, W2, t1, t2, N1, N2, K, cw});
+    }
+    bf16(X_bf16, cw, Y, T, N1 + N2, K);
+    return true;
+#else
+    (void) X_bf16; (void) t1; (void) W1; (void) t2; (void) W2; (void) Y; (void) T; (void) N1; (void) N2; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, int t_g, const void* W_gate,
+                               int t_u, const void* W_up, const uint16_t* W_sg, float* Y,
+                               int64_t T, int64_t N_route, int64_t N_ff, int64_t N_sg_pad, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_CAT", true);
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
+    if (!on || !wbf || f16_io_ || !X_bf16 || !W_route || !W_gate || !W_up || (N_sg_pad > 0 && !W_sg) ||
+        !strata::core::r9700_pf_fast())
+        return false;
+    const int64_t N_tot = N_route + 2 * N_ff + N_sg_pad;
+    uint16_t* cw = nullptr;
+    for (const WCatEntry& e : wcat_)
+        if (e.p1 == W_route && e.p2 == W_gate && e.p3 == W_up && e.p4 == W_sg &&
+            e.t1 == t_g && e.t2 == t_u && e.n1 == N_route && e.n2 == N_ff && e.n3 == N_sg_pad && e.k == K) {
+            cw = e.d;
+            break;
+        }
+    if (cw == nullptr) {
+        const size_t bytes = (size_t) N_tot * (size_t) K * 2;
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb <= bytes + (4ull << 30)) return false;
+        if (cudaMalloc((void**) &cw, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        // [0, N_route): W_route (already BF16)
+        (void) cudaMemcpyAsync(cw, W_route, (size_t) N_route * (size_t) K * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+        // [N_route, N_route + 2*N_ff): dequant F16 -> BF16 in-place
+        uint16_t* sh_dst = cw + N_route * K;
+        strata::kernels::dequant_f16(t_g, W_gate, 0, N_ff, K, sh_dst, stream_);
+        strata::kernels::dequant_f16(t_u, W_up, 0, N_ff, K, sh_dst + N_ff * K, stream_);
+        const int64_t ne_sh = 2 * N_ff * K;
+        f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne_sh + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(sh_dst, ne_sh);
+        // [N_route + 2*N_ff, N_tot): row 0 = W_sg (BF16), remaining rows = 0
+        if (N_sg_pad > 0) {
+            uint16_t* sg_dst = cw + (N_route + 2 * N_ff) * K;
+            (void) cudaMemcpyAsync(sg_dst, W_sg, (size_t) K * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream_);
+            if (N_sg_pad > 1)
+                (void) cudaMemsetAsync(sg_dst + K, 0, (size_t) (N_sg_pad - 1) * (size_t) K * 2, (cudaStream_t) stream_);
+        }
+        wcat_.push_back({W_route, W_gate, t_g, t_u, N_route, N_ff, K, cw, W_up, W_sg, N_sg_pad, 0});
+    }
+    bf16(X_bf16, cw, Y, T, N_tot, K);
+    return true;
+#else
+    (void) X_bf16; (void) W_route; (void) t_g; (void) W_gate; (void) t_u; (void) W_up; (void) W_sg;
+    (void) Y; (void) T; (void) N_route; (void) N_ff; (void) N_sg_pad; (void) K;
+    return false;
+#endif
 }
 
 }  // namespace strata::prefill
