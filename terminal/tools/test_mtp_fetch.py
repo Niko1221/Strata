@@ -109,6 +109,50 @@ class FetchCase(unittest.TestCase):
         return (self.out / "tensors" / (name + ".bin")).read_bytes()
 
 
+class FamilyFetch(FetchCase):
+    def run_cli(self, cmd, *args, mirror=None):
+        argv = ["mtp_fetch.py", cmd, "--out", str(self.out), *args]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(M, "REPO", M.REPO), \
+                mock.patch.object(M, "exit_with_parent"), mock.patch.object(M, "lock_folder", return_value=None), \
+                mock.patch.object(M, "Watchdog"), mock.patch.object(M.netpolicy, "urlopen", mirror or Mirror()), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            if cmd == "verify":
+                with self.assertRaises(SystemExit) as result:
+                    M.main()
+                return result.exception.code, err.getvalue()
+            M.main()
+
+    def test_custom_modelscope_verifies_both_families_on_reuse(self):
+        env = {"STRATA_SOURCE": "ms", "MODELSCOPE_ENDPOINT": "https://mirror.invalid/prefix/"}
+        tensors = self.out / "tensors"
+        tensors.mkdir()
+        with mock.patch.dict(os.environ, env), mock.patch.object(M, "SHA256_QWEN4", HASHES), \
+                mock.patch.object(M, "SHA256", {"mtp.a": hashlib.sha256(B).hexdigest()}):
+            for family, missing in (("qwen4", 2), ("flash-next", 1)):
+                with self.subTest(family=family):
+                    code, err = self.run_cli("verify", "--family", family)
+                    self.assertEqual(code, M.BAD)
+                    self.assertEqual(err.count("missing or corrupt"), missing)
+            self.run_cli("fetch", "--family", "qwen4")
+            self.assertEqual(self.run_cli("verify", "--family", "qwen4")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], M.BAD)
+            (tensors / "mtp.a.bin").write_bytes(B)
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--family", "qwen4")[0], M.BAD)
+            with self.assertRaisesRegex(SystemExit, "wrong data"):
+                self.run_cli("fetch", "--family", "qwen4", mirror=Mirror(wrong={"mtp.a"}))
+
+    def test_explicit_qwen4_modelscope_fallback_and_unpinned_overrides(self):
+        (self.out / "tensors").mkdir()
+        env = {"STRATA_SOURCE": "", "MODELSCOPE_ENDPOINT": "https://mirror.invalid", "STRATA_MTP_REVISION": "main"}
+        with mock.patch.dict(os.environ, env):
+            repo = f"https://mirror.invalid/models/{M.QWEN4_REPO}/resolve/master"
+            self.assertEqual(self.run_cli("verify", "--family", "flash-next")[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo.replace("mirror", "other"))[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo.replace("master", "main"))[0], 0)
+            self.assertEqual(self.run_cli("verify", "--repo", repo)[0], M.BAD)
+
+
 class Ranges(FetchCase):
     def test_check_range(self):
         M.check_range(206, "bytes 10-19/100", 10, 19)
