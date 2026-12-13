@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/core/r9700_q4.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -1042,7 +1043,7 @@ bool pre75_attn() {
         if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
         cc[dev] = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 2 : 1;
     }
-    return env == 1 || cc[dev] == 2;
+    return env == 1 || cc[dev] == 2 || (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_DPP", true));
 #else
     if (cc[dev] == 0) {
         int major = 0, minor = 0;

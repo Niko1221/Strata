@@ -75,20 +75,22 @@ __global__ void __launch_bounds__(256) k_r97_qsa_block_scores_n16(
     int nq,
     int64_t max_blocks,
     float* __restrict__ out) {
-    __shared__ float s_q[16][kIdxHeads][kIdxDim];  // 32 KiB
-    __shared__ int32_t s_nbid[16];
-    __shared__ int32_t s_max_nbid;
+    __shared__ __align__(16) float s_q[16][kIdxHeads][kIdxDim];  // 32 KiB
+    __shared__ int64_t s_nkv[16];
+    __shared__ int64_t s_nbid[16];
+    __shared__ int64_t s_max_nbid;
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
     if (tid < 16) {
+        s_nkv[tid]  = (tid < nq) ? steps[tid * K::kStepCount + K::kStepNKv] : 0;
         s_nbid[tid] = (tid < nq) ? steps[tid * K::kStepCount + K::kStepNBid] : 0;
     }
     __syncthreads();
     if (tid == 0) {
-        int m = 0;
+        int64_t m = 0;
         for (int q = 0; q < nq; ++q) {
             if (s_nbid[q] > m) m = s_nbid[q];
         }
@@ -96,11 +98,9 @@ __global__ void __launch_bounds__(256) k_r97_qsa_block_scores_n16(
     }
     __syncthreads();
 
-    const int max_nbid = s_max_nbid;
-    // Early-exit CTAs past max_nbid + 1
-    if (static_cast<int64_t>(blockIdx.x) * 8 > static_cast<int64_t>(max_nbid)) return;
+    const int64_t max_nbid = s_max_nbid;
+    if (static_cast<int64_t>(blockIdx.x) * 8 > max_nbid) return;
 
-    // Load all nq * 4 * 128 query floats into LDS via float4
     const int total_f4 = nq * kIdxHeads * (kIdxDim / 4);
     for (int i = tid; i < total_f4; i += 256) {
         const int d4 = i & 31;
@@ -112,36 +112,27 @@ __global__ void __launch_bounds__(256) k_r97_qsa_block_scores_n16(
     }
     __syncthreads();
 
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
     const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
-    for (int64_t b = static_cast<int64_t>(blockIdx.x) * 8 + wave; b <= static_cast<int64_t>(max_nbid); b += stride) {
-        // Check if this block is the live tail block (b == n_bid[q]) for any query
-        const float dflag = (b < max_nbid) ? dead[b] : 0.0f;
-        const bool is_dead = (dflag != 0.0f);
-        float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (!is_dead && b < max_nbid) {
-            kv = *reinterpret_cast<const float4*>(pooled + b * kIdxDim + lane * 4);
-        }
+    for (int64_t b = static_cast<int64_t>(blockIdx.x) * 8 + wave; b <= max_nbid && b < max_blocks; b += stride) {
+        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * kIdxDim + lane * 4);
         for (int q = 0; q < nq; ++q) {
-            const int nbid = s_nbid[q];
+            const int64_t nbid = s_nbid[q];
             if (b > nbid) continue;
-            if (b == nbid) {
-                if (lane == 0) out[static_cast<size_t>(q) * max_blocks + b] = 1.0e30f;
-                continue;
-            }
-            if (is_dead) {
-                if (lane == 0) out[static_cast<size_t>(q) * max_blocks + b] = -1.0e30f;
-                continue;
-            }
+            const float4 k4 = (b == nbid) ? kd : kp;
             float score = 0.0f;
 #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
                 const float4 qv = *reinterpret_cast<const float4*>(&s_q[q][h][lane * 4]);
-                float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                float dot = k4.x * qv.x + k4.y * qv.y + k4.z * qv.z + k4.w * qv.w;
 #pragma unroll
                 for (int o = 16; o >= 1; o >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
-                if (dot > 0.0f) score += dot;
+                score += dot > 0.0f ? dot : 0.0f;
             }
-            if (lane == 0) out[static_cast<size_t>(q) * max_blocks + b] = score;
+            if (lane == 0) {
+                if (b == nbid && s_nkv[q] % kR != 0) score += 1e9f;
+                out[static_cast<size_t>(q) * max_blocks + b] = score;
+            }
         }
     }
 }
@@ -183,11 +174,9 @@ __global__ void __launch_bounds__(kTkThreads) k_r97_block_topk_256k(
     const int tail_w = static_cast<int>(n_kv - n_bid * kR);
     auto weight = [&](int64_t b) -> int { return b < n_bid ? kR : tail_w; };
 
-    uint32_t k_reg[kTkPerMax];
-    const bool cached = (per <= kTkPerMax);
-    if (cached) {
-        for (int i = 0; i < cnt; ++i) k_reg[i] = r97_order_key(sc[b0 + i]);
-    }
+    uint32_t k_reg[1] = {0u};
+    const bool cached = false;
+    (void)k_reg; (void)cnt;
 
     uint32_t prefix = 0;
     int above = 0;

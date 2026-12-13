@@ -432,7 +432,7 @@ bool rdna_q6k_enabled() {
     if (env == 0) return false;
     if (env == 1) return true;
     if (env == 2) return arch_is_rdna3_or_4();
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_RDNA_MMVQ", true)) return true;
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_RDNA_MMVQ", false)) return true;
     return strata::core::rdna23_active() && !strata::core::rdna23_exact();
 }
 

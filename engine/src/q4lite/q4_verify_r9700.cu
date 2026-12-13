@@ -366,7 +366,6 @@ __global__ void __launch_bounds__(128) k_r97_ver_dense_wire(
     __shared__ __align__(8) int8_t s_x2[NS >= 2 ? 16 : 1][kActRowPad];
     __shared__ __align__(8) int8_t s_x3[NS >= 3 ? 16 : 1][kActRowPad];
     __shared__ float s_xs[16][4];
-    __shared__ float s_ep[64][4];
 
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
@@ -419,11 +418,9 @@ __global__ void __launch_bounds__(128) k_r97_ver_dense_wire(
 
         const uint8_t* blk = ver_stage_row<C>(s_w, W, grA, rlA, nsb, sb);
         const float Dh = okA ? (__half2float(__ushort_as_half(ver_ld16_u(blk))) * kHalf) : 0.0f;
-        if (hi == 0) {
+        float ep_my[4];
 #pragma unroll
-            for (int g = 0; g < 4; ++g) s_ep[a_row_l][g] = okA ? (Dh * ver_div255(blk[2 + g])) : 0.0f;
-        }
-        __syncwarp();
+        for (int g = 0; g < 4; ++g) ep_my[g] = okA ? (Dh * ver_div255(blk[2 + g])) : 0.0f;
         const uint8_t* pl = blk + 6;
 
 #pragma unroll 1
@@ -455,7 +452,8 @@ __global__ void __launch_bounds__(128) k_r97_ver_dense_wire(
                 float f = static_cast<float>(d0[k]);
                 if constexpr (NS >= 2) f = fmaf(254.0f, f, static_cast<float>(d1[k]));
                 if constexpr (NS >= 3) f = fmaf(254.0f, f, static_cast<float>(d2[k]));
-                acc[k] = fmaf(s_ep[wrow_base + 8 * hi + k][g] * xd, f, acc[k]);
+                const float epk = __shfl_sync(0xFFFFFFFFu, ep_my[g], 8 * hi + k);
+                acc[k] = fmaf(epk * xd, f, acc[k]);
             }
         }
         if (sb + 1 < sb1) __syncthreads();
@@ -554,7 +552,6 @@ __global__ void __launch_bounds__(128) k_r97_ver_moe(
     __shared__ __align__(8) int8_t  s_x3[NS >= 3 ? 16 : 1][kActRowPad];
     __shared__ uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
     __shared__ float s_xs[16][4];
-    __shared__ float s_ep[64][4];
     __shared__ int s_pair[16];
     __shared__ int s_xrow[16];
 
@@ -646,11 +643,9 @@ __global__ void __launch_bounds__(128) k_r97_ver_moe(
 
         const uint8_t* blk = ver_stage_row<C>(s_w, wbase, grA, rlA, nsb, sb);
         const float Dh = okA ? (__half2float(__ushort_as_half(ver_ld16_u(blk))) * kHalf) : 0.0f;
-        if (hi == 0) {
+        float ep_my[4];
 #pragma unroll
-            for (int g = 0; g < 4; ++g) s_ep[a_row_l][g] = okA ? (Dh * ver_div255(blk[2 + g])) : 0.0f;
-        }
-        __syncwarp();
+        for (int g = 0; g < 4; ++g) ep_my[g] = okA ? (Dh * ver_div255(blk[2 + g])) : 0.0f;
         const uint8_t* pl = blk + 6;
 
 #pragma unroll 1
@@ -682,7 +677,8 @@ __global__ void __launch_bounds__(128) k_r97_ver_moe(
                 float f = static_cast<float>(d0[k]);
                 if constexpr (NS >= 2) f = fmaf(254.0f, f, static_cast<float>(d1[k]));
                 if constexpr (NS >= 3) f = fmaf(254.0f, f, static_cast<float>(d2[k]));
-                acc[k] = fmaf(s_ep[wrow_base + 8 * hi + k][g] * xd, f, acc[k]);
+                const float epk = __shfl_sync(0xFFFFFFFFu, ep_my[g], 8 * hi + k);
+                acc[k] = fmaf(epk * xd, f, acc[k]);
             }
         }
         if (sb + 1 < nsb) __syncthreads();

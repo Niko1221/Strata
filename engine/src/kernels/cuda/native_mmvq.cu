@@ -3771,9 +3771,11 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::r9700_q4_active()) {
-        if (ncols >= 4 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-        if (ncols >= 1 && ncols <= 3 && rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) {
+        if (ncols >= 4 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_WMMA", false) &&
+            rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+        if (ncols >= 1 && ncols <= 3 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_DPP", false) &&
+            rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors

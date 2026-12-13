@@ -364,6 +364,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
                     rad = fmaf(rf.y, s_xnorm[l16][2 * j + 1], rad);
                 }
                 const float ap = acc[k];
+                rad += 1e-3f * fabsf(ap) + 1e-4f;
                 const float hi_v = ap + rad;
                 const float lo_v = ap - rad;
                 if (hi_v > best_hi) best_hi = hi_v;

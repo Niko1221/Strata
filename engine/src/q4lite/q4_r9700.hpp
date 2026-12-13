@@ -150,7 +150,7 @@ inline bool vhead_forced(int dev) {
 
 inline bool gdn_split_on(int dev) {
     if (!enabled(dev)) return false;
-    static const bool v = env_sub("STRATA_R9700_Q4_GDN_SPLIT", true);
+    static const bool v = env_sub("STRATA_R9700_Q4_GDN_SPLIT", false);
     return v;
 }
 
@@ -180,7 +180,7 @@ inline bool graph_on(int dev) {
 
 inline bool one_stream_on(int dev) {
     if (!enabled(dev)) return false;
-    static const bool v = env_sub("STRATA_R9700_Q4_ONE_STREAM", false);
+    static const bool v = env_sub("STRATA_R9700_Q4_ONE_STREAM", true);
     return v;
 }
 
