@@ -492,6 +492,8 @@ __global__ void k_tree16_accept(
     const int32_t* __restrict__ tokens,
     const int32_t* __restrict__ parent,
     const int32_t* __restrict__ target_argmax,
+    const int32_t* __restrict__ stop_ids,
+    const int32_t* __restrict__ n_stop_dev,
     int N,
     int32_t* __restrict__ d_keep,
     int32_t* __restrict__ d_win_slots,
@@ -499,6 +501,12 @@ __global__ void k_tree16_accept(
     int32_t* __restrict__ d_next_anchor,
     int32_t* __restrict__ d_is_linear) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int n_stop = (stop_ids && n_stop_dev) ? *n_stop_dev : 0;
+    auto is_stop = [&](int t) {
+        for (int i = 0; i < n_stop && i < kBwTreeMaxStop; ++i)
+            if (stop_ids[i] == t) return true;
+        return false;
+    };
     // Dynamic programming bottom-up over topo-sorted tree (parent[v] < v) so even if a tree had
     // duplicate sibling tokens, we ALWAYS pick the strictly longest matching root-to-leaf path!
     int best_len[16];
@@ -527,8 +535,15 @@ __global__ void k_tree16_accept(
         d_accepted_toks[k] = target_argmax[cur];
         if (cur != k) linear = false;
         ++k;
+        // #9193: this row's target token ends the reply.  Take it as the LAST accepted row and stop: the caller commits
+        // [anchor, accepted[0..keep-2]] and pushes accepted[0..keep-1], so the stop token is emitted (the client sees its
+        // finish) and never fed.  Without this the window committed the stop token on every naturally ending reply, and
+        // with a matching draft after it more than that, so the resident always ran ahead of the reply's text and no
+        // re-sent history could reuse it.
+        if (is_stop(target_argmax[cur])) break;
         cur = best_next[cur];
     }
+    if (k < 1) { d_win_slots[0] = 0; d_accepted_toks[0] = target_argmax[0]; k = 1; }
     *d_keep = k;
     *d_next_anchor = d_accepted_toks[k - 1];
     *d_is_linear = linear ? 1 : 0;
@@ -736,7 +751,8 @@ bool BwTree16Dev::alloc() {
     const size_t b16  = al(16 * sizeof(int32_t));
     const size_t b256 = al(256 * sizeof(int32_t));
     const size_t b1   = al(sizeof(int32_t));
-    const size_t total = 8 * b16 + b256 + 4 * b1;
+    const size_t bstop = al(kBwTreeMaxStop * sizeof(int32_t));
+    const size_t total = 8 * b16 + b256 + 5 * b1 + bstop;
     if (cudaMalloc(&arena, total) != cudaSuccess) {
         (void)cudaGetLastError();
         arena = nullptr;
@@ -758,6 +774,8 @@ bool BwTree16Dev::alloc() {
     d_next_anchor   = static_cast<int32_t*>(take(b1));
     d_is_linear     = static_cast<int32_t*>(take(b1));
     d_next_n        = static_cast<int32_t*>(take(b1));
+    d_stop_ids      = static_cast<int32_t*>(take(bstop));
+    d_n_stop        = static_cast<int32_t*>(take(b1));
     return true;
 }
 
@@ -810,9 +828,20 @@ void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
 
 void bw_tree16_accept_dev(const BwTree16Dev& tr, const int32_t* d_target_argmax, int N, cudaStream_t s) {
     if (!tr.arena || !d_target_argmax || N < 1 || N > 16) return;
+    // d_n_stop lives on the device (it is read by the kernel, so CUDA Graph capture stays valid); the host must not
+    // dereference it.  The kernel clamps its own loop to n_stop, so passing the table size is enough.
     k_tree16_accept<<<1, 32, 0, s>>>(
-        tr.d_tokens, tr.d_parent, d_target_argmax, N,
+        tr.d_tokens, tr.d_parent, d_target_argmax, tr.d_stop_ids, tr.d_n_stop, N,
         tr.d_keep, tr.d_win_slots, tr.d_accepted_toks, tr.d_next_anchor, tr.d_is_linear);
+}
+
+void bw_tree16_set_stops_dev(const BwTree16Dev& tr, const int32_t* h_stops, int n, cudaStream_t s) {
+    if (!tr.arena || !tr.d_stop_ids || !tr.d_n_stop) return;
+    const int k = (n < 0 || !h_stops) ? 0 : (n > kBwTreeMaxStop ? kBwTreeMaxStop : n);
+    int32_t padded[kBwTreeMaxStop] = {};
+    for (int i = 0; i < k; ++i) padded[i] = h_stops[i];
+    cudaMemcpyAsync(tr.d_stop_ids, padded, sizeof(padded), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(tr.d_n_stop, &k, sizeof(int32_t), cudaMemcpyHostToDevice, s);
 }
 
 void bw_tree16_gather_taps_dev(const float* taps_in, const int32_t* d_win_slots, const int32_t* d_keep,

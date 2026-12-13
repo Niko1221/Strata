@@ -4,6 +4,7 @@
 #include "q4_reuse_reason.hpp"
 #include "q4_spec_guard.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -53,6 +54,20 @@ int main() {
     CHECK(q4_spec_window_overruns(32, 30));       // the wide 32 with 30 tokens left: overruns (the wide path's cap)
     CHECK(q4_spec_window_overruns(64, 62));       // the wide 64 needs 63 tokens left
     CHECK(!q4_spec_window_overruns(64, 63));
+
+    // #9193 stop fence: a reply-ending token must be the LAST emitted token of its round and is never fed.  The
+    // accepted tokens are in order; the cut is the position just past the first stop id, and n when there is none.
+    const int32_t stops2[] = {248044, 248046};
+    const int32_t plain[]  = {900, 901, 902};
+    CHECK(q4_spec_stop_cut(plain, 3, stops2, 2) == 3);            // no stop id: the whole round is emitted
+    const int32_t end2[]   = {900, 248046};
+    CHECK(q4_spec_stop_cut(end2, 2, stops2, 2) == 2);             // stop at the last position: unchanged
+    const int32_t end1[]   = {900, 248044, 901};
+    CHECK(q4_spec_stop_cut(end1, 3, stops2, 2) == 2);             // stop in the middle: cut just past it
+    const int32_t end0[]   = {248046, 900, 901};
+    CHECK(q4_spec_stop_cut(end0, 3, stops2, 2) == 1);             // stop first: only it is emitted (never fed)
+    CHECK(q4_spec_stop_cut(plain, 3, nullptr, 0) == 3);           // no stop set at all: unchanged
+    CHECK(q4_spec_stop_cut(plain, 0, stops2, 2) == 0);            // an empty round stays empty
 
     // and a finished request whose state holds more positions than its tokens can never be reused: it is dropped.
     // 440 of 438 is the signature the reuse probe logged on 2026-12-12 (a length-ending request whose last window

@@ -23,4 +23,19 @@ inline bool q4_spec_window_overruns(int n, int rem) { return n > rem + 1; }
 /// the resident can never be reused, so it is dropped instead of misleading the next request's reuse check.
 inline bool q4_resident_run_ahead(int fed, int text) { return fed > text; }
 
+/// How many of a speculative round's accepted tokens may be emitted when one of them ends the reply.  `am` holds the
+/// `n` accepted tokens in order, `stops`/`m` the model's stop ids.  A round emits its accepted tokens and commits all
+/// but the last (the last one is the pending anchor for the next round); so a stop id has to be the LAST emitted
+/// token: the caller commits everything before it and never feeds it.  Without the cut, every naturally ending reply
+/// left the resident one position (or more) past the text a client re-sends, and no later request could reuse it.
+/// Returns n when no stop id is present (the ordinary round).
+inline int q4_spec_stop_cut(const int* am, int n, const int* stops, int m) {
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < m; ++j) {
+            if (am[i] == stops[j]) return i + 1;
+        }
+    }
+    return n;
+}
+
 }   // namespace strata::q4lite

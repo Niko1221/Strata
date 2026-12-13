@@ -561,7 +561,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         return true;
                     };
                     const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
-                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
+                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf, cfg.eos,
                                                  on_tok_sampled, on_stop, df2_st, need_plain, err)) {
                         proto("ERR dflash2: %s", err.c_str());
                         return 1;

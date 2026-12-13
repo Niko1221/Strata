@@ -259,6 +259,7 @@ public:
     // Lossless speculative sampling (temperature > 0 or repetition/presence/frequency penalties) over DFlash2 drafts.
     bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
                         const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                        const std::vector<int>& stops,
                         const std::function<bool(int)>& on_token,
                         const std::function<bool()>& should_stop,
                         Stats& stats, bool& out_need_plain, std::string& err);

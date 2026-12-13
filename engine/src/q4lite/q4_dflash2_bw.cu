@@ -1494,6 +1494,9 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     const bool use_cond = !streaming && !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
     const bool adaptive = !use_cond && (N_max > 8) && bw::adapt_tree_on(eng.opt.device);
     cudaStream_t st = eng.stream();
+    // #9193: the tree accept must stop BEFORE a reply-ending token, so the window never commits one (see
+    // bw_tree16_set_stops_dev).  Uploaded once per request; a stop set larger than the table is truncated by it.
+    if (!use_cond) bw_tree16_set_stops_dev(tree_, stops.empty() ? nullptr : stops.data(), static_cast<int>(stops.size()), st);
     auto is_stop = [&](int tok) -> bool {
         for (int s : stops) if (tok == s) return true;
         return false;
@@ -1612,20 +1615,24 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                 return false;
             }
             const int keep = std::max(1, std::min(wide_N, static_cast<int>(h_keep)));
-            eng.spec_finish(keep);
-
+            // #9193: a reply-ending token must be the LAST accepted row and never committed (see bw_tree16_set_stops_dev).
+            // spec_finish commits [anchor, am[0..keep-2]] and the loop below pushes am[0..keep-1], so cutting the accepted
+            // path at a stop token keeps it out of the resident state while the client still sees it end the reply.
+            const int keep_cut = q4_spec_stop_cut(h_am, keep, stops.empty() ? nullptr : stops.data(), static_cast<int>(stops.size()));
+            eng.spec_finish(keep_cut);
+            const int pushed = keep_cut;
             ++stats.rounds;
-            if (keep > stats.max_accept) stats.max_accept = keep;
+            if (pushed > stats.max_accept) stats.max_accept = pushed;
             bool stopped = false;
-            for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
+            for (int i = 0; i < pushed && static_cast<int>(out.size()) < max_new; ++i) {
                 out.push_back(h_am[i]);
                 if (on_token && !on_token(h_am[i])) { stopped = true; break; }
                 if (is_stop(h_am[i])) { stopped = true; break; }
             }
-            prev_anchor = h_am[keep - 1];
+            prev_anchor = h_am[pushed - 1];
             // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 or multi-turn RESUME is lossless!
-            if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
-            suffix_.ingest_host_dyn(h_am, keep, st);
+            if (!df2.ingest_taps(eng.taps_dev(), keep_cut, pos0, st, err)) return false;
+            suffix_.ingest_host_dyn(h_am, keep_cut, st);
             if (stopped || static_cast<int>(out.size()) >= max_new) break;
             if (should_stop && should_stop()) break;
 
@@ -1711,6 +1718,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
 
 bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
                                      const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                                     const std::vector<int>& stops,
                                      const std::function<bool(int)>& on_token,
                                      const std::function<bool()>& should_stop,
                                      Stats& stats, bool& out_need_plain, std::string& err) {
@@ -1718,6 +1726,10 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
     stats = Stats{};
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     if (made >= limit || seq.empty()) return true;
+    auto is_stop = [&](int tok) -> bool {
+        for (int s : stops) if (tok == s) return true;
+        return false;
+    };
 
     const int V = eng.vocab();
     const int N_max = std::max(2, std::min({8, tree_n, eng.opt.logits_rows}));
@@ -1803,18 +1815,23 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
             spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
             if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
         }
-        eng.spec_finish(keep);
-        if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
-
         int32_t emitted[16] = {};
         for (int j = 1; j <= keep; ++j) emitted[j - 1] = (j < keep) ? win[j] : next_tok;
-        suffix_.ingest_host_dyn(emitted, keep, st);
+        // #9193: a reply-ending token must not be committed (the tree and wide paths cut the same way): the window's
+        // commit covers [win[0] (already fed), emitted[0..keep-2]], so a stop token has to be the last emitted row and
+        // never fed.  Without this every naturally ending reply left the state one position ahead of the text a client
+        // re-sends, and no later request could reuse it.
+        const int keep_fin = q4_spec_stop_cut(emitted, keep, stops.empty() ? nullptr : stops.data(), static_cast<int>(stops.size()));
+        eng.spec_finish(keep_fin);
+        if (!df2.ingest_taps(eng.taps_dev(), keep_fin, pos0, st, err)) return false;
+
+        suffix_.ingest_host_dyn(emitted, keep_fin, st);
 
         ++stats.rounds;
-        stats.tokens += keep;
-        if (keep > stats.max_accept) stats.max_accept = keep;
+        stats.tokens += keep_fin;
+        if (keep_fin > stats.max_accept) stats.max_accept = keep_fin;
         bool stopped = false;
-        for (int j = 0; j < keep; ++j) {
+        for (int j = 0; j < keep_fin; ++j) {
             const int t = emitted[j];
             seq.push_back(t);
             ++made;
@@ -1858,6 +1875,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::
     return false;
 }
 bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
+                                     const std::vector<int>&,
                                      const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
     out_need_plain = false;
     err = kDf2HipMsg;
