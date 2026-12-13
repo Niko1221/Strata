@@ -911,12 +911,12 @@ class GgufBuild(unittest.TestCase):
 
     def test_ud_q4_k_m_is_hidden_from_an_app_that_does_not_name_it(self):
         """#7902: UD-Q4_K_M is in the app's tables from APP_FEATURE_MIN["ud_q4_k_m"]; an older app is not offered it (it would not know the name), the Terminal and a new app are."""
-        for app in ("0.2.29", "0.2.28", "x.y.z"):
+        for app in ("0.2.30", "0.2.29", "0.2.28", "x.y.z"):
             with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": app}):
-                self.assertEqual(qwen4_family.gsq_hidden("UD-Q4_K_M", "cuda"), "UD-Q4_K_M needs Strata app 0.2.30 or newer", app)
+                self.assertEqual(qwen4_family.gsq_hidden("UD-Q4_K_M", "cuda"), "UD-Q4_K_M needs Strata app 0.2.31 or newer", app)
                 self.assertNotIn("UD-Q4_K_M", qwen4_family.offered_builds("cuda"), app)
                 self.assertIsNone(qwen4_family.gsq_hidden("UD-Q4_K_XL", "cuda"), app)          # the other Unsloth builds are as they were
-        for app in ("0.2.30", "0.3.0"):
+        for app in ("0.2.31", "0.2.31.1", "0.3.0"):
             with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": app}):
                 self.assertIsNone(qwen4_family.gsq_hidden("UD-Q4_K_M", "cuda"), app)
         with mock.patch.dict(os.environ, {}):
