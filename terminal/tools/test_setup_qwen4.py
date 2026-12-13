@@ -309,6 +309,26 @@ class Install(unittest.TestCase):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, backend == "hip", [], None, False, 8080, ram, None)
             return rc, written, says, fetched, root
 
+    def test_a_reprepare_keeps_saved_effort_unless_the_command_names_one(self):
+        real_write = setup.write_setup_config
+        for options, want in (({}, "xhigh"), ({"effort": "low"}, "low"), ({"thinking": "off"}, "off")):
+            with self.subTest(options=options):
+                saved = {}
+
+                def install_on_existing_config(_engine, _gpu):
+                    def write(path, cfg, *args, **kwargs):
+                        path.write_text(json.dumps({**cfg, **qwen4_family.effort_keys("xhigh")}), encoding="utf-8")
+                        real_write(path, cfg, *args, **kwargs)
+                        saved.update(json.loads(path.read_text(encoding="utf-8")))
+
+                    return {"write_setup_config": write}
+
+                rc, _, messages, _, _ = self.run_install(model="Compact", extra_patches=install_on_existing_config, **options)
+                self.assertEqual(rc, 0)
+                for key, value in qwen4_family.effort_keys(want).items():
+                    self.assertEqual(saved[key], value)
+                self.assertTrue(any(f"Effort:           {qwen4_family.EFFORT_WORDS[want]} by default" in line for line in messages))
+
     def test_a_fresh_install_installs_the_engine_before_it_chooses_the_route(self):
         """rel0230 pass FAIL 1: the route was chosen before step 4 installed the q4_lite engine, so engine_declares said no and a 12 GB card started on strata-q4-lite.  The engine goes in FIRST (once), then the rule
         reads its manifest: the main route."""
