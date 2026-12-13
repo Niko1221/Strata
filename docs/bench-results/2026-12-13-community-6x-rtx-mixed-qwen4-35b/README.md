@@ -18,7 +18,7 @@ Shared as a community report per `docs/COMMUNITY_BENCHMARKS.md` (the standard-v1
 - Storage of the model files: not measured
 - OS: Ubuntu 24.04.4 LTS, kernel 6.8.0-151-generic; drivers: 595.112.07; runtime: CUDA 12-era engine 0.1.74
 - Strata: engine 0.1.74 on the test box (not a git checkout; commit unavailable). The benchmark CLIENT ran from a different machine on Strata tree commit `93dcccd0603f58fc07648f3b6b0336a618fbeae0`
-- Power limits: 5 cards capped at 100 W (the box's mining-profile VBIOS floor), the RTX 3080 at its 320 W default. Peak draw during the run: 81 W on a capped card, 124 W on the 3080 - no card reached its cap, so no throttling affected these numbers
+- Power limits: 5 cards capped at 100 W (the box's mining-profile VBIOS floor), the RTX 3080 at its 320 W default. Peak draw during the run: 81 W on a capped card, 124 W on the 3080 - no card reached its cap, so no throttling affected these numbers. Confirmed by the companion factory-default run (`../2026-12-13-community-6x-rtx-mixed-qwen4-35b-uncapped/`, 45 samples): its highest draw on a previously-capped card was 92.9 W, below the 100 W cap
 - Background work: none - mining workload stopped on the test box for this run
 
 ## Model and configuration
