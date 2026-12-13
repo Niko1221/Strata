@@ -2331,6 +2331,9 @@ class StrataEngine:
                 first_at = time.time()
             pending.append(t)
         prompt, left = list(ids), int(max_new)
+        # Qwen4 pictures (strata-q4-lite): the engine reads them only as the single request (GEN, image= keys) while no slot runs, and refuses a
+        # BGEN with them.  Such a request waits for the running ones, and is not moved to a slot when another one arrives: that one waits.
+        pictures = bool(getattr(self, "q4s_engine", False) is True and (sampling or {}).get("strata_hy4_images"))
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
@@ -2343,7 +2346,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not pictures) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2371,11 +2374,31 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    slots_idle = not any(self.slot_busy)
+                if pictures and not slots_idle:
+                    # it waits until no slot is in use, without the control lines (a read that gave way needs them to go on)
+                    self.ctl.release()
+                    holding = False
+                    beat = time.monotonic()
+                    while not slots_idle:
+                        deadline = getattr(cancel, "_strata_queue_deadline", None)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        if cancel.is_set():
+                            return
+                        with self.slot_cv:
+                            slots_idle = not any(self.slot_busy)
+                            if not slots_idle:
+                                self.slot_cv.wait(timeout=0.5 if deadline is None else min(0.5, max(0, deadline - time.monotonic())))
+                                slots_idle = not any(self.slot_busy)
+                        if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as _take_control's
+                            beat = time.monotonic()
+                            yield None
+                    continue                            # with the control lines again: is it still the only one?
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
-                    pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
-                    solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                    solo = pictures or (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)))
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
@@ -2418,14 +2441,16 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if pictures else others,
+                                           on_quiet=None if pictures else give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
+                            if not pictures:
+                                give_way()
                             yield None
                     phase = "none"                          # its DONE is read
                     while pending:
