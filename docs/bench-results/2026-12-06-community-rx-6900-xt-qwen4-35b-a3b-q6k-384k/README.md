@@ -5,6 +5,10 @@ config among them) come from Strata `4e4ec7e28` with seven local engine patches 
 tables used earlier builds of the same branch. Stock `main` was not run on this model yet; its column in
 [the comparison table](#custom-build-against-stock-main) reads `not measured` until it is. This pull request adds
 results only: the patches are published in the recipe repository linked below and are proposed upstream separately.
+`dense_i8` in patch `0002` is [Vop3p](https://github.com/Vop3p)'s Strata integration of the int8 GEMM from
+[unixyo/rdna2-diffusion-sage-hip](https://github.com/unixyo/rdna2-diffusion-sage-hip), with a few additions made in the
+recipe; Vop3p proposed the integration upstream in [#7519](https://github.com/Niko1221/Strata/pull/7519)
+([details](https://github.com/unixyo/strata-rdna2-gfx1030-recipe/blob/main/patches/qwen4/README.md#credit)).
 
 **384K configured, not measured at 384K:** the server runs with `--max-context 393216`, but the speed runs read prompts of
 at most 16,058 tokens (about 16K; the agent session reaches 14,948) and the quality gates read one 129,000-token prompt
@@ -57,7 +61,7 @@ drafter on this model with the same arguments was not checked.
 | Patch | What it changes | Switches it adds that the daily config sets | Exactness |
 | --- | --- | --- | --- |
 | `0001` | `gfx1030` decode kernels: `rdna_gr` lite path, batched 256-expert router, interleaved `Q6_K` decode GEMV, LM head | `STRATA_MMVQ_RDNA2_IL=1`, `STRATA_RDNA2_HEAD=1` | bitwise against the paths they replace (`mmvq_il_parity`, `route_window_parity`) |
-| `0002` | zero-repack Wave32 `Q6_K` expert kernels; the dense prompt GEMMs as W8A8 | `STRATA_Q6K_RDNA2=2`; `STRATA_DENSE_I8=1` with `_ROT`, `_ROT64`, `_QV2`, `_F32O`, `_UPMIX`, `_XREUSE` | `Q6K_RDNA2=2` bitwise against mode 0; `DENSE_I8` matches its own int8 reference only, **end-to-end quality not measured** |
+| `0002` | zero-repack Wave32 `Q6_K` expert kernels; the dense prompt GEMMs as W8A8 (`dense_i8`, Vop3p's Strata integration, [#7519](https://github.com/Niko1221/Strata/pull/7519)) | `STRATA_Q6K_RDNA2=2`; `STRATA_DENSE_I8=1` with `_ROT`, `_ROT64`, `_QV2`, `_F32O`, `_UPMIX`, `_XREUSE` | `Q6K_RDNA2=2` bitwise against mode 0; `DENSE_I8` matches its own int8 reference only, **end-to-end quality not measured** in this report |
 | `0003` | `rdna_gr` on the GGUF's raw `Q8_0` hyper-connection projections | `STRATA_GR_RDNA_Q8_MODE=3` (W8A8; mode 0 is W8A32) | **end-to-end quality not measured** |
 | `0004` | fixes from an external review of `0001..0003` | - | - |
 | `0005` | `kv_stream` fast path while every K/V block sits in its slot; overflow guard | - (on by default with the patch) | bitwise (`kv_stream_parity`, `kv_window_parity`) |
