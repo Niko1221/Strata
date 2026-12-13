@@ -92,3 +92,7 @@ the winner. For a fixed set of sixteen experts, [the sharp bound](SHARP.md)
 for the corrected score-to-weight map is 9/4 from the infinity norm to
 the one-norm. The [finite check](sharp-results.json) covers its equal-logit
 example and a grid of integer inequalities.
+
+[Time-dependent Cayley frames](CAYLEY.md) distinguish a coordinate
+change from changing the query relative to a fixed key. The note gives
+negative controls for mixed triality views and for omitting a drift term.
