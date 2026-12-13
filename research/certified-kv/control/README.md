@@ -24,6 +24,40 @@ fixed order and synthetic questions. The test assumes exchangeable signs
 for discordant pairs. The extra 2,307-token Japanese retrieval prompt
 is descriptive only. These checks cannot identify a training defect.
 
+In the [RTX 5060 Ti run](language-results.json), ten of twelve pairs
+had identical emitted IDs. The other two changed Japanese wording.
+Each arm scored 8/10 for digits, 10/10 for script, 10/10 for one
+sentence and 2/2 for copying. No rubric outcome changed within a pair.
+All four adjusted p-values were 1. Both arms retrieved the correct code.
+The digit rubric checks the last decimal string, so a correct answer
+written as 九 can fail it. The sample does not establish equivalence
+or support a language benefit. The recorded binary predates the STOP
+repair. These runs involved no cancellation or cache resumption.
+
+## STOP, checkpoints and speculative rows
+
+If a STOP drops a deferred window before commit, the QSA indexer
+may already have touched the tail of the next page. The server now
+invalidates live reuse in that case. A saved checkpoint may precede
+the target prefix. The server then rereads the missing inputs.
+The [CPU regression](../../../engine/tests/core/serve_stop_bound_test.cpp)
+models the indexer tail, including consecutive stops.
+
+Run `python stop_probe.py check --config FILE --exe FILE --sha256 HEX`
+to verify inputs. Under a resource guard use `run` with the same flags
+and `--results NEW_DIR`. The test requests a trace, issues STOP at
+positions 2,051 and 2,052 with a two-row speculative window, and checks
+for explicit drops. It compares restarted requests with independent
+fresh requests, including all output IDs and the first vocabulary
+logits. Later logit vectors are outside this diagnostic. An unobserved
+drop cannot count as a pass.
+
+The [formal supplement](https://github.com/zapabob/photon-reset-certificates/tree/f6c642b8bb16e266c796d36048bfebdb79f2c09f/extensions/speculative)
+states the clean-prefix and side-state assumptions separately. Its
+noninterference theorem uses masked reads and append-only writes. A
+mutable indexer needs its own restoration rule. A token-match test
+cannot establish equality of all hidden state.
+
 ## Which cells can be read?
 
 For each query the causal selector returns ordered cell IDs below its

@@ -1,0 +1,647 @@
+{
+  "device": "NVIDIA GeForce RTX 5060 Ti",
+  "execution": "GSQ-RCO IQ3_S, K=8, 6944 slots, resident=20480, context=131072, HP selected prefill, PHOTON eps=0, greedy, no draft",
+  "sha256": {
+    "engine": "f24eb355dacdd74bd30f98c994e61125cab541c15e34ffd0b83e102819d0e9e1",
+    "trunk": "2f25086d79f24050cfc42aed60a249d7254645afc1a88d63167678db4294f773",
+    "ple": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "profile": "0adeafcca6d7b22d1d4271d8af49dd16fd4d231f64811ca81a3200d1722c72fd",
+    "dense": "91a03984bc98782ae1f8c616a865c805259c8e475168672500ab553d703fb561",
+    "runner": "5d8b82a9fdc158e034eaf2c99400e7b0d9d802b752d193400bf913990ef1ca3d",
+    "questions": "beb9de0ec7283117e7b2b557b21e687f5306dde03fdb38095120fd0acee15fa9"
+  },
+  "input_digest": "5d45ec3da12dab7d09d9ebd749388f35343045897592ada2c9f1132e313fc111",
+  "cap": 40,
+  "trials": {
+    "off": [
+      {
+        "id": 0,
+        "content": "7×8は56です。",
+        "residual": 0,
+        "produced_toks": [
+          22,
+          17044,
+          23,
+          14876,
+          20,
+          21,
+          36298,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 1,
+        "content": "14 plus 19 equals 33.",
+        "residual": 0,
+        "produced_toks": [
+          16,
+          19,
+          5346,
+          220,
+          16,
+          24,
+          16327,
+          220,
+          18,
+          18,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 42,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 2,
+        "content": "九乘以八等於72。",
+        "residual": 0,
+        "produced_toks": [
+          96838,
+          133270,
+          96702,
+          136498,
+          22,
+          17,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 3,
+        "content": "62から15を引くと47になります。",
+        "residual": 0,
+        "produced_toks": [
+          21,
+          17,
+          52122,
+          16,
+          20,
+          28452,
+          96411,
+          174674,
+          19,
+          22,
+          153370,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 47,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 4,
+        "content": "The sum of 17 and 18 is 35.",
+        "residual": 0,
+        "produced_toks": [
+          760,
+          2542,
+          314,
+          220,
+          16,
+          22,
+          321,
+          220,
+          16,
+          23,
+          369,
+          220,
+          18,
+          20,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 44,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 5,
+        "content": "十二乘以五等于60。",
+        "residual": 0,
+        "produced_toks": [
+          98175,
+          133270,
+          96311,
+          102149,
+          21,
+          15,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 42,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 6,
+        "content": "26は18より大きい。",
+        "residual": 0,
+        "produced_toks": [
+          17,
+          21,
+          14876,
+          16,
+          23,
+          153161,
+          184955,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 45,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 7,
+        "content": "7個のりんごが残っています。",
+        "residual": 0,
+        "produced_toks": [
+          22,
+          96763,
+          15303,
+          214736,
+          45484,
+          219056,
+          151578,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 49,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 8,
+        "content": "7 squared is 49.",
+        "residual": 0,
+        "produced_toks": [
+          22,
+          50509,
+          369,
+          220,
+          19,
+          24,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 35,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 9,
+        "content": "45÷5の答えは九です。",
+        "residual": 0,
+        "produced_toks": [
+          19,
+          20,
+          169814,
+          20,
+          15303,
+          187760,
+          14876,
+          96838,
+          36298,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 10,
+        "content": "問題の解決に現在の結果を使用",
+        "residual": 0,
+        "produced_toks": [
+          100626,
+          15303,
+          104603,
+          19054,
+          195144,
+          104424,
+          156148,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 43,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 11,
+        "content": "if x is not None: return x",
+        "residual": 0,
+        "produced_toks": [
+          331,
+          830,
+          369,
+          524,
+          2168,
+          25,
+          460,
+          830,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 43,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": "needle",
+        "content": "すみれ4827",
+        "residual": 0,
+        "produced_toks": [
+          225425,
+          30967,
+          19,
+          23,
+          17,
+          22,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 2307,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      }
+    ],
+    "on": [
+      {
+        "id": 0,
+        "content": "7×8は56です。",
+        "residual": 1,
+        "produced_toks": [
+          22,
+          17044,
+          23,
+          14876,
+          20,
+          21,
+          36298,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 1,
+        "content": "14 plus 19 equals 33.",
+        "residual": 1,
+        "produced_toks": [
+          16,
+          19,
+          5346,
+          220,
+          16,
+          24,
+          16327,
+          220,
+          18,
+          18,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 42,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 2,
+        "content": "九乘以八等於72。",
+        "residual": 1,
+        "produced_toks": [
+          96838,
+          133270,
+          96702,
+          136498,
+          22,
+          17,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 3,
+        "content": "62から15を引くと47です。",
+        "residual": 1,
+        "produced_toks": [
+          21,
+          17,
+          52122,
+          16,
+          20,
+          28452,
+          96411,
+          174674,
+          19,
+          22,
+          36298,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 47,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 4,
+        "content": "The sum of 17 and 18 is 35.",
+        "residual": 1,
+        "produced_toks": [
+          760,
+          2542,
+          314,
+          220,
+          16,
+          22,
+          321,
+          220,
+          16,
+          23,
+          369,
+          220,
+          18,
+          20,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 44,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 5,
+        "content": "十二乘以五等于60。",
+        "residual": 1,
+        "produced_toks": [
+          98175,
+          133270,
+          96311,
+          102149,
+          21,
+          15,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 42,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 6,
+        "content": "26は18より大きいです。",
+        "residual": 1,
+        "produced_toks": [
+          17,
+          21,
+          14876,
+          16,
+          23,
+          153161,
+          151040,
+          160806,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 45,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 7,
+        "content": "7個のりんごが残っています。",
+        "residual": 1,
+        "produced_toks": [
+          22,
+          96763,
+          15303,
+          214736,
+          45484,
+          219056,
+          151578,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 49,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 8,
+        "content": "7 squared is 49.",
+        "residual": 1,
+        "produced_toks": [
+          22,
+          50509,
+          369,
+          220,
+          19,
+          24,
+          13,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 35,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 9,
+        "content": "45÷5の答えは九です。",
+        "residual": 1,
+        "produced_toks": [
+          19,
+          20,
+          169814,
+          20,
+          15303,
+          187760,
+          14876,
+          96838,
+          36298,
+          1710,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 46,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 10,
+        "content": "問題の解決に現在の結果を使用",
+        "residual": 1,
+        "produced_toks": [
+          100626,
+          15303,
+          104603,
+          19054,
+          195144,
+          104424,
+          156148,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 43,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": 11,
+        "content": "if x is not None: return x",
+        "residual": 1,
+        "produced_toks": [
+          331,
+          830,
+          369,
+          524,
+          2168,
+          25,
+          460,
+          830,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 43,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      },
+      {
+        "id": "needle",
+        "content": "すみれ4827",
+        "residual": 1,
+        "produced_toks": [
+          225425,
+          30967,
+          19,
+          23,
+          17,
+          22,
+          248046
+        ],
+        "finish": "stop",
+        "prompt_tokens": 2307,
+        "draft_accepted": 0,
+        "draft_offered": 0,
+        "resume": 0
+      }
+    ]
+  },
+  "report": {
+    "needle_unscored": {
+      "off": true,
+      "on": true
+    },
+    "outcomes": {
+      "digits": {
+        "exact_p": 1.0,
+        "gains": 0,
+        "holm_p": 1.0,
+        "losses": 0,
+        "n": 10,
+        "off": 8,
+        "on": 8
+      },
+      "literal": {
+        "exact_p": 1.0,
+        "gains": 0,
+        "holm_p": 1.0,
+        "losses": 0,
+        "n": 2,
+        "off": 2,
+        "on": 2
+      },
+      "script": {
+        "exact_p": 1.0,
+        "gains": 0,
+        "holm_p": 1.0,
+        "losses": 0,
+        "n": 10,
+        "off": 10,
+        "on": 10
+      },
+      "sentence": {
+        "exact_p": 1.0,
+        "gains": 0,
+        "holm_p": 1.0,
+        "losses": 0,
+        "n": 10,
+        "off": 10,
+        "on": 10
+      }
+    },
+    "same_emitted_ids": [
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "scope": "Exploratory exact two-sided McNemar, Holm over four language outcomes only. Fixed order, synthetic prompts. Interpretation assumes exchangeable discordance signs."
+  }
+}

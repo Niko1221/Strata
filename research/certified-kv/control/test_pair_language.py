@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -45,6 +46,28 @@ class Simulated:
 
 
 class LanguageTest(unittest.TestCase):
+    def test_recorded_rubric(self):
+        record = json.loads((HERE / "language-results.json").read_bytes())
+        cases = pair.tasks()
+        self.assertEqual(record["input_digest"], pair.INPUT_DIGEST)
+        groups = [record["trials"][arm] for arm in ("off", "on")]
+        for rows in groups:
+            self.assertEqual([row["id"] for row in rows], [case["id"] for case in cases])
+            for row in rows:
+                self.assertEqual(row["finish"], "stop")
+                self.assertEqual((row["draft_accepted"], row["draft_offered"], row["resume"]), (0, 0, 0))
+                self.assertTrue(0 < len(row["produced_toks"]) <= record["cap"])
+        self.assertEqual([r["prompt_tokens"] for r in groups[0]], [r["prompt_tokens"] for r in groups[1]])
+        scored = pair.rubric.replay([dict(case, fixed=a, auto=b) for case, a, b in zip(cases[:12], groups[0][:12], groups[1][:12], strict=True)])
+        for outcome in scored.values():
+            outcome["off"] = outcome.pop("fixed")
+            outcome["on"] = outcome.pop("auto")
+        self.assertEqual(scored, record["report"]["outcomes"])
+        matches = [a["produced_toks"] == b["produced_toks"] for a, b in zip(*groups, strict=True)]
+        self.assertEqual(matches[:12], record["report"]["same_emitted_ids"])
+        for arm, rows in record["trials"].items():
+            self.assertEqual(rows[-1]["content"].strip() == pair.NEEDLE, record["report"]["needle_unscored"][arm])
+
     def setUp(self):
         self.cfg = dict(device=CARD, profile=PROFILE, environment=pair.BASE.copy(), pack="pack", trunk="trunk", ple="ple", cuda_bin="cuda")
         self.ids = [[10 + i] for i in range(12)] + [[700] * 2307]
