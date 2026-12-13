@@ -605,7 +605,8 @@ __global__ void k_tree16_build_mtp_hybrid(
         if (d_mtp_alt && fork_limit > 0) {
             bool picked[16] = {};
             int n_forks = 0;
-            for (int f = 0; f < fork_limit && cnt < N && n_forks < kBwTreeMaxGdnSave; ++f) {
+            const int max_fork_saves = kBwTreeMaxGdnSave - (suf_l > 0 ? 1 : 0);
+            for (int f = 0; f < fork_limit && cnt < N && n_forks < max_fork_saves; ++f) {
                 int best_i = -1;
                 float best_score = 1e9f;
                 for (int i = 0; i < n_prim; ++i) {

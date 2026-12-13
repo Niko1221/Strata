@@ -435,9 +435,10 @@ __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
             for (int r = 0; r < kTreeDfsRPG; ++r) s[r] = s_stack[rslot][r][lane];
         }
         const float* ht = hbuf + (size_t) u * C;
+        __syncthreads();
         *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
         *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
-        __syncwarp();
+        __syncthreads();
 
         const float g = __expf(gate[(size_t) u * h_v + head]);
         float kv = 0.0f;
@@ -486,6 +487,18 @@ __device__ __forceinline__ void tree_q8_1_store(TreeGdnQ81* xq, size_t idx, floa
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
 }
 
+__device__ __forceinline__ float tree_gdn_sq_warp_sum(float oc) {
+#if defined(__HIPCC__)
+    // Prevent hipcc/LLVM from contracting `oc * oc + __shfl_xor_sync(..., 16)` into v_fma_f32
+    // so gdn_tree_out_norm_kernel matches gdn_step_norm_multi_kernel bit-for-bit (0 ULP).
+#pragma clang fp contract(off)
+#endif
+    float sq = oc * oc;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    return sq;
+}
+
 template <bool Q>
 __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
     float* y_, const float* z_, const float* gamma_,
@@ -504,9 +517,7 @@ __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
     const size_t idx = (size_t) t * value_dim + head * S + col;
 
     const float oc = y[idx];
-    float sq = oc * oc;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float sq = tree_gdn_sq_warp_sum(oc);
     if ((col & 31) == 0) wsum[col >> 5] = sq;
     __syncthreads();
     pdl_trigger();
@@ -911,7 +922,7 @@ void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
 
 void gdn_conv_l2_tree(const float* hist, const float* qkv, const float* w, float* h,
                       int C, int qk_heads, float eps, int T, const int32_t* d_parent, void* stream) {
-    if (T < 1 || T > kTreeMaxT || (C % S) != 0)
+    if (T < 1 || T > 16 || (C % S) != 0)
         throw std::invalid_argument("gdn_conv_l2_tree: invalid T or C");
     gdn_conv_l2_tree_kernel<<<dim3((unsigned) (C / S), (unsigned) T), S, 0, (cudaStream_t) stream>>>(
         hist, qkv, w, h, C, qk_heads, eps, d_parent);

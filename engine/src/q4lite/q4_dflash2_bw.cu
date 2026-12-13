@@ -1352,7 +1352,9 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
     }
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
 #if defined(STRATA_USE_HIP)
-    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head;
+    // HIP uses the R9700 Q4_G64 frequency-shortlist draft head (k_df2_shortlist_q4_q8); CUDA vhead_bp is unsupported on HIP.
+    use_vhead_bp_ = false;
+    (void)force_exact_head;
     chain_on_ = r9700_df2_chain_on(device_);
     chain_thresh_ = r9700_draft_env_sub_float("STRATA_R9700_Q4_DF2_CHAIN_THRESH", 0.45f);
 #else
