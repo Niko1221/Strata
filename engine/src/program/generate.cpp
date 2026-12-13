@@ -15644,17 +15644,21 @@ int main(int argc, char** argv) {
                                 spill_reclaim();
                             }
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                            // #9664: with the SSD tier on, evict_oldest()'s release_free_heap ran before the writer had the image,
+                            // so spill_reclaim() freed it after; hand that back too, or the reading shows no gain (no-progress stop)
+                            if (spill_writer) strata::core::release_free_heap();
                             return b;
                         },
                         conversations.slots(),
                         // #2253: short by more than every parked conversation that may go holds: none is evicted
                         (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
                         (uint64_t) conversations.evictable_bytes(), settling,
-                        [&] {
-                            spill_writer->wait_idle();
+                        [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
+                            if (!spill_writer->wait_done()) return false;
                             spill_reclaim();
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                             strata::core::release_free_heap();
+                            return true;
                         });
                     fits = r.fits;
                     evicted = r.evicted;

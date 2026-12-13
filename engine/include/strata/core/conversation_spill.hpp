@@ -737,6 +737,13 @@ public:
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
     }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
+    /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
+    bool wait_done() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        return !done_.empty();
+    }
     /// the written ones, to free or reuse on this thread
     std::vector<Done> take_done() {
         std::lock_guard<std::mutex> lk(mu_);

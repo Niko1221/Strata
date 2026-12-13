@@ -157,7 +157,10 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
 /// and short by more than `evictable`, nothing is evicted: even an empty cache would refuse the park, and the loop above
 /// used to empty it first (each eviction showed progress, so the no-progress stop never came).  required 0: no such check.
 /// #9664: `settling` is what conversations already evicted still hold until `settle()` gives it back (the SSD writer's
-/// images).  A shortfall beyond `evictable` but within `evictable + settling` calls settle() and checks again first.
+/// images).  settle() waits for the next part of it to come back and returns true, or false once none is left to wait for.
+/// A shortfall beyond `evictable` but within `evictable + settling` settles first, checking after each part: it stops as soon
+/// as the park fits, so it waits no longer than it must and evicts nothing it need not.  What is still short after that goes
+/// to the rules above: within `evictable` the eviction loop runs, beyond it the park is refused.
 struct EvictForRam {
     bool fits = false;
     size_t evicted = 0;
@@ -165,7 +168,7 @@ struct EvictForRam {
     bool cannot_help = false;   // #2253: short by more than all that may leave; nothing evicted
     uint64_t short_by = 0;      // (with cannot_help) the bytes the reading was short by
 };
-template <class Admit, class Available, class Evict, class Settle = void (*)()>
+template <class Admit, class Available, class Evict, class Settle = bool (*)()>
 EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t max_evictions, uint64_t required = 0,
                           uint64_t evictable = UINT64_MAX, uint64_t settling = 0, Settle settle = nullptr) {
     EvictForRam r;
@@ -173,9 +176,10 @@ EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t 
     if (!r.fits && required > 0) {
         std::optional<uint64_t> have = available();
         if (have && *have < required && required - *have > evictable && required - *have - evictable <= settling) {
-            settle();
-            r.fits = admit();
-            have = available();
+            while (!r.fits && settle()) {
+                r.fits = admit();
+                have = available();
+            }
         }
         if (!r.fits && have && *have < required && required - *have > evictable) {
             r.cannot_help = true;
