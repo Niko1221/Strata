@@ -277,6 +277,17 @@ inline void shared_kv_coalesce_copy_runs(const std::vector<int32_t>& src, const 
     }
 }
 
+/// A GEN/BGEN owns the main session until admission or request exit, not just while
+/// a prompt reader runs. The serving thread alone changes this flag.
+struct SharedKvMainUse {
+    explicit SharedKvMainUse(bool& in_use) : flag(in_use) { flag = true; }
+    ~SharedKvMainUse() { flag = false; }
+    SharedKvMainUse(const SharedKvMainUse&) = delete;
+    SharedKvMainUse& operator=(const SharedKvMainUse&) = delete;
+private:
+    bool& flag;
+};
+
 /// Slot snapshot passed to pure-CPU LRU idle-slot eviction & active-victim planners.
 struct SharedKvSlotEvictCandidate {
     int slot = -1;
@@ -317,6 +328,12 @@ inline std::vector<int> shared_kv_pick_evict_order(const std::vector<SharedKvSlo
     return order;
 }
 
+/// The cheap low-water mark (free < rows) alone is not evidence of a shortage:
+/// most proposals write into already mapped pages.
+inline bool shared_kv_retry_without_drafts(int rows, int active, int64_t deficit, bool raced_oom) {
+    return rows > active && (deficit > 0 || raced_oom);
+}
+
 /// When all idle slots are already evicted and unpadded active slots still exhaust the pool, pick one
 /// active victim slot to terminate cleanly via BDONE length so surviving slots keep decoding.
 /// Priority order:
@@ -353,6 +370,31 @@ inline int shared_kv_pick_active_victim(const std::vector<SharedKvSlotEvictCandi
         if (best == nullptr || better(c, *best)) best = &c;
     }
     return best != nullptr ? best->slot : -1;
+}
+
+/// A pipeline window can borrow another group's handoff space for read-ahead.
+/// Only its actual owners with unmet demand on the blocked stage are eligible.
+template<class Snapshot>
+inline int shared_kv_pick_window_victim(const int* rows, int count, int64_t deficit, Snapshot snapshot) {
+    std::vector<SharedKvSlotEvictCandidate> owners;
+    for (int t = 0; t < count;) {
+        const int first = t, b = rows[t];
+        while (t < count && rows[t] == b) ++t;
+        const auto c = snapshot(b, first, t - first);
+        if (c.active && c.need_pages > 0) owners.push_back(c);
+    }
+    return shared_kv_pick_active_victim(owners, deficit);
+}
+
+/// A stage prepares rows one by one. On an undrafted retry, return pages beyond
+/// each real token even if some proposals were already mapped before the OOM.
+template<class Trim>
+inline void shared_kv_trim_proposals(const int* rows, const int64_t* pos, int count, Trim trim) {
+    for (int t = 0; t < count;) {
+        const int first = t, b = rows[t];
+        while (t < count && rows[t] == b) ++t;
+        if (t - first > 1) trim(b, pos[first] + 1);
+    }
 }
 
 /// True when `err` reports an atomic shared_kv_pool physical-page exhaustion (clean rollback, no CUDA fault).

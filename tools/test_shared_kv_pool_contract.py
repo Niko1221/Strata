@@ -24,6 +24,9 @@ Guards against the PR #9141 exhaustion bugs (RTX 4090 48 GB) and all audit/revie
   8. FIXED_PAD_BEFORE_VICTIM / VICTIM_MISSING_DEMAND: batch_step must fall back to unpadded
      execution before terminating an active victim, and shared_kv_pick_active_victim callers must
      supply per-slot demand (estimate_write_pages), exclusive pages, and deficit.
+  9. Request ownership survives reader.join(); pending uploads drain before reuse.
+ 10. Both MTP paths accept one-row retries without reading a second residual.
+ 11. Only the blocked window provides victims. Compact rows keep their owners through the verdict.
 
 Pass STRATA_CONTRACT_ROOT=<worktree> to audit another checkout or branch worktree.
 """
@@ -111,12 +114,12 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ),
         (
             "pump_nonfinite",
-            r'BDONE %d %lld nonfinite %.1f\\n", gi \* GS \+ t,[^\n]*\n\s*sl\.active = false;',
+            r'BDONE %d %lld nonfinite %.1f\\n", b,[^\n]*\n\s*sl\.active = false;\s*\n\s*sl\.cached = false;\s*\n\s*sl\.checks\.clear\(\);',
             0,
             10,
             False,
         ),
-        ("pump_bdone", r"prepare_finished_pad\(gi \* GS \+ t\);", 0, 3, False),
+        ("pump_bdone", r"prepare_finished_pad\(b\);", 0, 3, False),
         (
             "fixed_graph_pad",
             r"if \(bs\[b\]\.cached\)\s*\{\s*park_slot\(\(int\) b\);\s*bs\[b\]\.cached = false;",
@@ -154,7 +157,9 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ),
     ]
     for site_name, pat, before, after, allow_deferred in site_checks:
-        m = re.search(pat, generate_src, re.DOTALL)
+        # The non-pipelined finish loop emits the same protocol lines; it defers its own releases.
+        start = generate_src.find("auto finish_group =") if site_name.startswith("pump_") else 0
+        m = re.compile(pat, re.DOTALL).search(generate_src, max(0, start))
         if not m:
             if require_all_sites:
                 errors.append(f"ANCHOR_NOT_FOUND:{site_name}")
@@ -240,7 +245,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
     #     must recover cleanly without returning false (-> return 1).
     m_pipe_launch = re.search(r"stage_verifier\(k\)\.batch_launch_rows\s*\(", generate_src)
     if m_pipe_launch:
-        launch_block = generate_src[m_pipe_launch.start() : m_pipe_launch.start() + 1200]
+        launch_block = generate_src[m_pipe_launch.start():].partition("stage_in_flight.launch(")[0]
         if not (
             re.search(r"\bshared_kv_is_pool_oom_error\s*\(\s*err\s*\)", launch_block)
             and re.search(r"\bcontinue\s*;", launch_block)
@@ -314,6 +319,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         errors.append("ANCHOR_NOT_FOUND:prefill_preflight")
 
     # 8. batch_step unpadded fallback before victim drop + demand-aware active victim selection.
+    before_pick = ""
     m_bdrop = re.search(r"auto batch_evict_or_drop_victim\s*=\s*\[&\]", generate_src)
     if m_bdrop:
         bdrop_body = generate_src[m_bdrop.start() : m_bdrop.start() + 6500]
@@ -332,6 +338,50 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
             errors.append("ANCHOR_NOT_FOUND:batch_step_victim_pick")
     elif require_all_sites:
         errors.append("ANCHOR_NOT_FOUND:batch_evict_or_drop_victim")
+
+    # 9. Joining the reader permits synchronization, not eviction of the request's main session.
+    if require_all_sites:
+        if not (re.search(r"SharedKvMainUse\s+\w+\(main_ss_in_use\);", generate_src)
+                and re.search(r"if \(allow_evict_main && !main_ss_in_use && do_sync", generate_src)):
+            errors.append("MAIN_SESSION_NOT_PROTECTED")
+        if not (re.search(r"in_conc_prompt_read = true;\s*sp\.stop_at_chunk =", generate_src)
+                and re.search(r"reader\.join\(\);[^\n]*\n\s*in_conc_prompt_read = false;\s*"
+                              r"sp\.stop_at_chunk = nullptr;\s*if \(!pump_ok \|\| !pipe_drain\(\)\)", generate_src)
+                and "const bool can_sync = !in_conc_prompt_read;" in generate_src):
+            errors.append("PIPE_READER_LIFETIME")
+        if not ("while (pipe_inflight() || pipe_skv_drain)" in generate_src
+                and "if (pipe_skv_uploads) return true;" in generate_src
+                and "if (pipe_skv_uploads && !pmtp)" in generate_src):
+            errors.append("PIPE_UPLOAD_LIFETIME")
+
+    # 10. Both MTP copy paths must use the actual packed row count, even when fusion declines.
+    if require_all_sites:
+        if not ("const int extra = skv_no_drafts ? 0" in generate_src
+                and "batch_mtp && !skv_no_drafts &&" in before_pick
+                and "shared_kv_retry_without_drafts(S, A, deficit_before, force_victim)" in before_pick):
+            errors.append("MTP_MISSING_BARE_RETRY")
+        for width, start in (("nrow[t]", "first[t]"), ("pm.nrow", "pm.first")):
+            if not (f"{width} * stride * sizeof(float), cudaMemcpyDeviceToDevice" in generate_src
+                    and f"->draft({width}, outb + {start}," in generate_src
+                    and "pending_mtp.push_back({b, first[t], keep[b], nrow[t]})" in generate_src):
+                errors.append("MTP_WRONG_ROW_COUNT")
+                break
+
+    # 11. Keep the owner of the overflow, and preserve that mapping through launch and verdict.
+    if require_all_sites:
+        if not (generate_src.count("pipe_skv_blocked = pick;") == 2
+                and "shared_kv_pick_window_victim(" in generate_src
+                and "pg[(size_t) pipe_skv_blocked]" in generate_src):
+            errors.append("PIPE_VICTIM_SCOPE")
+        if not (generate_src.count("G.compact = true;") == 2
+                and ".batch_launch_selected(G.rows, G.S, G.hbase," in generate_src
+                and "const int b = G.rows[t];" in generate_src.partition("auto finish_group =")[2].partition("if (deferred ?")[0]
+                and "batch_repack_rows(" in generate_src):
+            errors.append("PIPE_ROW_MAPPING")
+        if not ("shared_kv_trim_proposals(" in generate_src
+                and "pipe_trim_optional(G);" in generate_src
+                and "pipe_group_need_on_stage(G, s) - binding->arena->free_pages()" in generate_src):
+            errors.append("PIPE_DRAFT_PAGES_RETAINED")
 
     return errors
 
@@ -393,6 +443,31 @@ class TestSharedKvPoolContract(unittest.TestCase):
             self.skipTest("STRATA_SHARED_KV_POOL not present in this checkout")
 
         mutations: list[tuple[str, str, str, str]] = [
+            ("leak_draft_page", "pipe_trim_optional(G);", "", "PIPE_DRAFT_PAGES_RETAINED"),
+            ("omit_pending_drain", "while (pipe_inflight() || pipe_skv_drain)", "while (pipe_inflight())",
+             "PIPE_UPLOAD_LIFETIME"),
+            ("omit_compaction", "G.compact = true;", "G.compact = false;", "PIPE_ROW_MAPPING"),
+            ("lose_verdict_owner", "const int b = G.rows[t];\n                    BSlot& sl = bs[(size_t) b];\n                    if (!sl.active) continue;",
+             "const int b = gi * GS + t;", "PIPE_ROW_MAPPING"),
+            ("remove_pump_finish_release", "if (!sl.cached) release_slot_shared_kv(b);", "",
+             "MISSING_SLOT_TRUNCATE:pump_bdone"),
+            ("forget_group", "pipe_skv_blocked = pick;", "pipe_skv_blocked = -1;", "PIPE_VICTIM_SCOPE"),
+            ("global_victim", "shared_kv_pick_window_victim(", "shared_kv_pick_active_victim(", "PIPE_VICTIM_SCOPE"),
+            ("skip_selected_launch", ".batch_launch_selected(G.rows,", ".batch_launch(", "PIPE_ROW_MAPPING"),
+            ("drop_repack", "batch_repack_rows(", "no_repack(", "PIPE_ROW_MAPPING"),
+            ("omit_mtp_fallback", "batch_mtp && !skv_no_drafts &&", "batch_df2 && !skv_no_drafts &&",
+             "MTP_MISSING_BARE_RETRY"),
+            ("force_proposal", "const int extra = skv_no_drafts ? 0", "const int extra = false ? 0",
+             "MTP_MISSING_BARE_RETRY"),
+            ("wide_copy", "nrow[t] * stride * sizeof(float)", "2 * stride * sizeof(float)", "MTP_WRONG_ROW_COUNT"),
+            ("wide_draft", "->draft(nrow[t], outb", "->draft(2, outb", "MTP_WRONG_ROW_COUNT"),
+            ("wide_pending_copy", "pm.nrow * stride * sizeof(float)", "2 * stride * sizeof(float)", "MTP_WRONG_ROW_COUNT"),
+            ("wide_pending_draft", "->draft(pm.nrow, outb", "->draft(2, outb", "MTP_WRONG_ROW_COUNT"),
+            ("unprotect_main", "allow_evict_main && !main_ss_in_use && do_sync", "allow_evict_main && do_sync",
+             "MAIN_SESSION_NOT_PROTECTED"),
+            ("omit_request_scope", "SharedKvMainUse request_main(main_ss_in_use);", "", "MAIN_SESSION_NOT_PROTECTED"),
+            ("join_loses_ownership", "in_conc_prompt_read = false;\n                        sp.stop_at_chunk = nullptr;",
+             "in_prompt_read = false;\n                        sp.stop_at_chunk = nullptr;", "PIPE_READER_LIFETIME"),
             (
                 "remove_batch_groups_pad_release",
                 "if (!sl.active) { sl.cached = false; release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state",

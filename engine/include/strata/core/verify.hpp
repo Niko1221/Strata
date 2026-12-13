@@ -346,6 +346,12 @@ public:
     // a window in flight from one thread (batch_poll does not block).  Stage k can then run group g while stage k+1
     // runs group g-1.  Rows of group `base` use hand-off rows [base, base + S), so groups never share a hand-off row.
     bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// As batch_launch, but slot IDs need not be contiguous. Handoff rows still start at hbase.
+    bool batch_launch_selected(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
+                               std::string& err);
+    /// Drained pipeline only: retain a subsequence of an already produced window before the next stage runs.
+    bool batch_repack_rows(const int* rows, int S, int hbase, const int* source, int old_S,
+                           bool handoff, bool deferred, std::string& err);
     /// 1 = this stage's window and commit are done (the last stage's picks are in batch_out), 0 = still running,
     /// -1 = an error (err).  Serves every layer that has rung so far.
     int batch_poll(PoolMultiFn pool, void* user, std::string& err);

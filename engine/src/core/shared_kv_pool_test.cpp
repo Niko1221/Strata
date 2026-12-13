@@ -1,5 +1,6 @@
 // src/core/shared_kv_pool_test.cpp - SharedKvPageCore refcounting, CoW boundary split & atomic OOM rollback (CPU).
 #include "strata/core/shared_kv_plan.hpp"
+#include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 #include <string>
@@ -263,6 +264,112 @@ int main() {
         };
         check(shared_kv_pick_active_victim(zero_demand_excl, /*deficit=*/1) == 1,
               "zero-demand fallback picks slot 1 with exclusive pages over shared-only slot 0");
+    }
+
+    // The reader has joined, but the active request still needs its prefix through the drain.
+    {
+        SharedKvPageCore c;
+        c.init(1, 4);
+        int32_t table[] = {-1};
+        int64_t pages = 0;
+        bool main_ss_in_use = false;
+        auto reclaim_idle_main = [&] {
+            if (!main_ss_in_use) c.release_from(table, pages, 0);
+        };
+        {
+            SharedKvMainUse request(main_ss_in_use);
+            check(c.prepare_write(table, 1, pages, 0, 3, err).ok, "concurrent read fills the main arena");
+            reclaim_idle_main();
+            check(pages == 1 && table[0] >= 0 && c.prepare_write(table, 1, pages, 3, 1, err).ok,
+                  "post-join drain keeps the request's prefix mapped");
+        }
+        reclaim_idle_main();
+        check(!main_ss_in_use && pages == 0 && c.free_pages() == 1, "request exit makes idle main reclaimable");
+    }
+
+    // Two committed tokens fit; only the first slot's proposal crosses a page boundary.
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        int32_t a[] = {-1, -1}, b[] = {-1, -1};
+        int64_t na = 0, nb = 0;
+        check(c.prepare_write(a, 2, na, 0, 3, err).ok && c.prepare_write(b, 2, nb, 0, 1, err).ok,
+              "ordinary MTP replay: both slots have an open page");
+        const int64_t deficit = c.estimate_write_pages(a, 2, 3, 2) + c.estimate_write_pages(b, 2, 1, 2) - c.free_pages();
+        check(deficit == 1 && shared_kv_retry_without_drafts(4, 2, deficit, false),
+              "ordinary MTP replay: retry without proposals before selecting a victim");
+        check(c.prepare_write(a, 2, na, 3, 1, err).ok && c.prepare_write(b, 2, nb, 1, 1, err).ok,
+              "ordinary MTP replay: one-row retry advances both slots");
+        check(!shared_kv_retry_without_drafts(4, 2, 0, false) && shared_kv_retry_without_drafts(4, 2, 0, true)
+              && !shared_kv_retry_without_drafts(2, 2, 1, true),
+              "MTP: keep fitting drafts, retry a raced OOM, never retry an already bare window");
+    }
+
+    // A stage may prepare the proposal before the next slot runs out of pages.
+    {
+        SharedKvPageCore c;
+        c.init(3, 4);
+        int32_t table[2][2] = {{-1, -1}, {-1, -1}};
+        int64_t pages[2] = {};
+        check(c.prepare_write(table[0], 2, pages[0], 0, 5, err).ok &&
+              c.prepare_write(table[1], 2, pages[1], 0, 4, err).ok &&
+              !c.prepare_write(table[1], 2, pages[1], 4, 1, err).ok,
+              "partial preparation: a draft took the page needed by the next real row");
+        const int rows[] = {0, 0, 1};
+        const int64_t pos[] = {3, 4, 4};
+        shared_kv_trim_proposals(rows, pos, 3, [&](int b, int64_t keep) {
+            c.release_from(table[b], pages[b], (keep + 3) / 4);
+        });
+        check(pages[0] == 1 && table[0][0] >= 0 && c.prepare_write(table[1], 2, pages[1], 4, 1, err).ok,
+              "partial preparation: removing the proposal frees its page, keeping both requests");
+    }
+
+    // The newer slot in the next group fits independently and must never be considered.
+    {
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, true, false, false, 1, 2, 1, 2}, {1, true, false, false, 2, 2, 1, 2},
+            {2, true, false, false, 3, 2, 1, 2},
+        };
+        auto snapshot = [&](int slot, int, int) { return cands[(size_t) slot]; };
+        int rows[] = {0, 1};
+        check(shared_kv_pick_window_victim(rows, 2, 1, snapshot) == 1,
+              "stage 0: two pages needed, one free: never end slot 2 in the other group");
+        int forced[] = {2, 2};
+        check(shared_kv_pick_window_victim(forced, 2, 1, snapshot) == 2,
+              "read-ahead: use actual owners, not the borrowed group's slot range");
+    }
+    {
+        int rows[] = {4, 5, 6, 7}, src[4] = {};
+        int32_t tok[] = {40, 0, 60, 0};
+        int64_t pos[] = {3, 0, 2, 0};
+        const int n = batch_select_rows(rows, tok, pos, 4, src, [](int b, int) { return b == 4 || b == 6; });
+        check(n == 2 && rows[0] == 4 && rows[1] == 6 && tok[1] == 60 && pos[1] == 2 &&
+              src[0] == 0 && src[1] == 2 && !batch_rows_error(rows, n, pos, 8, 4, 4, true, 8),
+              "compact interior and tail holes, preserving slot IDs, handoff base and positions");
+
+        // With [R][bo][inj] planar storage, even trimming the tail changes two base offsets.
+        auto replay = [&](const std::vector<int>& kept) {
+            constexpr int S = 4, N = 3, HC = 2;
+            std::vector<int> hand(S * (HC * N + N + HC));
+            for (int i = 0; i < (int) hand.size(); ++i) hand[i] = i;
+            batch_repack_handoff(S, (int) kept.size(), kept.data(), N, HC,
+                [&](int64_t dst, int64_t from, int64_t width) {
+                    for (int64_t j = 0; j < width; ++j) hand[dst + j] = hand[from + j];
+                });
+            int p = 0, off = 0;
+            for (int width : {HC * N, N, HC}) {
+                for (int r : kept) for (int j = 0; j < width; ++j)
+                    if (hand[p++] != off + r * width + j) return false;
+                off += S * width;
+            }
+            return true;
+        };
+        check(replay({0, 1, 2}) && replay({0, 2}) && replay({1, 3}) && replay({3}),
+              "later stage: all three handoff planes survive tail, interior and leading removals");
+        int draft_rows[] = {4, 4, 6, 6};
+        const int bare = batch_select_rows(draft_rows, tok, pos, 4, src, [](int, int j) { return j == 0; });
+        check(bare == 2 && draft_rows[0] == 4 && draft_rows[1] == 6 && src[0] == 0 && src[1] == 2,
+              "deferred MTP: remove speculative rows while retaining each first saved commit row");
     }
 
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);

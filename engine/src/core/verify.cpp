@@ -7592,18 +7592,89 @@ bool Verifier::sample_rows(int S, std::string& err) {
 #endif
 }
 
+bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* source, int old_S,
+                                 bool handoff, bool deferred, std::string& err) {
+    const OnDevice on_device(device_);
+    if (b_running_ || S < 1 || S >= old_S || old_S > max_t_ || hbase < 0 ||
+        (handoff && (!hand_out_ || hbase + old_S > (handoff_rows_ ? handoff_rows_ : strata::kernels::kVerifyNarrowT))) ||
+        (deferred && hbase + old_S > dc_rows_)) {
+        err = "verify: invalid pipeline compaction";
+        return false;
+    }
+    for (int t = 0; t < S; ++t) {
+        if (source[t] < 0 || source[t] >= old_S || (t && source[t - 1] >= source[t]) ||
+            rows[t] < 0 || rows[t] >= (int) slots_.size()) {
+            err = "verify: invalid pipeline survivor row";
+            return false;
+        }
+    }
+    const ModelGeometry& g = *g_;
+    cudaError_t status = cudaSuccess;
+    auto copy = [&](float* dst, const float* src, int64_t width) {
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(dst, src, (size_t) width * sizeof(float), cudaMemcpyDefault, cs_);
+    };
+    if (deferred) {
+        // A replay from stage zero would snapshot an already advanced indexer tail / PLE history.
+        // Keep the original verdict inputs instead. Only the commit graph for the smaller layout
+        // will run; its saved rows have a fixed stride per layer, and the tail is keyed by slot.
+        if (!capture_deferred(rows, S, hbase, err)) return false;
+        auto compact = [&](float* data, int64_t layer, int64_t width) {
+            float* base = data + (layer * dc_rows_ + hbase) * width;
+            for (int i = 0; i < S; ++i)
+                if (source[i] != i) copy(base + i * width, base + source[i] * width, width);
+        };
+        int64_t qi = 0, gi = 0;
+        for (int64_t l = 0; l < le_; ++l) {
+            if (is_qsa_layer(g, l)) {
+                if (l >= lb_) compact(dc_idx_, qi, g.idx_key_dim);
+                ++qi;
+            } else {
+                if (l >= lb_) {
+                    compact(dc_qkv_, gi, g.ssm_conv_channels);
+                    compact(dc_h_, gi, g.ssm_conv_channels);
+                    compact(dc_gate_, gi, g.ssm_v_heads);
+                    compact(dc_beta_, gi, g.ssm_v_heads);
+                }
+                ++gi;
+            }
+        }
+        if (ss_->ple.ready() && ple_stage())
+            compact(dc_hist_, 0, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM);
+    }
+    if (handoff) {
+        // Only the last completed stage still has a live handoff. It can be mapped host
+        // memory or peer VRAM. Use one idle residual row as scratch for overlapping moves.
+        float* hand = hand_out_ + hbase * handoff_floats(g);
+        batch_repack_handoff(old_S, S, source, g.n_embd, g.hc, [&](int64_t dst, int64_t src, int64_t width) {
+            copy(R_, hand + src, width);
+            copy(hand + dst, R_, width);
+        });
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess || status != cudaSuccess) {
+        err = "verify: compacting a drained pipeline window failed";
+        return false;
+    }
+    return true;
+}
+
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    int rows[strata::kernels::kVerifyMaxT] = {};
+    for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
+    return batch_launch_selected(rows, S, base, tokens, pos, err);
+}
+
+bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const int32_t* tokens,
+                                     const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
-    int rows[strata::kernels::kVerifyMaxT] = {};
-    for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    if (!stage_batch(rows, S, hbase, tokens, pos, err)) return false;
+    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, hbase)], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, hbase)], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
