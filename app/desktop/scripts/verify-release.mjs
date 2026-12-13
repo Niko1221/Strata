@@ -40,8 +40,10 @@ if(nsis?.headerImage||nsis?.sidebarImage)throw new Error('Unqualified supplied i
 const shellConfig=json(join(root,'app/desktop/src-tauri/tauri.conf.json'));
 function verifySeparateWindowsRuntimes(release){
  const assets=[`Strata-v${product}-windows-x64-setup.exe`, `Strata-Dense-v${product}-windows-x64-cuda13.zip`,
+               `Strata-Q4-Lite-v${product}-windows-x64-cuda13.zip`,
                `Strata-SafeConstellations-v${product}.zip`,'SHA256SUMS'];
- if(release.product_version!==product||release.tag!=='v'+product||JSON.stringify(release.assets)!==JSON.stringify(assets))
+ if(release.product_version!==product||release.terminal_version!==product||release.control_version!==controlVersion||
+    release.tag!=='v'+product||JSON.stringify(release.assets)!==JSON.stringify(assets))
   throw new Error('Unexpected Windows release assets');
  const mappings={'../../host/dist':'host/dist','../../host/server':'host/server',
   '../../host/package.json':'host/package.json','../../host/hakua-chatbot.enabled':'host/hakua-chatbot.enabled',
@@ -141,7 +143,7 @@ if(process.platform==='win32') {
  const nodeProbe=spawnSync(node,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true});
  if(nodeProbe.status!==0||nodeProbe.stdout.trim()!=='v24.22.3')throw new Error('Bundled Node runtime version mismatch');
  const release=json(join(root,'docs/data/release.json'));
- if(product==='0.11.17'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
+ if(product==='0.11.18'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
   verifySeparateWindowsRuntimes(release);
  } else {
  const runtimes=Object.keys(LOCAL_BACKENDS).map(choice=>({choice}));
