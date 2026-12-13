@@ -139,6 +139,10 @@ Three observations worth a maintainer's time:
 | 512K | 228,534 | 1,971 | 116.0 s | 90.4 | 1 | 5/5 |
 
 Every tier now holds the whole arena in RAM; there are no file reads during decode on any of the five.
+The same five tiers on 0.1.79 with `STRATA_QSA_K8V4_TC=1` prefill at 2,242 / 2,363 / 2,381 / 2,268 /
+1,983 tok/s - level with the column above (−3% to +0.6%), which is why that column is still quoted from
+0.1.77. Decode was not re-measured for this table: the session that produced it had degraded to half
+speed by the fifth arm, so those numbers would only be measuring the drift.
 512K is the only tier whose K/V grows past its starting 16384 cells here (to 229,376 cells, 1.76 GiB),
 which borrows 616 slots and leaves 546 for experts — that is why its prefill is the slowest of the
 five while its decode is not.
@@ -196,6 +200,49 @@ Alternating rounds, 2–3 per tier, measured on the partial-pool configuration o
 The medians of 0.1.77 also spread much less: 32K went from 82.1–91.6 to 90.2–92.1, and 512K from
 33.0–73.1 to 56.3–62.3. That is the part users feel.
 
+### Engine 0.1.79: the default route is unchanged, `STRATA_QSA_K8V4_TC` is worth 6-8% prefill
+
+App 0.2.30 brings q4-lite 0.1.79. Every `STRATA_*` name this configuration depends on survives (18
+checked by byte count in the binary, counts identical), and the default route measures the same: short
+arms 107.0 / 109.1 against 91.8 / 91.8 the round before, near-full 50.6 / 62.9 against 68.8 / 67.7,
+prefill 2,125 / 2,124 against 2,128 / 2,132. The release notes claim ±1% on the default path, and
+that is what this box sees inside its own noise.
+
+The one addition worth keeping is `STRATA_QSA_K8V4_TC=1`, which routes the k8v4 prompt attention
+through `mma.m16n8k32` INT8 tensor cores. Near-full prefill, alternating arms in one session:
+
+| Tier | default | with TC | TTFT |
+| --- | --- | --- | --- |
+| 32K | 2,055 / 2,077 / 2,124 / 2,125 / 2,128 / 2,132 | **2,210 / 2,235 / 2,273 / 2,284 / 2,294 / 2,302** | 12.4–12.5 s → **11.5–11.6 s** |
+| 128K | 2,178 / 2,214 | **2,309 / 2,379** | 47.2 / 46.5 s → **44.6 / 43.2 s** |
+
+Eight default samples and eight TC samples with no overlap: +6.4–8% at 32K, +6.6% at 128K. Decode is
+untouched — TC only changes the prompt-attention kernel. Ten needles x four arms (two each) return the
+same content md5 `ddfddfb3db07`, 292 characters, 10/10.
+
+Two limits worth stating. 512K was measured with TC only, with no same-day default arm, and came out
+level with its own 0.1.77 history (1,983 against 1,971 tok/s prefill); that tier is dominated by K/V
+growth and PCIe moves, so no gain is claimed there. And the engine ships
+`STRATA_QSA_K8V4_TC_EXACT=1` to force the exact path back, which means TC is not bit-exact by
+construction: the identical md5 is greedy output on this prompt set, not a proof.
+
+### PLE table I/O: `--ple-io mmap` against `direct`
+
+The PLE table is 11 GB (`UD-IQ4_XS-00002-of-00002.gguf`). `--ple-io direct` is the engine default:
+unbuffered SSD reads, and the table never enters RAM or the file cache. `mmap` is documented in
+SETTINGS.md as the "A/B arm"; this is that A/B. 32K, five 7.5K prompts, alternating:
+
+| Arm | Decode tok/s | Median | Prefill tok/s |
+| --- | --- | ---: | ---: |
+| `--ple-io mmap` | 105.2 / **126.3** | **121.0** | 2,157 |
+| `--ple-io direct` | 101.7 / 105.4 | 104.7 | 2,154 |
+
+Prefill is identical to the last digit while decode is 12% lower on the default path, and both
+position-matched pairs agree (105.2 against 101.7, 126.3 against 105.4). The lookup itself is the
+reason: PLE is read once per token per layer, so `direct` puts an SSD round trip on the token path
+where `mmap` reads the page cache. The price of `mmap` is memory - 11 GB of page cache that has to be
+budgeted for, which is most of why this machine needs 26 GB in WSL2 and not 22.
+
 ### Where the CPU pool sits (`--pool-cores` / `STRATA_POOL_CORES`), 32K, 3 rounds
 
 The start line reports 22 workers on logical processors 1–22 and the host on 0 — 7 workers on P-cores
@@ -227,12 +274,18 @@ Prefill is not hurt by the E-core pool in these runs (1,928 vs 1,897 tok/s at 32
 | 2026-12-10, near-full 32K, round 1 | — | **124.0 (best)** | — |
 | 2026-12-10, near-full 32K, round 2 | — | — | **130.0 (best)** |
 | 2026-12-11, near-full 32K, one run each | 56.7 | 56.7 | **63.0** |
+| 2026-12-13, near-full 32K, 0.1.79 + TC, first pass | **134.2** | 126.3 | 82.5 |
+| 2026-12-13, same configuration, second pass | 54.1 | 83.8 | 78.1 |
 
 The first version of this report said "6 beats 4, both had been tuned on 0.1.76 and flipped". I no
 longer stand behind that: on this card the three values sit inside the noise band and the ordering
 flips between rounds. 6 is kept because it equals the drafter's `--draft-cap` default for "other
 Blackwell", not because it is faster here. 512K keeps 4 from four pairs each way measured on the
 partial pool (59.5 against 39.4); that tier has not been re-measured under the full arena.
+
+The last two rows are the point of the table: 4 took the highest number of the entire series (134.2)
+and the lowest (54.1) in the same session, two arms apart, with nothing changed but the arm order. On
+this card these three values do not separate, and re-measuring here will not make them.
 
 ### KV type on 0.1.77
 
@@ -242,10 +295,14 @@ partial pool (59.5 against 39.4); that tier has not been re-measured under the f
 | 128K, 3 rounds, partial pool | **95.3** | 90.4 | — | contradicts the next row |
 | 262K, 2 rounds, partial pool | 60.6 | **92.6** | 91.6 | 10/10 with k8v4 |
 | 128K, 2 rounds, full arena | 127.4 / 122.4 | 131.9 / 111.2 | — | two rounds, opposite directions |
+| 128K, 2 rounds, 0.1.79 + TC | 57.4 / 52.1 | **88.0 / 81.8** | — | prefill 2,479 / 2,487 against 2,399 / 2,401 |
 
 `k8v4` keeps 8-bit keys. The first version claimed 128K was "the one tier where int8 still wins"; the
 re-test under the full arena returned 127.4/122.4 for int8 against 131.9/111.2 for k8v4 — the two
 rounds disagree with each other, and the earlier 95.3 came from a configuration that no longer exists.
+Under 0.1.79 with `STRATA_QSA_K8V4_TC=1` the two types separate for the first time: k8v4 leads decode
+by about 50% and gives back 3.5% of prefill. TC only touches the k8v4 kernel, which is the most
+plausible reason the earlier round could not decide.
 I keep `k8v4` on all five tiers for a reason that is not speed: it is 1.00 GiB of K/V at 128K against
 1.29 GiB for int8, which is 23 more expert slots (1499 → 1523) for the same needles.
 
@@ -288,6 +345,9 @@ I keep `k8v4` on all five tiers for a reason that is not speed: it is 1.00 GiB o
   `--kv-grow is off` and the K/V streams instead of staying elastic. All four upper tiers in the first
   version of this report were in that state; the 512K tier measured 37.7 tok/s because of it.
   A one-line warning would have saved me a week.
+- `--ple-io` deserves one number in SETTINGS.md. Right now `direct` is the default and `mmap` is
+  called the "A/B arm", with nothing saying which side wins: on this box `mmap` is +12% decode for
+  11 GB of page cache. For a card that keeps the experts in RAM, that trade is the whole memory budget.
 - Related: #7154 (static row slices on hybrid CPUs, which is why `STRATA_POOL_STATIC=0` matters
   here) and #8289 (CPU pool idle during decode on a Windows-native 5070 Laptop).
 
@@ -315,6 +375,14 @@ mkdir -p ~/qwen4-engine/0.1.77 && tar xzf q4lite.tar.gz -C ~/qwen4-engine/0.1.77
 
 Do not add `--resident-budget-gib` or `--kv-resident` to that command: either one turns `--kv-grow`
 off and the 512K tier drops to about a third of the numbers above.
+
+For the 0.1.79 sections, the same command from the newer package, plus one switch:
+
+```bash
+curl -L -o q4lite.tar.gz https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz
+mkdir -p ~/qwen4-engine/0.1.79 && tar xzf q4lite.tar.gz -C ~/qwen4-engine/0.1.79
+# then run the command above with STRATA_QSA_K8V4_TC=1 in the environment
+```
 
 My full five-tier config, the generator, and the older measurements are in
 [Qwen4-35B-A3B-5070Laptop](https://github.com/StarryFirefly-Armillary/Qwen4-35B-A3B-5070Laptop).
