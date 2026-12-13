@@ -343,6 +343,49 @@ int main(int argc, char** argv) {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
 
+    if (argc > 1 && std::strcmp(argv[1], "--inplace-q8") == 0) {
+        using namespace strata::kernels;
+        constexpr int K = 2048, N = 4096, T = 8;
+        if (!native_q8_0_inplace_enabled() || !native_q8_0_inplace_eligible(K, N) || !dense_i8_tc_decode_enabled())
+            return 77;
+        std::mt19937 rng(529);
+        std::vector<uint8_t> blocks;
+        fill_weights(8, K, N, blocks, rng);
+        std::vector<uint8_t> packed(blocks.size());
+        native_q8_0_pack_host(blocks.data(), packed.data(), K, N);
+        std::vector<float> x(T * K), ref(T * N), got(T * N);
+        for (float& v : x) v = (int(rng() % 251) - 125) / 128.f;
+        void *dw = nullptr, *dxq = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        ck(cudaMalloc(&dw, packed.size()), "weights");
+        ck(cudaMalloc(&dx, x.size() * sizeof(float)), "inputs");
+        ck(cudaMalloc(&dxq, native_q8_1_bytes(K, T)), "quantized inputs");
+        ck(cudaMalloc(&dy, got.size() * sizeof(float)), "output");
+        ck(cudaMemcpy(dw, packed.data(), packed.size(), cudaMemcpyHostToDevice), "packed H2D");
+        ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "input H2D");
+        native_q8_0_packed_register(dw, dw, K, N);
+        native_quantize_q8_1(dx, dxq, K, T, s);
+        // With the GGUF blocks gone, dispatch must select the same reader as direct packed MMVQ.
+        native_q8_0_mmvq(dw, dxq, dy, K, N, T, s);
+        ck(cudaMemcpyAsync(ref.data(), dy, ref.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "ref D2H");
+        ck(cudaMemsetAsync(dy, 0xff, got.size() * sizeof(float), s), "poison output");
+        native_mmvq(8, dw, dxq, dy, K, N, T, s);
+        ck(cudaMemcpyAsync(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost, s), "got D2H");
+        ck(cudaStreamSynchronize(s), "sync");
+        native_q8_0_packed_unregister(dw);
+        ck(cudaFree(dw), "weights"); ck(cudaFree(dx), "inputs");
+        ck(cudaFree(dxq), "quantized inputs"); ck(cudaFree(dy), "output");
+        ck(cudaStreamDestroy(s), "stream");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i]) || ref[i] != got[i]) {
+                std::fprintf(stderr, "in-place Q8[%zu]: expected %g, got %g\n", i, ref[i], got[i]);
+                return 1;
+            }
+        }
+        std::printf("in-place Q8: %zu packed outputs matched\n", got.size());
+        return 0;
+    }
+
     const std::pair<int, const char*> types[] = {
         {8, "Q8_0"}, {10, "Q2_K"}, {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"},
         {14, "Q6_K"}, {18, "IQ3_XXS"}, {20, "IQ4_NL"}, {21, "IQ3_S"}, {23, "IQ4_XS"}

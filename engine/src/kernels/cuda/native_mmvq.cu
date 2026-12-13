@@ -3864,7 +3864,12 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
-        if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        // In-place Q8 replaces the GGUF blocks with separate code and scale planes.
+        // Only a separate packed copy leaves the original usable by the TC reader.
+        const int8_t* qs = nullptr;
+        const bool inplace = ggml_type == 8 && native_q8_0_packed_lookup(weights, &qs, nullptr, nullptr, nullptr) &&
+                             qs == weights;
+        if (!inplace && dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
         }
