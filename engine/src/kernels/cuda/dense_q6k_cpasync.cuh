@@ -938,7 +938,7 @@ __global__ void __launch_bounds__(256, DB ? 3 : 4) dense_i8_tc_q6k_bm64_t8_cpasy
 #endif
 }
 
-static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
+static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in, bool allow_non_default = false) {
 #if !defined(__HIPCC__)
     static const int mode = [] {
         const char* e = std::getenv("STRATA_Q6K_CPASYNC");
@@ -956,14 +956,18 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
-        cudaFuncAttributes fa0{}, fa1{}, fa2{};
+        cudaFuncAttributes fa0{}, fa1{}, fa2{}, fa3{}, fa4{};
         const bool ok =
             cudaFuncGetAttributes(&fa0, dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 1>) == cudaSuccess &&
             fa0.binaryVersion >= 80 && fa0.ptxVersion >= 80 &&
             cudaFuncGetAttributes(&fa1, dense_i8_tc_q6k_wide_cpasync_kernel<4, 1>) == cudaSuccess &&
             fa1.binaryVersion >= 80 && fa1.ptxVersion >= 80 &&
             cudaFuncGetAttributes(&fa2, dense_i8_tc_q6k_bm64_cpasync_kernel) == cudaSuccess &&
-            fa2.binaryVersion >= 80 && fa2.ptxVersion >= 80;
+            fa2.binaryVersion >= 80 && fa2.ptxVersion >= 80 &&
+            cudaFuncGetAttributes(&fa3, dense_i8_tc_q6k_bm64_t8_cpasync_kernel<true>) == cudaSuccess &&
+            fa3.binaryVersion >= 80 && fa3.ptxVersion >= 80 &&
+            cudaFuncGetAttributes(&fa4, dense_i8_tc_q6k_bm64_t16_cpasync_kernel<true>) == cudaSuccess &&
+            fa4.binaryVersion >= 80 && fa4.ptxVersion >= 80;
         if (!ok) {
             (void) cudaGetLastError();
             v = -1;
@@ -977,10 +981,10 @@ static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n
         ready[dev].store(v, std::memory_order_release);
     }
     if (v < 0) return 0;
-    if (mode < 0) return (v == 2) ? 1 : 0;
+    if (mode < 0) return (v == 2 || allow_non_default) ? 1 : 0;
     return mode;
 #else
-    (void) w; (void) xq; (void) n_in;
+    (void) w; (void) xq; (void) n_in; (void) allow_non_default;
     return 0;
 #endif
 }

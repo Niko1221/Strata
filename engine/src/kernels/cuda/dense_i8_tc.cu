@@ -4928,7 +4928,7 @@ bool dense_i8_tc_q6k_bm64_dec_enabled() {
     if (!on) return false;
     alignas(16) static const uint8_t dummy_w[16] = {};
     alignas(16) static const uint8_t dummy_x[16] = {};
-    return dense_i8_tc_q6k_cpasync_mode(dummy_w, dummy_x, 256) > 0;
+    return dense_i8_tc_q6k_cpasync_mode(dummy_w, dummy_x, 256, /*allow_non_default=*/true) > 0;
 }
 
 // ---- Double-Buffered cp.async.cg Q8_0 INT8 Tensor Core Kernel (BM=16, K_CHUNK=256, T=1..64) ----
@@ -6579,18 +6579,18 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     }
 
     if (ggml_type == kTypeQ6_K) {
-        const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, n_in);
+        const bool q6_bm64_dec = (T <= 16 && n_out >= 16384) && dense_i8_tc_q6k_bm64_dec_enabled();
+        const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, n_in, /*allow_non_default=*/q6_bm64_dec);
         if (q6mode > 0) {
-            const bool q6_bm64_dec = dense_i8_tc_q6k_bm64_dec_enabled();
             if (T <= 8) {
-                if (q6_bm64_dec && n_out >= 16384) {
+                if (q6_bm64_dec) {
                     const unsigned g64 = (unsigned) ((n_out + 63) / 64);
                     dense_i8_tc_q6k_bm64_t8_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
                 } else {
                     dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
                 }
             } else if (T <= 16) {
-                if (q6_bm64_dec && n_out >= 16384) {
+                if (q6_bm64_dec) {
                     const unsigned g64 = (unsigned) ((n_out + 63) / 64);
                     dense_i8_tc_q6k_bm64_t16_cpasync_kernel<true><<<g64, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
                 } else {
