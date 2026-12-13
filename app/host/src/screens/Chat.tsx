@@ -15,6 +15,8 @@ import { syncDraftToResume } from '../lib/ui-resume';
 import { messageArtifacts, openItem, syncArtifacts } from '../lib/preview-merge';
 import { createImeGuard } from '../lib/ime-enter';
 import { useImeKeys } from '../lib/ime-keys';
+import { handleLinuxComposerHistory } from '../lib/composer-history';
+import { isLinuxDesktop } from '../lib/linux-glass';
 import { allCodePreviews, mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
 import { LiveBrowserPanel } from '../components/LiveBrowserPanel';
@@ -60,6 +62,8 @@ import { useLocation } from '../lib/router';
 import { composerSends } from '../lib/shortcut-bindings';
 import type { ChatMessage, Session, ToolCall } from '../lib/types';
 import { shownToolCard } from '../lib/tool-cards';
+const linuxDesktopShell = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && isLinuxDesktop(window.navigator.userAgent);
+
 // The Time-skip panel and its progress card are only drawn in a chat that has a Time-skip run: their code loads then (and a few seconds after start, see main.tsx).
 const TimeSkipPanel = lazyScreen(() => import('../components/TimeSkipPanel'), (m) => m.TimeSkipPanel);
 const TimeSkipWorking = lazyScreen(() => import('../components/TimeSkipWorking'), (m) => m.TimeSkipWorking);
@@ -993,6 +997,8 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         }} onKeyDown={(e) => {
             // A key that belongs to the IME (the Enter that commits a conversion, in the order each engine delivers it) is not ours (#5071).
             if (ime.current.keyDown({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.nativeEvent.keyCode }, e.timeStamp))
+                return;
+            if (handleLinuxComposerHistory(e, linuxDesktopShell, e.currentTarget.ownerDocument))
                 return;
             // The command menu owns the keyboard while it is open.
             if (slashQuery !== null && e.key === 'Escape') {
