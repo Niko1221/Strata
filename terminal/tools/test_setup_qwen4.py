@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import errno
 import hashlib
 import http.server
 import json
@@ -659,8 +660,9 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(rt.name, "rt")
                 conv = next(c for c in ran if c[1].endswith("qwen4_mtp_strata_to_gguf.py"))
                 staged = Path(conv[conv.index("--out") + 1])
-                self.assertEqual(staged.parent, rt.parent)
-                self.assertNotEqual(staged.name, qwen4_family.METAL_MTP_GGUF)
+                self.assertEqual(staged.parent.parent, rt.parent.parent)
+                self.assertNotEqual(staged.parent, rt.parent)
+                self.assertEqual(staged.name, qwen4_family.METAL_MTP_GGUF)
                 self.assertEqual(conv[conv.index("--strata") + 1], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE))   # made from the .strata that stays where it is
                 self.assertEqual(w["cfg"][qwen4_family.MTP_SPEC_CONFIG_KEY], 3)
                 self.assertFalse(any("Draft layer not downloaded" in s for s in says))
@@ -1581,9 +1583,19 @@ class StandaloneMtpSidecar(unittest.TestCase):
                             prepare(b)
                         self.assertEqual(prepare(a), mdir / "rt")
                         self.assertEqual(gguf.read_bytes(), b"A")
-                        self.assertEqual(marker.read_text(encoding="utf-8"), str(a))
+                        self.assertEqual(marker.read_text(encoding="utf-8"), str(a.resolve()))
                         self.assertEqual(set(mdir.iterdir()), {gguf, marker, mdir / "rt"})
                 self.assertEqual(run.call_count, 3)
+                b.write_bytes(b"B")
+                run.side_effect = lambda cmd: Path(cmd[cmd.index("--out") + 1]).write_bytes(b"B")
+                with mock.patch.object(setup.atomic, "write_text", side_effect=OSError(errno.ENOSPC, "disk full")) as write:
+                    with self.assertRaises(SystemExit):
+                        prepare(b)
+                    self.assertEqual(write.call_args.args[0].name, marker.name)
+                self.assertEqual(gguf.read_bytes(), b"A")
+                self.assertEqual(marker.read_bytes(), str(a.resolve()).encode())
+                self.assertEqual(prepare(a), mdir / "rt")
+                self.assertEqual(run.call_count, 4)
 
     def test_metal_gguf_sidecar_conversion_failure(self):
         with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd", side_effect=OSError("conversion failed")), \

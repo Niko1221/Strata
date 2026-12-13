@@ -12378,23 +12378,12 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     mdir = Path(prep) / "mtp"
     gguf, rt = mdir / qwen4_family.METAL_MTP_GGUF, mdir / "rt"
     try:
-        source = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
-        if not qwen4_fresh(gguf, strata) or not source.is_file() or source.read_text(encoding="utf-8").strip() != str(strata):
+        paths = {"mtp_dir": mdir, "mtp_rt": rt, "mtp_gguf": gguf}
+        if not qwen4_draft_fresh(paths, gguf, strata):
             qwen4_ensure_zstd()
-            mdir.mkdir(parents=True, exist_ok=True)
+            mdir.parent.mkdir(parents=True, exist_ok=True)
             say("  Converting the draft layer ...")
-            with tempfile.NamedTemporaryFile(dir=mdir, suffix=".gguf", delete=False) as tmp:
-                staged = Path(tmp.name)
-            try:
-                run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(strata), "--out", str(staged)])
-                if not qwen4_fresh(staged):
-                    raise OSError("draft layer conversion did not produce a nonempty GGUF")
-                # A failed conversion leaves the old pair intact. Never label new bytes with the old source.
-                source.unlink(missing_ok=True)
-                atomic.replace(staged, gguf)
-                atomic.write_text(source, str(strata))
-            finally:
-                staged.unlink(missing_ok=True)
+            qwen4_convert_tier_draft(paths, strata, main=False)
         rt.mkdir(parents=True, exist_ok=True)
         vocab = ROOT / "data" / "draft_vocab.bin"
         if vocab.is_file() and not (rt / vocab.name).is_file():
@@ -12787,7 +12776,7 @@ def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
         run([sys.executable, str(tool), "--strata", str(strata), "--out", str(out)])
         if not all(p.is_file() and p.stat().st_size for p in required):
             raise OSError("incomplete draft conversion")
-        (stage / qwen4_family.METAL_MTP_SOURCE_FILE).write_text(str(strata.resolve()), encoding="utf-8")
+        atomic.write_text(stage / qwen4_family.METAL_MTP_SOURCE_FILE, str(strata.resolve()))
         if live.exists():
             os.replace(live, previous)
         try:
