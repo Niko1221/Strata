@@ -15343,6 +15343,26 @@ int main(int argc, char** argv) {
                          (long long) mtp_room_min, (long long) mtp_room_min, mtp.device(),
                          (unsigned long long) (mtp.experts_bytes() >> 20), mtp_room_slots);
         }
+        // On a full single-card cache, price a compact independent prompt slab
+        // before evicting experts. The original computed loan remains the fallback.
+        uint64_t resident_slab = 0;
+        if (const char* v = std::getenv("STRATA_AD102_RESIDENT_SLAB");
+            v && std::strcmp(v, "1") == 0 && auto_cache && borrow && pf_parts.size() == 1 &&
+            !multi_gpu && stages.empty() && !peer.valid() && !use_mtp && !o.prefill_head_alias &&
+            !o.vram_elastic && !strata::core::qsa_kv_elastic() && !o.prefill_auto && !share_pool &&
+            !std::getenv("STRATA_PREFILL_BORROW") && prefill_src == &arena_src && native_pack &&
+            count_gpu_held() == g.n_layers * g.n_expert && !nib::any_on()) {
+            const uint64_t keep = (uint64_t(std::max(0, o.vram_reserve_mib)) << 20) +
+                                  uint64_t(std::max<int64_t>(0, post_cache_extra_b + pipe_first));
+            resident_slab = sp.reserve_resident_slab(g, ss, o.prefill_chunk, keep);
+            if (resident_slab) {
+                pf_parts[0].first = pf_parts[0].first_now = lend_first = -1;
+                borrow = nullptr;
+                borrow_bytes = 0;
+                g_cache_priced_bound_mib.fetch_add((int64_t)(resident_slab >> 20));
+            }
+        }
+
         bool any_loan = borrow != nullptr;
         for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
         if (nib::any_on()) {
@@ -15404,7 +15424,7 @@ int main(int argc, char** argv) {
                                          "their experts are streamed from the model file during every chunk\n",
                                  (long long) (borrowed - kept), (long long) borrowed);
             }
-        } else {
+        } else if (!resident_slab) {
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
         // A GPU that shares the system RAM (cudaDevAttrIntegrated: the DGX Spark's GB10) with every expert in its cache: the
@@ -15524,7 +15544,7 @@ int main(int argc, char** argv) {
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
                     const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
-                    if (loan) continue;
+                    if (loan || (i == 0 && resident_slab)) continue;   // already reserved
                     const int dev = i == 0 ? -1 : stages[i - 1]->dev;
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
@@ -15585,6 +15605,12 @@ int main(int argc, char** argv) {
                     (void) cudaGetLastError();
                 }
                 sp.reset();
+                if (resident_slab) {   // Retry the unmodified loan plan, not a second owned arena.
+                    g_cache_priced_bound_mib.fetch_sub((int64_t)(resident_slab >> 20));
+                    resident_slab = 0;
+                    any_loan = true;
+                    pf_parts[0].first = 0;   // the loop below recalculates the smaller loan
+                }
                 (void) cudaGetLastError();
                 o.prefill_chunk = next;
                 if (any_loan) {                  // smaller loans for the smaller chunk
@@ -16034,6 +16060,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
+        // Full expert residency leaves room for the windows but not all historical row layouts.
+        // Reuse the verifier's existing LRU; eviction synchronizes the stream and only drops
+        // compiled graphs. Slot KV, headers, request order and draft rows stay untouched.
+        if (const char* v = std::getenv("STRATA_AD102_GRAPH_GUARD");
+            resident_slab && batch_df2 && o.batch == 3 && v && std::strcmp(v, "1") == 0) {
+            ver.set_batch_graph_limit(6);
+            std::fprintf(stderr, "strata verify: resident DFlash2: up to 6 batch layouts (LRU)\n");
+        }
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);

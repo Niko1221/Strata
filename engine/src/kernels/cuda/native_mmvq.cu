@@ -1606,6 +1606,106 @@ __global__ void b6_mmvq_rows_hip_occ_kernel(const typename F::Block* __restrict_
 }
 #endif
 
+#if !defined(__HIPCC__)
+// 114-SM Ada, Qwen4-35B DFlash2 verify. K is fixed, so each lane has an exact
+// trip count. In particular, a K=2048 IQ4_XS row has only 8 blocks: the last
+// two warps in the generic CTA would just publish zeros and leave. Preserve
+// the original per-lane dot, inter-warp addition order and XOR reduction.
+template<typename F, int K>
+inline constexpr int ad102_warps = (K / F::DIV < F::BPI) ? (K / F::DIV * F::T / WARP) : WARPS;
+
+template<typename F, int K, int NCOLS>
+__launch_bounds__(WARPS * WARP, (K == 2048 && std::is_same_v<F, Q6KTraits>) ? 8 : 5)
+__global__ void ad102_b6_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                float* __restrict__ y, int n_out) {
+    using XB = B6X<F>;
+    constexpr int NW = ad102_warps<F, K>;
+    constexpr int NB = K / F::DIV;
+    constexpr int ITERS = (NB + F::BPI - 1) / F::BPI;
+    static_assert((NW == 2 || NW == 4) && NB * F::T == ITERS * NW * WARP && K % F::DIV == 0);
+    const int tid = int(threadIdx.y) * WARP + int(threadIdx.x);
+    const int row0 = int(blockIdx.x) * 2;
+    const int kqs = F::kqs(tid);
+    float tmp[NCOLS][2] = {};
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int kb = tid / F::T + it * F::BPI;
+        typename XB::X xv[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + j * (K / Q8K) + kb * F::KBY, kqs);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const auto wv = XB::wload(w + (row0 + i) * NB + kb, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv, xv[j]);
+        }
+    }
+    __shared__ float partial[NW - 1][NCOLS][2][WARP];
+    if (threadIdx.y != 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            if constexpr (NW == 2) tmp[j][i] += 0.0f;  // preserve the sign of zero
+            const float v = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i) y[j * n_out + row0 + i] = v;
+        }
+    }
+}
+
+// Off by default. Keep other GPUs, row tails, quant formats, exact-mode
+// overrides and the HIP path on their existing dispatch.
+bool ad102_b6_on() {
+    static const bool enabled = [] {
+        const char* x = std::getenv("STRATA_AD102_OPT");
+        return x && std::strcmp(x, "1") == 0;
+    }();
+    if (!enabled) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    static thread_local signed char supported[16] = {};
+    if (supported[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
+                         p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
+    }
+    return supported[dev] == 1;
+}
+
+template<typename F, int NCOLS>
+bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    constexpr bool q6 = std::is_same_v<F, Q6KTraits>;
+    constexpr bool other = std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> || std::is_same_v<F, IQ4XSTraits>;
+    if constexpr ((q6 && (NCOLS == 5 || NCOLS == 6)) || (other && NCOLS == 6)) {
+        // Match only the measured, even output widths. No padded rows or
+        // speculative evaluation of adjacent addresses on a tail.
+        if (n_in == 2048 && (q6 ? n_out == 248320 : n_out == 4096 || n_out == 8192) && ad102_b6_on()) {
+            const dim3 block(WARP, ad102_warps<F, 2048>);
+            ad102_b6_kernel<F, 2048, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);
+            return true;
+        }
+        if constexpr (NCOLS == 6) {
+            if (n_in == 4096 && n_out == 2048 && ad102_b6_on()) {
+                const dim3 block(WARP, ad102_warps<F, 4096>);
+                ad102_b6_kernel<F, 4096, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
 template<typename F, int NCOLS>
@@ -1628,6 +1728,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
             else
                 b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
 #else
+            if (ad102_b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return true;
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
 #endif
         } else if (rows == 8)

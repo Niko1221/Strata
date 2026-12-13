@@ -196,6 +196,11 @@ public:
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                  bool src = true, int64_t tail = -1);
 
+    /// Before init, reserve a compact full-residency slab only if it leaves keep bytes free.
+    /// Returns its size or zero (unchanged layout). The caller must not lend cache slots on success.
+    uint64_t reserve_resident_slab(const core::ModelGeometry& g, const core::SessionState& ss,
+                                   int64_t chunk, uint64_t keep);
+
     /// The same without the streamed ring: what the chunk's own buffers cost.  The auto chunk scan sizes the chunk
     /// first and hands the ring what the chunk leaves over, so it needs the chunk priced on its own.
     /// What `init` allocates when the prompt path OWNS its buffers: each cudaMalloc rounded up to a 2 MiB page and the
@@ -388,7 +393,7 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src, int64_t tail = -1);
+                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
