@@ -277,6 +277,16 @@ inline void shared_kv_coalesce_copy_runs(const std::vector<int32_t>& src, const 
     }
 }
 
+/// Minimum footprint at BGEN handoff. Both copies round up separately.
+struct SharedKvAdmission {
+    SharedKvAdmission(int64_t max_new, bool cow) : clone(max_new > 1 && !cow) {}
+    const bool clone;
+    int64_t pages(int64_t tokens, int64_t page_size) const {
+        const int64_t n = tokens > 0 ? 1 + (tokens - 1) / page_size : 0;
+        return clone ? 2 * n : n;
+    }
+};
+
 /// A GEN/BGEN owns the main session until admission or request exit, not just while
 /// a prompt reader runs. The serving thread alone changes this flag.
 struct SharedKvMainUse {

@@ -46,6 +46,48 @@ int main() {
     int64_t actA = 0, actB = 0;
     std::string err;
 
+    // BGEN reads into main first. A continuing non-CoW request also needs
+    // a disjoint slot copy. Check the preflight against the real allocator.
+    for (int tokens : {128, 129, 192}) {
+        for (bool cow : {false, true}) {
+            SharedKvPageCore arena;
+            arena.init(64, 4);
+            std::vector<int32_t> main(64, -1), slot(64, -1), src, dst;
+            int64_t m = 0, s = 0, shared = 0;
+            std::string why;
+            check(arena.prepare_write(main.data(), 64, m, 0, tokens, why).ok, "prompt alone fits 256 cells");
+            const auto need = SharedKvAdmission(8, cow).pages(tokens, 4);
+            const bool copied = cow
+                ? arena.share_prefix(main.data(), 64, slot.data(), 64, s, tokens, shared, why)
+                : arena.clone_prefix(main.data(), 64, slot.data(), 64, s, tokens, src, dst, why);
+            check(copied == (cow || tokens == 128) && (need <= 64) == copied,
+                  "admission matches actual clone or share at 128, 129 and 192 tokens");
+            check(SharedKvAdmission(1, cow).pages(tokens, 4) == m, "one-token request needs no copy");
+        }
+    }
+    {
+        SharedKvPageCore arena;
+        arena.init(64, 4);
+        std::vector<int32_t> main(64, -1), slot(64, -1), active(64, -1), src, dst;
+        int64_t m = 0, s = 0, a = 0;
+        std::string why;
+        const auto need = SharedKvAdmission(8, false).pages(124, 4);
+        check(arena.prepare_write(main.data(), 64, m, 0, 124, why).ok &&
+              arena.prepare_write(slot.data(), 64, s, 0, 40, why).ok &&
+              arena.prepare_write(active.data(), 64, a, 0, 8, why).ok &&
+              need <= 64 - a, "cached destination can be replaced; active pages cannot");
+        const auto prompt = main;
+        check(arena.prepare_write(active.data(), 64, a, 8, 1, why).ok && need > 64 - a,
+              "active survivor grows after preflight");
+        const auto survivor = active;
+        check(!arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 124, src, dst, why) &&
+              shared_kv_is_pool_oom_error(why) && s == 0 && main == prompt && active == survivor &&
+              arena.used_pages == m + a, "late refusal releases destination only");
+        arena.release_from(active.data(), a, 2);
+        check(arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 124, src, dst, why) &&
+              arena.used_pages == 64, "retry reuses intact main cache and slot after pressure falls");
+    }
+
     // 1. Write 25 tokens into slot A (25 % 4 == 1 -> 7 pages: 0..6)
     auto r1 = pool.prepare_write(ptA.data(), 32, actA, 0, 25, err);
     check(r1.ok && r1.dirty_lo == 0 && r1.dirty_hi == 6 && r1.cow_copies.empty(),

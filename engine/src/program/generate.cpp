@@ -289,12 +289,9 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
 // Format matches the SYCL port's LP line so one server-side reader serves both.
 // Called only when the request asked (`req_logprobs >= 0`): a request without logprobs never reaches it, so the
 // default path does no work for this and prints exactly what it printed before.
-static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token, int k,
-                         const std::vector<int32_t>& allowed) {
-    if (k < 0) return;
-    static std::vector<float> row;
-    row.resize((size_t) ver.vocab());
-    if (!ver.copy_logits(t, row.data()) || token < 0 || (size_t) token >= row.size()) {
+static void print_lp_line(const std::vector<float>& row, int32_t token, int k,
+                          const std::vector<int32_t>& allowed) {
+    if (token < 0 || (size_t) token >= row.size()) {
         std::printf("LP nan\n");
         return;
     }
@@ -310,7 +307,7 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
         // tokenizer.  The engine's own vocab() is the authority: an id past it is left off the line, so the logits
         // are never read out of bounds.
         for (const int32_t id : allowed) {
-            if (id == token || id < 0 || (int64_t) id >= ver.vocab()) continue;
+            if (id == token || id < 0 || (size_t) id >= row.size()) continue;
             std::printf(" %d:%.6f", (int) id, (double) row[(size_t) id] - lse);
         }
         std::printf("\n");
@@ -23103,6 +23100,35 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+            // A direct slot read above needs no copy. Otherwise main keeps its
+            // live cache and checkpoints, so a non-CoW slot needs separate pages.
+            // Count only active owners against capacity: idle pages (including
+            // the destination's old cache) can be reclaimed at handoff.
+            const bool shared_admit = admit_slot >= 0 && ss.shared_kv && ss.shared_kv->arena;
+            const strata::core::SharedKvAdmission admission(shared_admit ? admit_max_new : 0,
+                                                            shared_admit && strata::core::prefix_cow_enabled());
+            const bool clone_admission = admission.clone;
+            if (clone_admission) {
+                bool fits = true;
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    const auto& binding = k == 0 ? ss.shared_kv : stages[k - 1]->ss.shared_kv;
+                    if (!binding || !binding->arena) continue;
+                    const auto& arena = *binding->arena;
+                    int64_t available = arena.total_pages;
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        if (bs[b].active && bslot_ss[k][b])
+                            available -= strata::core::shared_kv_exclusive_pages(*bslot_ss[k][b]);
+                    const int64_t need = admission.pages(n, arena.page_size);
+                    if (need <= available) continue;
+                    std::printf("ERR shared_kv_pool: out of physical pages (stage %zu: main and slot need %lld, "
+                                "%lld available; increase STRATA_SHARED_KV_CELLS)\n",
+                                k + 1, (long long) need, (long long) available);
+                    std::fflush(stdout);
+                    fits = false;
+                    break;
+                }
+                if (!fits) continue;
+            }
             std::optional<strata::core::SavedConversation> incoming;
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
@@ -25802,6 +25828,22 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             bool solo_shared_kv_oom = false;
+            // BGEN samples at most one token. Preflight is not a reservation:
+            // another slot can grow before the copy. Hold T and its logits
+            // until the handoff succeeds, before publishing DONE and BADM.
+            int32_t pending_token = -1;
+            std::vector<float> pending_logits;
+            auto emit_token = [&](int32_t token) {
+                if (clone_admission) pending_token = token;
+                else std::printf("T %d\n", (int) token);
+            };
+            auto emit_lp_line = [&](const strata::core::Verifier& v, int t, int32_t token) {
+                static std::vector<float> scratch;
+                auto& row = clone_admission ? pending_logits : scratch;
+                row.resize((size_t) v.vocab());
+                if (!v.copy_logits(t, row.data())) row.clear();
+                if (!clone_admission) print_lp_line(row, token, req_logprobs, req_allowed);
+            };
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             // STRATA_FOLLOW=<file> (token forcing, measurement only, off by default; tools/force_check.py): one line per request in the order the
             // engine decodes them, comma-separated token ids (an empty line: that request is not forced).  The serial decode windows below
@@ -26548,10 +26590,10 @@ int main(int argc, char** argv) {
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
-                        std::printf("T %d\n", (int) outp[(size_t) i]);
+                        emit_token(outp[(size_t) i]);
                         if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
                         if (dump_on) dump_ids.push_back(outp[(size_t) i]);
-                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
+                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
@@ -27358,10 +27400,10 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    emit_token(outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
+                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -27839,23 +27881,30 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
-            if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
-                        (long long) produced_n,
-                        (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                        (long long) resume, (long long) req_hits, (long long) req_look,
-                        (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
-                        (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
-            std::fflush(stdout);
+            auto publish_done = [&]() {
+                if (clone_admission && produced_n == 1) {
+                    std::printf("T %d\n", (int) pending_token);
+                    if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
+                }
+                if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+                std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+                            "experts_streamed=%lld\n",
+                            (long long) produced_n,
+                            (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                            (long long) resume, (long long) req_hits, (long long) req_look,
+                            (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
+                            (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
+                            (long long) req_offload, chain_txt, (long long) req_chunk,
+                            (long long) (sp.chain_experts_streamed() - streamed0));
+                std::fflush(stdout);
+            };
+            if (!clone_admission) publish_done();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
-                if (cont && ss.shared_kv && ss.shared_kv->arena && !strata::core::prefix_cow_enabled()) {
+                if (cont && clone_admission) {
                     const int64_t ps = ss.shared_kv->arena->page_size;
                     (void) evict_idle_shared_kv(((int64_t) live.size() + ps - 1) / ps, admit_slot, -1,
                                                 /*ignore_in_main=*/false, /*allow_evict_main=*/false);
@@ -27864,6 +27913,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     release_slot_shared_kv(admit_slot);
+                    if (clone_admission) {
+                        BSlot& failed = bs[(size_t) admit_slot];
+                        failed.partial = false;
+                        if (ckpt_pool.on())
+                            for (ConvCheckpoint& c : failed.checks) ckpt_pool.give(std::move(c));
+                        failed.checks.clear();
+                        std::printf("ERR %s\n", err.empty() ? "batch admission failed" : err.c_str());
+                        std::fflush(stdout);
+                        if (drive.d.failed || cudaPeekAtLastError() != cudaSuccess) return 1;
+                        err.clear();
+                        continue;
+                    }
                     cont = false;
                 }
                 const auto tc1 = Clock::now();
@@ -28028,6 +28089,7 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
+                if (clone_admission) publish_done();
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
