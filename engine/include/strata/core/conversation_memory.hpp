@@ -156,6 +156,8 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
 /// bytes plus the floor) and `evictable` what every parked conversation that may go holds in all.  When the reading is known
 /// and short by more than `evictable`, nothing is evicted: even an empty cache would refuse the park, and the loop above
 /// used to empty it first (each eviction showed progress, so the no-progress stop never came).  required 0: no such check.
+/// #9664: `settling` is what conversations already evicted still hold until `settle()` gives it back (the SSD writer's
+/// images).  A shortfall beyond `evictable` but within `evictable + settling` calls settle() and checks again first.
 struct EvictForRam {
     bool fits = false;
     size_t evicted = 0;
@@ -163,14 +165,19 @@ struct EvictForRam {
     bool cannot_help = false;   // #2253: short by more than all that may leave; nothing evicted
     uint64_t short_by = 0;      // (with cannot_help) the bytes the reading was short by
 };
-template <class Admit, class Available, class Evict>
+template <class Admit, class Available, class Evict, class Settle = void (*)()>
 EvictForRam evict_for_ram(Admit admit, Available available, Evict evict, size_t max_evictions, uint64_t required = 0,
-                          uint64_t evictable = UINT64_MAX) {
+                          uint64_t evictable = UINT64_MAX, uint64_t settling = 0, Settle settle = nullptr) {
     EvictForRam r;
     r.fits = admit();
     if (!r.fits && required > 0) {
-        const std::optional<uint64_t> have = available();
-        if (have && *have < required && required - *have > evictable) {
+        std::optional<uint64_t> have = available();
+        if (have && *have < required && required - *have > evictable && required - *have - evictable <= settling) {
+            settle();
+            r.fits = admit();
+            have = available();
+        }
+        if (!r.fits && have && *have < required && required - *have > evictable) {
             r.cannot_help = true;
             r.short_by = required - *have;
             return r;

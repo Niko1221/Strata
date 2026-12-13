@@ -112,6 +112,26 @@ void evict_for_ram_cases() {
                                              need + floor, (uint64_t) 1 * GiB);
         check(!ur.cannot_help && ur.evicted == 1, "#2253: an unknown reading is not taken for a shortfall");
     }
+    {   // #9664: make_room's victims are still with the SSD writer; their memory is back once written
+        size_t settles = 0;
+        auto run9664 = [&](FakeRam& m, uint64_t evictable, uint64_t settling) {
+            return evict_for_ram([&] { return m.admit(need, floor); }, [&] { return m.last; }, [&] { return m.evict(); }, 4,
+                                 need + floor, evictable, settling, [&] { ++settles; m.avail += settling; });
+        };
+        FakeRam m{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, nothing parked, 1.5 GiB being written
+        const EvictForRam r = run9664(m, 0, 3 * GiB / 2);
+        check(r.fits && r.evicted == 0 && !r.cannot_help && settles == 1,
+              "#9664: a shortfall the writer's bytes cover waits for the writer and fits");
+        settles = 0;
+        FakeRam s{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, 512 MiB being written: waiting cannot make it
+        const EvictForRam x = run9664(s, 0, 512 * MiB);
+        check(!x.fits && x.cannot_help && x.short_by == GiB && settles == 0,
+              "#9664: a shortfall beyond the writer's bytes is refused at once, without waiting");
+        settles = 0;
+        FakeRam e{4 * GiB, {GiB, GiB}, 1.0, {}};   // what is parked covers it: the eviction loop runs as before
+        const EvictForRam y = run9664(e, 2 * GiB, GiB);
+        check(y.fits && y.evicted == 1 && settles == 0, "#9664: a shortfall the parked ones cover evicts as before");
+    }
     {   // an unknown reading never fits and never counts as no-progress
         FakeRam m{4 * GiB, {GiB}, 1.0, {}};
         const EvictForRam r = evict_for_ram([&] { m.last.reset(); return false; }, [&] { return m.last; }, [&] { return m.evict(); }, 4);
