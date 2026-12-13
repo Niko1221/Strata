@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (619)
+## Switches you can turn on (620)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -340,6 +340,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_KPROF` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MTP_SKIP` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |

@@ -307,7 +307,7 @@ public:
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
-    bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t retain_at, std::string& err);
+    bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err);
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
@@ -607,6 +607,7 @@ public:
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
+    int prompt_gemm_rows() const;   // the chunk prompt_gemm_init sizes PromptGemm for
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
     void stream_report(FILE* f) const {
         if (!st_) return;
@@ -3235,20 +3236,19 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     }
 }
 
-// the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
-bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t retain_at, std::string& err) {
+// the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1.
+// Only the rows from first_needed on are computed (MtpDrafter::first_needed_for): the draft attention never reads the cells before.
+bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    const int64_t start = std::max<int64_t>(0, first_needed - cell0);
+    if (start >= n) return true;
     mtp_wait();   // (the previous chunk's rows share the cache, the scratch and the embedding rows)
-    // Only the trailing G_BUD cells can be used by the drafter. Keep extra rows for the first round.
-    // Preserve the original groups of MAXT dispatch rows at the boundary.
-    const int64_t unused = retain_at > 0 && !stream_ ? std::max<int64_t>(0, retain_at - G_BUD - 64 - cell0) : 0;
-    const int64_t start = unused >= n ? n : unused / MAXT * MAXT;
-    if (start == n) return true;
-    mrope_sync(cell0 + start, n - start);
-    // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
-    if ((int64_t) mpemb_rows_ < n) {
+    const int64_t count = n - start;
+    mrope_sync(cell0 + start, count);
+    // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c - start + i)
+    if ((int64_t) mpemb_rows_ < count) {
         if (mpemb_rows_ > 0) cx_->free(mpemb_);
-        mpemb_rows_ = (size_t) std::max<int64_t>(n, 64);
+        mpemb_rows_ = (size_t) std::max<int64_t>(count, 64);
         mpemb_ = cx_->alloc(4 * mpemb_rows_ * N);
     }
     membp_ = &mpemb_;
@@ -3257,7 +3257,7 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, i
     for (int64_t c = start; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
-                   cell0 + c, false, (int) c, 0);
+                   cell0 + c, false, (int) (c - start), 0);
     }
     membp_ = nullptr;
     if (mtp_ovl_ && mpsrc_ == &pb_.R && pb_.R2.handle != nullptr && !mrope_on()) mtp_async_ = cx_->run_graph_async(ds);
@@ -3397,9 +3397,8 @@ bool Window::prompt_gemm_on(int64_t n) const {
     return on && n >= mn && pg_ != nullptr;
 }
 
-bool Window::prompt_gemm_init(std::string& err) {
-    if (pg_) return true;
-    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+// the prompt GEMMs' chunk (PromptGemm::MT)
+int Window::prompt_gemm_rows() const {
     const char* ec = std::getenv("STRATA_METAL_PROMPT_CHUNK");
     // Streaming: every chunk makes one pass over the layer's experts that are not in the arena, so a longer chunk
     // streams each expert fewer times. M5 Max, UD-Q5, warm: 1024 -> 700 tok/s at 4K, 2048 -> 920, 4096 -> 1,100 (32K the
@@ -3409,7 +3408,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     size_t plen = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : 1024;
-    const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+    return std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+}
+
+bool Window::prompt_gemm_init(std::string& err) {
+    if (pg_) return true;
+    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+    const int C = prompt_gemm_rows();
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
@@ -4142,9 +4147,18 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     }
     return true;
 }
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t retain_at, std::string& err) {
+int64_t mtp_attn_cells() { return G_BUD; }   // mtp_encode: the draft attention reads [max(0, cell0 - (G_BUD - 1)), cell0]
+// the most rows one on_chunk call of prompt_run_rows reports: the prompt chain's chunk, the prompt GEMMs' (streaming), a decode
+// window's (MtpDrafter::prompt_chunk_max: no chunk is longer, so a tail checkpoint leaves at most this many rows)
+static int prompt_chain_rows();   // prompt_chain.inc
+int64_t prompt_chunk_max() {
+    int64_t m = std::max<int64_t>(MAXT, prompt_chain_rows());
+    if (g_window != nullptr) m = std::max<int64_t>(m, g_window->prompt_gemm_rows());
+    return m;
+}
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err) {
     if (g_window == nullptr) { err = "metal mtp: no decode window"; return false; }
-    return g_window->mtp_prefill(next_tokens, n, cell0, retain_at, err);
+    return g_window->mtp_prefill(next_tokens, n, cell0, first_needed, err);
 }
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err) {

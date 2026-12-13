@@ -43641,6 +43641,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MTP_SKIP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 398,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:303"
+   ],
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "1 = the Metal draft layer's prompt pass computes only the rows its attention can still read (the prompt's last window + 64 cells and the same margin before each checkpoint the server may save); unset = every row",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_NANSCAN",
    "backends": [
     "metal"
