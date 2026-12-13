@@ -8957,6 +8957,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
 }
+#include "i8_dense.cuh"   // native_dense_i8: the dense prompt GEMM on the OWN-I8 down kernel
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }
 int native_expert_expdec() { return expdec_mode(); }

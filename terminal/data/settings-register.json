@@ -342,7 +342,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10194,
+     "line": 10195,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -375,7 +375,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10195,
+     "line": 10196,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -408,7 +408,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9894,
+     "line": 9895,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -4059,13 +4059,13 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5643,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5643,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5228,7 +5228,7 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1344,
+     "line": 1345,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7964,7 +7964,7 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2161,
+     "line": 2162,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -8442,7 +8442,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1392,
+     "line": 1393,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -8847,7 +8847,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2082,
+     "line": 2083,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -9086,7 +9086,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1084,
+     "line": 1085,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13617,7 +13617,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2016,
+     "line": 2089,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13893,7 +13893,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9552,
+     "line": 9553,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13965,13 +13965,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9570,
+     "line": 9571,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9592,
+     "line": 9593,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17336,7 +17336,7 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 602,
+     "line": 603,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -19693,7 +19693,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9032,
+     "line": 9033,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -22655,7 +22655,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1503,
+     "line": 1504,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -22688,7 +22688,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1494,
+     "line": 1495,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -22820,7 +22820,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 543,
+     "line": 544,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -22862,13 +22862,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 540,
+     "line": 541,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1944,
+     "line": 1945,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -22936,25 +22936,25 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 459,
+     "line": 460,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 667,
+     "line": 668,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 760,
+     "line": 761,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 862,
+     "line": 863,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -23596,7 +23596,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1034,
+     "line": 1035,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -23867,7 +23867,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10002,
+     "line": 10003,
      "backend": "hip",
      "fn": "env_on"
     },
@@ -40578,7 +40578,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9020,
+     "line": 9021,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53701,7 +53701,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5428,
+     "line": 5512,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55176,7 +55176,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9037,
+     "line": 9038,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55220,7 +55220,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9514,
+     "line": 9515,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58235,7 +58235,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10208,
+     "line": 10209,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58268,7 +58268,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9903,
+     "line": 9904,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60699,7 +60699,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5172,
+     "line": 5256,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -60944,6 +60944,39 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "code_default=0 in engine/src/prefill/dense_fp4_tc.cu:392; opt-in Blackwell FP4 dense prefill tensor-core path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_DENSE_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/i8_dense.cuh",
+     "line": 35,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "kernels",
+   "note": "CUDA / HIP, not a user setting. Unset: strata-q36 (Qwen3.6-family / Ornith) runs a prompt's dense projections (T >= 64 rows; Q4_K, Q5_K, Q6_K, Q8_0, Q5_0, Q5_1, IQ4_XS; N a multiple of 64, K of 256) on the down kernel of native_expert_i8 (native_dense_i8, src/kernels/cuda/i8_dense.cuh) where STRATA_EXPERT_I8's kernels are on by default (gfx1030 / gfx1031 / gfx1032 in a build without MMQ) instead of dequantize + FP16 rocBLAS; other engines keep FP16. =0: FP16 everywhere; =1: int8 in every engine and on any card.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -61346,7 +61379,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5447,
+     "line": 5531,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62426,13 +62459,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1931,
+     "line": 1932,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2211,
+     "line": 2212,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -62514,7 +62547,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2415,
+     "line": 2420,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63589,7 +63622,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2210,
+     "line": 2211,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -64509,13 +64542,13 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1932,
+     "line": 1933,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2212,
+     "line": 2213,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -64778,7 +64811,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2610,
+     "line": 2615,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64820,7 +64853,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2433,
+     "line": 2438,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64848,7 +64881,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2436,
+     "line": 2441,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64919,7 +64952,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10831,
+     "line": 10832,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72247,7 +72280,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2368,
+     "line": 2443,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72280,7 +72313,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5517,
+     "line": 5601,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72315,7 +72348,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2233,
+     "line": 2308,
      "backend": "cuda-hip",
      "fn": "envn"
     }
@@ -72348,7 +72381,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2232,
+     "line": 2307,
      "backend": "cuda-hip",
      "fn": "envn"
     }
@@ -72381,13 +72414,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5641,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5641,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72420,7 +72453,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3446,
+     "line": 3530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72455,7 +72488,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4279,
+     "line": 4363,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72488,7 +72521,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4361,
+     "line": 4445,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72521,37 +72554,37 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4861,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4861,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 4987,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 4987,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5264,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5264,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72584,7 +72617,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2899,
+     "line": 2983,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72617,7 +72650,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 1996,
+     "line": 2068,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72650,13 +72683,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4276,
+     "line": 4360,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4301,
+     "line": 4385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72689,7 +72722,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2406,
+     "line": 2481,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72724,7 +72757,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3510,
+     "line": 3594,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72757,7 +72790,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3513,
+     "line": 3597,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72790,7 +72823,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3518,
+     "line": 3602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72823,7 +72856,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3524,
+     "line": 3608,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72856,7 +72889,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
+     "line": 4560,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72889,25 +72922,25 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3210,
+     "line": 3294,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3365,
+     "line": 3449,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4391,
+     "line": 4475,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
+     "line": 4560,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72940,7 +72973,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5518,
+     "line": 5602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72973,7 +73006,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4740,
+     "line": 4824,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73009,7 +73042,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3127,
+     "line": 3211,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73042,7 +73075,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2468,
+     "line": 2543,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73075,7 +73108,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2407,
+     "line": 2482,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77939,7 +77972,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5429,
+     "line": 5513,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -82561,7 +82594,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10273,
+     "line": 10274,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82594,7 +82627,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10272,
+     "line": 10273,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_int"
     }
@@ -82627,7 +82660,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10275,
+     "line": 10276,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82660,7 +82693,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10188,
+     "line": 10189,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82693,7 +82726,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9793,
+     "line": 9794,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82726,25 +82759,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9799,
+     "line": 9800,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9806,
+     "line": 9807,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9813,
+     "line": 9814,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9830,
+     "line": 9831,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82777,13 +82810,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9826,
+     "line": 9827,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10183,
+     "line": 10184,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82987,19 +83020,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9822,
+     "line": 9823,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9857,
+     "line": 9858,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 10178,
+     "line": 10179,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -86327,7 +86360,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1619,
+     "line": 1620,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -87105,7 +87138,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 907,
+     "line": 908,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -87152,19 +87185,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 898,
+     "line": 899,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 983,
+     "line": 984,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1013,
+     "line": 1014,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -88672,7 +88705,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2309,
+     "line": 2314,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -99550,13 +99583,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9555,
+     "line": 9556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 9596,
+     "line": 9597,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -102445,7 +102478,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1697,
+     "line": 1698,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -102486,13 +102519,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1696,
+     "line": 1697,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 1930,
+     "line": 1931,
      "backend": "hip",
      "fn": "getenv"
     },

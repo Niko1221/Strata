@@ -4,6 +4,7 @@
 #include "dense_dp4a.cuh"
 #endif
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/iq_kernels.hpp"   // native_dense_i8
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -2250,6 +2251,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+#endif
+#if defined(__HIPCC__)   // the int8 dense prompt GEMM (native_dense_i8, src/kernels/cuda/i8_dense.cuh; STRATA_PF_DENSE_I8)
+    if (beta == 0.0f && (ldx == 0 || ldx == K) && (ldy <= 0 || ldy == N) &&
+        strata::kernels::native_dense_i8(ggml_type, X, W_blocks, Y, T, N, K, stream_)) return;
 #endif
 #if !defined(__HIPCC__)
     if (strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,

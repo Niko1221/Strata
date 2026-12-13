@@ -149,6 +149,12 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
 /// no host-to-device copy, so the write does not queue behind other copies in the copy engine (the prompt path's streamed experts).  False: too many bytes, or the launch failed.
 constexpr size_t kI8PutRecordMax = 512;
 bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void* stream);
+/// OWN-I8 dense (src/kernels/cuda/i8_dense.cuh): Y[T][N] = X_f16[T][K] . W[N][K]^T on the down kernel of native_expert_i8 (W one "expert",
+/// the T rows its entries).  False (nothing launched) when off, T < 64, or the type / shape is not covered; Y stride N.  On: STRATA_PF_DENSE_I8=1,
+/// or unset after native_dense_i8_engine_default() where native_expert_i8_by_default() holds; off: STRATA_PF_DENSE_I8=0 or no engine asked.
+bool native_dense_i8(int ggml_type, const uint16_t* X, const void* W, float* Y, int64_t T, int64_t N, int64_t K, void* stream);
+/// An engine whose prompt path was measured with native_dense_i8 asks for it here (strata-q36); others keep the FP16 path unless STRATA_PF_DENSE_I8=1.
+void native_dense_i8_engine_default() noexcept;
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);
