@@ -825,6 +825,8 @@ struct Q4Mtp::Impl {
     float* head_q4_sc = nullptr;
     int* head_q4_id_map = nullptr;  // optional [head_q4.rows] BPE+special vocab ID map
     float* d_Rwin = nullptr;        // [16 * hc * D] gathered winning tree residuals for MTP KV refresh
+    float* Rsel0 = nullptr;         // [hc * D] saved post-refresh residual for depth-1 runner-up fork beam expansion
+    int*   d_fork_cont = nullptr;   // [4] depth-2/3 continuation tokens of depth-1 runner-up fork d_dr2[0]
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     cudaGraphExec_t ground[17] = {nullptr}, ground_t[17] = {nullptr};   // Blackwell 1-graph Zero-Doorbell MTP round (refresh + draft_steps 1..K-1 + pack_report)
     int gstate_ref_t[17] = {0}, gstate_round[17] = {0}, gstate_round_t[17] = {0};
@@ -1150,7 +1152,10 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
     }
     if (I.r9700) {
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rwin), static_cast<size_t>(16) * HD * sizeof(float)), "MTP d_Rwin", err)) return false;
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rwin), static_cast<size_t>(16) * HD * sizeof(float)), "MTP d_Rwin", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.Rsel0), static_cast<size_t>(HD) * sizeof(float)), "MTP Rsel0", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_fork_cont), 4 * sizeof(int)), "MTP d_fork_cont", err)) return false;
+        cudaMemset(I.d_fork_cont, 0xFF, 4 * sizeof(int));
     }
     if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
     if (!target.embed.p) {
@@ -1193,6 +1198,8 @@ void Q4Mtp::destroy() {
     if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
     if (I.head_q4_id_map) { cudaFree(I.head_q4_id_map); I.head_q4_id_map = nullptr; }
     if (I.d_Rwin) { cudaFree(I.d_Rwin); I.d_Rwin = nullptr; }
+    if (I.Rsel0) { cudaFree(I.Rsel0); I.Rsel0 = nullptr; }
+    if (I.d_fork_cont) { cudaFree(I.d_fork_cont); I.d_fork_cont = nullptr; }
     I.head_q4 = MtpMat{};
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
@@ -1697,6 +1704,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
 const int*   Q4Mtp::d_drafts() const     { return p_ ? p_->d_dr : nullptr; }
 const int*   Q4Mtp::d_drafts_alt() const { return p_ ? p_->d_dr2 : nullptr; }
 const float* Q4Mtp::d_draft_conf() const { return p_ ? p_->d_conf : nullptr; }
+const int*   Q4Mtp::d_fork0_cont() const { return p_ ? p_->d_fork_cont : nullptr; }
 
 bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree16Dev& tr, int N, cudaStream_t st, std::string& err) {
     Impl& I = *p_;
@@ -1715,9 +1723,26 @@ bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree
     I.tok2_dst = I.d_dr2;
     bool ok = I.body(rows, I.d_Rwin, I.d_ids, 2, 0, use_tail > 0 ? (I.d_aux + 1) : tr.d_keep, I.d_dr, nosec, err);
     if (ok) {
+        const bool do_beam = I.Rsel0 && I.d_fork_cont && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_BEAM", true);
+        if (do_beam) {
+            cudaMemcpyAsync(I.Rsel0, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
         gpu::scalar_sum(I.d_pn, sd.p0, tr.d_keep, 0, st);
         for (int j = 1; j < I.K && ok; ++j) {
             ok = I.draft_step_body(j, st, err);
+        }
+        // Depth-1 runner-up fork beam continuation (uses ephemeral KV slots pn, pn+1 overwritten next round -> 0 KV pollution!)
+        if (ok && do_beam) {
+            gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, 0, st);
+            attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
+            I.conf_dst = nullptr;
+            I.tok2_dst = nullptr;
+            ok = I.body(1, I.Rsel0, I.d_dr2, 1, 0, nullptr, I.d_fork_cont, nosec, err);
+            if (ok) {
+                gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, 1, st);
+                attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
+                ok = I.body(1, I.Rsel, I.d_fork_cont, 1, 0, nullptr, I.d_fork_cont + 1, nosec, err);
+            }
         }
     }
     I.s = old_s;
@@ -1992,7 +2017,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     gpu::bw_tree16_build_mtp_hybrid_dev(
                         tr, run_N, tr.d_next_anchor,
                         mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
-                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, cs);
+                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, cs,
+                        mtp_.d_fork0_cont());
                     k_mtp_tree_pack_rb<<<1, 64, 0, cs>>>(
                         tr.d_keep, tr.d_next_anchor, tr.d_accepted_toks, tr.d_tokens, tr.d_parent,
                         suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr,

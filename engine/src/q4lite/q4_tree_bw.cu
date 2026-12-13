@@ -546,6 +546,7 @@ __global__ void k_tree16_build_mtp_hybrid(
     const int32_t* __restrict__ d_mtp_alt, int K_mtp,
     const int32_t* __restrict__ d_suf_tok, const int32_t* __restrict__ d_suf_len,
     const int32_t* __restrict__ d_suf_ctx_len,
+    const int32_t* __restrict__ d_fork0_cont,
     int32_t* __restrict__ tokens, int32_t* __restrict__ parent,
     int32_t* __restrict__ depth, uint16_t* __restrict__ causal_mask, int32_t* __restrict__ anc,
     int32_t* __restrict__ gdn_save, int32_t* __restrict__ gdn_load) {
@@ -621,10 +622,29 @@ __global__ void k_tree16_build_mtp_hybrid(
                 }
                 if (best_i < 0) break;
                 picked[best_i] = true;
+                const int fork_slot = cnt;
                 tokens[cnt] = d_mtp_alt[best_i];
                 parent[cnt] = best_i;
                 ++cnt;
                 ++n_forks;
+                // Attach 2nd-step continuation off depth-1 runner-up fork (parent=0 -> fork_slot -> cont)
+                // so a depth-1 miss commits 3+ tokens instead of 2 in the SAME round!
+                if (best_i == 0 && d_fork0_cont && cnt < N) {
+                    const int32_t c0 = d_fork0_cont[0];
+                    if (c0 >= 0) {
+                        tokens[cnt] = c0;
+                        parent[cnt] = fork_slot;
+                        ++cnt;
+                    }
+                    if (cnt < N) {
+                        const int32_t c1 = d_fork0_cont[1];
+                        if (c1 >= 0) {
+                            tokens[cnt] = c1;
+                            parent[cnt] = cnt - 1;
+                            ++cnt;
+                        }
+                    }
+                }
             }
         }
 
@@ -1011,11 +1031,12 @@ void bw_tree16_build_mtp_hybrid_dev(const BwTree16Dev& tr, int N,
                                     const int32_t* d_mtp_alt, int K_mtp,
                                     const int32_t* d_suf_tok, const int32_t* d_suf_len,
                                     const int32_t* d_suf_ctx_len,
-                                    cudaStream_t s) {
+                                    cudaStream_t s,
+                                    const int32_t* d_fork0_cont) {
     if (!tr.arena || N < 2 || N > 16) return;
     k_tree16_build_mtp_hybrid<<<1, 32, 0, s>>>(
         N, d_anchor, d_mtp_tok, d_mtp_prob, d_mtp_alt, K_mtp,
-        d_suf_tok, d_suf_len, d_suf_ctx_len,
+        d_suf_tok, d_suf_len, d_suf_ctx_len, d_fork0_cont,
         tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load);
 }
 

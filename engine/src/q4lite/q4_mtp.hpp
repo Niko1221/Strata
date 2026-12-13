@@ -77,6 +77,7 @@ public:
     const int*   d_drafts() const;
     const int*   d_drafts_alt() const;
     const float* d_draft_conf() const;
+    const int*   d_fork0_cont() const;
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)

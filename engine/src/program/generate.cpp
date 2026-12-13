@@ -9026,8 +9026,9 @@ int main(int argc, char** argv) {
                             o.draft_conf = 0.35;
                         }
                         const int cap = o.draft_cap > 0 ? o.draft_cap
-                            : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) ? 8
-                               : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
+                            : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true) && o.spec > 8 ? 15
+                               : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) ? 8
+                                  : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes)));
                         if (cap > 0 && o.spec > cap) {
                             std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
@@ -24797,7 +24798,7 @@ int main(int argc, char** argv) {
                 return false;
 #else
                 const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
-                return e != nullptr ? e[0] != '0' : g_nv8211_main;
+                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::core::r9700_q4_draft_active());
 #endif
             }();
             int64_t solo_dfr_cnt = 0;
@@ -24817,6 +24818,24 @@ int main(int argc, char** argv) {
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                if (drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts &&
+                    strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true)) {
+                    static const float cthresh = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_THRESH"); return (v && v[0]) ? (float) std::atof(v) : 0.45f; }();
+                    float minp = 1.0f;
+                    for (int i = 0; i < strata::core::Dflash2Drafter::kDrafts; ++i) minp = std::min(minp, pp[i]);
+                    if (minp >= cthresh) {
+                        int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
+                        float pp2[strata::core::Dflash2Drafter::kDrafts];
+                        if (df2.draft_block_only(p + (a_ + 1) + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err)) {
+                            for (size_t i = 0; i + strata::core::Dflash2Drafter::kDrafts < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                                drafts[strata::core::Dflash2Drafter::kDrafts + i] = dd2[i];
+                                dprob[strata::core::Dflash2Drafter::kDrafts + i] = pp2[i];
+                            }
+                        }
+                    } else {
+                        for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                    }
+                }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
@@ -27451,6 +27470,24 @@ int main(int argc, char** argv) {
                 else { have_tree = false; }
 #endif
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                if (!have_tree && drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts &&
+                    strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true)) {
+                    static const float cthresh = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_THRESH"); return (v && v[0]) ? (float) std::atof(v) : 0.45f; }();
+                    float minp = 1.0f;
+                    for (int i = 0; i < strata::core::Dflash2Drafter::kDrafts; ++i) minp = std::min(minp, pp[i]);
+                    if (minp >= cthresh) {
+                        int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
+                        float pp2[strata::core::Dflash2Drafter::kDrafts];
+                        if (df2.draft_block_only(p + (a_ + 1) + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err)) {
+                            for (size_t i = 0; i + strata::core::Dflash2Drafter::kDrafts < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                                drafts[strata::core::Dflash2Drafter::kDrafts + i] = dd2[i];
+                                dprob[strata::core::Dflash2Drafter::kDrafts + i] = pp2[i];
+                            }
+                        }
+                    } else {
+                        for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                    }
+                }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
                 if (ss.ple.ready() && ss.ple.table != nullptr) {

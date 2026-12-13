@@ -148,7 +148,8 @@ void bw_tree16_build_mtp_hybrid_dev(const BwTree16Dev& tr, int N,
                                     const int32_t* d_mtp_alt, int K_mtp,
                                     const int32_t* d_suf_tok, const int32_t* d_suf_len,
                                     const int32_t* d_suf_ctx_len,
-                                    cudaStream_t s);
+                                    cudaStream_t s,
+                                    const int32_t* d_fork0_cont = nullptr);
 
 // Lossless greedy tree verification on GPU: finds exact longest path matching d_target_argmax[u].
 // Writes d_keep, d_win_slots, d_accepted_toks, d_next_anchor, d_is_linear (100% bit-identical to T=1!).
