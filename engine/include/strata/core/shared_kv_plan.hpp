@@ -5,6 +5,7 @@
 // refcount++, and lazy Copy-on-Write split detection on partial page boundaries.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -48,6 +49,8 @@ struct SharedKvPageCore {
     uint64_t cow_page_copies = 0;
     uint64_t prefix_share_calls = 0;
     uint64_t prefix_shared_pages = 0;
+    uint64_t evict_ops = 0;
+    uint64_t evicted_pages = 0;
 
     void init(int64_t n_pages, int64_t ps = 4) {
         total_pages = n_pages > 0 ? n_pages : 0;
@@ -64,6 +67,36 @@ struct SharedKvPageCore {
         cow_page_copies = 0;
         prefix_share_calls = 0;
         prefix_shared_pages = 0;
+        evict_ops = 0;
+        evicted_pages = 0;
+    }
+
+    int64_t free_pages() const { return (int64_t) free_list.size(); }
+
+    /// Exact number of physical pages `prepare_write` would need for [pos0, pos0 + n_tokens), or -1 if invalid/OOB.
+    int64_t estimate_write_pages(const int32_t* host_pt, int64_t max_pages, int64_t pos0, int64_t n_tokens) const {
+        if (n_tokens <= 0) return 0;
+        if (pos0 < 0 || host_pt == nullptr) return -1;
+        const int64_t p0 = pos0 / page_size;
+        const int64_t p1 = (pos0 + n_tokens - 1) / page_size;
+        if (p1 >= max_pages) return -1;
+        int64_t need = 0;
+        for (int64_t p = p0; p <= p1; ++p) {
+            const int32_t phys = host_pt[p];
+            if (phys < 0 || refcount[(size_t) phys] != 1u) ++need;
+        }
+        return need;
+    }
+
+    /// Count of pages in [0, active_pages) currently owned exclusively (refcount == 1) by `host_pt`.
+    int64_t exclusive_pages(const int32_t* host_pt, int64_t active_pages) const {
+        if (host_pt == nullptr || active_pages <= 0) return 0;
+        int64_t owned = 0;
+        for (int64_t p = 0; p < active_pages; ++p) {
+            const int32_t phys = host_pt[p];
+            if (phys >= 0 && (size_t) phys < refcount.size() && refcount[(size_t) phys] == 1u) ++owned;
+        }
+        return owned;
     }
 
     void release_from(int32_t* host_pt, int64_t& active_pages, int64_t first_logical_page) {
@@ -242,6 +275,71 @@ inline void shared_kv_coalesce_copy_runs(const std::vector<int32_t>& src, const 
         runs.push_back({src[(size_t) p], dst[(size_t) p], run});
         p += run;
     }
+}
+
+/// Slot snapshot passed to pure-CPU LRU idle-slot eviction & active-victim planners.
+struct SharedKvSlotEvictCandidate {
+    int slot = -1;
+    bool active = false;
+    bool cached = false;
+    bool protected_slot = false;  // e.g. slot_source, lent_slot, co_pending, partial yield
+    uint64_t last_used = 0;       // monotonic LRU tick (smaller = older)
+    int64_t held_pages = 0;       // logical pages currently mapped on this slot
+};
+
+/// Order idle evictable slots under SharedKvArena pressure:
+///   1. Uncached idle slots still holding mapped pages (0 cache loss).
+///   2. `prefer_slot` (typically `admit_slot`, which this request will overwrite anyway).
+///   3. Remaining idle cached slots in LRU order (oldest `last_used` first; ties broken by larger `held_pages`, then slot).
+inline std::vector<int> shared_kv_pick_evict_order(const std::vector<SharedKvSlotEvictCandidate>& candidates,
+                                                   int prefer_slot = -1) {
+    std::vector<SharedKvSlotEvictCandidate> eligible;
+    eligible.reserve(candidates.size());
+    for (const SharedKvSlotEvictCandidate& c : candidates) {
+        if (c.slot < 0 || c.active || c.protected_slot || c.held_pages <= 0) continue;
+        eligible.push_back(c);
+    }
+    std::sort(eligible.begin(), eligible.end(),
+              [prefer_slot](const SharedKvSlotEvictCandidate& a, const SharedKvSlotEvictCandidate& b) {
+                  if (a.cached != b.cached) return !a.cached;
+                  const bool pa = (prefer_slot >= 0 && a.slot == prefer_slot);
+                  const bool pb = (prefer_slot >= 0 && b.slot == prefer_slot);
+                  if (pa != pb) return pa;
+                  if (a.last_used != b.last_used) return a.last_used < b.last_used;
+                  if (a.held_pages != b.held_pages) return a.held_pages > b.held_pages;
+                  return a.slot < b.slot;
+              });
+    std::vector<int> order;
+    order.reserve(eligible.size());
+    for (const SharedKvSlotEvictCandidate& c : eligible) order.push_back(c.slot);
+    return order;
+}
+
+/// When all idle slots are already evicted and active slots exhaust the pool during `batch_step`, pick one
+/// active victim slot to terminate cleanly via BDONE length so surviving slots keep decoding.
+/// Prefers the most recently admitted slot (highest `last_used`, least decode work invested), breaking ties
+/// by largest `held_pages` (maximum immediate reclamation), then highest slot index.
+inline int shared_kv_pick_active_victim(const std::vector<SharedKvSlotEvictCandidate>& candidates) {
+    int best = -1;
+    uint64_t best_tick = 0;
+    int64_t best_pages = -1;
+    for (const SharedKvSlotEvictCandidate& c : candidates) {
+        if (c.slot < 0 || !c.active || c.held_pages <= 0) continue;
+        if (best < 0 || c.last_used > best_tick ||
+            (c.last_used == best_tick && (c.held_pages > best_pages ||
+                                          (c.held_pages == best_pages && c.slot > best)))) {
+            best = c.slot;
+            best_tick = c.last_used;
+            best_pages = c.held_pages;
+        }
+    }
+    return best;
+}
+
+/// True when `err` reports an atomic shared_kv_pool physical-page exhaustion (clean rollback, no CUDA fault).
+inline bool shared_kv_is_pool_oom_error(const std::string& err) {
+    return err.find("shared_kv_pool: out of physical pages") != std::string::npos ||
+           err.find("shared_kv_pool: clone_prefix out of physical pages") != std::string::npos;
 }
 
 }  // namespace strata::core

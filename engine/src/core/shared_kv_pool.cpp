@@ -89,7 +89,20 @@ SharedKvStats SharedKvArena::stats() {
     s.cow_page_copies = core.cow_page_copies;
     s.prefix_share_calls = core.prefix_share_calls;
     s.prefix_shared_pages = core.prefix_shared_pages;
+    s.evict_ops = core.evict_ops;
+    s.evicted_pages = core.evicted_pages;
     return s;
+}
+
+int64_t SharedKvArena::free_pages() {
+    std::lock_guard<std::mutex> lk(mu);
+    return core.free_pages();
+}
+
+void SharedKvArena::note_eviction(int64_t pages_freed) {
+    std::lock_guard<std::mutex> lk(mu);
+    ++core.evict_ops;
+    if (pages_freed > 0) core.evicted_pages += (uint64_t) pages_freed;
 }
 
 void* SharedKvArena::layer_array_ptr(int64_t local_layer, int array_idx) const {
@@ -271,6 +284,22 @@ void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream) {
     const int64_t ps = s.shared_kv->arena->page_size;
     const int64_t keep_pages = upto_cells > 0 ? (upto_cells + ps - 1) / ps : 0;
     shared_kv_release_from(*s.shared_kv, keep_pages, stream);
+}
+
+int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens) {
+    if (!s.shared_kv || !s.shared_kv->arena || n_tokens <= 0) return 0;
+    SharedKvBinding& b = *s.shared_kv;
+    SharedKvArena& a = *b.arena;
+    std::lock_guard<std::mutex> lk(a.mu);
+    return a.core.estimate_write_pages(b.host_page_table, b.max_pages, pos0, n_tokens);
+}
+
+int64_t shared_kv_exclusive_pages(const SessionState& s) {
+    if (!s.shared_kv || !s.shared_kv->arena) return 0;
+    SharedKvBinding& b = *s.shared_kv;
+    SharedKvArena& a = *b.arena;
+    std::lock_guard<std::mutex> lk(a.mu);
+    return a.core.exclusive_pages(b.host_page_table, b.active_pages);
 }
 
 static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t dst_phys, cudaStream_t cs,

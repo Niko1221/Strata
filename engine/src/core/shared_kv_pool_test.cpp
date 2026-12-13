@@ -99,6 +99,87 @@ int main() {
     check(pool.used_pages == 0 && pool.free_list.size() == 32 && actA == 0 && actB == 0,
           "releasing all slots returns 100% of physical pages (0 leaks)");
 
+    // 10. PR #9141 regression: two sequential >50%-pool distinct prompts with 0 active slots
+    //     Reproduces RTX 4090 48 GB Run 3 (STRATA_SHARED_KV_CELLS=1048576 -> 262144 pages,
+    //     req0 = 548329 prompt + 13 decode -> 137086 pages pinned by idle cached slot 0).
+    {
+        constexpr int64_t kPoolPages = 262144;
+        SharedKvPageCore big;
+        big.init(kPoolPages, 4);
+        std::vector<int32_t> main_pt((size_t) kPoolPages, -1), s0_pt((size_t) kPoolPages, -1);
+        int64_t main_act = 0, s0_act = 0;
+        std::string berr;
+
+        // Req 0 prefills 548329 tokens into main, shares to slot 0, slot 0 decodes 12 more tokens and finishes cached.
+        bool ok0 = true;
+        for (int64_t pos = 0; pos < 548329 && ok0; pos += 4096) {
+            const int64_t chunk = (pos + 4096 <= 548329) ? 4096 : (548329 - pos);
+            ok0 = big.prepare_write(main_pt.data(), kPoolPages, main_act, pos, chunk, berr).ok;
+        }
+        int64_t sh = 0;
+        ok0 = ok0 && big.share_prefix(main_pt.data(), kPoolPages, s0_pt.data(), kPoolPages, s0_act, 548330, sh, berr);
+        for (int i = 0; i < 12 && ok0; ++i)
+            ok0 = big.prepare_write(s0_pt.data(), kPoolPages, s0_act, 548330 + i, 1, berr).ok;
+        check(ok0 && big.used_pages == 137087, "req0 (548329+13 tok) fills 137087 pages across main+slot0");
+
+        // Req 1 (resume==0) zeros main -> refcount drops 2->1, idle cached slot 0 still pins 137086 pages.
+        big.release_from(main_pt.data(), main_act, 0);
+        check(big.used_pages == 137086 && big.free_pages() == 125058,
+              "session_zero(main) leaves idle cached slot0 pinning 137086/262144 pages");
+
+        const int64_t need_req1 = big.estimate_write_pages(main_pt.data(), kPoolPages, 0, 548329);
+        check(need_req1 == 137083 && big.free_pages() < need_req1,
+              "pre-flight estimate_write_pages detects shortfall (137083 > 125058) upfront");
+
+        // Planner picks idle cached slot 0 -> evict -> full 262144 pages free -> req1 succeeds cleanly.
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, false, true, false, 1, s0_act},
+            {1, false, false, false, 0, 0},
+        };
+        const auto order = shared_kv_pick_evict_order(cands, /*prefer_slot=*/0);
+        check(order.size() == 1 && order[0] == 0, "evict planner selects idle cached slot 0");
+        big.release_from(s0_pt.data(), s0_act, 0);
+        check(big.free_pages() == kPoolPages && big.used_pages == 0,
+              "evicting idle cached slot 0 restores 100% of pool pages (262144 free)");
+
+        bool ok1 = true;
+        for (int64_t pos = 0; pos < 548329 && ok1; pos += 4096) {
+            const int64_t chunk = (pos + 4096 <= 548329) ? 4096 : (548329 - pos);
+            ok1 = big.prepare_write(main_pt.data(), kPoolPages, main_act, pos, chunk, berr).ok;
+        }
+        check(ok1 && big.used_pages == 137083, "req1 (548329 tok) completes cleanly after idle slot eviction");
+        big.release_from(main_pt.data(), main_act, 0);
+        check(big.used_pages == 0 && big.free_pages() == kPoolPages, "sequential 2x548K releases cleanly with 0 leaks");
+    }
+
+    // 11. Eviction priority: uncached held -> prefer_slot (admit_slot) -> LRU cached; never active/protected
+    {
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, true,  false, false, 10, 100},  // active: never evicted as idle
+            {1, false, true,  true,  1,  500},  // protected (slot_source/co_pending/partial): never evicted
+            {2, false, true,  false, 5,  200},  // cached, newer
+            {3, false, true,  false, 2,  150},  // cached, oldest (LRU)
+            {4, false, true,  false, 8,  300},  // cached, prefer_slot (admit_slot)
+            {5, false, false, false, 9,  40},   // uncached holding leaked pages: evicted first
+        };
+        const auto order = shared_kv_pick_evict_order(cands, /*prefer_slot=*/4);
+        check(order.size() == 4 && order[0] == 5 && order[1] == 4 && order[2] == 3 && order[3] == 2,
+              "evict order: uncached(5) -> prefer_slot(4) -> LRU(3) -> newer(2); skips active(0)/protected(1)");
+
+        // Active victim selection under active-only pool exhaustion: newest admitted first, tie-break largest pages.
+        const std::vector<SharedKvSlotEvictCandidate> active_only = {
+            {0, true, false, false, 10, 400},
+            {1, true, false, false, 20, 200},
+            {2, true, false, false, 20, 350},
+        };
+        check(shared_kv_pick_active_victim(active_only) == 2,
+              "active victim picks newest admitted (tick 20) with largest held pages (slot 2)");
+        check(shared_kv_is_pool_oom_error("shared_kv_pool: out of physical pages (10/10 used, need 1; increase STRATA_SHARED_KV_CELLS)") &&
+              shared_kv_is_pool_oom_error("shared_kv_pool: clone_prefix out of physical pages (10/10, need 5)") &&
+              !shared_kv_is_pool_oom_error("shared_kv_pool: page_table H2D failed: illegal memory access"),
+              "shared_kv_is_pool_oom_error classifies atomic OOM cleanly and excludes CUDA faults");
+    }
+
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

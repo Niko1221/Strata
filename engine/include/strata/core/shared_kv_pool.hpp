@@ -55,6 +55,8 @@ struct SharedKvStats {
     uint64_t cow_page_copies = 0;
     uint64_t prefix_share_calls = 0;
     uint64_t prefix_shared_pages = 0;
+    uint64_t evict_ops = 0;
+    uint64_t evicted_pages = 0;
 };
 
 struct SharedKvLayer {
@@ -96,6 +98,8 @@ struct SharedKvArena {
     ~SharedKvArena();
 
     SharedKvStats stats();
+    int64_t free_pages();
+    void note_eviction(int64_t pages_freed);
     void* layer_array_ptr(int64_t local_layer, int array_idx) const;
 };
 
@@ -138,6 +142,12 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
 
 /// Truncate a session's shared KV pages past `upto_cells` (keeps logical pages [0, ceil(upto_cells / page_size))).
 void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream = nullptr);
+
+/// Exact physical pages `shared_kv_prepare_write` would allocate for [pos0, pos0 + n_tokens), or 0 if not shared.
+int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens);
+
+/// Count of physical pages currently held exclusively (refcount == 1) by `s`.
+int64_t shared_kv_exclusive_pages(const SessionState& s);
 
 /// Ensure every logical page covering [pos0, pos0 + n_tokens) is mapped with refcount == 1 (alloc / CoW).
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
