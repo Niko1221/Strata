@@ -2,41 +2,38 @@
 
 ## Status
 
-Draft implementation on a branch based on upstream main. The capture path and writer have been ported into the fork branch, including the per-invocation reset hook in `Verifier::run()` (added after review found the initial port had not wired it). This upstream-based port has not yet been compiled or tested.
+Experimental upstream contribution based on `Niko1221/Strata:main`. The opt-in writer, verifier staging, accepted-row publication, and trace inspector are implemented in this branch.
 
 ## Goal
 
-Add opt-in observability for Qwen4Exp native verifier execution. The trace records the verifier-side hidden activations and selected expert IDs needed by an external oracle-analysis workflow, without changing default inference behavior.
+Add opt-in observability for Qwen4Exp native verifier execution. The trace records verifier-side hidden activations and selected expert IDs for rows accepted by the verifier, without changing default inference behavior.
 
-The proposed binary format is `Q4EXORC1` (version 1). The writer is enabled only when `STRATA_QWEN4_ORACLE_TRACE` is set.
+The binary format is `Q4EXORC1` (version 1). The writer is enabled only when `STRATA_QWEN4_ORACLE_TRACE` is set.
 
-## Experimental evidence
+## Implementation scope
 
-A real native-pack run was completed on an RTX 3050 Laptop (4 GiB, sm_86) with Qwen4-35B-A3B:
-
-- 80 trace records across all 40 transformer blocks (2 records per block).
-- Positions 49–50.
-- Embedding width 2048, 256 experts, top-k 8.
-- Trace size: 659,228 bytes.
-- The trace inspector reported `valid: true`, zero invalid expert IDs, and zero non-finite feature values.
-
-This validates the downstream native-verifier capture path. It does not claim that draft-token acceptance was exercised: the run reported zero accepted drafts.
-
-## Proposed upstream implementation
-
-- Add a dedicated Qwen4 Oracle Trace writer and keep it opt-in.
-- Stage verifier rows inside `Verifier::run()`, after the ring/fence makes host buffers valid and before the expert-pool callback.
+- Capture verifier rows in `Verifier::run()`, after the layer ring/load fence and before the expert-pool callback.
 - Preserve global row offsets when verifier work is split into groups.
-- Publish only rows accepted by the successful linear commit or tree commit; for tree commits, use the accepted path indices and retain each row's actual position.
-- Restrict the initial implementation to Qwen4Exp and a single-stage verifier covering the full layer range.
-- Do not instrument slot-row/batch, pipelined, multi-GPU, or layer-split paths in this initial change.
-- Avoid additional GPU synchronization and keep the default execution path unchanged.
+- Retain each row's actual position, including tree depth, and publish only rows accepted by successful linear or tree commits.
+- Restrict capture to Qwen4Exp and a single-stage verifier covering the full layer range.
+- Exclude slot-row/batch, pipelined, multi-GPU, and layer-split paths.
+- Avoid additional GPU synchronization; default behavior remains opt-in.
+- The inspector supports both `Q4EXORC1` and the existing `HY4ORCL1` format.
 
-## Validation plan
+## Validation
 
-1. Add CPU tests for the trace writer and Q4EXORC1 serialization.
-2. Build and run the relevant upstream tests.
-3. Review linear and tree commit publication, including retry/stall behavior and grouped verifier rows.
-4. Run a compatible native Qwen4Exp smoke test when upstream integration is ready.
+Validated on an MSI Thin 15 with an RTX 3050 Laptop (4 GiB, sm_86), against the branch implementation before the final redundant-reset cleanup:
 
-The implementation is now present in this branch. Build/test results and any fixes will be added after validation.
+- `cmake --preset cuda-compile` and `cmake --build --preset cuda-compile --parallel 2`: successful configure and link, 145/145 build steps.
+- `cmake --preset cpu-check-native` and `cmake --build --preset cpu-check-native --parallel 2`: successful build, 587/587 build steps.
+- `ctest --test-dir build/cpu-check-native --output-on-failure`: 246/246 passed; 10 tests were skipped by the preset/configuration.
+
+The final cleanup only removes a redundant early staging reset; the remaining reset runs after verifier-window validation. The exact final head should receive an incremental rebuild before merge.
+
+A separate real Qwen4Exp native-pack smoke test on the fork implementation produced 80 valid records across 40 blocks (two positions, 49–50; embedding width 2048; 256 experts; top-k 8; 659,228 bytes). The inspector reported zero invalid expert IDs and zero non-finite features. This is supporting experimental evidence for the capture design, not an upstream-port runtime test. The run did not exercise accepted speculative drafts.
+
+## Not yet validated
+
+- Runtime capture smoke test on this upstream branch.
+- A dedicated CPU unit test for writer serialization.
+- Tree-commit and accepted-draft runtime coverage on a compatible Qwen4Exp setup.
