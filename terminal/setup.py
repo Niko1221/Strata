@@ -3935,12 +3935,13 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
     `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
     address is not in REPO_PINS (the Qwen4 GGUFs): the size is checked before the download and the SHA-256 after it, whichever source served it.
-    `switch_below` (bytes/s): see parallel_download (SourceTooSlow)."""
+    `switch_below` (bytes/s): see parallel_download (SourceTooSlow).  `min_parallel`: the size from which the file comes over several connections (default DL_MIN_PARALLEL; a Hugging Face "cold" file read in one
+    stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
@@ -4028,8 +4029,9 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         except OSError:
             pass
     conns = dl_connections()
+    min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
     fixed = pin if pin else (meta if meta is not None and meta[1] else None)
-    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
+    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
     if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
         if fixed:                                      # a file that has a fixed hash is checked, not just marked
             verify_sha256(dst, *fixed, repair=again)
@@ -4038,7 +4040,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             mark(dst)
         ok(f"{what or dst.name} already downloaded")
         return
-    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
+    if not (total >= min_par and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
         _claim_part(part, url, None, mirrors)
         download_single(url, part, total, label)
     if total and part.stat().st_size != total:
@@ -11598,7 +11600,8 @@ def qwen4_verify(dst: Path, name: str, own: bool) -> None:
 
 def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     """One Qwen4-35B-A3B file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  The
-    file is checked against its pinned size and SHA-256 (qwen4_family.FILES)."""
+    file is checked against its pinned size and SHA-256 (qwen4_family.FILES) on every host.  The order is qwen4_repo_plan's: sources set by hand, then Hugging Face and ModelScope as the
+    Download source setting says (Automatic measures them)."""
     dst = folder / name
     if qwen4_have(a, dst):
         ok(f"{name} already downloaded")
@@ -11609,23 +11612,8 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     srcs = qwen4_family.sources()
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
-    last = None
-    for i, src in enumerate(srcs):
-        urls = qwen4_family.urls_for(name, src)
-        if not urls:
-            continue
-        try:
-            download(urls[0], dst, name)
-            qwen4_verify(dst, name, own)
-            return dst
-        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
-            last = e
-            if i + 1 >= len(srcs):
-                raise
-            warn(f"{name}: that source did not work; trying the next one")
-    if last is not None:
-        raise last
-    fail(f"no source lists {name}")
+    size, sha = qwen4_family.FILES[name]
+    return qwen4_download(name, dst, name, size=size, sha=sha, verify=lambda p: qwen4_verify(p, name, own))      # Hugging Face and ModelScope in the order of the Download source setting
 
 
 def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
@@ -11798,6 +11786,95 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     first = pick["ms"] if pick["choice"] == "modelscope" else pick["hf"]
     switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
     return order, (hf, ms), switch
+
+
+_REPO_RATES: dict = {}                               # this run's measured pace (bytes/s, None = did not answer) of each host of the Qwen4 repo, by site
+_REPO_SAID: set = set()                              # the one-line statements already made in this run
+REPO_MIN_PARALLEL = 64 << 20                         # the Qwen4 repo files from this size on come over several connections (the Loop file, 147 MB, and the tokenizer files are the ones under DL_MIN_PARALLEL)
+REPO_PROBE_CAP_S = 4.0                              # seconds one host's measurement may take at most (three hosts: 12 s at worst, a few seconds when they are fast)
+REPO_PROBE_CONNS = 16                                 # the download itself reads over 16 connections (DL_CONNECTIONS): the measurement reads that way too (4 connections rated a host with a per-connection limit at a tenth of what the download got)
+REPO_PROBE_BYTES = 6 << 20                           # bytes each of them reads (96 MiB a host)
+REPO_PROBE_MIN = 2 * REPO_PROBE_CONNS * REPO_PROBE_BYTES      # a file smaller than this cannot be measured (the ranges would lie past its end)
+
+
+def qwen4_repo_sources() -> list:
+    """The sources of the Qwen4-35B-A3B repo files as listed (the ones set by hand, then the shipped Hugging Face and ModelScope ones), with MODELSCOPE_ENDPOINT applied: a
+    ModelScope host chosen on purpose replaces the shipped ModelScope ones."""
+    return download_source.with_endpoint(qwen4_family.sources(), os.environ.get("MODELSCOPE_ENDPOINT"))
+
+
+def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int | None) -> dict:
+    """The pace of each of `sites`, measured at most once per run (a few seconds: ranged reads of the file at each host, one host after the other so they do not share the line;
+    download_source.measure) and said in one line.  Only a file big enough to measure starts it (the tokenizer files do not: they take what the first big file measured, or the listed order)."""
+    if not sites:
+        return {}
+    need = [s for s in sites if s not in _REPO_RATES]
+    if need and size and size >= REPO_PROBE_MIN:
+        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
+        for site in need:
+            urls = qwen4_family.urls_for(name, by_site[site], subdir)
+            _REPO_RATES[site] = download_source.measure(urls[0], size, _urlopen, conns=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
+    return {s: _REPO_RATES[s] for s in sites if s in _REPO_RATES}
+
+
+def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tuple[list, tuple, float | None]:
+    """(addresses of one Qwen4-35B-A3B repo file in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first one for the next, or None).
+    The order is the Download source setting's (setup.source_setting: --source / STRATA_SOURCE, the saved setting, else auto): sources set by hand first, then Hugging Face and ModelScope
+    (www.modelscope.ai and www.modelscope.cn) as download_source.arrange puts them; under Automatic the hosts are measured here (qwen4_repo_rates) and the fastest goes first, the others
+    follow by pace (a host that did not answer last).  `mirrors` are the addresses of the shipped hosts: the three hold the same files, checked by their pinned SHA-256 whichever served them, so a
+    .part from one is continued from another (download(mirrors=...))."""
+    choice, _where = source_setting()
+    srcs = qwen4_repo_sources()
+    rates = qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, size)
+    ordered = download_source.arrange(srcs, choice, rates)
+    urls, hosted = [], []
+    for src in ordered:
+        found = qwen4_family.urls_for(name, src, subdir)
+        urls += found
+        if download_source.site_of(src):
+            hosted += found
+    first = download_source.site_of(ordered[0]) if ordered else ""
+    sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
+    switch = download_source.switch_below(rates, sites) if first and rates and len(sites) > 1 and rates.get(first) else None
+    said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))
+    if sites and said not in _REPO_SAID:
+        _REPO_SAID.add(said)
+        names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
+        if rates:
+            ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, sites, names)}); "
+               f"Automatic measured it just now. Change it with --source huggingface|modelscope or the Download source setting.")
+        elif choice != "auto":
+            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
+    return urls, tuple(hosted), switch
+
+
+def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str = "", size: int | None = None, sha: str | None = None, verify=None) -> Path:
+    """One Qwen4-35B-A3B repo file from the hosts of qwen4_repo_plan in order, whole and checked.  A host that fails (no answer, an error, a stall, a file of another size, a SHA-256 that is not the
+    pinned one) hands over to the next, and the .part the first one left is continued there (same bytes by pin); a host that crawls while another was measured faster hands over too
+    (SourceTooSlow).  `size`/`sha`: the pin, checked by download() on every host; `verify(path)`: a further check after the download (it may end the host with fail()).  When every host failed,
+    the last one's SystemExit is raised."""
+    urls, mirrors, switch = qwen4_repo_plan(name, subdir, size)
+    if not urls:
+        fail(f"no source lists {name}")
+    label = what or name
+    last = None
+    for i, url in enumerate(urls):
+        try:
+            download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
+            if verify is not None:
+                verify(dst)
+            return dst
+        except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there, what came is kept
+            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]} (the same file, checked against the same SHA-256)")
+            last = None
+        except (SystemExit, OSError) as e:             # fail() (or a file that went missing under download()) ended this host: the next one gets its turn
+            last = e
+            if i + 1 < len(urls):
+                warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[i + 1].split('/')[2]})")
+    if isinstance(last, SystemExit):
+        raise last
+    fail(f"could not download {label}: " + (str(last) if last is not None else "every host gave up"), "check your internet connection and run it again (the download resumes where it stopped)")
 
 
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
@@ -12221,19 +12298,11 @@ def qwen4_refresh_sidecar(a, path: Path) -> Path:
         for bad in stage.glob("*.bad"):                                                       # a wrong file an earlier try kept: not worth keeping
             bad.unlink()
         say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, name)                                                  # resumes a .part an earlier try left
-                    verify_sha256(new, size, sha)
-                    last = None
-                    break
-                except SystemExit as e:                                                       # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed above)
-                    last = e
-            if last is None and new.is_file():
-                break
-        if not new.is_file() or last is not None:
+        try:
+            qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
+        except SystemExit:
+            pass
+        if not new.is_file():
             raise OSError("no source had the new file")
         os.replace(new, path)                                                                 # atomic: the old file is replaced in one step
         mark(path, f"sha256 {sha}")
@@ -12339,18 +12408,11 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
         if fetch is not None:
             fetch(new)
             return
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, f"{name} (v3)", expect=(size, sha))
-                    verify_sha256(new, size, sha)
-                    return
-                except SystemExit as e:                                        # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed with the stage)
-                    last = e
-        if last is not None:
-            raise last
-        raise OSError("no download source lists the new file")
+        if not qwen4_family.sources():
+            raise OSError("no download source lists the new file")
+        # the same hosts in the same order as a fresh install (qwen4_repo_plan: the Download source setting, Automatic measures them); a host that fails or serves another SHA-256 hands over to
+        # the next one, and the .part goes on there (a wrong file is kept as .bad, removed with the stage)
+        qwen4_download(name, new, f"{name} (v3)", size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))
 
     result_cfg: dict = {}
 
@@ -12729,22 +12791,14 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
     got: dict = {}
     for name in qwen4_family.TOKENIZER_FILES:
         p = qwen4_tokenizer_find(name, near)
-        if p is None and not own:
-            for src in qwen4_family.sources():
-                listed = (src.get("files") or {}).get(name)
-                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
-                for url in urls:
-                    try:
-                        raw.mkdir(parents=True, exist_ok=True)
-                        download(url, raw / name, name)
-                        size, sha = qwen4_family.TOKENIZER_FILES[name]
-                        verify_sha256(raw / name, size, sha)
-                        p = raw / name
-                        break
-                    except SystemExit:
-                        warn(f"{name}: that source did not work")
-                if p is not None:
-                    break
+        if p is None and not own and qwen4_family.sources():
+            size, sha = qwen4_family.TOKENIZER_FILES[name]
+            try:
+                raw.mkdir(parents=True, exist_ok=True)
+                qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
+                p = raw / name
+            except SystemExit:
+                warn(f"{name}: no source had it")
         if p is None and name != qwen4_family.TOKENIZER_FILE:
             p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
             if p is not None:

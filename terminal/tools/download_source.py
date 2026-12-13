@@ -32,6 +32,11 @@ PROBE_BYTES = 8 << 20           # bytes asked of each
 PROBE_CAP_S = 5.0               # seconds a measurement of one source may take at most
 MS_WINS_BY = 1.5                # ModelScope is chosen when it is this many times faster than Hugging Face (Hugging Face stays the default on a tie)
 MIN_RATE = 256 << 10            # bytes/s: a source below this has not answered usefully
+WARM_BYTES = 1 << 20            # bytes each connection reads before its pace is timed: TCP slow start and a cold range's first seconds are not the host's speed
+AUTO_WINS_BY = 1.25             # three hosts (Qwen4 .strata): the first host (Hugging Face) keeps first place unless another is this many times faster
+SWITCH_FRACTION = 0.5           # the first host is left mid-download when its pace falls under this fraction of the next host's measured pace ...
+SWITCH_FLOOR = 1 << 20          # ... but never under 1 MiB/s, and only toward a host that was measured at least ...
+SWITCH_WORTH = 2 << 20          # ... this fast
 
 
 def settings_path(home: "str | os.PathLike[str]") -> Path:
@@ -78,10 +83,11 @@ def effective(asked: str | None, home: "str | os.PathLike[str] | None") -> tuple
 
 
 def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_CONNS, per: int = PROBE_BYTES, cap: float = PROBE_CAP_S,
-            clock: Callable[[], float] = time.monotonic, timeout: float = 12.0) -> float | None:
+            clock: Callable[[], float] = time.monotonic, timeout: float = 12.0, warm: int = WARM_BYTES) -> float | None:
     """Bytes per second the source gives for `url`: `conns` ranges of `per` bytes read side by side from places spread over the file (not its
     start: that is what everybody reads and what a CDN has warm), stopped after `cap` seconds.  None when nothing came (no answer, an error,
     no ranges).  `opener(request, timeout=...)` is setup's ``_urlopen``."""
+    warm = max(0, min(warm, per // 4))                    # (a short range keeps most of its bytes for the timing)
     span = size if size and size > per * conns * 2 else None
     offsets = [(span - per) * (i + 1) // (conns + 1) for i in range(conns)] if span else [(256 << 20) * (i + 1) for i in range(conns)]
     got = [0] * conns
@@ -102,7 +108,7 @@ def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_
                         return
                     got[i] += len(block)
                     now = clock()
-                    if first[i] is None:
+                    if first[i] is None and got[i] >= warm:      # the pace is timed from here: the first `warm` bytes (slow start, the redirect, a cold range) are not counted
                         first[i] = (now, got[i])
                     last[i] = (now, got[i])
         except Exception:                                 # noqa: BLE001 - a source that fails is a source that did not answer
@@ -146,3 +152,93 @@ def choose(hf_rate: float | None, ms_rate: float | None) -> tuple[str, str]:
     if ms_rate >= MS_WINS_BY * hf_rate:
         return "modelscope", f"ModelScope {mb(ms_rate)} vs Hugging Face {mb(hf_rate)}"
     return "huggingface", f"Hugging Face {mb(hf_rate)} vs ModelScope {mb(ms_rate)}: no clear gain from ModelScope"
+
+
+def rank(rates: dict, static_order: list, home: str | None = None, wins_by: float = AUTO_WINS_BY) -> list:
+    """The hosts of one file, best first, from their measured pace (bytes/s, None = did not answer).  Hosts that answered (MIN_RATE or more) come in
+    the order of their pace; `home` (Hugging Face under Automatic) keeps first place unless the fastest host is `wins_by` times faster; hosts that
+    did not answer come last, in `static_order` (a failed probe is a fluke often enough that they stay as fallbacks).  Nothing measured at all:
+    `static_order` as it is."""
+    good = [s for s in static_order if (rates.get(s) or 0) >= MIN_RATE]
+    rest = [s for s in static_order if s not in good]
+    good.sort(key=lambda s: -rates[s])                      # stable: a tie keeps the static order
+    if home in good and good[0] != home and rates[good[0]] < wins_by * rates[home]:
+        good.remove(home)
+        good.insert(0, home)
+    return good + rest
+
+
+# ---- sources of one repository that more than one host holds (Qwen4 .strata: data/qwen4-sources.json tags each shipped source with its "site") ----
+SITE_HF = "huggingface"
+SITE_MS = "modelscope"          # a site is "huggingface", or "modelscope.<tld>" (modelscope.ai, modelscope.cn, or "modelscope.custom" for MODELSCOPE_ENDPOINT)
+SITE_NAMES = {"huggingface": "Hugging Face", "modelscope.ai": "ModelScope (modelscope.ai)", "modelscope.cn": "ModelScope (modelscope.cn)", "modelscope.custom": "ModelScope (your MODELSCOPE_ENDPOINT)"}
+
+
+def site_of(src: dict) -> str:
+    """The site a source is tagged with, "" for a source nobody tagged (one the person set by hand: it keeps its place, first)."""
+    return str((src or {}).get("site") or "").strip().lower()
+
+
+def is_modelscope(site: str) -> bool:
+    return site.startswith(SITE_MS)
+
+
+def with_endpoint(sources: list, endpoint: str | None) -> list:
+    """MODELSCOPE_ENDPOINT (a ModelScope host chosen on purpose, e.g. https://www.modelscope.cn): the tagged ModelScope sources are replaced by ONE with the
+    same path on that host.  Nothing changes without an endpoint or without a ModelScope source to take the path from."""
+    endpoint = (endpoint or "").strip().rstrip("/")
+    mine = [s for s in sources if is_modelscope(site_of(s))]
+    if not endpoint or not mine:
+        return list(sources)
+    base = str(mine[0].get("base") or "")
+    path = base.split("://", 1)[-1].partition("/")[2]
+    swapped = dict(mine[0], site="modelscope.custom", base=f"{endpoint}/{path}")
+    return [swapped if s is mine[0] else s for s in sources if s is mine[0] or not is_modelscope(site_of(s))]
+
+
+def probe_sites(sources: list, setting: str) -> list:
+    """The sites worth measuring for this setting: Automatic measures every tagged host; ModelScope measures its own sites (when it has more than one:
+    which of them is faster is the only question); Hugging Face measures nothing (its order is fixed, ModelScope after it as the fallback)."""
+    sites = [site_of(s) for s in sources if site_of(s)]
+    if setting == "auto":
+        return sites if len(sites) > 1 else []
+    if setting == "modelscope":
+        ms = [s for s in sites if is_modelscope(s)]
+        return ms if len(ms) > 1 else []
+    return []
+
+
+def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
+    """The sources in the order they are tried: the untagged ones (set by hand) first, in their order; then the tagged hosts.
+    huggingface: Hugging Face, then the ModelScope sites.  modelscope: the ModelScope sites (by measured pace, else as listed), then Hugging Face.
+    auto: every tagged host by measured pace (`rank`; Hugging Face keeps first place unless another is AUTO_WINS_BY times faster); not measured: as listed
+    (Hugging Face first)."""
+    rates = rates or {}
+    custom = [s for s in sources if not site_of(s)]
+    tagged = {site_of(s): s for s in sources if site_of(s)}
+    listed = list(tagged)
+    hf = [s for s in listed if not is_modelscope(s)]
+    ms = [s for s in listed if is_modelscope(s)]
+    if setting == "huggingface":
+        order = hf + ms
+    elif setting == "modelscope":
+        order = rank(rates, ms) + hf
+    else:
+        order = rank(rates, listed, home=SITE_HF)
+    return custom + [tagged[s] for s in order]
+
+
+def switch_below(rates: dict, ordered: list) -> float | None:
+    """The pace (bytes/s) under which a download from `ordered[0]` goes on from the next host: SWITCH_FRACTION of the best pace measured for another host
+    (at least SWITCH_FLOOR), and only when another host was measured at SWITCH_WORTH or more.  None: no host worth leaving for, so a slow pace is waited out."""
+    others = [rates.get(s) or 0 for s in ordered[1:]]
+    alt = max(others, default=0)
+    return max(SWITCH_FLOOR, SWITCH_FRACTION * alt) if alt >= SWITCH_WORTH else None
+
+
+def describe(rates: dict, ordered: list, names: dict) -> str:
+    """One line for the Terminal and the app: every host with its measured pace, best first."""
+    def one(s):
+        r = rates.get(s)
+        return f"{names.get(s, s)} " + (f"{r / 1e6:.1f} MB/s" if r and r >= MIN_RATE else "did not answer" if r is None else f"only {r / 1e6:.2f} MB/s")
+    return ", ".join(one(s) for s in ordered)

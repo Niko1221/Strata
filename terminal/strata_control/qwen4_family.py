@@ -2283,20 +2283,27 @@ def _normalise(item) -> list[dict]:
         base = str(item.get("base") or "").rstrip("/")
         files = item.get("files") if isinstance(item.get("files"), dict) else {}
         if base.startswith(("http://", "https://")) or files:
-            return [{"kind": "http", "base": base, "files": files}]
+            out = {"kind": "http", "base": base, "files": files}
+            site = str(item.get("site") or "").strip().lower()
+            if site:                                       # which host this is (strata_control/qwen4_hosts.py orders the tagged ones by the Download source setting)
+                out["site"] = site
+            return [out]
         return []
     if isinstance(item, list):
         return [x for sub in item for x in _normalise(sub)]
     return []
 
 
-def urls_for(name: str, source: dict) -> list[str]:
-    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split)."""
+def urls_for(name: str, source: dict, subdir: str = "") -> list[str]:
+    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split).  `subdir`: the folder of the repo the file is in
+    (the tokenizer files are in tokenizer/); a source's own listing of the file wins."""
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
-    return [f"{base}/{REMOTE_NAMES.get(name, name)}"] if base else []
+    if not base:
+        return []
+    return [f"{base}/{subdir.strip('/') + '/' if subdir else ''}{REMOTE_NAMES.get(name, name)}"]
 
 
 def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:
