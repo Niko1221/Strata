@@ -320,6 +320,76 @@ int main() {
         check(slow.worth(2000, 264000000), "on a slower card a 2K conversation is worth the disk");
         check(!c.worth(0, 1) && !slow.worth(0, 1), "an empty conversation never is");
     }
+    {   // read-cost gate: the whole-file read + full-image restore vs re-reading the matched prefix
+        SpillCost c;
+        check(!c.worth_read(4096, 13000000000ull), "4K of a 13 GB file is not worth reading");
+        check(c.worth_read(200000, 3000000000ull), "200K of a 3 GB file is");
+        check(c.worth_read(1000000, 13600000000ull), "1M of a 13.6 GB file is");
+        check(!c.worth_read(4084, 4024150348ull), "the L7101 4K/3.75GB case is skipped");
+        check(c.worth_read(4084, 654821220ull), "the same prefix of a 654 MB entry is taken");
+        check(!c.worth_read(0, 1) && !c.worth_read(1, 0), "empty prefix or bytes is never worth a read");
+        for (int i = 0; i < 40; ++i) c.saw_prompt(20000, 8000.0);   // 2.5 tok/ms
+        check(c.read_reread() > 2.49 && c.read_reread() < 2.51, "large passes learn the marginal read speed");
+        check(!c.worth_read(4084, 4024150348ull), "still skipped at 2.5 tok/ms");
+        SpillCost slow;
+        for (int i = 0; i < 40; ++i) slow.saw_prompt(20000, 40000.0);   // 0.5 tok/ms
+        check(slow.worth_read(4084, 4024150348ull), "a genuinely slow engine takes the entry");
+    }
+    {   // SSD park prefix: live/checkpoints, equal allowed; old longer only checkpoints
+        const fs::path proot = fs::temp_directory_path() / ("strata-spill-prefix-" + std::to_string(std::random_device{}()));
+        fs::remove_all(proot, ec);
+        const uint64_t disk_fp = 0x1234;
+        const fs::path disk_dir = proot / spill_detail::persist_name(disk_fp);
+        fs::create_directories(disk_dir, ec);
+        std::ofstream(disk_dir / "conv-1.session") << "12345";
+        check(ConversationSpill::disk_bytes(proot, disk_fp) == 5, "disk_bytes counts the persistent session file");
+        fs::remove_all(disk_dir, ec);
+        auto mk = [](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> ck) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 14, 1);
+            s.cvec = true;
+            for (auto& cids : ck) {
+                ConversationCheckpoint c;
+                c.ids = std::move(cids);
+                c.gdn.assign(1 << 12, 2);
+                s.checkpoints.push_back(std::move(c));
+            }
+            return s;
+        };
+        const SessionFileIdentity id{70, 71};
+        ConversationSpill sp;
+        std::string err;
+        check(sp.open(proot, uint64_t(64) << 20, err), "prefix: open");
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err), "prefix: entry");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70}, {}, true) == 6, "equal live is 6");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, true) == 6, "the live prefix is 6");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 80}, {}, true) == 5, "a divergent tail is the checkpoint 5");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60}, {}, true) == 5, "the shorter query is 5");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70}, {}, false) == 0, "other steering is 0");
+        check(sp.best(std::vector<int32_t>{1, 2, 3, 4, 60, 70}, {}, true).tokens == 5,
+              "best keeps the strict live rule, checkpoint 5");
+        // A new snapshot whose checkpoints cover the old longer one's checkpoints replaces it; a missing
+        // checkpoint keeps the old one (branch safety).
+        sp.clear();
+        uint64_t old_serial = 0;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, &old_serial), "prefix: old longer");
+        const fs::path old_file = sp.find(old_serial)->file;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err), "prefix: new shorter");
+        check(!sp.find(old_serial) && !fs::exists(old_file), "all old checkpoints held: the old longer entry is dropped");
+        sp.clear();
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71, 72, 73}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60, 70, 71}}), id, err), "prefix: richer old");
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71, 72}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60, 70}}), id, err), "prefix: poorer new");
+        check(sp.size() == 2, "a checkpoints the new image lacks keeps the old entry");
+        sp.clear();
+        uint64_t kept_serial = 0;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, &kept_serial), "failure: old entry");
+        check(!sp.put(mk({1, 2, 3, 4, 60, 70, 71}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, nullptr, ~uint64_t(0)),
+              "a refused free-space write fails");
+        check(sp.find(kept_serial) && sp.size() == 1, "a failed write keeps the old entry");
+        sp.close();
+        fs::remove_all(proot, ec);
+    }
     {   // 2c: the background writer
         using namespace std::chrono_literals;
         struct Gate {   // holds the writer inside a write until opened

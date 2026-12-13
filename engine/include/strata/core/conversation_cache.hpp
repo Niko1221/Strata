@@ -268,10 +268,13 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
 
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
+                            const std::vector<ConversationImageKey>& images, bool allow_equal = false) {
     const size_t n = c.ids.size();
-    // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    // The last prompt token always starts the next verify window.  A park-gain query may count an equal
+    // prefix (it only decides whether the old copy still covers the outgoing live state); restore keeps the
+    // strict rule.
+    if (n == 0 || (allow_equal ? n > prompt.size() : n >= prompt.size()) ||
+        !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -705,8 +708,11 @@ public:
             bool holds = deepest && !deepest->ids.empty() && deepest->ids == ids && deepest->imgs == images;
             for (const auto& k : checkpoints)
                 if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
+            // `holds` and `live_extended_by` are independent: an entry can expose a held checkpoint and still
+            // have a longer live prefix.  Reporting only the checkpoint depth would make park-gain park when the
+            // live copy already covers the outgoing state.
             if (holds) longest = std::max(longest, deepest->ids.size());
-            else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
+            if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());
         }
         return longest;
     }
