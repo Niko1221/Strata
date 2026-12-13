@@ -252,8 +252,10 @@ class WhatTheLinesSay(unittest.TestCase):
         self.assertTrue(auto_q4.startswith("Drafting: off ("), auto_q4)
         self.assertIn("plain decoding with lookup is as fast as the draft layer", auto_q4)
         self.assertTrue(self.plan_line("UD-Q6_K_XL", "mtp", self.B70).startswith("Drafting: off (the draft layer is off for this build on this card"))
-        self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")        # it fits: the draft layer stays
-        self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")
+        self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70),
+                         "Drafting: MTP sidecar requested (available only if the draft layer is prepared)")
+        self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70),
+                         "Drafting: MTP sidecar (auto: off if the draft layer is unavailable; --mtp on requests it)")
 
     def test_explicit_mtp_overrides_the_intel_plan_choice(self):
         self.assertEqual(self.plan_line("UD-Q4_K_XL", "auto", self.B70, mtp="off"), "Drafting: off")

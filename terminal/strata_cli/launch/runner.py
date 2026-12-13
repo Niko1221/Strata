@@ -3883,7 +3883,7 @@ class Runner:
             return
 
     def intel_qwen4_plan_line(self) -> str:
-        """Show the Intel Arc decision when the launch uses SYCL."""
+        """Explain why Intel Arc falls back to plain decoding when the launch uses SYCL."""
         try:
             from strata_control import drafting
             _, cfg = self.installed_state()
@@ -3894,9 +3894,7 @@ class Runner:
                 want["mode"] = "mtp" if self.s.mtp == "on" else "auto"
             sig = self.drafting_signals(cfg or {}, want)
             decision = drafting.decide(**want, **sig)
-            if decision.drafter == "off":
-                return drafting.summary_line(decision)
-            return "Drafting: MTP sidecar (on; --mtp off turns it off)"
+            return drafting.summary_line(decision) if decision.drafter == "off" else ""
         except Exception:                                    # noqa: BLE001
             return ""
 
