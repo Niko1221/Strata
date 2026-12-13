@@ -16423,6 +16423,92 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HP_LIGHTCONE",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 1222,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/kernels/hp_control.hpp",
+     "line": 44,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/server.py",
+    "terminal/strata_cli/launch/cmd.py",
+    "terminal/strata_cli/launch/runner.py"
+   ],
+   "launch_sets": [
+    {
+     "file": "terminal/serve/server.py",
+     "line": 5989,
+     "value": "\"1\""
+    }
+   ],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:227",
+    "README.md:248"
+   ],
+   "first_commit": "8ccf1693a3",
+   "first_date": "2026-12-09",
+   "since": "v0.11.11",
+   "last_commit": "8760a9cc41",
+   "last_date": "2026-12-14",
+   "status": "default",
+   "owner": "core",
+   "note": "Enabled when unset, empty or starting with 1. Set to 0 to disable light-cone selection on eligible QSA steps and selected-page staging for Q4 CUDA prefill. Other paths retain their regular selection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HP_RESIDUAL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/hp_control.hpp",
+     "line": 51,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8760a9cc41",
+   "first_date": "2026-12-14",
+   "since": null,
+   "last_commit": "8760a9cc41",
+   "last_date": "2026-12-14",
+   "status": "research",
+   "owner": "kernels/cuda",
+   "note": "Set to 1 to mix four residual streams before supported Q4 CUDA feed-forward writes. Disabled by default. This changes the inference path and may change output tokens.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS",
    "backends": [
     "cuda-hip"
@@ -67342,6 +67428,39 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] #6011: every stage of a layer split sees STOP (the later stages get the first stage's should_stop); on by default, 0 turns it back to the first stage only. Internal: users never set it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_STOP_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 25419,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5f99837a25",
+   "first_date": "2026-12-14",
+   "since": null,
+   "last_commit": "5f99837a25",
+   "last_date": "2026-12-14",
+   "status": "research",
+   "owner": "program",
+   "note": "Set to 1 to log the position, window width and emitted count to stderr when serial decoding skips a deferred window after STOP. Disabled by default.",
    "retire_after": "",
    "retired_in": ""
   },

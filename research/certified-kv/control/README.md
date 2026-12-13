@@ -58,6 +58,37 @@ noninterference theorem uses masked reads and append-only writes. A
 mutable indexer needs its own restoration rule. A token-match test
 cannot establish equality of all hidden state.
 
+## Does a longer draft help this copy prompt?
+
+On one Windows RTX 3080 (SM 86), all six runs copied the same 64 IDs.
+Adding history lookup to the MTP proposal reduced the number of rounds
+from 31 to 23. Prefill plus decode took longer on this run. The chain
+extends one learned drafter at a time. The PLE n-gram embeddings use
+history and do not generate proposals.
+
+| Window source | Rounds | Accepted / proposed | Of those, lookup | Prefill + decode (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| No proposals | 64 | 0 / 0 | – | 15,353.1 |
+| Suffix | 21 | 46 / 53 | 46 / 53 | 15,562.4 |
+| DFlash2 | 26 | 38 / 103 | – | 36,680.1 |
+| DFlash2 + lookup | 25 | 39 / 109 | 7 / 9 | 16,808.6 |
+| MTP | 31 | 33 / 43 | – | 24,107.6 |
+| MTP + lookup | 23 | 43 / 54 | 21 / 21 | 29,190.1 |
+
+Use the [recorded input, arguments, IDs and counters](draft-results.json)
+in file order with the GSQ-RCO IQ3_S trunk and IQ4_NL PLE. The record
+contains the sidecar and executable hashes. Write the input IDs to
+`prompt.txt` as comma-separated decimal integers followed by one LF.
+Use a fresh process per arm, a private copy of the same ranked
+`placement.bin`, and the indicated local files for the path placeholders.
+Verify the device name in the engine log. The raw CUDA ordinal on this
+machine differed from the management tool's index. The timings exclude
+startup. They include first-use graph overhead and concurrent CPU work.
+The engine's acceptance counters can include candidates beyond the output
+cap. Compare the actual IDs separately. There was one run per arm on
+repetitive text. These data support a functional check only and were
+excluded from the three-arm expert pilot.
+
 ## Which cells can be read?
 
 For each query the causal selector returns ordered cell IDs below its
