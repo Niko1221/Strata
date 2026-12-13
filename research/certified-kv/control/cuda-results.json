@@ -1,0 +1,300 @@
+{
+  "scope": "Synthetic CUDA checks. No observations of model accuracy, speed or PCIe traffic.",
+  "hardware": [
+    "GeForce RTX 5060 Ti (sm_120a)",
+    "GeForce RTX 3080 (sm_86)"
+  ],
+  "cuda_version": "13.5",
+  "os": "Windows x64",
+  "tested_inputs_sha256_lf": {
+    "engine/include/strata/kernels/hp_control.hpp": "a045f45de86075495d1d66f61872a3a94b7171a3ba21d7061540c9cdcc78291d",
+    "engine/src/core/layer.cpp": "9e236cf8229cca4bc97c3f4f74379d5bf4945a928cbcaad026daaaea39b0c3ac",
+    "engine/src/core/verify.cpp": "b2a5ca8d1056c924ac686f812bc0beccabacba9d9726a382bac27912cd153892",
+    "engine/src/kernels/cuda/hp_lightcone_bridge.cu": "d63c9582503ac3b2a2f8b84c0fd6d8c226fcd272a70d3565e95bfa8bc5920d2b",
+    "engine/src/kernels/cuda/kv_stream.cu": "9c878a2d7b29eb489c30116946196d5e002fb08087622abda22389040c62c983",
+    "engine/src/prefill/prefill.cpp": "2110696420d08914c721572eb733d473ed26b8681a9810667c288e348119145f",
+    "research/certified-kv/control/control_cuda.cu": "bdc548fc6f084d119d8fb2aaacc47df50ccc5d674163d375e7e284da9a202e7b",
+    "research/certified-kv/control/selection_cuda.cu": "f97195ea25a0c607b9f85bd7c414ff5463e6232f4a86cae781950234b7df02ba"
+  },
+  "kernel_library_sha256": "4f3ae7c2cbf0829c0e9b8816b6ad181813714c7f6f35c479a28251bbe15610b3",
+  "tests_sha256": {
+    "gpu_test": "fa8cc805a3b37f8fc5d36b1086ab33483fe3234e3a41433d2c46c0300f29c330",
+    "gpu_select": "89d1307f7c6daa7a928eb44d98f023aa320179d024fa6a056c40027edd931a0c"
+  },
+  "checks": [
+    {
+      "status": "PASS",
+      "scope": "synthetic_direct_cuda",
+      "device": 0,
+      "cc": "12.0",
+      "int8_page_bytes": 4224,
+      "prefix_remainders": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "rows_per_case": 5,
+      "selected_pages_per_case": 4,
+      "boundary_changed_bytes": 6336,
+      "boundary_expected_bytes": 6336,
+      "selected_changed_bytes": 67584,
+      "selected_expected_bytes": 67584,
+      "resolver_calls": 3,
+      "resolver_misses": 1027,
+      "resolver_evictions": 3,
+      "residual_enabled": false,
+      "residual_elements": 40960,
+      "residual_changed": 0,
+      "residual_bit_mismatches": 0
+    },
+    {
+      "status": "PASS",
+      "scope": "synthetic_direct_cuda",
+      "device": 0,
+      "cc": "12.0",
+      "int8_page_bytes": 4224,
+      "prefix_remainders": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "rows_per_case": 5,
+      "selected_pages_per_case": 4,
+      "boundary_changed_bytes": 6336,
+      "boundary_expected_bytes": 6336,
+      "selected_changed_bytes": 67584,
+      "selected_expected_bytes": 67584,
+      "resolver_calls": 3,
+      "resolver_misses": 1027,
+      "resolver_evictions": 3,
+      "residual_enabled": true,
+      "residual_elements": 40960,
+      "residual_changed": 40960,
+      "residual_bit_mismatches": 0
+    },
+    {
+      "scope": "synthetic_step_qsa",
+      "device": 0,
+      "cc": "12.0",
+      "max_cells": 131072,
+      "k_bytes": 2100224,
+      "workspace_bytes": 4200448,
+      "required_bytes": 2267136,
+      "router_eps": 0,
+      "cases": [
+        {
+          "n_kv": 2051,
+          "band_start": -1,
+          "tail": 3,
+          "width": 2051,
+          "full_blocks": 512,
+          "minus_one": 0
+        },
+        {
+          "n_kv": 2052,
+          "band_start": -1,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 513,
+          "minus_one": 0
+        },
+        {
+          "n_kv": 131069,
+          "band_start": 256,
+          "tail": 1,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131070,
+          "band_start": 256,
+          "tail": 2,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131071,
+          "band_start": 256,
+          "tail": 3,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131072,
+          "band_start": 256,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 31726
+        },
+        {
+          "n_kv": 131072,
+          "band_start": 16384,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 31726
+        },
+        {
+          "n_kv": 131072,
+          "band_start": -1,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 0
+        }
+      ],
+      "status": "PASS",
+      "k_only_declined": true,
+      "strict_calls": 8,
+      "rows_with_pruning": 5,
+      "full_blocks": 197630,
+      "final_full_scores": 39003,
+      "minus_one_full_blocks": 158627,
+      "checked_ids": 16408,
+      "mismatches": 0
+    },
+    {
+      "status": "PASS",
+      "scope": "synthetic_direct_cuda",
+      "device": 1,
+      "cc": "8.6",
+      "int8_page_bytes": 4224,
+      "prefix_remainders": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "rows_per_case": 5,
+      "selected_pages_per_case": 4,
+      "boundary_changed_bytes": 6336,
+      "boundary_expected_bytes": 6336,
+      "selected_changed_bytes": 67584,
+      "selected_expected_bytes": 67584,
+      "resolver_calls": 3,
+      "resolver_misses": 1027,
+      "resolver_evictions": 3,
+      "residual_enabled": false,
+      "residual_elements": 40960,
+      "residual_changed": 0,
+      "residual_bit_mismatches": 0
+    },
+    {
+      "status": "PASS",
+      "scope": "synthetic_direct_cuda",
+      "device": 1,
+      "cc": "8.6",
+      "int8_page_bytes": 4224,
+      "prefix_remainders": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "rows_per_case": 5,
+      "selected_pages_per_case": 4,
+      "boundary_changed_bytes": 6336,
+      "boundary_expected_bytes": 6336,
+      "selected_changed_bytes": 67584,
+      "selected_expected_bytes": 67584,
+      "resolver_calls": 3,
+      "resolver_misses": 1027,
+      "resolver_evictions": 3,
+      "residual_enabled": true,
+      "residual_elements": 40960,
+      "residual_changed": 40960,
+      "residual_bit_mismatches": 0
+    },
+    {
+      "scope": "synthetic_step_qsa",
+      "device": 1,
+      "cc": "8.6",
+      "max_cells": 131072,
+      "k_bytes": 2100224,
+      "workspace_bytes": 4200448,
+      "required_bytes": 2267136,
+      "router_eps": 0,
+      "cases": [
+        {
+          "n_kv": 2051,
+          "band_start": -1,
+          "tail": 3,
+          "width": 2051,
+          "full_blocks": 512,
+          "minus_one": 0
+        },
+        {
+          "n_kv": 2052,
+          "band_start": -1,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 513,
+          "minus_one": 0
+        },
+        {
+          "n_kv": 131069,
+          "band_start": 256,
+          "tail": 1,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131070,
+          "band_start": 256,
+          "tail": 2,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131071,
+          "band_start": 256,
+          "tail": 3,
+          "width": 2051,
+          "full_blocks": 32767,
+          "minus_one": 31725
+        },
+        {
+          "n_kv": 131072,
+          "band_start": 256,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 31726
+        },
+        {
+          "n_kv": 131072,
+          "band_start": 16384,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 31726
+        },
+        {
+          "n_kv": 131072,
+          "band_start": -1,
+          "tail": 0,
+          "width": 2051,
+          "full_blocks": 32768,
+          "minus_one": 0
+        }
+      ],
+      "status": "PASS",
+      "k_only_declined": true,
+      "strict_calls": 8,
+      "rows_with_pruning": 5,
+      "full_blocks": 197630,
+      "final_full_scores": 39003,
+      "minus_one_full_blocks": 158627,
+      "checked_ids": 16408,
+      "mismatches": 0
+    }
+  ]
+}

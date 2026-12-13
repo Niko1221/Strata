@@ -3,6 +3,7 @@
 // The per-step orchestration mirrors the reference bench's run_part_a sequence exactly:
 // state ensure -> launch_lightcone_qsa_decode_v2_3 -> the ids are on the device.
 #include "strata/kernels/hp_lightcone_bridge.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/hp_lightcone_qsa_decode_v23.hpp"
 #include "strata/kernels/qsa.hpp"
 
@@ -15,6 +16,9 @@
 #include <vector>
 
 namespace strata::kernels {
+// Allow the three partial-tail cells in a 2051-cell selection. The temporal
+// seed has a separate limit of 512, even in this static-key benchmark.
+constexpr int kHpCandidateBlocks = HpLightConeV23Config::kMaxSeedK + 1;
 
 namespace {
 
@@ -125,8 +129,8 @@ bool hp_lightcone_state_ensure(void** statep, const float* idx_pooled, int64_t m
         !cuda_ok(cudaMalloc(&st->st.d_pruned_iso_cnt, sizeof(int32_t)), "pruned_iso_cnt", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_pruned_dir_cnt, sizeof(int32_t)), "pruned_dir_cnt", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_pruned_sp_cnt, sizeof(int32_t)), "pruned_sp_cnt", err) ||
-        !cuda_ok(cudaMalloc(&st->st.d_topk_cand_scores, size_t(cfg.kTopKChunks) * cfg.kMaxSeedK * sizeof(float)), "topk_cand_scores", err) ||
-        !cuda_ok(cudaMalloc(&st->st.d_topk_cand_ids, size_t(cfg.kTopKChunks) * cfg.kMaxSeedK * sizeof(int32_t)), "topk_cand_ids", err) ||
+        !cuda_ok(cudaMalloc(&st->st.d_topk_cand_scores, size_t(cfg.kTopKChunks) * kHpCandidateBlocks * sizeof(float)), "topk_cand_scores", err) ||
+        !cuda_ok(cudaMalloc(&st->st.d_topk_cand_ids, size_t(cfg.kTopKChunks) * kHpCandidateBlocks * sizeof(int32_t)), "topk_cand_ids", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_topk_cand_cnt, sizeof(int32_t)), "topk_cand_cnt", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_scores, mb * sizeof(float)), "scores", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_out_ids, mb * sizeof(int32_t)), "out_ids", err) ||
@@ -191,7 +195,7 @@ __global__ void hp_bridge_step_adapt_kernel(const int32_t* __restrict__ engine_s
     bridge_step[1] = engine_step[1];
     bridge_step[2] = engine_step[2];
     const int width_tokens = engine_step[3];
-    bridge_step[3] = (width_tokens + R - 1) / R;   // ceil: the blocks covering the token width
+    bridge_step[3] = min(kHpCandidateBlocks, (width_tokens + R - 1) / R);
 }
 
 }  // namespace
@@ -202,6 +206,10 @@ bool hp_lightcone_select(void* statep, const float* idx_pooled, const float* q_i
     auto* st = static_cast<HpBridgeState*>(statep);
     if (!st) {
         err = "hp_lightcone: the state is not initialised";
+        return false;
+    }
+    if (!hp_legacy_width_fits(cap, kHpCandidateBlocks)) {
+        err = "hp_lightcone: cell width exceeds the legacy per-chunk allocation";
         return false;
     }
     // The engine's `pooled` buffer IS the light-cone's keys (fp32 [n_bid, 128], device).

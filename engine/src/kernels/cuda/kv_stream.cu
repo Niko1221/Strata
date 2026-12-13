@@ -1,5 +1,6 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -347,6 +348,101 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
         b += run;
     }
 }
+
+#if defined(STRATA_HP_Q4_CUDA)
+// A chunk shares one identity-mapped staging pool. Mark the union of the
+// selected complete prefix pages, then give each destination a single writer.
+__global__ void hp_mark_prefix(const int32_t* ids, const int32_t* steps, int cap,
+                               int pages, int page_size, int* marks) {
+    const int q = blockIdx.x;
+    const int end = steps[q * kStepCount + kStepNKv];
+    const int width = steps[q * kStepCount + kStepWidth];
+    const int32_t* row = ids + (long long) q * cap;
+    for (int i = threadIdx.x; i < width && i < cap; i += blockDim.x) {
+        const int page = hp_old_page(row[i], end, pages, page_size);
+        if (page >= 0 && (i == 0 || row[i-1] / page_size != page)) atomicExch(marks + page, 1);
+    }
+}
+
+__global__ void hp_copy_prefix(Runs r, const int* marks, int pages) {
+    for (long long b = blockIdx.x; b < pages; b += gridDim.x) {
+        if (!marks[b]) continue;
+        for (int a = 0; a < r.n; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + b * r.len[a]);
+            for (int i = threadIdx.x; i < r.len[a]/16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+void hp_stage_boundary(const QsaAttnPools& stage, const KvHostPools& host, int fmt,
+                       int64_t prefix, const QsaShapes& s, void* stream) {
+    const int64_t tail = prefix % s.page_size;
+    if (!tail) return;
+    // The append can DMA the whole first page back. Preserve exactly the
+    // pre-existing cells in that page before it writes any new cells.
+    const Runs r = runs_of(stage, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        const int64_t off = prefix / s.page_size * r.len[a];
+        // Each run is [page][KV head][cell][component].
+        const size_t pitch = size_t(r.len[a] / s.n_head_kv);
+        const size_t bytes = size_t(tail) * (pitch / s.page_size);
+        if (cudaMemcpy2DAsync(r.dst[a]+off, pitch, r.src[a]+off, pitch, bytes, s.n_head_kv,
+                              cudaMemcpyDefault, (cudaStream_t)stream) != cudaSuccess) check("HP boundary");
+    }
+}
+
+void hp_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int fmt,
+                       int64_t prefix, const QsaShapes& s, const int32_t* ids, const int32_t* steps,
+                       int64_t rows, int64_t cap, float* scratch, int64_t words, void* stream) {
+    const int64_t pages = prefix / s.page_size;
+    if (pages == 0 || rows == 0) return;
+    const Runs r = runs_of(stage, host, fmt, s);
+    bool valid = scratch && pages <= words && s.page_size == 4;
+    for (int i=0; i<r.n; ++i) valid = valid && r.len[i] % 16 == 0;
+    if (!valid) {
+        std::fprintf(stderr, "kv_stream: invalid selected-page scratch or geometry\n");
+        std::exit(1);
+    }
+    const cudaStream_t cs = (cudaStream_t)stream;
+    int* marks = reinterpret_cast<int*>(scratch);
+    if (cudaMemsetAsync(marks, 0, pages*sizeof(int), cs) != cudaSuccess) check("HP marks");
+    hp_mark_prefix<<<unsigned(rows),256,0,cs>>>(ids, steps, int(cap), int(pages), int(s.page_size), marks);
+    check("HP mark selected pages");
+    hp_copy_prefix<<<unsigned(std::min<int64_t>(pages,4096)),128,0,cs>>>(r, marks, int(pages));
+    check("HP transfer selected pages");
+    static const bool logged = [] {
+        std::fprintf(stderr, "strata prefill: HP KV selected prefix pages, four cells per page\n");
+        return true;
+    }();
+    (void)logged;
+}
+
+__global__ void hp_mix_rows(float* r, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float* p = r + (long long)blockIdx.y * 4 * dim + i;
+    float x[4] = {p[0], p[dim], p[2*dim], p[3*dim]};
+    hp_mix_four(x);
+    for (int j=0; j<4; ++j) p[j*dim] = x[j];
+}
+
+void hp_residual_mix(float* r, int64_t dim, int64_t streams, int64_t tokens, void* stream) {
+    if (!hp_residual_enabled() || streams != 4 || dim != 2048 || tokens <= 0) return;
+    while (tokens) {
+        const unsigned n = unsigned(std::min<int64_t>(tokens,65535));
+        hp_mix_rows<<<dim3(unsigned((dim+255)/256),n),256,0,(cudaStream_t)stream>>>(r, int(dim));
+        check("HP four-stream residual");
+        r += n * streams * dim;
+        tokens -= n;
+    }
+    static const bool logged = [] {
+        std::fprintf(stderr, "strata Q4: HP residual mix before FFN write, diagonal 1021/1024, off-diagonal 1/1024\n");
+        return true;
+    }();
+    (void)logged;
+}
+#endif
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {

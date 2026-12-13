@@ -99,6 +99,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -3990,6 +3991,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
         stamp(l, 24, grp);
+#if defined(STRATA_HP_Q4_CUDA)
+        // Mix the residual once before the deferred FFN write, including graph replay.
+        strata::kernels::hp_residual_mix(Rt(tb), N, HC, n, cs);
+#endif
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
         // after it, as the prompt path does. Always captured when loop_on so per-token thinking gating and per-request

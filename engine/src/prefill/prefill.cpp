@@ -73,6 +73,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
@@ -4561,7 +4562,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const char* e = std::getenv("STRATA_KV_PREFETCH");
         return e ? std::atoi(e) != 0 : false;
     }();
+#if defined(STRATA_HP_Q4_CUDA)
+    // A prefix prefetch would race the selected-page copy and read unselected pages.
+    const bool kv_prefetch = kv_prefetch_on && !strata::kernels::hp_selected_pages();
+#else
     const bool kv_prefetch = kv_prefetch_on;
+#endif
     if (kv_prefetch) {
         if ((!m.kv_copy && cudaStreamCreateWithFlags(&m.kv_copy, cudaStreamNonBlocking) != cudaSuccess) ||
             (!m.kv_released && cudaEventCreateWithFlags(&m.kv_released, cudaEventDisableTiming) != cudaSuccess) ||
@@ -5828,6 +5834,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
+#if defined(STRATA_HP_Q4_CUDA)
+                        if (strata::kernels::hp_selected_pages()) {
+                            strata::kernels::hp_stage_boundary(pools_of(m.stage, m.ident_table), st.host,
+                                                               core::qsa_kv_format(st), p0, s, m.cs);
+                        } else
+#endif
                         if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
@@ -6134,6 +6146,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
+#if defined(STRATA_HP_Q4_CUDA)
+                    // sel_scores is dead once all row IDs are finalized.
+                    if (staged && strata::kernels::hp_selected_pages())
+                        strata::kernels::hp_stage_selected(pools, st.host, core::qsa_kv_format(st), p0, s,
+                            m.sel_ids, m.steps_dev, T, m.cap, m.sel_scores, m.max_blocks, m.cs);
+#endif
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -8641,6 +8659,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                          (int) T, m.cs, m.cd_omega);
 #endif
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
+#if defined(STRATA_HP_Q4_CUDA)
+                if (half == 1) strata::kernels::hp_residual_mix(m.R, N, HC, T, m.cs);
+#endif
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
                 // control vector)
@@ -10272,6 +10293,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
+#if defined(STRATA_HP_Q4_CUDA)
+                    strata::kernels::hp_residual_mix(m.R, N, HC, T, cs);
+#endif
                     gr_write(m.R, acc, m.inj, HC, T, cs);
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
@@ -10497,6 +10521,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool staged = st.kv_mode == 1;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
+#if defined(STRATA_HP_Q4_CUDA)
+                            if (strata::kernels::hp_selected_pages()) {
+                                strata::kernels::hp_stage_boundary(pools_of(m.stage, m.ident_table), st.host,
+                                                                   core::qsa_kv_format(st), p0, s, cs);
+                            } else
+#endif
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                                 core::qsa_kv_format(st),
                                                                 (p0 + s.page_size - 1) / s.page_size, s, cs);
@@ -10586,6 +10616,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
+#if defined(STRATA_HP_Q4_CUDA)
+                        if (staged && strata::kernels::hp_selected_pages())
+                            strata::kernels::hp_stage_selected(pools, st.host, core::qsa_kv_format(st), p0, s,
+                                m.sel_ids, m.steps_dev, T, m.cap, m.sel_scores, m.max_blocks, cs);
+#endif
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&

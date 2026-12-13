@@ -10,6 +10,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/hp_lightcone_bridge.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -1359,32 +1360,35 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // token's counts: a grid or a shared-memory size that follows the sequence length is baked into a captured
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
-    if (hp_lightcone_gate() && strata::kernels::hp_lightcone_eligible(s) &&
-        strata::kernels::hp_lightcone_state_ensure(&st.hp_lc_state, st.idx_pooled, max_blocks,
-                                                   /*bias=*/nullptr, 1.0f,
-                                                   (cudaStream_t) stream, err) &&
-        strata::kernels::hp_lightcone_select(st.hp_lc_state, st.idx_pooled, b.q_idx, st.step,
-                                              b.ids, cap, (cudaStream_t) stream, err)) {
-        // the selection path's trace: the actually-taken branch, once per session.  The
-        // gate's env value is echoed so a launch's mode is provable from its own log.
-        static bool lc_path_logged = false;
-        if (!lc_path_logged) {
-            lc_path_logged = true;
-            const char* env = std::getenv("STRATA_HP_LIGHTCONE");
-            std::fprintf(stderr, "strata generate: QSA selection path: light-cone (STRATA_HP_LIGHTCONE=%s)\n",
-                         env ? env : "unset");
+    // A width of 2051 cells can touch 513 full-block candidates. The v2.3
+    // benchmark reserves just 512 per chunk and its pooled keys are static.
+    // Decode instead shares the verifier's graph-safe scorer, which rebuilds
+    // bounds from this step. The gather buffer is unused until after resolve.
+    const bool cone = hp_lightcone_gate() && hp_lightcone_eligible(s);
+    if (cone || g_fast_select) {
+        bool pruned = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (cone && qsa_photon_on()) {
+            const uint64_t bytes = hp_gather_workspace(b.k_scratch, b.v_scratch,
+                uint64_t(cap) * g.n_head_kv * g.head_dim * sizeof(uint16_t));
+            pruned = qsa_block_scores_photon_steps(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1,
+                max_blocks, cap, s, b.cell_scores, b.k_scratch, bytes, stream);
         }
-        // the light-cone selected the cells; b.ids is filled, the flow continues at the KV resolve
-    } else if (g_fast_select) {
-        static bool fast_path_logged = false;
-        if (!fast_path_logged) {
-            fast_path_logged = true;
-            std::fprintf(stderr, "strata generate: QSA selection path: dense fast-select (the gate off or the state/eligibility fell through)\n");
-        }
-        // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-        qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
+#endif
+        if (!pruned)
+            qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
+        static const bool logged = [pruned, cone] {
+            std::fprintf(stderr, "strata generate: QSA selection path: %s\n",
+                         pruned ? "light-cone PHOTON (step bounds)" :
+                         cone ? "light-cone (full scores)" : "dense fast-select");
+            return true;
+        }();
+        (void)logged;
+        // The same cell-weighted tie break and ascending IDs on either path.
         qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     } else {
+        qsa_index_step(st.idx_pooled, b.q_idx, nullptr, s, st.step, max_blocks, b.cell_scores, stream);
+        topk_512_step(b.cell_scores, s, cap, st.step, b.ids, stream);
         static bool orig_path_logged = false;
         if (!orig_path_logged) {
             orig_path_logged = true;
@@ -1768,6 +1772,9 @@ st_begin(layer, 5, stream);
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
     const bool steer = strata::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {
+#if defined(STRATA_HP_Q4_CUDA)
+        strata::kernels::hp_residual_mix(bb.R, g.n_embd, g.hc, 1, stream);
+#endif
         if (!(g_fused_gr && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr))) {
             gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
             if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
