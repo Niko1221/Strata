@@ -1068,7 +1068,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_q8_1_interleave(x_q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
-    } else if (!(pair && nw.gate_type == nw.up_type &&
+    } else if (!((pair
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                  || (strata::core::r9700_q4_mmvq_lds() && n_tok <= 16)
+#endif
+                 ) && nw.gate_type == nw.up_type &&
                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
                                   n_tok, stream))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
