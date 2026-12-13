@@ -1,4 +1,4 @@
-// sycl/include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on an Intel GPU (SYCL).  Port of include/strata/core/dflash2.hpp; see that
+// sycl/include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next and Qwen4 on an Intel GPU (SYCL).  Port of include/strata/core/dflash2.hpp; see that
 // file for the model.  Differences:
 //   * Q4_0 pack only; no MTP beside it (--draft-fallback none) and no shared head.
 //   * One in-order queue (no context/block fork).  The round is one sycl graph (per context-row count n = 1..8) of compute kernels only; the host stages the
@@ -24,6 +24,7 @@ namespace strata::core {
 class NativeHead;
 
 class Dflash2Drafter {
+    friend struct Dflash2RingProbe;
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
@@ -33,6 +34,9 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+
+    /// Request larger prompt panels before loading a native Qwen4 drafter.
+    void enable_q4s_prompt() { q4s_prompt_ = true; }
 
     /// Reads the pack (tools/dflash2_pack.py --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
     bool load(const std::string& pack_path, int device, std::string& err);
@@ -102,8 +106,10 @@ private:
     const Tensor& find(const std::string& name) const;
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, const uint8_t* xq, const float* xd);
-    bool record_context(const float* taps, int n, std::string& err);
-    bool record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_context(const float* taps, int n, std::string& err,
+                        const int32_t* pos = nullptr, const float* rope = nullptr, int offset = -1);
+    bool record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err,
+                   const float* rope = nullptr);
     bool record_block(std::string& err);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
@@ -153,6 +159,8 @@ private:
     uint32_t* topscratch_ = nullptr;
     dpct::experimental::command_graph_exec_ptr exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
+    bool q4s_prompt_ = false;
+    static constexpr int kPanel = 64;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
@@ -170,8 +178,8 @@ private:
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = true;
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< host (cached USM): the last update's codes [8][2560] ...
-    float* h_logd_ = nullptr;       ///< ... and scales [8][80], copied from the device after the update
+    int8_t* h_logq_ = nullptr;      ///< host (cached USM): the last update's codes [staged rows][N] ...
+    float* h_logd_ = nullptr;       ///< ... and scales [staged rows][N/32], copied from the device after the update
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none

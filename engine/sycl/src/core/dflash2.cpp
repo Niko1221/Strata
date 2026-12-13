@@ -196,14 +196,18 @@ bool Dflash2Drafter::alloc(std::string& err) try {
         return true;
     };
     const size_t B = kRows;
+    q4s_prompt_ = q4s_prompt_ && causal_ && N_ == 2048 && NH_ == 16 && NKV_ == 2;
+    const size_t ctx_rows = q4s_prompt_ ? kPanel : kRows;
+    const size_t log_rows = q4s_prompt_ ? kRing : kRows;
+    const size_t meta_bytes = kMetaBytes + (q4s_prompt_ ? size_t(kRing) * 129 * sizeof(int32_t) : 0);
     const size_t rb_cap = (size_t) kRing + kRows;
     const size_t max_in = std::max<size_t>(taps_.size() * (size_t) N_, (size_t) std::max(I_, NH_ * HD_));
     const size_t cstride = (size_t) conv_stride();
     const size_t n_hgroups = (size_t) (NH_ / 4);
     auto carve = [&]() {
-        bool ok = dev(&d_meta_, (size_t) kMetaInts + kTableFloats) && dev(&d_out_, 64) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
-              dev(&xqp_, max_in * 8 + 4096) && dev(&xdp_, (max_in / 32) * 8 + 64) && dev(&xqc_, max_in * 8 + 4096) && dev(&xdc_, (max_in / 32) * 8 + 64) &&
-              dev(&fcy_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
+        bool ok = dev(&d_meta_, meta_bytes / sizeof(int32_t)) && dev(&d_out_, 64) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
+              dev(&xqp_, max_in * 8 + 4096) && dev(&xdp_, (max_in / 32) * 8 + 64) && dev(&xqc_, max_in * ctx_rows + 4096) && dev(&xdc_, (max_in / 32) * ctx_rows + 64) &&
+              dev(&fcy_, ctx_rows * N_) && dev(&kc_, ctx_rows * NKV_ * HD_) && dev(&vc_, ctx_rows * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
               dev(&dyn_, B * cstride) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, (size_t) kernels::kDf2PartChunks * n_hgroups * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
@@ -222,10 +226,13 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     vram_ += slab_total;
     rb_bytes_ = rb_cap * ((size_t) N_ + (size_t) (N_ / 32) * sizeof(float) + sizeof(int32_t));
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
-    h_meta_ = (int32_t*) strata::host_malloc_polled(kMetaBytes, *cs_);
+    // The prompt table is filled by columns. Cache it on the host to avoid
+    // strided writes and reads of uncached memory when computing RoPE.
+    h_meta_ = q4s_prompt_ ? sycl::malloc_host<int32_t>(meta_bytes / sizeof(int32_t), *cs_)
+                          : static_cast<int32_t*>(strata::host_malloc_polled(meta_bytes, *cs_));
     h_out_ = (int32_t*) strata::host_malloc_polled(64 * 4, *cs_);
     if (h_meta_ == nullptr || h_out_ == nullptr) { err = "dflash2: host staging"; return false; }
-    std::memset(h_meta_, 0, kMetaBytes);
+    std::memset(h_meta_, 0, meta_bytes);
     std::memset(h_out_, 0, 64 * 4);
     rt_ctx_ = reinterpret_cast<float*>(d_meta_ + kMetaInts);
     rt_blk_ = rt_ctx_ + B * 128;
@@ -235,8 +242,8 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     if (const char* e = std::getenv("STRATA_DF2_RING_LOG"); e && e[0] == '0') log_on_ = false;
     if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
     if (log_on_) {
-        h_logq_ = (int8_t*) sycl::malloc_host((size_t) kRows * N_, *cs_);
-        h_logd_ = (float*) sycl::malloc_host((size_t) kRows * (N_ / 32) * 4, *cs_);
+        h_logq_ = (int8_t*) sycl::malloc_host(log_rows * N_, *cs_);
+        h_logd_ = (float*) sycl::malloc_host(log_rows * (N_ / 32) * 4, *cs_);
         if (h_logq_ == nullptr || h_logd_ == nullptr) {
             if (h_logq_) sycl::free(h_logq_, *cs_);
             if (h_logd_) sycl::free(h_logd_, *cs_);
@@ -386,30 +393,33 @@ void Dflash2Drafter::stage(int n_ctx, int64_t pos0, int block_n, int64_t block_s
     cs_->memcpy(d_meta_, h_meta_, kMetaBytes);
 }
 
-bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err) {
+bool Dflash2Drafter::record_context(const float* taps, int n, std::string& err,
+                                      const int32_t* pos, const float* rope, int offset) {
+    uint8_t* codes = offset < 0 ? xqc_ : rb_q_ + size_t(offset) * N_;
+    float* scales = offset < 0 ? xdc_ : rb_d_ + size_t(offset) * (N_ / 32);
     using namespace kernels;
     try {
         const int tap_n = (int) taps_.size() * N_;
         df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs_);
         gemm({"fc.weight"}, {fcy_}, n, xqc_, xdc_);
-        df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs_);
+        df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, codes, scales, cs_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
     }
-    return record_kv(n, xqc_, xdc_, d_meta_ + 0, err);
+    return record_kv(n, codes, scales, pos ? pos : d_meta_, err, rope);
 }
 
 // The part of a context update after the activations are quantized: per layer the keys and values (projection, k-norm, rope, ring write).  Also what a ring
 // rebuild runs over logged rows: `xq` / `xd` are then the log's codes and scales, `pos` the rows' positions (device), rt_ctx_ their rope table.
-bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err) {
+bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err, const float* rope) {
     using namespace kernels;
     try {
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, xq, xd);
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rope ? rope : rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -761,14 +771,43 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) try {
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
-    for (int64_t r0 = 0; r0 < n; r0 += kRows) {
-        const int m = (int) std::min<int64_t>(kRows, n - r0);
-        stage(m, pos0 + r0, 0, pos0 + r0 + m, 0);
-        log_stage(pos0 + r0, m);
-        if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, err)) return false;
-        log_fetch(m);
-        cs_->wait();
+    // The target provides the last window's taps together. Upload their
+    // absolute positions and CPU-rounded RoPE once, then enqueue the panels
+    // in order. Rebuild scratch is idle until the next begin_request.
+    if (q4s_prompt_ && n >= kPanel && n <= kRing && pos0 >= 0 && pos0 <= INT32_MAX - n) {
+        const size_t base = kMetaBytes / sizeof(int32_t);
+        int32_t* positions = h_meta_ + base;
+        for (int i = 0; i < n; ++i) positions[i] = int32_t(pos0 + i);
+        auto* table = reinterpret_cast<float*>(positions + kRing);
+        kernels::df2_rope_table_cpu(positions, int(n), theta_, table);
+        h_meta_[18] = epoch_;
+        cs_->memcpy(d_meta_ + 18, h_meta_ + 18, sizeof(int32_t));
+        cs_->memcpy(d_meta_ + base, positions, (kRing + size_t(n) * 128) * sizeof(int32_t));
+        const float* rope = reinterpret_cast<float*>(d_meta_ + base + kRing);
+        for (int r = 0; r < n; r += kPanel) {
+            const int count = std::min(kPanel, int(n) - r);
+            if (!record_context(taps + size_t(r) * tap_n, count, err, d_meta_ + base + r, rope + r * 128, r)) {
+                cs_->wait();
+                return false;
+            }
+        }
+        if (log_on_) {
+            cs_->memcpy(h_logq_, rb_q_, size_t(n) * N_);
+            cs_->memcpy(h_logd_, rb_d_, size_t(n) * (N_ / 32) * sizeof(float));
+        }
+        cs_->wait_and_throw();
+        log_stage(pos0, int(n));
         log_flush();
+    } else {
+        for (int64_t r0 = 0; r0 < n; r0 += kRows) {
+            const int m = (int) std::min<int64_t>(kRows, n - r0);
+            stage(m, pos0 + r0, 0, pos0 + r0 + m, 0);
+            log_stage(pos0 + r0, m);
+            if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, err)) return false;
+            log_fetch(m);
+            cs_->wait();
+            log_flush();
+        }
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);

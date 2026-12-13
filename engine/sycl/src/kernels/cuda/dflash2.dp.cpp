@@ -645,26 +645,28 @@ void gemm4_nc(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float
 // sub-groups, `half` 0 for lanes 0-15 and `half` 1 for lanes 16-31 of the same row group, each lane doing the work of its virtual lane l = half * 16 + l16 exactly
 // (same steps, same fma order).  The xor-16 stage of the shuffle tree is acc[l] + acc[l + 16], an add that commutes, so half 1 hands its sums over through local
 // memory and half 0 finishes the tree (8, 4, 2, 1): bitwise the result of gemm4_launch.
-template <int R, int NC, int PAIRS, int UNR>
-void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows) {
+template <int R, int NC, int PAIRS, int UNR, bool Panels = false>
+void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const float* xd, int n_in, int rows, int panels = 1) {
     constexpr int SUBS = 8 / R;
     const size_t pairs = (size_t) (rows / 8) * SUBS;
     q->submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> slm((size_t) PAIRS * R * NC * 16, hd);
-        hd.parallel_for(sycl::nd_range<1>((pairs / PAIRS) * PAIRS * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
+        hd.parallel_for(sycl::nd_range<1>(size_t(panels) * pairs * 32, PAIRS * 32), [=](nd_item<1> it) DF2_SG16 {
             const sycl::sub_group sg = it.get_sub_group();
             const int l16 = (int) sg.get_local_linear_id();
             const int sgi = (int) (it.get_local_id(0) >> 4);
             const int pair = sgi >> 1, half = sgi & 1;
             const int lane = half * 16 + l16;
-            const size_t gp = it.get_group(0) * PAIRS + pair;
+            const size_t index = it.get_group(0) * PAIRS + pair;
+            const size_t gp = Panels ? index % pairs : index;
+            const size_t first = Panels ? index / pairs * NC : 0;
             const int row_g = (int) (gp / SUBS) * 8, sub = (int) (gp % SUBS);
             const Df2Seg sgm = df2_pick(segs, row_g);
             const int row0 = row_g - sgm.row0;
             const int nb = n_in / 32, steps = nb / 16;
             const sycl::uint2* wq = reinterpret_cast<const sycl::uint2*>(sgm.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
             const sycl::half* wd = sgm.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
-            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq) + lane;
+            const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq + first * n_in) + lane;
             float acc[R][NC];
 #pragma unroll
             for (int r = 0; r < R; ++r)
@@ -685,7 +687,7 @@ void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const 
                 }
                 float xs[NC];
 #pragma unroll
-                for (int c = 0; c < NC; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+                for (int c = 0; c < NC; ++c) xs[c] = xd[(first + c) * nb + st * 16 + (lane >> 1)];
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const sycl::int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
@@ -716,7 +718,7 @@ void gemm4p_launch(sycl::queue* q, const Df2Segs& segs, const int8_t* xq, const 
                         v += xorf(sg, v, 4);
                         v += xorf(sg, v, 2);
                         v += xorf(sg, v, 1);
-                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + row0 + sub * R + r] = v;
+                        if (l16 == 0) sgm.y[(first + c) * sgm.n_out + row0 + sub * R + r] = v;
                     }
             }
         });
@@ -773,6 +775,19 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         sycl::queue* q = strata::q_of(stream);
         static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();
         const int v = g_gemm_variant != 0 ? g_gemm_variant : env_v != 0 ? env_v : DF2_Q4_AUTO(rows);
+#ifdef STRATA_Q4S_BMG_AOT
+        // Share one dispatch across full 8-row panels in a native DFlash 2
+        // prompt update. Keep the exact SIMD16 pair reduction for each row.
+        if (ncols - c0 >= 16 && (v == 40 || v == 41)) {
+            const int panels = (ncols - c0) / 8;
+            if (v == 40)
+                gemm4p_launch<1, 8, 2, 2, true>(q, segs, xqp, xdp, n_in, rows, panels);
+            else
+                gemm4p_launch<2, 8, 2, 2, true>(q, segs, xqp, xdp, n_in, rows, panels);
+            c0 += (panels - 1) * 8;
+            continue;
+        }
+#endif
         switch (v) {   // the ids are the CUDA file's (W warps a block, R rows a warp)
             case 10: gemm4_nc<4, 4, 2>(q, segs, xqp, xdp, n_in, rows, nc); break;
             case 11: gemm4_nc<4, 2, 2>(q, segs, xqp, xdp, n_in, rows, nc); break;
