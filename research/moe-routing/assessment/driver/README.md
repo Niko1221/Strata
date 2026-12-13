@@ -4,6 +4,10 @@
 
 ## Use from the assessment directory
 
+Native GEN can send `RESUME 0` before prefill and `REUSED 0` after
+prefill. The driver accepts both zero reports and rejects malformed
+or nonzero reports at either step. It also checks the DONE reuse count.
+
 The caller provides the preassigned trial, verified engine and model hashes, a mapping from task IDs to prompt token lists, a fixed warm-up list and a callable that decodes visible token IDs to text. The caller controls resource limits, experiment order and log persistence.
 
 ```python

@@ -72,7 +72,7 @@ class Wire(unittest.TestCase):
 
     def test_censor_or_reject_inconsistent_wire_and_ensure_reaping(self):
         for case in ("accepted", "offered", "resume", "resume_signal", "warm_reuse", "short",
-                     "count", "prompt", "cancelled", "early_exit", "err", "eof", "after_eos",
+                     "reused_signal", "reused_extra", "count", "prompt", "cancelled", "early_exit", "err", "eof", "after_eos",
                      "missing_eos", "nan", "bad_exit", "invalid_ms", "invalid_decode"):
             with self.subTest(case=case):
                 result = self.evaluate(case)

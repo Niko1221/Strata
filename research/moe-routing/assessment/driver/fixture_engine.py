@@ -29,6 +29,9 @@ if __name__ == "__main__":
     expect("GEN 2 1,2")
     if case == "warm_timeout":
         time.sleep(1.4)
+    if case == "reused_signal":
+        emit("REUSED 1")
+    emit("REUSED 0")
     emit("T 11")
     emit("T 12")
     emit("DONE 2 2 1.0 0.1 length 0 0 " + ("1" if case == "warm_reuse" else "0"))
@@ -44,6 +47,7 @@ if __name__ == "__main__":
         emit("RESUME 1")
     emit("RESUME 0")
     emit("PP 3 3 1.0 3000")
+    emit("REUSED 0 extra" if case == "reused_extra" else "REUSED 0")
     time.sleep(0.007)
     eos = 248044 if case == "other_eos" else 248046
     ids = [11, 22, eos]

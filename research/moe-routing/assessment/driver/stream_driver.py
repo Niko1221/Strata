@@ -93,8 +93,9 @@ def _request(child, ids, limit, timeout_ns, stage):
             elif f[0] == b"DONE":
                 wall_ns = perf_counter_ns() - start
                 break
-            elif f[0] == b"RESUME":
-                if f != [b"RESUME", b"0"]:
+            elif f[0] in (b"RESUME", b"REUSED"):
+                # Native GEN reports reuse before prefill and at its end.
+                if f[1:] != [b"0"]:
                     raise _Fault("resume")
             elif f[0] != b"PP":
                 raise _Fault("unexpected_response")
