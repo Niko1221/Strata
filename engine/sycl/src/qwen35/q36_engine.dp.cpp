@@ -1673,6 +1673,44 @@ struct Engine {
 #endif
     };
     std::vector<Hy> hy;
+    // --peer-device: the second card's expert tier (decode only).  Mirrors the CUDA engine's PeerTier, with the
+    // activation/table copies through host memory when the two cards cannot peer-copy.
+    struct PeerTier {
+        int device = -1;
+        int slots = 0;
+        int64_t resident = 0;
+        uint8_t* arena = nullptr;
+        size_t bytes = 0;
+        std::vector<size_t> off, stride;
+        std::vector<std::vector<int>> slot_of, exp_in_slot;
+        sycl::queue* q = nullptr;
+        uint8_t* xq = nullptr;
+        size_t xq_bytes = 0;
+        uint8_t* xq_stage = nullptr;
+        void* escr = nullptr;
+        size_t escr_bytes = 0;
+        uint8_t* tab = nullptr;
+        uint8_t* tab_h = nullptr;
+        size_t tab_bytes = 0;
+        size_t off_ng = 0, off_gs = 0, off_ed = 0, off_et = 0, off_gp = 0;
+        int64_t cap_ent = 0, cap_groups = 0;
+        float* out = nullptr;
+        size_t out_bytes = 0;
+        int64_t entries = 0;
+        bool has(int li, int64_t e) const {
+            return li >= 0 && (size_t) li < slot_of.size() && e >= 0 && (size_t) e < slot_of[(size_t) li].size() &&
+                   slot_of[(size_t) li][(size_t) e] >= 0;
+        }
+        const uint8_t* slot_ptr(int li, int64_t e) const {
+            if (!has(li, e)) return nullptr;
+            const size_t s = (size_t) slot_of[(size_t) li][(size_t) e];
+            return arena + off[(size_t) li] + s * stride[(size_t) li];
+        }
+    };
+    PeerTier peer;
+    int peer_device = -1, peer_slots = 0, peer_reserve_mib = 600;
+    std::vector<int8_t> h_kind;
+    std::vector<int> peer_ent;
     int hybrid_t = 32;
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
@@ -4424,6 +4462,75 @@ work-group size if needed.
                 << ", line:" << __LINE__ << std::endl;
       std::exit(1);
     }
+    /// --peer-device: the decode entries whose expert lives on the second card.  The tier is decode-only (a prompt
+    /// chunk has more rows than hybrid_t); its rows land in cpu_out, which the CPU pool also fills, so the merge below
+    /// cannot tell which card produced them.  Returns the entries it took (0: the pool/card 0 keep all of them).
+    int peer_share(size_t li, int T) {
+        PeerTier& P = peer;
+        if (P.q == nullptr || li >= m->layers.size() || li >= P.slot_of.size()) return 0;
+        if (T > hybrid_t) return 0;
+        const auto& g = m->g;
+        const int Kp = (int) m->top_k;
+        const int64_t ne = (int64_t) g.n_expert;
+        const int n_ent = T * Kp;
+        if ((int64_t) n_ent > P.cap_ent) return 0;
+        const Layer& L = m->layers[li];
+        const std::vector<int>& slot0 = hy[li].slot_of;
+        h_kind.resize((size_t) n_ent);
+        std::vector<int>& ent = peer_ent;
+        ent.clear();
+        for (int e = 0; e < n_ent; ++e) {
+            const int x = h_ids[e];
+            const int8_t k = slot0[(size_t) x] >= 0 ? 0 : (P.has((int) li, x) ? 2 : 1);
+            h_kind[(size_t) e] = k;
+            if (k == 2) ent.push_back(e);
+        }
+        const int n_peer = (int) ent.size();
+        if (n_peer == 0) return 0;
+        std::stable_sort(ent.begin(), ent.end(), [&](int a, int b) { return h_ids[a] < h_ids[b]; });
+        uint8_t* const tabH = (uint8_t*) P.tab_h;
+        int32_t* const gsH = (int32_t*) (tabH + P.off_gs);
+        int32_t* const edH = (int32_t*) (tabH + P.off_ed);
+        int32_t* const etH = (int32_t*) (tabH + P.off_et);
+        unsigned long long* const gpH = (unsigned long long*) (tabH + P.off_gp);
+        int ng = 0;
+        for (int i = 0; i < n_peer;) {
+            const int x = h_ids[ent[(size_t) i]];
+            gsH[ng] = i;
+            gpH[ng] = (unsigned long long) (uintptr_t) P.slot_ptr((int) li, x);
+            ++ng;
+            while (i < n_peer && h_ids[ent[(size_t) i]] == x) {
+                edH[i] = ent[(size_t) i];
+                etH[i] = ent[(size_t) i] / Kp;
+                ++i;
+            }
+        }
+        gsH[ng] = n_peer;
+        ((int32_t*) tabH)[0] = ng;
+        // The host is the ordering point: card 0's activation image is ready when the in-order queue reaches this
+        // copy; the peer's queue then gets the image and the tables, runs the same grouped kernels, and the rows come
+        // back through host memory.  A peer-copy variant can replace this pair later.
+        const size_t xb = P.xq_bytes * (size_t) T;
+        st->memcpy(P.xq_stage, xq, xb).wait_and_throw();
+        P.q->memcpy(P.xq, P.xq_stage, xb).wait_and_throw();
+        P.q->memcpy(P.tab, tabH, P.off_et + 4 * (size_t) n_peer).wait_and_throw();
+        P.q->memcpy(P.tab + P.off_gp, tabH + P.off_gp, 8 * (size_t) ng).wait_and_throw();
+        K::native_expert_grouped(L.L, (const unsigned long long*) (P.tab + P.off_gp),
+                                 (const int32_t*) (P.tab + P.off_gs), (const int32_t*) (P.tab + P.off_ng),
+                                 (const int32_t*) (P.tab + P.off_ed), (const int32_t*) (P.tab + P.off_et),
+                                 std::min<int64_t>(n_peer, ne), n_peer, P.xq, P.escr, P.out, P.q);
+        P.q->wait_and_throw();
+        std::vector<float> rows((size_t) n_ent * (size_t) g.n_embd);
+        P.q->memcpy(rows.data(), P.out, rows.size() * 4).wait_and_throw();
+        for (int i = 0; i < n_peer; ++i) {
+            const int e = edH[i];
+            std::memcpy(cpu_out + (size_t) e * g.n_embd, rows.data() + (size_t) e * g.n_embd,
+                        (size_t) g.n_embd * 4);
+        }
+        P.entries += n_peer;
+        return n_peer;
+    }
+
     /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
     /// rows uploaded and merged into the entries' rows.
     void moe_hybrid_cpu(size_t li, int T) try {
@@ -4436,6 +4543,8 @@ work-group size if needed.
         const Layer& L = layer_at((int) li);
         ev_route->wait_and_throw();
         const auto t0 = Clock::now();
+        // the second card's share first: its rows land in cpu_out beside the pool's
+        const int n_peer = peer.q != nullptr ? peer_share(li, T) : 0;
         // the missed entries per expert (up to MAXT tokens per job)
         jobs.clear();
         std::vector<char> quantized((size_t) T, 0);
@@ -4449,8 +4558,11 @@ work-group size if needed.
         for (int e = 0; e < n_ent; ++e) {
             const int x = h_ids[e];
             if (!defer) H.score[(size_t) x] += 1.0;
-            h_miss[e] = H.slot_of[(size_t) x] < 0;
-            if (!h_miss[e]) continue;
+            const int8_t k = n_peer > 0 ? h_kind[(size_t) e]
+                                        : (int8_t) (H.slot_of[(size_t) x] < 0 ? 1 : 0);
+            h_miss[e] = k != 0;
+            if (k == 0) continue;
+            if (k == 2) continue;   // the second card's row is already in cpu_out
             ++n_miss;
             const int t = e / Kp;
             if (!quantized[(size_t) t]) {
@@ -4470,9 +4582,9 @@ work-group size if needed.
             ++j.nt;
         }
         hy_cpu += n_miss;
-        hy_gpu += n_ent - n_miss;
-        if (n_miss == 0) return;
-        pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        hy_gpu += n_ent - n_miss - n_peer;
+        if (n_miss == 0 && n_peer == 0) return;
+        if (n_miss > 0) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
         /*
         DPCT1124:95: cudaMemcpyAsync is migrated to asynchronous memcpy API.
@@ -5656,6 +5768,119 @@ work-group size if needed.
 /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
 /// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
 /// batch's other experts on the CPU pool and a prompt chunk's streamed through two staging buffers.
+/// --peer-device: fill the second card with the experts card 0 does not hold.  The port keeps the CUDA engine's
+/// split rule: card 0's slot table holds experts 0 .. keep0-1, the peer gets the next ones, the host pool keeps
+/// whatever is left.  The tier's compute buffers are allocated here; a failure disables the tier.
+static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err) try {
+    if (E.peer_device < 1) return true;
+    const int64_t ne = (int64_t) m.g.n_expert;
+    const int64_t nl = (int64_t) m.layers.size();
+    if (ne <= 0 || nl <= 0) { err = "--peer-device: this model has no routed experts to place"; return false; }
+    const int64_t first = std::max<int64_t>(0, std::min<int64_t>(keep0, ne));
+    if (first >= ne) {
+        std::fprintf(stderr, "strata-q36: card 0 holds every expert, nothing for the second card\n");
+        return true;
+    }
+    auto& dm = dpct::dev_mgr::instance();
+    if (E.peer_device >= (int) dm.device_count()) {
+        err = "--peer-device " + std::to_string(E.peer_device) + ": no such SYCL device";
+        return false;
+    }
+    dpct::device_ext& dev = dm.get_device(E.peer_device);
+    E.peer.device = E.peer_device;
+    E.peer.q = new sycl::queue(dev, sycl::property_list{sycl::property::queue::in_order()});
+    size_t fr = 0, tot = 0;
+    dev.get_memory_info(fr, tot);
+    const size_t reserve = (size_t) std::max(0, E.peer_reserve_mib) << 20;
+    const size_t budget = fr > reserve ? fr - reserve : 0;
+    size_t per_slot = 0, tails = 0;
+    for (const Layer& L : m.layers) {
+        per_slot += L.stride;
+        tails += kMmqTail;
+    }
+    if (per_slot == 0) { err = "--peer-device: the layers' expert strides are zero"; return false; }
+    int64_t S = budget > tails ? (int64_t) ((budget - tails) / per_slot) : 0;
+    if (E.peer_slots > 0) S = std::min<int64_t>(S, E.peer_slots);
+    S = std::min<int64_t>(S, ne - first);
+    if (S <= 0) {
+        err = "--peer-device " + std::to_string(E.peer_device) + ": no room for an expert slot (" +
+              std::to_string(fr >> 20) + " MiB free, " + std::to_string(E.peer_reserve_mib) + " MiB kept)";
+        return false;
+    }
+    size_t total = tails;
+    for (const Layer& L : m.layers) total += L.stride * (size_t) S;
+    uint8_t* arena = (uint8_t*) sycl::malloc_device(total, *E.peer.q);
+    if (!arena) { err = "--peer-device: no device memory for the tier"; return false; }
+    E.peer.q->memset(arena, 0, total).wait_and_throw();
+    E.peer.slots = (int) S;
+    E.peer.arena = arena;
+    E.peer.bytes = total;
+    E.peer.off.assign((size_t) nl, 0);
+    E.peer.stride.assign((size_t) nl, 0);
+    E.peer.slot_of.assign((size_t) nl, {});
+    E.peer.exp_in_slot.assign((size_t) nl, {});
+    std::vector<uint8_t> blob;
+    size_t off = 0;
+    int64_t resident = 0;
+    for (int64_t li = 0; li < nl; ++li) {
+        const Layer& L = m.layers[(size_t) li];
+        E.peer.off[(size_t) li] = off;
+        E.peer.stride[(size_t) li] = L.stride;
+        uint8_t* dst = arena + off;
+        off += L.stride * (size_t) S + kMmqTail;
+        std::vector<int>& so = E.peer.slot_of[(size_t) li];
+        std::vector<int>& es = E.peer.exp_in_slot[(size_t) li];
+        so.assign((size_t) ne, -1);
+        es.assign((size_t) S, 0);
+        blob.assign(L.L.bytes, 0);
+        int64_t s = 0;
+        for (int64_t e = first; e < ne && s < S; ++e) {
+            expert_blob(L, e, blob.data());
+            E.peer.q->memcpy(dst + (size_t) s * L.stride, blob.data(), L.L.bytes).wait_and_throw();
+            so[(size_t) e] = (int) s;
+            es[(size_t) s] = (int) e;
+            ++s;
+            ++resident;
+        }
+    }
+    const int64_t Kp = (int64_t) m.top_k, Nh = (int64_t) m.g.n_embd, FFh = (int64_t) m.g.n_ff;
+    E.peer.cap_ent = std::max<int64_t>(1, (int64_t) E.hybrid_t * Kp);
+    E.peer.cap_groups = std::min<int64_t>(E.peer.cap_ent, ne);
+    E.peer.xq_bytes = K::native_q8_1_bytes((int) Nh, 1);
+    const size_t ent = (size_t) E.peer.cap_ent, grp = (size_t) E.peer.cap_groups;
+    E.peer.off_ng = 0;
+    E.peer.off_gs = 16;
+    E.peer.off_ed = E.peer.off_gs + 4 * (grp + 1);
+    E.peer.off_et = E.peer.off_ed + 4 * ent;
+    E.peer.off_gp = ((E.peer.off_et + 4 * ent + 15) / 8) * 8;
+    E.peer.tab_bytes = E.peer.off_gp + 8 * grp;
+    E.peer.escr_bytes = K::native_expert_scratch_bytes(E.peer.cap_ent, FFh);
+    E.peer.out_bytes = (size_t) E.peer.cap_ent * (size_t) Nh * 4;
+    E.peer.tab_h = (uint8_t*) std::malloc(E.peer.tab_bytes);
+    E.peer.xq_stage = (uint8_t*) std::malloc(E.peer.xq_bytes * (size_t) std::max(1, E.tmax));
+    E.peer.xq = (uint8_t*) sycl::malloc_device(E.peer.xq_bytes * (size_t) std::max(1, E.tmax), *E.peer.q);
+    E.peer.escr = sycl::malloc_device(E.peer.escr_bytes, *E.peer.q);
+    E.peer.tab = (uint8_t*) sycl::malloc_device(E.peer.tab_bytes, *E.peer.q);
+    E.peer.out = (float*) sycl::malloc_device(E.peer.out_bytes, *E.peer.q);
+    if (!E.peer.tab_h || !E.peer.xq_stage || !E.peer.xq || !E.peer.escr || !E.peer.tab || !E.peer.out) {
+        err = "--peer-device: no room for the tier's compute buffers";
+        return false;
+    }
+    E.peer.q->memset(E.peer.tab, 0, E.peer.tab_bytes).wait_and_throw();
+    E.peer.q->wait_and_throw();
+    E.peer.resident = resident;
+    std::fprintf(stderr,
+                 "strata-q36: peer device %d: %lld experts, %.2f GiB (%lld of %lld per layer, %d MiB kept free, "
+                 "after card 0's %lld)\n",
+                 E.peer_device, (long long) resident, (double) total / (double) (1ull << 30), (long long) S,
+                 (long long) ne, E.peer_reserve_mib, (long long) first);
+    return true;
+}
+catch (const sycl::exception& e) {
+    err = std::string("--peer-device: ") + e.what();
+    return false;
+}
+
 bool place_experts(Model &m, Engine &E, double vram_gib, int threads,
                    int hybrid_t, int slots, std::string &err) try {
     dpct::device_ext &dev_ct1 = dpct::get_current_device();
@@ -5891,6 +6116,7 @@ bool place_experts(Model &m, Engine &E, double vram_gib, int threads,
             return false;
         }
     }
+    if (!mtp_only && !open_peer_tier(m, E, S, err)) return false;
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     /*
     DPCT1048:4: The original value cudaHostAllocDefault is not meaningful in the
@@ -6746,6 +6972,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int peer_device = -1, peer_slots = 0, peer_reserve = 600;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -6784,6 +7011,9 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
+        else if (a == "--peer-device") peer_device = std::atoi(next().c_str());   // the second card's expert tier
+        else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());     // 0: as many as fit
+        else if (a == "--peer-reserve-mib") peer_reserve = std::atoi(next().c_str());
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -6875,6 +7105,9 @@ int strata::qwen35::run(int argc, char** argv) {
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
     E.init(m, ctx, chunk, batch, vision);
+    E.peer_device = peer_device;
+    E.peer_slots = peer_slots;
+    E.peer_reserve_mib = peer_reserve;
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;

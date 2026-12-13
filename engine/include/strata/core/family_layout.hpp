@@ -280,8 +280,12 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
             err = "missing " + name;
             return false;
         }
-        bool same = t->shape.size() == shape.size();
+        // A trailing singleton is the same tensor: HF-to-GGUF conversions sometimes
+        // keep [N, 1] where the layout table names [N] (the Ornith-1.5-122B
+        // ffn_gate_inp_shexp.weight is one).  The element count is unchanged.
+        bool same = t->shape.size() >= shape.size();
         for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        for (size_t i = shape.size(); same && i < t->shape.size(); ++i) same = t->shape[i] == 1;
         if (!same) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
