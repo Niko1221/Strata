@@ -32,7 +32,7 @@ def local_family() -> dict:
     (strata-feed.json, release 0.2.4.2)."""
     if components.host_platform().startswith("macos"):
         return {"backend": "metal", "variant": "", "archs": ("apple-gpu",), "min_driver": {},
-                "library": "libggml-metal.dylib"}
+                "library": "libstrata_test.dylib"}
     return {"backend": "cuda", "variant": "cuda13", "archs": ("sm_86", "compute_89"), "min_driver": {"nvidia": "580.65"},
             "library": "cudart64_13.dll" if WINDOWS else "libcudart.so.13"}
 
