@@ -201,7 +201,7 @@ class Chain(unittest.TestCase):
         def pin(data):
             return len(data), hashlib.sha256(data).hexdigest()
 
-        for choice in ("default", "explicit", "absent", "failed"):
+        for choice in ("default", "explicit", "absent", "shared", "legacy", "competing", "failed"):
             with self.subTest(choice=choice), tempfile.TemporaryDirectory() as sd, \
                     mock.patch.dict(F.FILES, {name: pin(new), F.MTP_FILE: pin(b"default")}), \
                     mock.patch.dict(F.FILES_V2, {name: pin(old)}), \
@@ -216,6 +216,10 @@ class Chain(unittest.TestCase):
                 paths = F.main_paths(root, "Compact")
                 args = F.main_engine_args(paths, ple, ctx=65536, kv="int8", build="Compact", backend="cuda")
                 cfg = {"args": args, "exe": "component:strata-q4-lite", "model_name": F.model_key("Compact"), "backend": "cuda", "mtp": False}
+                if choice in ("shared", "legacy", "competing", "failed"):
+                    shared = root / "data" / "models" / F.FAMILY
+                    shared.mkdir(parents=True)
+                    source = source.rename(shared / F.MTP_FILE)
                 if choice == "explicit":
                     source = root / "custom.strata"
                     source.write_bytes(b"explicit")
@@ -223,13 +227,20 @@ class Chain(unittest.TestCase):
                 if source:
                     cfg[F.MTP_CONFIG_KEY] = str(paths["mtp_rt"])
                 setup.qwen4_main_prepare(paths, strata, ple, tok_files(root), source)
+                if choice == "competing":
+                    (root / F.MTP_FILE).write_bytes(b"another")
+                if choice == "legacy":
+                    (paths["mtp_dir"] / F.METAL_MTP_SOURCE_FILE).unlink()
                 config = root / "config.json"
                 config.write_text(json.dumps(cfg))
                 ran = []
                 fail = "qwen4_mtp_strata_rt.py" if choice == "failed" else None
-                with mock.patch.object(setup, "run", fake_tools(ran, fail)):
+                with mock.patch.object(setup, "run", fake_tools(ran, fail)), \
+                        mock.patch.object(setup, "download", side_effect=AssertionError("unexpected download")):
                     result = setup.qwen4_update_tier(config, fetch=lambda p: p.write_bytes(new), free_bytes=10**12, running=lambda p: False)
                 self.assertEqual(result["updated"], not fail, result)
+                if fail:
+                    self.assertTrue(any(c[1].endswith(fail) for c in ran))
                 self.assertEqual(strata.read_bytes(), old if fail else new)
                 self.assertEqual(json.loads(config.read_text()), cfg)
                 self.assertNotIn("--mtp", K.extra_args(cfg, args, announce=False))

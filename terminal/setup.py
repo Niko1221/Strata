@@ -13056,6 +13056,27 @@ def qwen4_main_prepare(
     return {"ok": True, "reason": None, "message": None, "mtp_ok": mtp_ok, "vision_ok": vision_ok}
 
 
+def qwen4_saved_main_draft(folder: Path, build: str) -> Path | None:
+    """A tier update moves the previous conversion aside before rebuilding it."""
+    paths = qwen4_family.main_paths(folder, build)
+    live = paths["dir"]
+    saved = live.with_name(live.name + getattr(qwen4_family, "UPDATE_OLD_SUFFIX", ""))
+    rt = saved / paths["mtp_rt"].relative_to(live)
+    # Older conversions only recorded the source in the experts table.
+    for record in (rt.parent / qwen4_family.METAL_MTP_SOURCE_FILE, rt / "experts.txt"):
+        try:
+            value = record.read_text(encoding="utf-8").strip()
+            if record.name == "experts.txt":
+                fields = (line.split(None, 1) for line in value.splitlines())
+                value = next((parts[1] for parts in fields if len(parts) == 2 and parts[0] == "strata_file"), "")
+            source = Path(value.strip())
+            if source.name == qwen4_family.MTP_FILE and qwen4_family.find_mtp(source) == source:
+                return source
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def qwen4_main_prepare_if_needed(
     cfg: dict,
     *,
@@ -13109,8 +13130,11 @@ def qwen4_main_prepare_if_needed(
         mtp_strata = None
     elif explicit:
         mtp_strata = Path(explicit)
+    elif mtp_raw and Path(str(mtp_raw)).is_file():
+        mtp_strata = Path(mtp_raw)
     else:
-        mtp_strata = Path(mtp_raw) if mtp_raw and Path(str(mtp_raw)).is_file() else qwen4_family.find_mtp(strata, [folder])
+        saved = qwen4_saved_main_draft(folder, build) if preserve_draft else None
+        mtp_strata = saved or qwen4_family.find_mtp(strata, [folder])
     vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
     vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
     mp = qwen4_family.main_paths(folder, build)
