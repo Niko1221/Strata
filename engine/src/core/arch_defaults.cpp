@@ -310,7 +310,7 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
     return t;
 }
 
-std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int batch_slots, bool mmq_built) {
+std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int batch_slots, bool mmq_built, uint64_t vram_bytes) {
     std::vector<std::string> set;
     // the community-made gfx1010 / gfx1030 changes (amd_community.hpp): one line, and only on those two cards
     if (const std::string note = strata::amd_community::startup_line(gcn_arch); !note.empty())
@@ -370,7 +370,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
     {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
         std::vector<std::string> extra;
-        for (const auto& kv : gfx12_exact_extra_env(gcn_arch)) {
+        for (const auto& kv : gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026(), kGfx12PromptDefaultsOn, vram_bytes)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;
             set_default(kv);
             extra.push_back(kv.first);

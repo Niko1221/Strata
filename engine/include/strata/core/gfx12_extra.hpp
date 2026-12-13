@@ -26,6 +26,7 @@
 //                            Off: STRATA_MMQ_KQ=0, STRATA_GFX12_DEFAULTS=0, STRATA_DEFAULTS=026.  (The fused variant, STRATA_PF_FUSED_KQ, stays a flag.)
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -37,9 +38,15 @@
 
 namespace strata::core {
 
+/// Minimum total VRAM (cudaDeviceProp::totalGlobalMem) to auto-enable STRATA_Q8_PACKED=1 on Linux gfx12.
+/// 22 GiB covers 24/32 GiB cards (allowing for firmware reservation) while excluding 16 GiB RDNA4 cards
+/// (RX 9060 XT / RX 9070 / RX 9070 XT), where Q8_PACKED's ~510 MiB overhead can displace --expert-cache auto slots.
+inline constexpr uint64_t kGfx12Q8PackedMinVramBytes = 22ull << 30;
+
 /// `defaults026`: STRATA_DEFAULTS=026 (defaults_026.hpp reads it once, so a test passes it).
+/// `vram_bytes`: minimum totalGlobalMem across visible devices (0 = unknown, leaves STRATA_Q8_PACKED opt-in).
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(
-    const char* gcn_arch, bool defaults026, bool linux_host) {
+    const char* gcn_arch, bool defaults026, bool linux_host, uint64_t vram_bytes = 0) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!strata::kernels::gfx_arch_is_gfx12(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX12_DEFAULTS");
@@ -48,17 +55,20 @@ inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(
     t.push_back({"STRATA_HEAD_MIX_MULTI", "1"});
     if (linux_host) {
         // Measured bit-exact on Linux ROCm 7.0 R9700 (gfx1201, q4_lite UD-IQ4_XS + DFlash2):
-        // STRATA_ROUTE_WIN=1 (+7.0% decode), STRATA_Q8_PACKED=1 (+2.1% decode).
+        // STRATA_ROUTE_WIN=1 (+7.0% decode, 0 VRAM overhead), STRATA_Q8_PACKED=1 (+2.1% decode, ~510 MiB VRAM).
+        // Gate Q8_PACKED on >= 22 GiB total VRAM so 16 GiB cards don't lose --expert-cache auto slots.
         t.push_back({"STRATA_ROUTE_WIN", "1"});
-        t.push_back({"STRATA_Q8_PACKED", "1"});
+        if (vram_bytes >= kGfx12Q8PackedMinVramBytes) {
+            t.push_back({"STRATA_Q8_PACKED", "1"});
+        }
     }
     return t;
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch, bool defaults026) {
-    return gfx12_exact_extra_env(gcn_arch, defaults026, kGfx12PromptDefaultsOn);
+    return gfx12_exact_extra_env(gcn_arch, defaults026, kGfx12PromptDefaultsOn, 0);
 }
 inline std::vector<std::pair<std::string, std::string>> gfx12_exact_extra_env(const char* gcn_arch) {
-    return gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026(), kGfx12PromptDefaultsOn);
+    return gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026(), kGfx12PromptDefaultsOn, 0);
 }
 
 /// Bit-exact parallel batch-slot stack (--batch / --slots >= 2) on Linux RDNA4 (gfx1200 / gfx1201),
