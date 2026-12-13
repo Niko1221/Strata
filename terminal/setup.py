@@ -12768,6 +12768,39 @@ def qwen4_draft_fresh(paths: dict, output: Path, strata: Path) -> bool:
     return qwen4_fresh(output, strata) and source.is_file() and source.read_bytes() == str(strata.resolve()).encode("utf-8")
 
 
+def qwen4_convert_tier_draft(paths: dict, strata: Path, *, main: bool) -> None:
+    """Keep the runtime and its source marker together until the replacement is complete."""
+    live = paths["mtp_dir"]
+    stage = Path(tempfile.mkdtemp(prefix=".mtp-", dir=live.parent))
+    previous = stage.with_suffix(".old")
+    try:
+        rt = stage / paths["mtp_rt"].name
+        if main:
+            tool = qwen4_main_tool("mtp_rt", "converts the draft layer")
+            out = rt
+            required = [rt / name for name in ("dense.bin", "dense.txt", "experts.txt")]
+        else:
+            tool = qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")
+            out = stage / paths["mtp_gguf"].name
+            required = [out]
+            rt.mkdir()
+        run([sys.executable, str(tool), "--strata", str(strata), "--out", str(out)])
+        if not all(p.is_file() and p.stat().st_size for p in required):
+            raise OSError("incomplete draft conversion")
+        (stage / qwen4_family.METAL_MTP_SOURCE_FILE).write_text(str(strata.resolve()), encoding="utf-8")
+        if live.exists():
+            os.replace(live, previous)
+        try:
+            os.replace(stage, live)
+        except OSError:
+            if previous.exists():
+                os.replace(previous, live)
+            raise
+        shutil.rmtree(previous, ignore_errors=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:
     """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
     1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
@@ -12796,12 +12829,8 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
         return False
     try:
         if not qwen4_draft_fresh(paths, paths["mtp_gguf"], mtp_strata):
-            paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
-            source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
-            source.unlink(missing_ok=True)
             say("  Converting the draft layer ...")
-            run([sys.executable, str(qwen4_metal_tool("mtp_to_gguf", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(paths["mtp_gguf"])])
-            source.write_text(str(mtp_strata.resolve()), encoding="utf-8")
+            qwen4_convert_tier_draft(paths, mtp_strata, main=False)
         paths["mtp_rt"].mkdir(parents=True, exist_ok=True)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
@@ -13027,12 +13056,8 @@ def qwen4_main_prepare(
         try:
             rt = paths["mtp_rt"]
             if not (qwen4_draft_fresh(paths, rt / "dense.bin", mtp_strata) and (rt / "dense.txt").is_file() and (rt / "experts.txt").is_file()):
-                paths["mtp_dir"].mkdir(parents=True, exist_ok=True)
-                source = paths["mtp_dir"] / qwen4_family.METAL_MTP_SOURCE_FILE
-                source.unlink(missing_ok=True)
                 say("  Converting the draft layer for the main engine ...")
-                run([sys.executable, str(qwen4_main_tool("mtp_rt", "converts the draft layer")), "--strata", str(mtp_strata), "--out", str(rt)])
-                source.write_text(str(mtp_strata.resolve()), encoding="utf-8")
+                qwen4_convert_tier_draft(paths, mtp_strata, main=True)
             mtp_ok = all((rt / name).is_file() for name in ("dense.bin", "dense.txt", "experts.txt"))
         except (SystemExit, subprocess.SubprocessError, OSError) as e:
             warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
