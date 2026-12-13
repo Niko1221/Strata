@@ -114,12 +114,12 @@ inline float r9700_draft_env_sub_float(const char* name, float def_val) {
 // Per-feature R9700 lossless drafter sub-switches (all gated behind STRATA_R9700_Q4=1 + R9700 card guard)
 inline int  r9700_mtp_bits(int dev)       { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_BITS", 4) : 32; }
 inline bool r9700_mtp_head_q4(int dev)    { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_HEAD_Q4", true); }
-inline int  r9700_mtp_vocab(int dev)      { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_VOCAB", 32768) : 0; }
+inline int  r9700_mtp_vocab(int dev)      { return r9700_draft_on(dev) ? r9700_draft_env_sub_int("STRATA_R9700_Q4_MTP_VOCAB", 65536) : 0; }
 inline bool r9700_mtp_graph_on(int dev)   { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_GRAPH", true); }
 inline bool r9700_mtp_tree_on(int dev)    { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_TREE", true); }
 inline bool r9700_df2_on(int dev)         { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_DF2", true); }
 inline bool r9700_df2_chain_on(int dev)   { return r9700_df2_on(dev)   && r9700_draft_env_sub("STRATA_R9700_Q4_DF2_CHAIN", true); }
-inline int  r9700_df2_vocab(int dev)      { return r9700_df2_on(dev)   ? r9700_draft_env_sub_int("STRATA_R9700_Q4_DF2_VOCAB", 49152) : 0; }
+inline int  r9700_df2_vocab(int dev)      { return r9700_df2_on(dev)   ? r9700_draft_env_sub_int("STRATA_R9700_Q4_DF2_VOCAB", 65536) : 0; }
 inline bool r9700_suffix_on(int dev)      { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_SUFFIX", true); }
 inline bool r9700_adapt_n_on(int dev)     { return r9700_draft_on(dev) && r9700_draft_env_sub("STRATA_R9700_Q4_ADAPT_N", true); }
 
