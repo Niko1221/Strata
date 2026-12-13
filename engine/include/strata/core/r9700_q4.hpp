@@ -116,15 +116,35 @@ inline bool r9700_q4_active()        { return r9700_q4_mode() != 0; }
 inline bool r9700_q4_exact(int dev)  { return r9700_q4_mode(dev) == 1; }
 inline bool r9700_q4_exact()         { return r9700_q4_mode() == 1; }
 
-inline bool r9700_q4_dense_wmma() {
-    static const int env = []() -> int {
-        const char* v = std::getenv("STRATA_R9700_Q4_DENSE_WMMA");
-        if (!v || !v[0]) return -1;
-        return r9700_q4_env_truthy(v) ? 1 : 0;
-    }();
+inline bool r9700_q4_wmma_sub(const char* name) {
     if (!r9700_q4_active()) return false;
-    if (env >= 0) return env != 0;
+    const char* v = std::getenv(name);
+    if (v && v[0]) return r9700_q4_env_truthy(v);
     return !r9700_q4_exact();
+}
+inline bool r9700_q4_dense_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_DENSE_WMMA");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_sh_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_SH_WMMA");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_bf16_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_BF16_WMMA");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_router_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_ROUTER_WMMA");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_gdn_ab_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_GDN_AB_WMMA");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_hc_wmma() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_HC_WMMA");
+    return v && r9700_q4_active();
 }
 inline int r9700_q4_dense_wmma_min_t() {
     static const int v = [] {
@@ -176,10 +196,46 @@ inline bool r9700_q4_tree_exact() {
 }
 inline bool r9700_q4_hc_r97() {
     static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_HC_R97", true);
-    return v && r9700_q4_active() && !r9700_q4_exact();
+    return v && r9700_q4_active();
 }
 inline bool r9700_q4_mmvq_wide() {
     static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_MMVQ_WIDE", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_q6p_r97() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_Q6P_R97", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_bf16_rows() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_BF16_ROWS", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_qsa_fuse_gate() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_QSA_FUSE_GATE", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_attn_c128() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_C128", false);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_hc_fp16x2() {
+    static const bool v = r9700_q4_wmma_sub("STRATA_R9700_Q4_HC_FP16X2");
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_sh_fuse_swiglu() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_SH_FUSE_SWIGLU", false);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_gdn_fuse_q8() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_GDN_FUSE_Q8", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_qsa_scores_thread() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_QSA_SCORES_THREAD", true);
+    return v && r9700_q4_active();
+}
+inline bool r9700_q4_mmvq_lds() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_MMVQ_LDS", true);
     return v && r9700_q4_active();
 }
 inline bool r9700_q4_moe_lds8() {

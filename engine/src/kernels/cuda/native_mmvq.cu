@@ -1777,11 +1777,295 @@ constexpr bool kR97WideDenseFmt =
     std::is_same_v<F, Q6KTraits> ||
     std::is_same_v<F, IQ4XSTraits>;
 
+// 0-ULP pre-unpacked traits for R9700 (gfx1201): hoists ALL pure-integer weight bit-unpacking and half2->float2
+// scale conversions OUT of the NCOLS token loop while preserving 100.000000% bitwise identical FMA order!
+template<typename F> struct R97Pre : F {};
+
+template<> struct R97Pre<Q6KTraits> {
+    using Block = Q6KBlock;
+    static constexpr int DIV = Q6KTraits::DIV, T = Q6KTraits::T, KBY = Q6KTraits::KBY, BPI = Q6KTraits::BPI;
+    static constexpr int LDS_CHUNK = 16;
+    __device__ static int kqs(int tid) { return Q6KTraits::kqs(tid); }
+    struct W { int vi0, vi1, sc0, sc1; float d; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+        const int vh_shift = 2 * ((iqs % 16) / 8);
+        const int vl = load_int_b2(w->ql, iqs);
+        const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        r.vi0 = __vsubss4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030), 0x20202020);
+        r.vi1 = __vsubss4(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+        r.sc0 = w->scales[scale_offset];
+        r.sc1 = w->scales[scale_offset + 4];
+        r.d = w->d;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const int iqs8 = iqs % 8;
+        const int u[2] = {
+            reinterpret_cast<const int*>(x[r.bq8_offset].qs)[iqs8],
+            reinterpret_cast<const int*>(x[r.bq8_offset + 2].qs)[iqs8]
+        };
+        const float d8[2] = { __low2float(x[r.bq8_offset].ds), __low2float(x[r.bq8_offset + 2].ds) };
+        const int vi[2] = { r.vi0, r.vi1 };
+        const int scs[2] = { r.sc0, r.sc1 };
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumf += d8[i] * (STRATA_DP4A(vi[i], u[i], 0) * scs[i]);
+        return r.d * sumf;
+    }
+};
+
+template<> struct R97Pre<Q5KTraits> {
+    using Block = Q5KBlock;
+    static constexpr int DIV = Q5KTraits::DIV, T = Q5KTraits::T, KBY = Q5KTraits::KBY, BPI = Q5KTraits::BPI;
+    static constexpr int LDS_CHUNK = 8;
+    __device__ static int kqs(int tid) { return Q5KTraits::kqs(tid); }
+    struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; half2 dm; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ bq5, int iqs) {
+        const auto raw = Q5KTraits::load(bq5, iqs);
+        W r;
+        r.v0[0] = (raw.vl[0] & 0x0f0f0f0f) | ((raw.vh[0] << 4) & 0x10101010);
+        r.v1[0] = (raw.vl[1] & 0x0f0f0f0f) | ((raw.vh[1] << 4) & 0x10101010);
+        r.v0[1] = ((raw.vl[0] >> 4) & 0x0f0f0f0f) | (((raw.vh[0] >> 1) << 4) & 0x10101010);
+        r.v1[1] = ((raw.vl[1] >> 4) & 0x0f0f0f0f) | (((raw.vh[1] >> 1) << 4) & 0x10101010);
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(raw.aux);
+        r.sc[0] = sc[0]; r.sc[1] = sc[1]; r.m[0] = sc[2]; r.m[1] = sc[3];
+        r.dm = raw.dm;
+        r.bq8_offset = raw.bq8_offset;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        const int off = (iqs / 2) % 4;
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Q81Block* bi = bq8 + r.bq8_offset + i;
+            const float d8 = __low2float(bi->ds);
+            const int* q8 = reinterpret_cast<const int*>(bi->qs) + off;
+            const int u0 = q8[0], u1 = q8[4];
+            const int dot1 = STRATA_DP4A(r.v0[i], u0, STRATA_DP4A(r.v1[i], u1, 0));
+            const int dot2 = STRATA_DP4A(0x01010101, u0, STRATA_DP4A(0x01010101, u1, 0));
+            sumf_d += d8 * (dot1 * r.sc[i]);
+            sumf_m += d8 * (dot2 * r.m[i]);
+        }
+        const float2 dm5f = __half22float2(r.dm);
+        return dm5f.x * sumf_d - dm5f.y * sumf_m;
+    }
+};
+
+template<> struct R97Pre<Q4KTraits> {
+    using Block = Q4KBlock;
+    static constexpr int DIV = Q4KTraits::DIV, T = Q4KTraits::T, KBY = Q4KTraits::KBY, BPI = Q4KTraits::BPI;
+    static constexpr int LDS_CHUNK = 8;
+    __device__ static int kqs(int tid) { return Q4KTraits::kqs(tid); }
+    struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; half2 dm; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ bq4, int iqs) {
+        const auto raw = Q4KTraits::load(bq4, iqs);
+        W r;
+        r.v0[0] = raw.v[0] & 0x0f0f0f0f;
+        r.v1[0] = raw.v[1] & 0x0f0f0f0f;
+        r.v0[1] = (raw.v[0] >> 4) & 0x0f0f0f0f;
+        r.v1[1] = (raw.v[1] >> 4) & 0x0f0f0f0f;
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(raw.aux);
+        r.sc[0] = sc[0]; r.sc[1] = sc[1]; r.m[0] = sc[2]; r.m[1] = sc[3];
+        r.dm = raw.dm;
+        r.bq8_offset = raw.bq8_offset;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        const int off = (iqs / 2) % 4;
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Q81Block* bi = bq8 + r.bq8_offset + i;
+            const float d8 = __low2float(bi->ds);
+            const int* q8 = reinterpret_cast<const int*>(bi->qs) + off;
+            const int u0 = q8[0], u1 = q8[4];
+            const int dot1 = STRATA_DP4A(r.v1[i], u1, STRATA_DP4A(r.v0[i], u0, 0));
+            const int dot2 = STRATA_DP4A(0x01010101, u1, STRATA_DP4A(0x01010101, u0, 0));
+            sumf_d += d8 * (dot1 * r.sc[i]);
+            sumf_m += d8 * (dot2 * r.m[i]);
+        }
+        const float2 dm4f = __half22float2(r.dm);
+        return dm4f.x * sumf_d - dm4f.y * sumf_m;
+    }
+};
+
+template<> struct R97Pre<SmallTraits<Q80Block, 8>> : SmallTraits<Q80Block, 8> {
+    static constexpr int LDS_CHUNK = 16;
+};
+
+template<typename F>
+constexpr bool kR97LdsDenseFmt = std::is_same_v<F, SmallTraits<Q80Block, 8>>;
+
+template<int J0, int NCOLS, typename PF>
+__device__ __forceinline__ void r97_wide_apply4(float* __restrict__ tmp, const typename PF::W& wv,
+                                                const Q81Block* __restrict__ x, int x_stride, int kby, int kqs) {
+    if constexpr (J0 + 0 < NCOLS) tmp[J0 + 0] += PF::apply(wv, x + std::size_t(J0 + 0) * x_stride + kby, kqs);
+    if constexpr (J0 + 1 < NCOLS) tmp[J0 + 1] += PF::apply(wv, x + std::size_t(J0 + 1) * x_stride + kby, kqs);
+    if constexpr (J0 + 2 < NCOLS) tmp[J0 + 2] += PF::apply(wv, x + std::size_t(J0 + 2) * x_stride + kby, kqs);
+    if constexpr (J0 + 3 < NCOLS) tmp[J0 + 3] += PF::apply(wv, x + std::size_t(J0 + 3) * x_stride + kby, kqs);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (J0 + 0 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 0]));
+    if constexpr (J0 + 1 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 1]));
+    if constexpr (J0 + 2 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 2]));
+    if constexpr (J0 + 3 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 3]));
+#endif
+}
+
+template<int J0, int NCOLS, int S_STRIDE, typename PF>
+__device__ __forceinline__ void r97_lds_apply4(float* __restrict__ tmp, const typename PF::W& wv,
+                                               const Q81Block* __restrict__ sx, int local_kby, int kqs, int j_base = 0) {
+    if constexpr (J0 + 0 < NCOLS) tmp[J0 + 0] += PF::apply(wv, sx + (J0 + 0 - j_base) * S_STRIDE + local_kby, kqs);
+    if constexpr (J0 + 1 < NCOLS) tmp[J0 + 1] += PF::apply(wv, sx + (J0 + 1 - j_base) * S_STRIDE + local_kby, kqs);
+    if constexpr (J0 + 2 < NCOLS) tmp[J0 + 2] += PF::apply(wv, sx + (J0 + 2 - j_base) * S_STRIDE + local_kby, kqs);
+    if constexpr (J0 + 3 < NCOLS) tmp[J0 + 3] += PF::apply(wv, sx + (J0 + 3 - j_base) * S_STRIDE + local_kby, kqs);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (J0 + 0 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 0]));
+    if constexpr (J0 + 1 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 1]));
+    if constexpr (J0 + 2 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 2]));
+    if constexpr (J0 + 3 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 3]));
+#endif
+}
+
+// 0-ULP LDS-cached 2-row/CTA pre-unpacked MMVQ for R9700 (gfx1201):
+// Uses explicit 1D register arrays tmp0[P], tmp1[P] -> ZERO PRIV stack spill (PRIV=0!), 2x less L2 x-traffic,
+// 16x less weight bit-unpacking, 100.000000% bitwise identical to stock T=1 native_mmvq!
+template<typename F, int NCOLS>
+__launch_bounds__(WARPS * WARP, 2)
+__global__ void native_mmvq_r97_lds_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                           float* __restrict__ y, int n_in, int n_out) {
+    using PF = R97Pre<F>;
+    constexpr int T_CHUNK = (NCOLS < PF::LDS_CHUNK) ? NCOLS : PF::LDS_CHUNK;
+    constexpr int S_BLKS = PF::BPI * PF::KBY;
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = int(blockIdx.x) * 2;
+    const int row1 = row0 + 1;
+    const bool r1_ok = (row1 < n_out);
+    const int blocks_per_row = n_in / PF::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = PF::kqs(tid);
+    const int my_kbx0 = tid / PF::T;
+    const int local_kby = my_kbx0 * PF::KBY;
+
+    __shared__ union {
+        Q81Block sx[T_CHUNK * S_BLKS];
+        float partial[WARPS - 1][NCOLS][WARP];
+    } sm;
+
+    float tmp0[P], tmp1[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) { tmp0[j] = 0.0f; tmp1[j] = 0.0f; }
+
+#pragma unroll 1
+    for (int kbase = 0; kbase < blocks_per_row; kbase += PF::BPI) {
+        const int kbx = kbase + my_kbx0;
+        const bool k_ok = (kbx < blocks_per_row);
+        const int x_base = kbase * PF::KBY;
+        typename PF::W wv0, wv1;
+        if (k_ok) {
+            if (row0 < n_out) wv0 = PF::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
+            if (r1_ok)        wv1 = PF::load(w + std::size_t(row1) * blocks_per_row + kbx, kqs);
+        }
+        if constexpr (NCOLS <= PF::LDS_CHUNK) {
+            constexpr int TOTAL_B = NCOLS * S_BLKS;
+            for (int b = tid; b < TOTAL_B; b += WARPS * WARP) {
+                const int tok = b / S_BLKS;
+                const int lb = b & (S_BLKS - 1);
+                const int gb = x_base + lb;
+                if (gb < x_stride) sm.sx[b] = x[std::size_t(tok) * x_stride + gb];
+            }
+            __syncthreads();
+            if (k_ok && row0 < n_out) {
+                r97_lds_apply4<0,  NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                r97_lds_apply4<4,  NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                r97_lds_apply4<8,  NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                r97_lds_apply4<12, NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                if (r1_ok) {
+                    r97_lds_apply4<0,  NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                    r97_lds_apply4<4,  NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                    r97_lds_apply4<8,  NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                    r97_lds_apply4<12, NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                }
+            }
+            __syncthreads();
+        } else {
+            {
+                constexpr int TOTAL_B = 8 * S_BLKS;
+                for (int b = tid; b < TOTAL_B; b += WARPS * WARP) {
+                    const int tok = b / S_BLKS;
+                    const int lb = b & (S_BLKS - 1);
+                    const int gb = x_base + lb;
+                    if (gb < x_stride) sm.sx[b] = x[std::size_t(tok) * x_stride + gb];
+                }
+                __syncthreads();
+                if (k_ok && row0 < n_out) {
+                    r97_lds_apply4<0, 8, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                    r97_lds_apply4<4, 8, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 0);
+                    if (r1_ok) {
+                        r97_lds_apply4<0, 8, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                        r97_lds_apply4<4, 8, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 0);
+                    }
+                }
+                __syncthreads();
+            }
+            {
+                constexpr int REM = NCOLS - 8;
+                constexpr int TOTAL_B = REM * S_BLKS;
+                for (int b = tid; b < TOTAL_B; b += WARPS * WARP) {
+                    const int tok = b / S_BLKS;
+                    const int lb = b & (S_BLKS - 1);
+                    const int gb = x_base + lb;
+                    if (gb < x_stride) sm.sx[b] = x[std::size_t(8 + tok) * x_stride + gb];
+                }
+                __syncthreads();
+                if (k_ok && row0 < n_out) {
+                    r97_lds_apply4<8,  NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 8);
+                    r97_lds_apply4<12, NCOLS, S_BLKS, PF>(tmp0, wv0, sm.sx, local_kby, kqs, 8);
+                    if (r1_ok) {
+                        r97_lds_apply4<8,  NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 8);
+                        r97_lds_apply4<12, NCOLS, S_BLKS, PF>(tmp1, wv1, sm.sx, local_kby, kqs, 8);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    auto emit_row = [&](float* acc, int row) {
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) sm.partial[threadIdx.y - 1][j][threadIdx.x] = acc[j];
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) acc[j] += sm.partial[l][j][threadIdx.x];
+            }
+            const float sum = s26ts::tsum<P>(acc, int(threadIdx.x));
+            const int k = s26ts::tsum_token<P>(int(threadIdx.x));
+            if (int(threadIdx.x) == s26ts::tsum_lane<P>(k) && k < NCOLS)
+                y[std::size_t(k) * n_out + row] = sum;
+        }
+        __syncthreads();
+    };
+    if (row0 < n_out) emit_row(tmp0, row0);
+    if (r1_ok)        emit_row(tmp1, row1);
+}
+
 template<typename F, int NCOLS, bool PAIR = false>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void native_mmvq_r97_wide_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                             float* __restrict__ y, int n_in, int n_out,
                                             const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
+    using PF = R97Pre<F>;
     constexpr int P = s26ts::pow2_ceil(NCOLS);
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     int bxi = int(blockIdx.x);
@@ -1789,27 +2073,29 @@ __global__ void native_mmvq_r97_wide_kernel(const typename F::Block* __restrict_
         if (bxi >= n_out) { bxi -= n_out; w = w2; y = y2; }
     }
     const int row = bxi;
-    const int blocks_per_row = n_in / F::DIV;
+    const int blocks_per_row = n_in / PF::DIV;
     const int x_stride = n_in / Q8K;
-    const int kqs = F::kqs(tid);
+    const int kqs = PF::kqs(tid);
     float tmp[P];
 #pragma unroll
     for (int j = 0; j < P; ++j) tmp[j] = 0.0f;
-    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
-        const int kby = kbx * F::KBY;
-        const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
 #pragma unroll 1
-        for (int j = 0; j < NCOLS; ++j)
-            tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+    for (int kbx = tid / PF::T; kbx < blocks_per_row; kbx += PF::BPI) {
+        const int kby = kbx * PF::KBY;
+        const typename PF::W wv = PF::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+        r97_wide_apply4<0,  NCOLS, PF>(tmp, wv, x, x_stride, kby, kqs);
+        r97_wide_apply4<4,  NCOLS, PF>(tmp, wv, x, x_stride, kby, kqs);
+        r97_wide_apply4<8,  NCOLS, PF>(tmp, wv, x, x_stride, kby, kqs);
+        r97_wide_apply4<12, NCOLS, PF>(tmp, wv, x, x_stride, kby, kqs);
     }
     __shared__ float partial[WARPS - 1][NCOLS][WARP];
     if (threadIdx.y > 0) {
-#pragma unroll 1
+#pragma unroll
         for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
     }
     __syncthreads();
     if (threadIdx.y > 0) return;
-#pragma unroll 1
+#pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
@@ -1825,6 +2111,13 @@ void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, 
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const dim3 threads(WARP, WARPS);
+    if constexpr (kR97LdsDenseFmt<F>) {
+        if (strata::core::r9700_q4_mmvq_lds()) {
+            const unsigned grid = unsigned((n_out + 1) / 2);
+            native_mmvq_r97_lds_kernel<F, NCOLS><<<dim3(grid), threads, 0, s>>>(w, x, y, n_in, n_out);
+            return;
+        }
+    }
     native_mmvq_r97_wide_kernel<F, NCOLS, false><<<dim3(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
 }
 #endif
@@ -1835,8 +2128,24 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     const auto s = static_cast<cudaStream_t>(stream);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if constexpr (kR97WideDenseFmt<F>) {
-        if (ncols >= 9 && ncols <= 16 && g_multi_exact && strata::core::r9700_q4_mmvq_wide()) {
+        if (ncols > 16 && g_multi_exact && strata::core::r9700_q4_mmvq_wide()) {
+            const std::size_t x_col_bytes = std::size_t(n_in / 32) * sizeof(Q81Block);
+            const auto* xb = static_cast<const uint8_t*>(x_q8_1);
+            for (int c0 = 0; c0 < ncols; c0 += 16) {
+                const int chunk = (ncols - c0 > 16) ? 16 : (ncols - c0);
+                launch_multi<F>(weights, xb + std::size_t(c0) * x_col_bytes, y + std::size_t(c0) * std::size_t(n_out),
+                                n_in, n_out, chunk, stream);
+            }
+            return;
+        }
+        if (g_multi_exact && strata::core::r9700_q4_mmvq_wide() &&
+            ((ncols >= 9 && ncols <= 16) || (ncols >= 4 && ncols <= 8 && kR97LdsDenseFmt<F> && strata::core::r9700_q4_mmvq_lds()))) {
             switch (ncols) {
+                case 4:  launch_multi_r97_wide_n<F, 4> (weights, x_q8_1, y, n_in, n_out, s); return;
+                case 5:  launch_multi_r97_wide_n<F, 5> (weights, x_q8_1, y, n_in, n_out, s); return;
+                case 6:  launch_multi_r97_wide_n<F, 6> (weights, x_q8_1, y, n_in, n_out, s); return;
+                case 7:  launch_multi_r97_wide_n<F, 7> (weights, x_q8_1, y, n_in, n_out, s); return;
+                case 8:  launch_multi_r97_wide_n<F, 8> (weights, x_q8_1, y, n_in, n_out, s); return;
                 case 9:  launch_multi_r97_wide_n<F, 9> (weights, x_q8_1, y, n_in, n_out, s); return;
                 case 10: launch_multi_r97_wide_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); return;
                 case 11: launch_multi_r97_wide_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); return;
@@ -3071,8 +3380,230 @@ std::unordered_map<const void*, Q6Packed>& q6_packed_registry() {
     return registry;
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+template<int J0, int NCOLS>
+__device__ __forceinline__ void r97_q6p_apply4_lds(float* __restrict__ tmp, int vi0, int vi1, int sc0, int sc1, float d,
+                                                   const Q81Block* __restrict__ sx, int local_kby, int bq8_offset, int iqs8) {
+    auto one = [&](int j) {
+        const Q81Block* xj = sx + j * 32 + local_kby;
+        const int u[2] = {
+            reinterpret_cast<const int*>(xj[bq8_offset].qs)[iqs8],
+            reinterpret_cast<const int*>(xj[bq8_offset + 2].qs)[iqs8]
+        };
+        const float d8[2] = { __low2float(xj[bq8_offset].ds), __low2float(xj[bq8_offset + 2].ds) };
+        const int vi[2] = { vi0, vi1 };
+        const int scs[2] = { sc0, sc1 };
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumf += d8[i] * (STRATA_DP4A(vi[i], u[i], 0) * scs[i]);
+        tmp[j] += d * sumf;
+    };
+    if constexpr (J0 + 0 < NCOLS) one(J0 + 0);
+    if constexpr (J0 + 1 < NCOLS) one(J0 + 1);
+    if constexpr (J0 + 2 < NCOLS) one(J0 + 2);
+    if constexpr (J0 + 3 < NCOLS) one(J0 + 3);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (J0 + 0 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 0]));
+    if constexpr (J0 + 1 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 1]));
+    if constexpr (J0 + 2 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 2]));
+    if constexpr (J0 + 3 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 3]));
+#endif
+}
+
+template<int NCOLS>
+__launch_bounds__(WARPS * WARP, 2)
+__global__ void native_q6_k_packed_r97_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
+                                              const int8_t* __restrict__ sc, const half* __restrict__ dpl,
+                                              const Q81Block* __restrict__ x, float* __restrict__ y,
+                                              int n_in, int n_out, int row_step) {
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    const int iqs = tid % 32;
+    const int iqs8 = iqs % 8;
+    const int my_kbx0 = tid / 32;
+    const int local_kby = my_kbx0 * 8;
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int qh_word = 8 * (iqs / 16) + iqs8;
+    __shared__ union {
+        Q81Block sx[NCOLS * 32];
+        float partial[WARPS - 1][NCOLS][WARP];
+    } sm;
+    for (int row0 = int(blockIdx.x) * 2; row0 < n_out; row0 += row_step * 2) {
+        const int row1 = row0 + 1;
+        const bool r1_ok = (row1 < n_out);
+        float tmp0[P], tmp1[P];
+#pragma unroll
+        for (int j = 0; j < P; ++j) { tmp0[j] = 0.0f; tmp1[j] = 0.0f; }
+#pragma unroll 1
+        for (int kbase = 0; kbase < nb; kbase += 4) {
+            const int x_base = kbase * 8;
+            constexpr int TOTAL_B = NCOLS * 32;
+            for (int b = tid; b < TOTAL_B; b += WARPS * WARP) {
+                const int tok = b >> 5;
+                const int lb = b & 31;
+                const int gb = x_base + lb;
+                if (gb < x_stride) sm.sx[b] = x[std::size_t(tok) * x_stride + gb];
+            }
+            __syncthreads();
+            const int kbx = kbase + my_kbx0;
+            if (kbx < nb) {
+                {
+                    const std::size_t block = std::size_t(row0) * nb + kbx;
+                    const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
+                    const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+                    const int vi0 = __vsubss4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030), 0x20202020);
+                    const int vi1 = __vsubss4(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+                    const int8_t* scales = sc + block * 16 + scale_offset;
+                    const int sc0 = scales[0], sc1 = scales[4];
+                    const float d = dpl[block];
+                    r97_q6p_apply4_lds<0,  NCOLS>(tmp0, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<4,  NCOLS>(tmp0, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<8,  NCOLS>(tmp0, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<12, NCOLS>(tmp0, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                }
+                if (r1_ok) {
+                    const std::size_t block = std::size_t(row1) * nb + kbx;
+                    const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
+                    const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+                    const int vi0 = __vsubss4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030), 0x20202020);
+                    const int vi1 = __vsubss4(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+                    const int8_t* scales = sc + block * 16 + scale_offset;
+                    const int sc0 = scales[0], sc1 = scales[4];
+                    const float d = dpl[block];
+                    r97_q6p_apply4_lds<0,  NCOLS>(tmp1, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<4,  NCOLS>(tmp1, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<8,  NCOLS>(tmp1, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                    r97_q6p_apply4_lds<12, NCOLS>(tmp1, vi0, vi1, sc0, sc1, d, sm.sx, local_kby, bq8_offset, iqs8);
+                }
+            }
+            __syncthreads();
+        }
+        auto emit_row = [&](float* acc, int row) {
+            if (threadIdx.y > 0) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) sm.partial[threadIdx.y - 1][j][threadIdx.x] = acc[j];
+            }
+            __syncthreads();
+            if (threadIdx.y == 0) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                    for (int l = 0; l < WARPS - 1; ++l) acc[j] += sm.partial[l][j][threadIdx.x];
+                }
+                const float sum = s26ts::tsum<P>(acc, int(threadIdx.x));
+                const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+                if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+            }
+            __syncthreads();
+        };
+        emit_row(tmp0, row0);
+        if (r1_ok) emit_row(tmp1, row1);
+    }
+}
+
+template<int J0, int NCOLS>
+__device__ __forceinline__ void r97_q6p_apply4_dir(float* __restrict__ tmp, int vi0, int vi1, int sc0, int sc1, float d,
+                                                   const Q81Block* __restrict__ x, int x_stride, int kby,
+                                                   int bq8_offset, int iqs8) {
+    auto one = [&](int j) {
+        const Q81Block* xj = x + std::size_t(j) * x_stride + kby;
+        const int u[2] = {
+            reinterpret_cast<const int*>(xj[bq8_offset].qs)[iqs8],
+            reinterpret_cast<const int*>(xj[bq8_offset + 2].qs)[iqs8]
+        };
+        const float d8[2] = { __low2float(xj[bq8_offset].ds), __low2float(xj[bq8_offset + 2].ds) };
+        const int vi[2] = { vi0, vi1 };
+        const int scs[2] = { sc0, sc1 };
+        float sumf = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sumf += d8[i] * (STRATA_DP4A(vi[i], u[i], 0) * scs[i]);
+        tmp[j] += d * sumf;
+    };
+    if constexpr (J0 + 0 < NCOLS) one(J0 + 0);
+    if constexpr (J0 + 1 < NCOLS) one(J0 + 1);
+    if constexpr (J0 + 2 < NCOLS) one(J0 + 2);
+    if constexpr (J0 + 3 < NCOLS) one(J0 + 3);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (J0 + 0 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 0]));
+    if constexpr (J0 + 1 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 1]));
+    if constexpr (J0 + 2 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 2]));
+    if constexpr (J0 + 3 < NCOLS) asm volatile("" : "+v"(tmp[J0 + 3]));
+#endif
+}
+
+template<int NCOLS>
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void native_q6_k_packed_r97_direct_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
+                                                     const int8_t* __restrict__ sc, const half* __restrict__ dpl,
+                                                     const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                     int n_in, int n_out, int row_step) {
+    constexpr int P = s26ts::pow2_ceil(NCOLS);
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int nb = n_in / 256;
+    const int x_stride = n_in / Q8K;
+    const int iqs = tid % 32;
+    const int iqs8 = iqs % 8;
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int qh_word = 8 * (iqs / 16) + iqs8;
+    __shared__ float partial[WARPS - 1][NCOLS][WARP];
+    for (int row = int(blockIdx.x); row < n_out; row += row_step) {
+        float tmp[P];
+#pragma unroll
+        for (int j = 0; j < P; ++j) tmp[j] = 0.0f;
+#pragma unroll 1
+        for (int kbx = tid / 32; kbx < nb; kbx += WARPS * WARP / 32) {
+            const std::size_t block = std::size_t(row) * nb + kbx;
+            const int vl = STRATA_Q8P_LOAD(ql + block * 32 + iqs);
+            const int vh = STRATA_Q8P_LOAD(qh + block * 16 + qh_word) >> vh_shift;
+            const int vi0 = __vsubss4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030), 0x20202020);
+            const int vi1 = __vsubss4(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+            const int8_t* scales = sc + block * 16 + scale_offset;
+            const int sc0 = scales[0], sc1 = scales[4];
+            const float d = dpl[block];
+            const int kby = kbx * 8;
+            r97_q6p_apply4_dir<0,  NCOLS>(tmp, vi0, vi1, sc0, sc1, d, x, x_stride, kby, bq8_offset, iqs8);
+            r97_q6p_apply4_dir<4,  NCOLS>(tmp, vi0, vi1, sc0, sc1, d, x, x_stride, kby, bq8_offset, iqs8);
+            r97_q6p_apply4_dir<8,  NCOLS>(tmp, vi0, vi1, sc0, sc1, d, x, x_stride, kby, bq8_offset, iqs8);
+            r97_q6p_apply4_dir<12, NCOLS>(tmp, vi0, vi1, sc0, sc1, d, x, x_stride, kby, bq8_offset, iqs8);
+        }
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[l][j][threadIdx.x];
+            }
+            const float sum = s26ts::tsum<P>(tmp, int(threadIdx.x));
+            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 template<int NCOLS>
 void q6_packed_launch(const Q6Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (NCOLS >= 4 && NCOLS <= 16) {
+        if (strata::core::r9700_q4_q6p_r97()) {
+            const int grid = (std::min)(w.n_out, q6p_grid());
+            native_q6_k_packed_r97_direct_kernel<NCOLS><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(
+                w.ql, w.qh, w.sc, w.d, x, y, w.n_in, w.n_out, grid);
+            return;
+        }
+    }
+#endif
     const int grid = (std::min)(w.n_out, q6p_grid());
     if (s26_tsum_on())
         native_q6_k_packed_kernel<NCOLS, true><<<unsigned(grid), dim3(WARP, WARPS), 0, s>>>(w.ql, w.qh, w.sc, w.d, x, y, w.n_in,
