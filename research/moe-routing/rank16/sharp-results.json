@@ -1,0 +1,16 @@
+{
+  "equal_logits": {
+    "directions": 65536,
+    "max_corrected": "9/4",
+    "max_plain": "1",
+    "maximizers_corrected": 8008,
+    "maximizers_plain": 12870,
+    "opposite_direction_norm": "3/2",
+    "positive_signs_at_maximum": 6
+  },
+  "scalar_envelope": {
+    "denominators": 128,
+    "tight": 32,
+    "triples": 364064
+  }
+}

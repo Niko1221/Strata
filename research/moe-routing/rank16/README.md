@@ -81,8 +81,14 @@ Rounding that division to binary32 gives bits `3ccccccd`. Rounding
 The real identity alone cannot guarantee bitwise equality between the
 two evaluation orders. These are two arithmetic examples in Python.
 
-The [discussion in Japanese](Neon-discussion-ja.md) records three
+The [discussion in Japanese](Neon-discussion-ja.md) records five
 questions and answers, including corrections to the rounding and
 sampling arguments. At 1, the spacing to the preceding binary32 value
 is half that to the next value. At the smallest normal value both
 spacings are equal. The tests cover both cases.
+
+The [propagation example](ROUTING.md) shows how a later route can flip
+the winner. For a fixed set of sixteen experts, [the sharp bound](SHARP.md)
+for the corrected score-to-weight map is 9/4 from the infinity norm to
+the one-norm. The [finite check](sharp-results.json) covers its equal-logit
+example and a grid of integer inequalities.
