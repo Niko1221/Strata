@@ -20,6 +20,11 @@ a [recorded response](design-device/probe-results.json).
 The [analysis of the public totals](public-audit/REPORT-ja.md)
 explains why paired answers, token counts and times are needed.
 
+The [rank-16 counterexamples](rank16/README.md) keep the selected
+experts and the denominator fixed when one contribution is muted.
+The [paired analysis](statistics/README.md) distinguishes the synthetic
+CUDA checks from the 18-task pilot and gives exact detection thresholds.
+
 ## Reproduce the checks
 
 Use Python 3.12, Git and CMake. From the repository root run the first
@@ -29,6 +34,11 @@ command. Then run the remaining checks in the directories shown.
 python -I -B research/moe-routing/design-host/validate.py .
 cd research/moe-routing
 python -B -S -X utf8 -m unittest test_plan
+python -I -B statistics/test_paired_pilot.py
+python -I -B statistics/paired_pilot.py
+cd rank16
+python -B -S -m unittest test_audit
+cd ..
 cd assessment
 python -B -S -X utf8 -m unittest discover
 cd ../oracle

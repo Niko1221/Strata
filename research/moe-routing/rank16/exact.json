@@ -1,0 +1,41 @@
+{
+  "coordinate_grid": [
+    -2,
+    2
+  ],
+  "examples": {
+    "shared_term": {
+      "corrected": "1/2",
+      "plain": "-1/2"
+    },
+    "strict_ranks": {
+      "corrected": "-1/100",
+      "corrected_muted": "1",
+      "plain": "-1/136",
+      "plain_muted": "25/34",
+      "renormalized_15": "20/27",
+      "stock": "1"
+    }
+  },
+  "interventions": 823650,
+  "margin_grid": [
+    1,
+    17
+  ],
+  "max_coefficients": {
+    "corrected": "1/8",
+    "plain": "1/16"
+  },
+  "nonzero_ordered_rows": 4844,
+  "positive_rank_16_rows": 969,
+  "reversals": 26220,
+  "schema": 1,
+  "strict_certificates": 595650,
+  "ties": 19380,
+  "violations_among_certificates": 0,
+  "weight_grid": [
+    0,
+    4
+  ],
+  "zero_rank_16_rows": 3875
+}
