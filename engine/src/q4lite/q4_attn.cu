@@ -7,6 +7,7 @@
 #include "q4_qsa_tc_bw.hpp"
 #include "q4_sealkv_bw.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_qsa_two_pass.cuh"
 
 #include "strata/core/geometry.hpp"
@@ -73,6 +74,10 @@ K::QsaShapes qshapes(const AttnShape& s) {
 // (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
 // with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
 int attn_batch_of(int max_n) {
+    if (r9700_pf_on()) {
+        const int want = std::max(32, std::min(1024, r9700_pf_env_sub_int("STRATA_R9700_Q4_PF_ATTN_BATCH", 256)));
+        return std::max(32, std::min(want, max_n));
+    }
     if (!halo_q4_on()) return 32;
     const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
     return std::max(32, std::min(want, max_n));

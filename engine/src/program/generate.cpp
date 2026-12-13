@@ -23,6 +23,7 @@
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/reader_room.hpp"
 #include "strata/core/residency_trim.hpp"
@@ -10459,6 +10460,28 @@ int main(int argc, char** argv) {
             pf_borrow = false;
             o.prefill_auto = false;
             o.prefill_chunk = nl.chunk;
+        }
+    }
+    // STRATA_R9700_Q4 (gfx1201, discrete >=30 GiB): when free VRAM beside the expert cache easily fits the prompt
+    // path's own buffers (+3 GiB headroom), keep all resident experts in VRAM instead of borrowing & refilling slots
+    // every request (-1.93 s at 128K in --serve, 100% bit-exact!). STRATA_R9700_Q4_PF_NO_BORROW=0 restores the loan.
+    if (pf_borrow && o.prefill_chunk > 0 && !multi_gpu && stages.empty() && o.peer_device < 1 &&
+        std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }) &&
+        strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_NO_BORROW", true)) {
+        uint64_t cache_b = 0;
+        if (!sized_slots.empty())
+            for (const int64_t sb : sized_slots) cache_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+        else
+            cache_b = (uint64_t) std::max(o.expert_cache, 0) * (uint64_t) nibble_max_slot_bytes();
+        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
+        const size_t fb = strata::core::device_free_bytes();
+        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
+        if (room_mib >= own_mib + 3072) {
+            std::fprintf(stderr, "strata generate: R9700 prompt path keeps its own buffers (%lld MiB for %lld-token chunk, %lld MiB free beside %d-slot cache): no cache loan\n",
+                         (long long) own_mib, (long long) o.prefill_chunk, (long long) room_mib, o.expert_cache);
+            o.no_prefill_borrow = true;
+            pf_borrow = false;
+            o.prefill_auto = false;
         }
     }
 #endif
